@@ -1,0 +1,404 @@
+//! Dead-branch-aware iterative AST expression walkers and `Expr::If` pruning helpers backing
+//! `check.elab.reach` (`R9-04b/tree-shake-pipeline-cg`).
+//!
+//! Mirrors: crates/zed-check/src/elab/reach_walk.rs
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.expr_ops.{
+  BinOp,
+  CallArg,
+  ElseArm,
+  FieldUpdate,
+  MatchArm,
+  ParBoolOp,
+  RecordField,
+  StringPart,
+};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import span.types.{span_synthetic};
+
+import intern.interner.{sym_id};
+
+import check.elab.{unwrap_annotated};
+
+import check.s4_core.typed_unit.{
+  TypedUnit,
+  typed_expr_type,
+  typed_is_branch_dead,
+  typed_is_cryptosafe_full_scan_par_bool,
+};
+
+/// Returns `true` iff [arm] has a statically dead body guarded by syntactic `where false`.
+///
+/// Mirrors `crates/zed-check/src/elab/reach_walk.rs::is_pruned_match_arm`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [typed]: Checked `TypedUnit`.
+/// - [arm]: Surface `MatchArm`.
+///
+/// ## Returns
+/// `true` iff [arm] is statically pruned.
+is_pruned_match_arm(ast: AstArena, typed: TypedUnit, arm: MatchArm) -> bool {
+  guard_false = match arm.guard {
+    #none -> false,
+    g -> match arena_expr(ast, g) { #bool(v) -> !v, _ -> false },
+  };
+  typed_is_branch_dead(typed, arm.body) && guard_false
+}
+
+/// Returns `true` iff a short-circuit `&&`/`||` expression has an absorbing literal on [lhs] and dead [rhs].
+///
+/// Mirrors `crates/zed-check/src/elab/reach_walk.rs::is_pruned_short_circuit_rhs`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [typed]: Checked `TypedUnit`.
+/// - [op]: Binary operator (`#and` or `#or`).
+/// - [lhs]: Left operand handle.
+/// - [rhs]: Right operand handle.
+///
+/// ## Returns
+/// `true` iff [rhs] is statically pruned.
+is_pruned_short_circuit_rhs(ast: AstArena, typed: TypedUnit, op: BinOp, lhs: ExprId, rhs: ExprId) -> bool {
+  absorbs = match op {
+    #and -> match arena_expr(ast, lhs) { #bool(v) -> !v, _ -> false },
+    #or -> match arena_expr(ast, lhs) { #bool(v) -> v, _ -> false },
+    _ -> false,
+  };
+  absorbs && typed_is_branch_dead(typed, rhs)
+}
+
+/// Returns `true` iff [root] is a pure literal/arithmetic tree guaranteed to produce zero failure atoms.
+local base_is_pure_atom_free_expr(ast: AstArena, root: ExprId) -> bool {
+  empty_s: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, eid) = stack.pop() else #empty -> (empty_s, -1);
+    match arena_expr(ast, eid) {
+      #int(_) -> {
+        stack' = rest;
+      },
+      #float(_) -> {
+        stack' = rest;
+      },
+      #bool(_) -> {
+        stack' = rest;
+      },
+      #string(_) -> {
+        stack' = rest;
+      },
+      #unary(u) -> {
+        stack' = rest.push(u.operand);
+      },
+      #annotated(a) -> {
+        stack' = rest.push(a.expr);
+      },
+      #binary(b) -> if is_pure_arith_cmp(b.op) {
+        stack' = rest.push(b.lhs).push(b.rhs);
+      } else {
+        stack' = rest;
+        ok' = false;
+      },
+      #tuple(xs) -> {
+        stack' = push_all_exprs(rest, xs);
+      },
+      #array(xs) -> {
+        stack' = push_all_exprs(rest, xs);
+      },
+      _ -> {
+        stack' = rest;
+        ok' = false;
+      },
+    };
+  }.ok
+}
+
+/// Returns `true` for pure non-dividing arithmetic/comparison binary operators.
+local is_pure_arith_cmp(op: BinOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff `else` handler [arm] is provably unreachable over pure atom-free [base].
+///
+/// Mirrors `crates/zed-check/src/elab/reach_walk.rs::is_pruned_else_arm`.
+is_pruned_else_arm(ast: AstArena, typed: TypedUnit, base: ExprId, arm: ElseArm) -> bool {
+  typed_is_branch_dead(typed, arm.body) && base_is_pure_atom_free_expr(ast, base)
+}
+
+/// Returns `#some(live_opt)` when literal boolean [cond] prunes the opposite arm of `Expr::If`.
+///
+/// Mirrors `pruned_literal_if_live_branch`.
+pruned_literal_if_live_branch(
+  ast: AstArena,
+  typed: TypedUnit,
+  cond: ExprId,
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+) -> #none | #some(ExprId | #none) = match arena_expr(ast, cond) {
+  #bool(v) -> if v {
+    dead_else = match else_branch { #none -> false, eb -> typed_is_branch_dead(typed, eb) };
+    if dead_else then #some(then_branch) else #none
+  } else if typed_is_branch_dead(typed, then_branch) { #some(else_branch) } else { #none },
+  _ -> #none,
+};
+
+/// Returns `true` iff `Expr::ParBool` statically folds to its absorbing boolean constant.
+///
+/// Mirrors `crates/zed-check/src/elab/reach_walk.rs::is_folded_par_bool`.
+is_folded_par_bool(typed: TypedUnit, eid: ExprId, op: ParBoolOp, operands: [ExprId]) -> bool {
+  if typed_is_cryptosafe_full_scan_par_bool(typed, eid) { false } else {
+    any_dead = loop i {
+      initial .hit = false;
+      while i < operands.len && !hit;
+      if typed_is_branch_dead(typed, operands[i] else #outOfBounds -> -1) {
+        hit' = true;
+      };
+    }.hit;
+    if !any_dead { false } else {
+      absorb = match op { #or -> typed.arena.bool_true, #and -> typed.arena.bool_false };
+      match typed_expr_type(typed, eid) { #none -> false, ty -> ty.raw == absorb.raw }
+    }
+  }
+}
+
+/// Appends expressions from an indexed family definition (`keys`, `value`, `boundaries`) onto [out].
+///
+/// Mirrors `crates/zed-check/src/elab/reach_walk.rs::push_indexed_def_exprs`.
+push_indexed_def_exprs(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  out: [ExprId],
+) -> [ExprId] {
+  s1 = push_index_key_exprs(keys, out.push(value));
+  loop i {
+    initial .acc = s1;
+    while i < boundaries.len;
+    b = boundaries[i]
+      else #outOfBounds -> BoundaryItem(name: sym_id(0), keys: [], value: -1, span: span_synthetic());
+    acc' = push_index_key_exprs(b.keys, acc.push(b.value));
+  }.acc
+}
+
+/// Appends index key expressions onto [out].
+local push_index_key_exprs(keys: [IndexKey], out: [ExprId]) -> [ExprId] {
+  def_k: IndexKey = #expr(IndexKeyExpr(expr: -1, span: span_synthetic()));
+  loop i {
+    initial .acc = out;
+    while i < keys.len;
+    acc' = match keys[i] else #outOfBounds -> def_k {
+      #bound(b) -> acc.push(b.iter),
+      #expr(e) -> acc.push(e.expr),
+    };
+  }.acc
+}
+
+/// Appends all live (non-pruned) direct child expressions of [eid] onto [out].
+///
+/// Mirrors `crates/zed-check/src/elab/reach_walk.rs::push_live_expr_children`.
+push_live_expr_children(ast: AstArena, typed: TypedUnit, eid: ExprId, out: [ExprId]) -> [ExprId] {
+  match arena_expr(ast, eid) {
+    #unary(u) -> out.push(u.operand),
+    #binary(b) -> if is_pruned_short_circuit_rhs(ast, typed, b.op, b.lhs, b.rhs) { out.push(b.lhs) } else {
+      out.push(b.lhs).push(b.rhs)
+    },
+    #is(ix) -> out.push(ix.expr),
+    #range(r) -> match r.end { #none -> out.push(r.start), hi -> out.push(r.start).push(hi) },
+    #call(c) -> push_args(c.args, out.push(c.callee)),
+    #infixCall(ic) -> out.push(ic.lhs).push(ic.rhs),
+    #methodCall(mc) -> push_args(mc.args, out.push(mc.receiver)),
+    #mutMethodCall(mc) -> push_args(mc.args, out.push(mc.receiver)),
+    #field(f) -> out.push(f.receiver),
+    #safeField(f) -> out.push(f.receiver),
+    #readFacet(f) -> out.push(f.receiver),
+    #index(ix) -> out.push(ix.receiver).push(ix.index),
+    #tuple(xs) -> push_all_exprs(out, xs),
+    #array(xs) -> push_all_exprs(out, xs),
+    #record(fs) -> push_record_exprs(fs, out),
+    #display(d) -> match d {
+      #empty -> out,
+      #set(xs) -> push_all_exprs(out, xs),
+      #map(ps) -> push_map_exprs(ps, out),
+    },
+    #block(b) -> push_live_block(ast, b.stmts, b.tail, out),
+    #lambda(l) -> out.push(l.body),
+    #if(ix) -> match pruned_literal_if_live_branch(ast, typed, ix.cond, ix.then_branch, ix.else_branch) {
+      #some(live_opt) -> match live_opt { #none -> out, live -> out.push(live) },
+      #none -> {
+        s1 = out.push(ix.cond);
+        s2 = if typed_is_branch_dead(typed, ix.then_branch) then s1 else s1.push(ix.then_branch);
+        match ix.else_branch {
+          #none -> s2,
+          eb -> if typed_is_branch_dead(typed, eb) then s2 else s2.push(eb),
+        }
+      },
+    },
+    #else(el) -> push_live_else(ast, typed, el.expr, el.arms, out),
+    #match(m) -> push_live_match(ast, typed, m.scrutinee, m.arms, out),
+    #with(w) -> push_with_updates(w.updates, out.push(w.base)),
+    #withFacet(wf) -> push_args(wf.args, out.push(wf.base)),
+    #without(wo) -> match wo.args { #none -> out.push(wo.base), args -> push_args(args, out.push(wo.base)) },
+    #for(fe) -> push_for_children(fe.gens, fe.guard, fe.body, out),
+    #loop(lp) -> out.push(lp.body),
+    #parBool(pb) -> if is_folded_par_bool(typed, eid, pb.op, pb.operands) { out } else {
+      push_live_par_bool(typed, pb.operands, out)
+    },
+    #annotated(an) -> out.push(an.expr),
+    #stringInterp(si) -> push_interp_exprs(si.parts, out),
+    _ -> out,
+  }
+}
+
+/// Appends `[ExprId]` slice onto [out].
+local push_all_exprs(out: [ExprId], xs: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < xs.len;
+  acc' = acc.push(xs[i] else #outOfBounds -> -1);
+}.acc;
+
+/// Appends call argument expressions onto [out].
+local push_args(args: [CallArg], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < args.len;
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  acc' = match a.value { #none -> acc, e -> acc.push(e) };
+}.acc;
+
+/// Appends record field value expressions onto [out].
+local push_record_exprs(fs: [RecordField], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < fs.len;
+  f = fs[i] else #outOfBounds -> RecordField(name: sym_id(0), value: #none, span: span_synthetic());
+  acc' = match f.value { #none -> acc, e -> acc.push(e) };
+}.acc;
+
+/// Appends map-display `(k, v)` pairs onto [out].
+local push_map_exprs(ps: [(ExprId, ExprId)], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < ps.len;
+  (k, v) = ps[i] else #outOfBounds -> (-1, -1);
+  acc' = acc.push(k).push(v);
+}.acc;
+
+/// Appends live block statement expressions and optional tail onto [out].
+local push_live_block(ast: AstArena, stmts: [StmtId], tail: ExprId | #none, out: [ExprId]) -> [ExprId] {
+  s1 = loop i {
+    initial .acc = out;
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    acc' = push_live_stmt(ast, sid, acc);
+  }.acc;
+  match tail { #none -> s1, t -> s1.push(t) }
+}
+
+/// Appends direct child expressions of one block statement onto [out].
+local push_live_stmt(ast: AstArena, sid: StmtId, out: [ExprId]) -> [ExprId] = match arena_stmt(ast, sid) {
+  #bind(b) -> out.push(b.value),
+  #initial(init) -> out.push(init.value),
+  #while(c) -> out.push(c),
+  #until(c) -> out.push(c),
+  #return(vs) -> push_all_exprs(out, vs),
+  #push(p) -> push_all_exprs(out.push(p.value), p.target.keys),
+  #emit(em) -> match em.target {
+    #none -> out.push(em.value),
+    t -> push_all_exprs(out.push(em.value), t.keys),
+  },
+  #expr(e) -> out.push(e),
+  #indexedDef(idx) -> push_indexed_def_exprs(idx.keys, idx.value, idx.boundaries, out),
+  #decl(did) -> match arena_decl(ast, unwrap_annotated(ast, did)) {
+    #function(f) -> out.push(f.body),
+    #method(m) -> out.push(m.body),
+    #bind(b) -> out.push(b.value),
+    #indexedDef(idx) -> push_indexed_def_exprs(idx.keys, idx.value, idx.boundaries, out),
+    _ -> out,
+  },
+  _ -> out,
+};
+
+/// Appends live `else` handler arms onto [out].
+local push_live_else(
+  ast: AstArena,
+  typed: TypedUnit,
+  base: ExprId,
+  arms: [ElseArm],
+  out: [ExprId],
+) -> [ExprId] = loop i {
+  initial .acc = out.push(base);
+  while i < arms.len;
+  arm = arms[i] else #outOfBounds -> ElseArm(pat: #none, body: -1, span: span_synthetic());
+  if !is_pruned_else_arm(ast, typed, base, arm) {
+    acc' = acc.push(arm.body);
+  };
+}.acc;
+
+/// Appends live `match` arms onto [out].
+local push_live_match(
+  ast: AstArena,
+  typed: TypedUnit,
+  scrut: ExprId,
+  arms: [MatchArm],
+  out: [ExprId],
+) -> [ExprId] = loop i {
+  initial .acc = out.push(scrut);
+  while i < arms.len;
+  arm = arms[i] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+  if !is_pruned_match_arm(ast, typed, arm) {
+    acc' = match arm.guard { #none -> acc.push(arm.body), g -> acc.push(g).push(arm.body) };
+  };
+}.acc;
+
+/// Appends `with` update RHS expressions onto [out].
+local push_with_updates(updates: [FieldUpdate], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < updates.len;
+  u = updates[i] else #outOfBounds -> FieldUpdate(path: [], value: -1, span: span_synthetic());
+  acc' = acc.push(u.value);
+}.acc;
+
+/// Appends `for` generator iterators, optional guard, and body onto [out].
+local push_for_children(gens: [ForGen], guard: ExprId | #none, body: ExprId, out: [ExprId]) -> [ExprId] {
+  s1 = loop i {
+    initial .acc = out;
+    while i < gens.len;
+    g = gens[i] else #outOfBounds -> ForGen(binders: [], iter: -1, span: span_synthetic());
+    acc' = acc.push(g.iter);
+  }.acc;
+  s2 = match guard { #none -> s1, g -> s1.push(g) };
+  s2.push(body)
+}
+
+/// Appends non-dead `ParBool` operands onto [out].
+local push_live_par_bool(typed: TypedUnit, ops: [ExprId], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < ops.len;
+  op = ops[i] else #outOfBounds -> -1;
+  if !typed_is_branch_dead(typed, op) {
+    acc' = acc.push(op);
+  };
+}.acc;
+
+/// Appends `#stringInterp` hole expressions onto [out].
+local push_interp_exprs(parts: [StringPart], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < parts.len;
+  acc' = match parts[i] else #outOfBounds -> #literal(sym_id(0)) { #hole(e) -> acc.push(e), _ -> acc };
+}.acc;

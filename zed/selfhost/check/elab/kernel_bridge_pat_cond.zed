@@ -1,0 +1,47 @@
+//! Condition and let-binding wrapper frames for kernel decision-tree pattern lowering.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_pat_cond.rs
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+
+/// Wrapper frame applied inside-out around a match arm body when lowering complex patterns (`#record`,
+/// `#range`, `#list`, `#is`, `where` guards).
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_pat_cond.rs::WrapFrame`.
+///
+/// ## Variants
+/// - [#letBind]: Wraps body in `Term::Let { name, value, body }`.
+/// - [#guardIf]: Wraps body in `Term::If { cond, then: body, else: fallback }`.
+type WrapFrame = #letBind(SymId, TermId) | #guardIf(TermId);
+
+/// Applies [frames] in reverse order around [arm_body], falling back to [fallback] whenever a `#guardIf`
+/// condition evaluates to `false`.
+///
+/// Mirrors `apply_wrap_frames` in `kernel_bridge_pat_cond.rs`.
+apply_wrap_frames(
+  ctx: KernelLowerer,
+  frames: [WrapFrame],
+  arm_body: TermId,
+  fallback: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  st = loop i {
+    initial .c = ctx;
+    initial .cur = arm_body;
+    while i < frames.len;
+    fr = frames[frames.len - 1 - i] else #outOfBounds -> #guardIf(TermId(raw: 0));
+    (c1, nxt) = match fr {
+      #letBind(sym, val_t) -> kalloc(c, #letBind(sym, val_t, cur), span),
+      #guardIf(cond_t) -> kalloc(c, #ifExpr(cond_t, cur, fallback), span),
+    };
+    c' = c1;
+    cur' = nxt;
+  };
+  (st.c, st.cur)
+}

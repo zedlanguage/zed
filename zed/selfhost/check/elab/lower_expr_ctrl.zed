@@ -1,0 +1,332 @@
+//! Iterative ZIR control-flow lowering for `if`/`else`, short-circuit `&&`/`||`, closures (`#lambda`),
+//! blocks, and `return` statements.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_ctrl.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder.{ParamSpec, param_spec_named};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.block_plan.{BranchSpec};
+
+import check.elab.lower_closure.{compute_lambda_captures_typed};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  drain_vals,
+  pop_val,
+  zir_bind_def,
+  zir_create_region,
+  zir_def_fact_ro,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_lambda,
+  zir_emit_prim,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.s4_core.closure_types.{CaptureInputs};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+import check.s4_core.zir_step_types.{SavedLambdaEnv, ScopeMark};
+
+/// Schedules a [BranchSpec] (`#expr`, `#seq`, or `#unit`) onto [work] inside `ctx.cur_region`.
+push_branch_spec(
+  ctx: ZirLowerer,
+  br: BranchSpec,
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) = match br {
+  #expr(eid) -> (ctx, work.push(#enterExpr(eid)), vals),
+  #seq(sq) -> (ctx, work.push(#enterBlock(sq.stmts, sq.tail, sq.prefix_discard, fact, sq.span)), vals),
+  #unit -> {
+    (c1, uv) = zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), span);
+    (c1, work, vals.push(uv))
+  },
+};
+
+/// Handles `#afterIfCond`: opens the `then` branch `GammaBranch` region and schedules [then_br].
+step_after_if_cond(
+  ctx: ZirLowerer,
+  then_br: BranchSpec,
+  else_br: BranchSpec,
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  (v_rest, cond_val) = pop_val(vals);
+  parent = ctx.cur_region;
+  (c1, then_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  mk = zir_scope_mark(c1);
+  c2 = c1 with { cur_region = then_rid };
+  w1 = work.push(#afterIfThen(parent, cond_val, then_rid, mk, else_br, fact, span));
+  push_branch_spec(c2, then_br, fact, span, w1, v_rest)
+}
+
+/// Handles `#afterIfThen`: closes `then_rid`, opens `else_rid`, and schedules [else_br].
+step_after_if_then(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  cond_val: ValueId,
+  then_rid: RegionId,
+  then_mark: ScopeMark,
+  else_br: BranchSpec,
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  (v_rest, then_val) = pop_val(vals);
+  c1 = zir_set_region_results(ctx, then_rid, [then_val]);
+  c2 = zir_rollback_scope(c1, then_mark);
+  (c3, else_rid, _) = zir_create_region(c2, #gammaBranch, []);
+  mk = zir_scope_mark(c3);
+  c4 = c3 with { cur_region = else_rid };
+  w1 = work.push(#finishIfElse(parent, cond_val, then_rid, else_rid, mk, fact, span));
+  push_branch_spec(c4, else_br, fact, span, w1, v_rest)
+}
+
+/// Handles `#finishIfElse`: closes `else_rid` and emits the `Gamma` node into [parent].
+step_finish_if_else(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  cond_val: ValueId,
+  then_rid: RegionId,
+  else_rid: RegionId,
+  else_mark: ScopeMark,
+  fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  (v_rest, else_val) = pop_val(vals);
+  c1 = zir_set_region_results(ctx, else_rid, [else_val]);
+  c2 = zir_rollback_scope(c1, else_mark) with { cur_region = parent };
+  // ZIR `Gamma` branches are ordered `[else_branch (0), then_branch (1)]`.
+  (c3, gv) = zir_emit_gamma(c2, parent, cond_val, [], [else_rid, then_rid], fact, span);
+  (c3, v_rest.push(gv))
+}
+
+/// Handles `#afterShortCircuitLhs`: opens a `GammaBranch` for evaluating `rhs` of `&&` / `||`.
+step_after_short_circuit_lhs(
+  ctx: ZirLowerer,
+  is_and: bool,
+  rhs: ExprId,
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  (v_rest, lhs_val) = pop_val(vals);
+  parent = ctx.cur_region;
+  (c1, br_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  mk = zir_scope_mark(c1);
+  c2 = c1 with { cur_region = br_rid };
+  w1 = work
+    .push(#finishShortCircuitBranch(parent, br_rid, mk, is_and, lhs_val, fact, span))
+    .push(#enterExpr(rhs));
+  (c2, w1, v_rest)
+}
+
+/// Handles `#finishShortCircuitBranch`: emits the short-circuit `Gamma` for `&&` or `||`.
+step_finish_short_circuit(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  br_rid: RegionId,
+  mark: ScopeMark,
+  is_and: bool,
+  lhs_val: ValueId,
+  fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  (v_rest, rhs_val) = pop_val(vals);
+  c1 = zir_set_region_results(ctx, br_rid, [rhs_val]);
+  c2 = zir_rollback_scope(c1, mark) with { cur_region = parent };
+  (c3, short_rid, _) = zir_create_region(c2, #gammaBranch, []);
+  (c4, short_c) = zir_emit_const(c3, short_rid, #bool(!is_and), edge_fact_typed(#bool), span);
+  c5 = zir_set_region_results(c4, short_rid, [short_c]);
+  branches = if is_and then [short_rid, br_rid] else [br_rid, short_rid];
+  (c6, gv) = zir_emit_gamma(c5, parent, lhs_val, [], branches, fact, span);
+  (c6, v_rest.push(gv))
+}
+
+/// Handles `#enterLambda`: computes exact minimal captures, creates `#lambda` region, saves outer lexical
+/// env, binds captures and params, and schedules [body].
+step_enter_lambda(
+  ctx: ZirLowerer,
+  params: [Param],
+  body: ExprId,
+  fn_fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  has_this = match ctx.this_val { #none -> false, _ -> true };
+  cap_in = CaptureInputs(
+    ast: ctx.ast,
+    resolved: ctx.resolved,
+    binder_defs: ctx.binder_defs,
+    outer_locals: ctx.def_values,
+    outer_scope_syms: ctx.scope_syms,
+    has_this:,
+  );
+  (sc1, caps) = compute_lambda_captures_typed(cap_in, ctx.typed, params, body, ctx.capture_scratch);
+  saved = SavedLambdaEnv(
+    region: ctx.cur_region,
+    def_values: ctx.def_values,
+    scope_syms: ctx.scope_syms,
+    def_undo: ctx.def_undo,
+    sym_undo: ctx.sym_undo,
+    this_val: ctx.this_val,
+    non_tail_depth: ctx.non_tail_depth,
+  );
+  (cap_vals, pspecs) = build_lambda_param_specs(ctx, caps.free_defs, params);
+  (c1, body_rid, pvals) = zir_create_region(ctx with { capture_scratch = sc1 }, #lambda, pspecs);
+  c2 = bind_lambda_env(c1, body_rid, caps.free_defs, params, pvals);
+  w1 = work.push(#finishLambda(saved, body_rid, params.len, cap_vals, fn_fact, span)).push(#enterExpr(body));
+  (c2, w1)
+}
+
+/// Builds `(outer_capture_vals, region_param_specs)` for a lambda region.
+local build_lambda_param_specs(ctx: ZirLowerer, free_defs: [DefId], params: [Param]) -> (
+  [ValueId],
+  [ParamSpec],
+) {
+  cap_st = loop i {
+    initial .cvals: [ValueId] = [];
+    initial .specs: [ParamSpec] = [];
+    while i < free_defs.len;
+    d = free_defs[i] else #outOfBounds -> DefId(raw: -1);
+    ov = ctx.def_values.get(d.raw) else #notFound -> 0;
+    nm = match ctx.resolved.defs[d.raw] { #outOfBounds -> SymId(raw: 0), info -> info.name };
+    ef = zir_def_fact_ro(ctx, d);
+    cvals' = cvals.push(ov);
+    specs' = specs.push(param_spec_named(nm, ef));
+  };
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  all_specs = loop i {
+    initial .sp = cap_st.specs;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    ef = match ctx.binder_defs.get(sym_span_key(p.name, p.span)) {
+      #notFound -> edge_fact_typed(#unknown),
+      d -> zir_def_fact_ro(ctx, d),
+    };
+    sp' = sp.push(param_spec_named(p.name, ef));
+  }.sp;
+  (cap_st.cvals, all_specs)
+}
+
+/// Binds lambda capture parameters and formal parameters into a fresh isolated lexical environment.
+local bind_lambda_env(
+  ctx: ZirLowerer,
+  body_rid: RegionId,
+  free_defs: [DefId],
+  params: [Param],
+  pvals: [ValueId],
+) -> ZirLowerer {
+  c0 = ctx with {
+    cur_region = body_rid,
+    def_values = Map(),
+    scope_syms = Map(),
+    def_undo = [],
+    sym_undo = [],
+    non_tail_depth = 0,
+  };
+  c1 = loop i {
+    initial .c = c0;
+    while i < free_defs.len;
+    d = free_defs[i] else #outOfBounds -> DefId(raw: -1);
+    pv = get_int_or(pvals, i, 0);
+    nm = match c.resolved.defs[d.raw] { #outOfBounds -> SymId(raw: 0), info -> info.name };
+    c' = zir_bind_def(c, d, nm, pv);
+  }.c;
+  cap_n = free_defs.len;
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .c = c1;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    pv = get_int_or(pvals, cap_n + i, 0);
+    c' = match c.binder_defs.get(sym_span_key(p.name, p.span)) {
+      #notFound -> c,
+      d -> zir_bind_def(c, d, p.name, pv),
+    };
+  }.c
+}
+
+/// Handles `#finishLambda`: closes `body_rid`, restores `saved` env, and emits `#lambda` node.
+step_finish_lambda(
+  ctx: ZirLowerer,
+  saved: SavedLambdaEnv,
+  body_rid: RegionId,
+  param_count: int,
+  captures: [ValueId],
+  fn_fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  (v_rest, body_val) = pop_val(vals);
+  c1 = zir_set_region_results(ctx, body_rid, [body_val]);
+  c2 = c1 with {
+    cur_region = saved.region,
+    def_values = saved.def_values,
+    scope_syms = saved.scope_syms,
+    def_undo = saved.def_undo,
+    sym_undo = saved.sym_undo,
+    this_val = saved.this_val,
+    non_tail_depth = saved.non_tail_depth,
+  };
+  (c3, lam_v) = zir_emit_lambda(c2, saved.region, body_rid, param_count, captures, fn_fact, span);
+  (c3, v_rest.push(lam_v))
+}
+
+/// Handles `#finishReturnStmt`: bundles `count` return values into a single value (or tuple / unit).
+step_finish_return(ctx: ZirLowerer, count: int, fact: EdgeFact, span: Span, vals: [ValueId]) -> (
+  ZirLowerer,
+  [ValueId],
+) {
+  if count == 0 {
+    (c1, uv) = zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), span);
+    (c1, vals.push(uv))
+  } else if count == 1 { (ctx, vals) } else {
+    (v_rest, items) = drain_vals(vals, count);
+    (c1, tv) = zir_emit_prim(ctx, ctx.cur_region, #tupleMake, items, fact, span);
+    (c1, v_rest.push(tv))
+  }
+}
+
+/// Handles `#finishBlock`: rolls back lexical scope and emits `()` if [has_result] is `false`.
+step_finish_block(
+  ctx: ZirLowerer,
+  _block_expr: ExprId,
+  has_result: bool,
+  _fact: EdgeFact,
+  mark: ScopeMark,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  c1 = zir_rollback_scope(ctx, mark);
+  if has_result { (c1, vals) } else {
+    (c2, uv) = zir_emit_const(c1, c1.cur_region, #unit, edge_fact_typed(#unit), span);
+    (c2, vals.push(uv))
+  }
+}

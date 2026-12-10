@@ -1,0 +1,67 @@
+//! Block-entry pre-registration of nested local declarations and dependency-ordered ZIR statement ordering.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/order.rs
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_stmt};
+
+import syntax.ast.ids.{DeclId, StmtId};
+
+import check.elab.{unwrap_annotated};
+
+import check.elab.lower_local_decl.order.kernel_order.{order_kblock_chunks};
+
+import check.s4_core.ast_walk.{resolved_decl_def};
+
+import check.s4_core.typed_unit.{TypedUnit};
+
+/// Descriptor of a nested local function discovered during block pre-registration.
+///
+/// ## Fields
+/// - [decl_id]: Unwrapped `#function` declaration handle.
+/// - [def_id]: Resolved local function `DefId`.
+struct LocalFnEntry { decl_id: DeclId, def_id: DefId }
+
+/// Pre-scans block statements [stmts] for nested `#function` declarations so mutually recursive local
+/// functions are registered before any body lowers.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order.rs::pre_register_zir_block_at_entry`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [resolved]: Resolved unit tables.
+/// - [stmts]: Block statement slice.
+///
+/// ## Returns
+/// Ordered `[LocalFnEntry]` list in declaration order.
+collect_block_local_fns(ast: AstArena, resolved: ResolvedUnit, stmts: [StmtId]) -> [LocalFnEntry] = loop i {
+  initial .out: [LocalFnEntry] = [];
+  while i < stmts.len;
+  sid = stmts[i] else #outOfBounds -> -1;
+  out' = match arena_stmt(ast, sid) {
+    #decl(raw_did) -> {
+      did = unwrap_annotated(ast, raw_did);
+      match arena_decl(ast, did) {
+        #function(_) -> match resolved_decl_def(resolved, did) {
+          #none -> out,
+          def_id -> out.push(LocalFnEntry(decl_id: did, def_id:)),
+        },
+        _ -> out,
+      }
+    },
+    _ -> out,
+  };
+}.out;
+
+/// Orders ZIR block statements [stmts] into dependency-respecting evaluation order.
+///
+/// Mirrors block-level dependency ordering in `order.rs`.
+order_zir_block_stmts(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  stmts: [StmtId],
+) -> [StmtId] = order_kblock_chunks(ast, resolved, typed, stmts);

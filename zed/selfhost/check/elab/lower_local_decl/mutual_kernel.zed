@@ -1,0 +1,78 @@
+//! Mutual-recursion fixed-point tuple wrapper for nested block-local functions in `zed-kernel`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/mutual_kernel.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{TermArena, term_alloc_spanned};
+
+import kernel.value_types.{TermId, ValArena, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+/// Wraps a mutually recursive SCC of kernel lambdas `[lam_0, ..., lam_{k-1}]` inside a single `Term::Fix`
+/// tuple projection, projecting member `i` via `Prim::TupleGet(i)` into [body_term].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/mutual_kernel.rs::wrap_mutual_kernel_scc`.
+///
+/// ## Params
+/// - [va]: Active kernel `ValArena`.
+/// - [ta]: Active kernel `TermArena`.
+/// - [tuple_sym]: Fresh symbol for the fixed-point tuple.
+/// - [member_syms]: Synthetic symbols for each SCC member.
+/// - [member_lams]: Lambda `TermId`s of each SCC member (referencing `member_syms`).
+/// - [body_term]: Continuation term in scope of all SCC members.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Triple `(updated_va, updated_ta, wrapped_term_id)`.
+wrap_mutual_kernel_scc(
+  va: ValArena,
+  ta: TermArena,
+  tuple_sym: SymId,
+  member_syms: [SymId],
+  member_lams: [TermId],
+  body_term: TermId,
+  span: Span,
+) -> (ValArena, TermArena, TermId) {
+  (ta1, tup_body) = term_alloc_spanned(ta, #tuple(member_lams), span);
+  (va1, ta2, step_body) = bind_tuple_projections(va, ta1, tuple_sym, member_syms, tup_body, span);
+  (ta3, fix_t) = term_alloc_spanned(
+    ta2,
+    #fix(tuple_sym, tup_body, step_body, #definedness(tuple_sym, #none)),
+    span,
+  );
+  (va2, ta4, cont) = bind_tuple_projections(va1, ta3, tuple_sym, member_syms, body_term, span);
+  (ta5, wrapped) = term_alloc_spanned(ta4, #letBind(tuple_sym, fix_t, cont), span);
+  (va2, ta5, wrapped)
+}
+
+/// Wraps [inner] in `let member_syms[i] = tuple_get(tuple_sym, i) in ...`.
+local bind_tuple_projections(
+  va: ValArena,
+  ta: TermArena,
+  tuple_sym: SymId,
+  member_syms: [SymId],
+  inner: TermId,
+  span: Span,
+) -> (ValArena, TermArena, TermId) {
+  st = loop k {
+    initial .cva = va;
+    initial .cta = ta;
+    initial .cur = inner;
+    while k < member_syms.len;
+    idx = member_syms.len - 1 - k;
+    msym = member_syms[idx] else #outOfBounds -> SymId(raw: 0);
+    (va1, iv) = val_int(cva, int_from_zed(idx));
+    (ta1, it) = term_alloc_spanned(cta, #lit(iv), span);
+    (ta2, tv) = term_alloc_spanned(ta1, #var(tuple_sym), span);
+    (ta3, proj) = term_alloc_spanned(ta2, #prim(#tupleGet, [tv, it]), span);
+    (ta4, nxt) = term_alloc_spanned(ta3, #letBind(msym, proj, cur), span);
+    cva' = va1;
+    cta' = ta4;
+    cur' = nxt;
+  };
+  (st.cva, st.cta, st.cur)
+}

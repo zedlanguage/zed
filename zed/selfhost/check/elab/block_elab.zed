@@ -1,0 +1,155 @@
+//! Uniform four-form block elaboration helpers (`design/03-02 §2.1`, `design/03-04 §4.4`) shared by
+//! `ZirLowerer` and `KernelLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import kernel.term.{TermArena, TermField, term_alloc_spanned};
+
+import kernel.value_types.{TermId, ValArena, val_int};
+
+import num.int.{int_zero};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.facts.{EdgeFact, ZirRecordField, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.{ElabError};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_block_form};
+
+/// Returns `true` when top-level function [name] with no explicit return type and a Form 0 body qualifies as
+/// an implicit exit-0 `main` entrypoint (`R9-05`).
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab.rs::is_implicit_exit0_main`.
+///
+/// ## Params
+/// - [interner]: Symbol interner.
+/// - [typed]: Checked `TypedUnit`.
+/// - [name]: Function symbol name.
+/// - [has_ret_ty]: `true` when an explicit `-> RetTy` annotation was written.
+/// - [body]: Function body expression handle.
+///
+/// ## Returns
+/// `true` iff `name == "main"`, `!has_ret_ty`, and [body] is Form 0 (`#empty`).
+is_implicit_exit0_main(
+  interner: StringInterner,
+  typed: TypedUnit,
+  name: SymId,
+  has_ret_ty: bool,
+  body: ExprId,
+) -> bool {
+  nm = match interner_resolve(interner, name) { #none -> "", s -> s };
+  if nm != "main" || has_ret_ty { false } else {
+    match typed_block_form(typed, body) { #empty -> true, _ -> false }
+  }
+}
+
+/// Emits a ZIR Form 2 structural record value from ordered `(field_sym, val_id, val_fact)` entries.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab.rs::emit_zir_form2_record`.
+///
+/// ## Params
+/// - [builder]: Active `ModuleBuilder`.
+/// - [region]: Destination `RegionId`.
+/// - [fields]: Ordered `(SymId, ValueId, EdgeFact)` field definitions.
+/// - [span]: Block source span.
+///
+/// ## Returns
+/// `(updated_builder, record_value_id)` or `#err(ElabError)`.
+emit_zir_form2_record(
+  builder: ModuleBuilder,
+  region: RegionId,
+  fields: [(SymId, ValueId, EdgeFact)],
+  span: Span,
+) -> (ModuleBuilder, ValueId) | #err(ElabError) {
+  st = loop i {
+    initial .b = builder;
+    initial .inputs: [ValueId] = [];
+    initial .rfields: [ZirRecordField] = [];
+    initial .err: ElabError | #none = #none;
+    while i < fields.len && match err { #none -> true, _ -> false };
+    (sym, vid, ef) = fields[i] else #outOfBounds -> (SymId(raw: 0), 0, edge_fact_typed(#unknown));
+    match builder_emit_const(b, region, #atom(sym), edge_fact_typed(#atomSym(sym)), span) {
+      #err(ze) -> {
+        err' = #zir(ze);
+      },
+      (b1, _, kvid) -> {
+        b' = b1;
+        inputs' = inputs.push(kvid).push(vid);
+        rfields' = rfields.push(ZirRecordField(field: sym, ty: ef.ty));
+      },
+    };
+  };
+  match st.err {
+    #none -> {
+      rec_fact = edge_fact_typed(#record(st.rfields));
+      match builder_emit_prim(st.b, region, #recordMake, st.inputs, rec_fact, span) {
+        #err(ze) -> #err(#zir(ze)),
+        (b2, _, rvid) -> (b2, rvid),
+      }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Emits a kernel Form 2 `#record([TermField])` value from ordered `(field_sym, term_id)` pairs.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab.rs::emit_kernel_form2_record`.
+///
+/// ## Params
+/// - [ta]: Active kernel `TermArena`.
+/// - [fields]: Ordered `(SymId, TermId)` entries.
+/// - [span]: Block source span.
+///
+/// ## Returns
+/// Pair `(updated_ta, record_term_id)`.
+emit_kernel_form2_record(ta: TermArena, fields: [(SymId, TermId)], span: Span) -> (TermArena, TermId) {
+  tfs = loop i {
+    initial .acc: [TermField] = [];
+    while i < fields.len;
+    (sym, tid) = fields[i] else #outOfBounds -> (SymId(raw: 0), TermId(raw: 0));
+    acc' = acc.push(TermField(name: sym, term: tid));
+  }.acc;
+  term_alloc_spanned(ta, #record(tfs), span)
+}
+
+/// Wraps a Form 0 `main` ZIR body result with an explicit integer `0` exit code constant.
+///
+/// Mirrors `wrap_zir_implicit_exit0_main`.
+wrap_zir_implicit_exit0_main(builder: ModuleBuilder, region: RegionId, span: Span) -> (ModuleBuilder, ValueId)
+  | #err(ElabError) = match builder_emit_const(builder, region, #int(0), edge_fact_typed(#int), span) {
+  #err(ze) -> #err(#zir(ze)),
+  (b1, _, zvid) -> (b1, zvid),
+};
+
+/// Wraps a Form 0 `main` kernel body term so its result evaluates to integer `0`.
+///
+/// Mirrors `wrap_kernel_implicit_exit0_main`.
+wrap_kernel_implicit_exit0_main(
+  va: ValArena,
+  ta: TermArena,
+  discard_sym: SymId,
+  body_term: TermId,
+  span: Span,
+) -> (ValArena, TermArena, TermId) {
+  (va1, zval) = val_int(va, int_zero());
+  (ta1, zterm) = term_alloc_spanned(ta, #lit(zval), span);
+  (ta2, wrapped) = term_alloc_spanned(ta1, #letBind(discard_sym, body_term, zterm), span);
+  (va1, ta2, wrapped)
+}
+
+/// Returns the exposed field symbols recorded for Form 2 block [block_expr], or `[]`.
+block_exposed_field_syms(typed: TypedUnit, block_expr: ExprId) -> [SymId] {
+  empty: [SymId] = [];
+  typed.blocks.exposed_fields.get(block_expr) else #notFound -> empty
+}

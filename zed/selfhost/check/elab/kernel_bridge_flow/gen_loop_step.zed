@@ -1,0 +1,46 @@
+//! Kernel `Term::Gen` step-tuple assembly (`(t + 1, next_gv_0, ...)`) and guard placement (`while` vs
+//! `until`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_step.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{GuardPos};
+
+import kernel.value_types.{TermId, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+
+/// Assembles a kernel `Term::Gen` node from initial tuple [init_t], step-state variable [state_sym], optional
+/// step clock [step_sym], next-state tuple [step_t], and guard [guard_t] at [pos].
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_step.rs::lower_kloop_tuple`.
+lower_kloop_tuple(
+  ctx: KernelLowerer,
+  state_sym: SymId,
+  step_sym: SymId | #none,
+  init_t: TermId,
+  next_gvs: [TermId],
+  guard_t: TermId,
+  pos: GuardPos,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (va1, z0) = val_int(ctx.va, int_from_zed(0));
+  (va2, one_v) = val_int(va1, int_from_zed(1));
+  (c1, z_t) = kalloc(ctx with { va = va2 }, #lit(z0), span);
+  (c2, one_t) = kalloc(c1, #lit(one_v), span);
+  (c3, st_v) = kalloc(c2, #var(state_sym), span);
+  (c4, cur_t) = kalloc(c3, #prim(#tupleGet, [st_v, z_t]), span);
+  (c5, next_t) = kalloc(c4, #prim(#add, [cur_t, one_t]), span);
+  elems = loop i {
+    initial .out: [TermId] = [next_t];
+    while i < next_gvs.len;
+    out' = out.push(next_gvs[i] else #outOfBounds -> TermId(raw: 0));
+  }.out;
+  (c6, step_tup) = kalloc(c5, #tuple(elems), span);
+  kalloc(c6, #gen(state_sym, step_sym, init_t, step_tup, guard_t, pos), span)
+}

@@ -1,0 +1,33 @@
+//! Initial-state tuple builder for kernel `Term::Gen` generation loops (`initial` sentinels and step clock).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_init.rs
+
+import kernel.value_types.{TermId, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+
+/// Builds the initial state tuple `(0, init_0, ..., init_{k-1})` entering a kernel `Term::Gen` node.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_init.rs::eval_kloop_initials`.
+///
+/// ## Params
+/// - [ctx]: Active `KernelLowerer`.
+/// - [init_terms]: Evaluated initial sentinel terms in generation-variable slot order.
+/// - [span]: Loop source span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, init_tuple_term_id)`.
+build_kloop_init_tuple(ctx: KernelLowerer, init_terms: [TermId], span: Span) -> (KernelLowerer, TermId) {
+  (va1, z0) = val_int(ctx.va, int_from_zed(0));
+  (c1, z_t) = kalloc(ctx with { va = va1 }, #lit(z0), span);
+  elems = loop i {
+    initial .out: [TermId] = [z_t];
+    while i < init_terms.len;
+    out' = out.push(init_terms[i] else #outOfBounds -> TermId(raw: 0));
+  }.out;
+  kalloc(c1, #tuple(elems), span)
+}

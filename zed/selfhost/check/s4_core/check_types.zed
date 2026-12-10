@@ -1,0 +1,283 @@
+//! Boundary data models consumed by elaboration from peer type-checking passes (atom bubbling, block forms,
+//! collection ops, failure patterns, interpolation holes, and lowered struct metadata).
+//!
+//! Mirrors: crates/zed-check/src/atom_bubble.rs, crates/zed-check/src/block_check.rs,
+//! crates/zed-check/src/coll_ops.rs, crates/zed-check/src/failure.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_pat};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import types.arena_node.{TypeId};
+
+import zir.interval_set.{TestIntervalSetSpec};
+
+import check.s4_core.util.{contains_int, sort_dedup_ints, span_key};
+
+/// Call-argument or record-field punning site recorded during type checking.
+///
+/// Mirrors `crate::infer_step::PunSite`.
+type PunSite = #callArg(ExprId, int) | #recordField(ExprId, int);
+
+/// Packs a [PunSite] into a comparable `(kind, expr_id, index)` map key.
+pun_site_key(site: PunSite) -> (int, int, int) = match site {
+  #callArg(eid, idx) -> (0, eid, idx),
+  #recordField(eid, idx) -> (1, eid, idx),
+};
+
+/// Runtime failure-atom bubbling policy for one call or constructor argument slot.
+///
+/// Mirrors `crate::atom_bubble::AtomBubblePolicy`.
+type AtomBubblePolicy = #none | #onlyTags([SymId]) | #allExcept([SymId]);
+
+/// Returns `true` when [p] requires no runtime atom-bubbling guard.
+atom_bubble_is_none(p: AtomBubblePolicy) -> bool = match p { #none -> true, _ -> false };
+
+/// Returns `true` when runtime atom tag [tag] must bubble under policy [p].
+atom_bubble_should_bubble(p: AtomBubblePolicy, tag: SymId) -> bool = match p {
+  #none -> false,
+  #onlyTags(tags) -> sym_list_contains(tags, tag),
+  #allExcept(allowed) -> !sym_list_contains(allowed, tag),
+};
+
+/// Returns `true` iff [tag] appears in [tags].
+local sym_list_contains(tags: [SymId], tag: SymId) -> bool = loop i {
+  initial .found = false;
+  while i < tags.len && !found;
+  cur = tags[i] else #outOfBounds -> SymId(raw: -1);
+  if cur.raw == tag.raw {
+    found' = true;
+  };
+}.found;
+
+/// Computes the pointwise union of two [AtomBubblePolicy] values (`a || b`).
+atom_bubble_union(a: AtomBubblePolicy, b: AtomBubblePolicy) -> AtomBubblePolicy = match a {
+  #none -> b,
+  #onlyTags(ta) -> match b {
+    #none -> a,
+    #onlyTags(tb) -> {
+      raws = loop i {
+        initial .acc: [int] = [];
+        while i < ta.len;
+        acc' = acc.push((ta[i] else #outOfBounds -> SymId(raw: 0)).raw);
+      }.acc;
+      all = loop i {
+        initial .acc = raws;
+        while i < tb.len;
+        acc' = acc.push((tb[i] else #outOfBounds -> SymId(raw: 0)).raw);
+      }.acc;
+      dedup = sort_dedup_ints(all);
+      syms = loop i {
+        initial .acc: [SymId] = [];
+        while i < dedup.len;
+        acc' = acc.push(SymId(raw: dedup[i] else #outOfBounds -> 0));
+      }.acc;
+      #onlyTags(syms)
+    },
+    #allExcept(allowed) -> filter_except(allowed, ta),
+  },
+  #allExcept(allowed) -> match b {
+    #none -> a,
+    #onlyTags(extra) -> filter_except(allowed, extra),
+    #allExcept(allowed_b) -> intersect_except(allowed, allowed_b),
+  },
+};
+
+/// Drops tags present in [extra] from [allowed] for `#allExcept` union.
+local filter_except(allowed: [SymId], extra: [SymId]) -> AtomBubblePolicy {
+  kept = loop i {
+    initial .acc: [SymId] = [];
+    while i < allowed.len;
+    t = allowed[i] else #outOfBounds -> SymId(raw: 0);
+    if !sym_list_contains(extra, t) {
+      acc' = acc.push(t);
+    };
+  }.acc;
+  #allExcept(kept)
+}
+
+/// Retains only tags allowed by both `#allExcept` policies.
+local intersect_except(a: [SymId], b: [SymId]) -> AtomBubblePolicy {
+  kept = loop i {
+    initial .acc: [SymId] = [];
+    while i < a.len;
+    t = a[i] else #outOfBounds -> SymId(raw: 0);
+    if sym_list_contains(b, t) {
+      acc' = acc.push(t);
+    };
+  }.acc;
+  #allExcept(kept)
+}
+
+/// Uniform four-form classification of a block expression (`design/03-05b §2.1`).
+///
+/// Mirrors `crate::block_check::BlockForm`.
+type BlockForm = #empty | #bareExpr | #exposedRecord | #maskedBareExpr;
+
+/// Per-unit four-form block classification table.
+struct BlockTable { forms: Map(ExprId, BlockForm), exposed_fields: Map(ExprId, [SymId]) }
+
+/// Creates an empty [BlockTable].
+block_table_new() -> BlockTable = BlockTable(forms: Map(), exposed_fields: Map());
+
+/// Records dead-branch pruning facts for statically unreachable AST expressions.
+struct DeadBranchTable { dead_exprs: Set(ExprId), cryptosafe_full_scan_par_bool: Set(ExprId) }
+
+/// Per-unit inferred effect summary table.
+struct EffectTable { dead_branches: DeadBranchTable, writes_external_defs: Set(int) }
+
+/// Creates an empty [EffectTable].
+effect_table_new() -> EffectTable = EffectTable(
+  dead_branches: DeadBranchTable(dead_exprs: Set(), cryptosafe_full_scan_par_bool: Set()),
+  writes_external_defs: Set(),
+);
+
+/// Resolved built-in collection primitive recorded per expression.
+///
+/// Mirrors `crate::coll_ops::CollectionOp`.
+type CollectionOp = #arrayGet
+  | #arrayLen
+  | #arrayPush
+  | #arrayPop
+  | #arraySet
+  | #arraySlice
+  | #arrayConcat
+  | #mapMake
+  | #mapGet
+  | #mapSet
+  | #mapRemove
+  | #mapLen
+  | #mapContains
+  | #mapNotContains
+  | #mapKeys
+  | #mapValues
+  | #setMake
+  | #setGet
+  | #setInsert
+  | #setRemove
+  | #setLen
+  | #setContains
+  | #setNotContains
+  | #setUnion
+  | #setInter
+  | #setDiff
+  | #bytesMake
+  | #bytesGet
+  | #bytesLen
+  | #bytesSlice
+  | #bytesConcat
+  | #strLen
+  | #strByteLen
+  | #strCharAt
+  | #strSlice
+  | #strByteAt
+  | #strBytes
+  | #strCodepoints
+  | #strSplit
+  | #strLower
+  | #strUpper
+  | #strTrim
+  | #rangeGet
+  | #rangeLen
+  | #rangeContains
+  | #rangeNotContains
+  | #rangeSlice
+  | #seqMake
+  | #seqConcat
+  | #seqRangeSummary
+  | #mapPatch(bool)
+  | #arrayPatch(bool, bool)
+  | #arraySplice(bool, bool, bool)
+  | #fnPatch(bool)
+  | #intervalSetEmpty
+  | #intervalSetMake
+  | #intervalSetFromRange
+  | #intervalSetContains
+  | #intervalSetNotContains
+  | #intervalSetUnion
+  | #intervalSetIntersect
+  | #intervalSetDiff;
+
+/// Classified `else` arm pattern shape (`#atom`, `#atom(p)`, or catch-all `_`).
+///
+/// Mirrors `crate::failure::ElsePatKind`.
+type ElsePatKind = #atoms([SymId]) | #wildcard | #other;
+
+/// Classifies an `else` arm pattern into its matched atom tags or wildcard.
+///
+/// Mirrors `crate::failure::classify_else_pat`.
+classify_else_pat(ast: AstArena, pat_id: PatId) -> ElsePatKind {
+  empty_s: [PatId] = [];
+  st = loop {
+    initial stack: [PatId] = [pat_id];
+    initial .tags: [SymId] = [];
+    initial .wild = false;
+    initial .other = false;
+    while stack.len > 0 && !wild && !other;
+    (rest, pid) = stack.pop() else #empty -> (empty_s, -1);
+    match arena_pat(ast, pid) {
+      #atom(pa) -> {
+        stack' = rest;
+        tags' = tags.push(pa.name);
+      },
+      #or(subs) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < subs.len;
+          s' = s.push(subs[subs.len - 1 - i] else #outOfBounds -> -1);
+        }.s;
+      },
+      #wild -> {
+        stack' = rest;
+        wild' = true;
+      },
+      _ -> {
+        stack' = rest;
+        other' = true;
+      },
+    };
+  };
+  if st.wild then #wildcard else if st.other || st.tags.len == 0 then #other else #atoms(st.tags)
+}
+
+/// Lowering classification for `expr is [not] T`.
+///
+/// Mirrors `crate::interval_set::IsTestKind`.
+type IsTestKind = #atom(SymId) | #constBool(bool) | #intervalSet(TestIntervalSetSpec);
+
+/// Interpolation hole conversion plan recorded on `#stringInterp` expressions.
+///
+/// Mirrors `crate::interp::InterpHolePlan`.
+struct InterpHolePlan { expr: ExprId, callee: DefId | #none, is_str: bool, is_f32: bool }
+
+/// Checked pattern-guard lowering summary attached to a `PatId`.
+struct PatGuardPlan { pat: PatId, is_exhaustive: bool }
+
+/// Metadata for one lowered field inside a [StructInfo].
+///
+/// Mirrors `crate::record::StructFieldInfo`.
+struct StructFieldInfo { name: SymId, ty: TypeId, default: ExprId | #none, span: Span, alias_spans: [Span] }
+
+/// Lowered structural `struct` metadata stored on `TypedUnit`.
+///
+/// Mirrors `crate::record::StructInfo`.
+struct StructInfo {
+  def_id: DefId,
+  name: SymId,
+  fields: [StructFieldInfo],
+  field_index: Map(int, int),
+  record_ty: TypeId,
+  span: Span,
+}
+
+/// Returns `true` when [sp] appears in the resolved-builtin span set [spans].
+span_in_set(spans: Set((int, int, int)), sp: Span) -> bool = spans.contains(span_key(sp));
+
+/// Returns `true` when [x] is contained in integer list [xs].
+int_in_list(xs: [int], x: int) -> bool = contains_int(xs, x);

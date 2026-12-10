@@ -1,0 +1,187 @@
+//! Kernel-bridge lowering for record literals, field projections (`x.f`, `x?.f`), struct constructors, and
+//! call-site failure-atom bubbling guards.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_record.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{TermField};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops.{CallArg, RecordField};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+import check.elab.{ArgPun, ArgSource};
+
+import check.elab.kernel_bridge_step.{
+  KRecordStep,
+  KStep,
+  KernelLowerer,
+  drain_terms,
+  kalloc,
+  kfresh_sym,
+  pop_term,
+};
+
+import check.elab.kernel_bridge_with.{wrap_atom_passthrough};
+
+import check.s4_core.check_types.{AtomBubblePolicy, StructFieldInfo, StructInfo, atom_bubble_is_none};
+
+/// Schedules kernel lowering for a record literal `{ f1: e1, f2: }`.
+enter_krecord_lit(ctx: KernelLowerer, rec_id: ExprId, fields: [RecordField], span: Span, work: [KStep]) -> (
+  KernelLowerer,
+  [KStep],
+) {
+  def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+  names = loop i {
+    initial .acc: [SymId] = [];
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> def_rf;
+    acc' = acc.push(f.name);
+  }.acc;
+  w0 = work.push(#record(#finishRecord(names, span)));
+  w1 = loop i {
+    initial .w = w0;
+    while i < fields.len;
+    idx = fields.len - 1 - i;
+    f = fields[idx] else #outOfBounds -> def_rf;
+    src: ArgSource = match f.value {
+      #none -> #pun(ArgPun(sym: f.name, span: f.span, site: #recordField(rec_id, idx))),
+      ve -> #expr(ve),
+    };
+    w' = w.push(#evalArg(src));
+  }.w;
+  (ctx, w1)
+}
+
+/// Schedules kernel lowering for a named-argument struct constructor `S(f1: e1, f2:)`.
+///
+/// Mirrors `enter_kstruct_ctor`.
+enter_kstruct_ctor(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  info: StructInfo,
+  args: [CallArg],
+  span: Span,
+  work: [KStep],
+) -> (KernelLowerer, [KStep]) {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  by_name = loop idx {
+    initial .m: Map(int, ArgSource) = Map();
+    while idx < args.len;
+    a = args[idx] else #outOfBounds -> def_a;
+    m' = match a.label {
+      #none -> m,
+      lbl -> {
+        src: ArgSource = match a.value {
+          #none -> #pun(ArgPun(sym: lbl, span: a.span, site: #callArg(call_id, idx))),
+          ve -> #expr(ve),
+        };
+        m.set(lbl.raw, src)
+      },
+    };
+  }.m;
+  def_fi = StructFieldInfo(
+    name: SymId(raw: 0),
+    ty: TypeId(raw: 0),
+    default: #none,
+    span: span_synthetic(),
+    alias_spans: [],
+  );
+  srcs = loop i {
+    initial .out: [ArgSource] = [];
+    while i < info.fields.len;
+    f = info.fields[i] else #outOfBounds -> def_fi;
+    out' = match by_name.get(f.name.raw) {
+      #notFound -> match f.default { #none -> out, d -> out.push(#default(d)) },
+      src -> out.push(src),
+    };
+  }.out;
+  w0 = work.push(#record(#finishStructCtor(call_id, info.fields, span)));
+  w1 = loop i {
+    initial .w = w0;
+    while i < srcs.len;
+    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(-1);
+    w' = w.push(#evalArg(s));
+  }.w;
+  (ctx, w1)
+}
+
+/// Completes one [KRecordStep] (`#finishRecord`, `#finishField`, `#finishStructCtor`).
+run_krecord_step(ctx: KernelLowerer, step: KRecordStep, vals: [TermId]) -> (
+  KernelLowerer,
+  [TermId],
+) = match step {
+  #finishRecord(names, sp) -> {
+    (v_rest, fts) = drain_terms(vals, names.len);
+    tfs = build_kterm_fields(names, fts);
+    (c1, rt) = kalloc(ctx, #record(tfs), sp);
+    (c1, v_rest.push(rt))
+  },
+  #finishField(field, safe, sp) -> {
+    (v_rest, recv_t) = pop_term(vals);
+    if !safe {
+      (c1, ft) = kalloc(ctx, #field(recv_t, field), sp);
+      (c1, v_rest.push(ft))
+    } else {
+      (c1, vsym) = kfresh_sym(ctx);
+      (c2, var_t) = kalloc(c1, #var(vsym), sp);
+      (c3, proj_t) = kalloc(c2, #field(var_t, field), sp);
+      (c4, wrapped) = wrap_atom_passthrough(c3, recv_t, vsym, proj_t, sp);
+      (c4, v_rest.push(wrapped))
+    }
+  },
+  #finishStructCtor(_cid, fields, sp) -> {
+    (v_rest, fts) = drain_terms(vals, fields.len);
+    names = loop i {
+      initial .acc: [SymId] = [];
+      while i < fields.len;
+      acc' = match fields[i] { #outOfBounds -> acc, f -> acc.push(f.name) };
+    }.acc;
+    tfs = build_kterm_fields(names, fts);
+    (c1, rt) = kalloc(ctx, #record(tfs), sp);
+    (c1, v_rest.push(rt))
+  },
+};
+
+/// Zips field names and terms into `[TermField]`.
+local build_kterm_fields(names: [SymId], terms: [TermId]) -> [TermField] = loop i {
+  initial .out: [TermField] = [];
+  while i < names.len;
+  nm = names[i] else #outOfBounds -> SymId(raw: 0);
+  t = terms[i] else #outOfBounds -> TermId(raw: 0);
+  out' = out.push(TermField(name: nm, term: t));
+}.out;
+
+/// Wraps a kernel call [call_t] in argument failure-atom bubble checks when [policies] requires any check.
+///
+/// Mirrors `wrap_kcall_atom_bubbles`.
+wrap_kcall_atom_bubbles(
+  ctx: KernelLowerer,
+  arg_terms: [TermId],
+  policies: [AtomBubblePolicy],
+  call_t: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  st = loop i {
+    initial .c = ctx;
+    initial .cur = call_t;
+    while i < arg_terms.len && i < policies.len;
+    idx = (if arg_terms.len < policies.len then arg_terms.len else policies.len) - 1 - i;
+    pol = policies[idx] else #outOfBounds -> #none;
+    if !atom_bubble_is_none(pol) {
+      at = arg_terms[idx] else #outOfBounds -> TermId(raw: 0);
+      (c1, vsym) = kfresh_sym(c);
+      (c2, nxt) = wrap_atom_passthrough(c1, at, vsym, cur, span);
+      c' = c2;
+      cur' = nxt;
+    };
+  };
+  (st.c, st.cur)
+}

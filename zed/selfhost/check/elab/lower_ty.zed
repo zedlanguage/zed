@@ -1,0 +1,189 @@
+//! Iterative translation of semantic `TypeId`s and `zed-domains` bounds into explicit `EdgeFact` annotations,
+//! read-only record field projection, and exact literal decoders shared across ZIR and kernel lowering.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_ty.rs
+
+import domains.product.{IntDomain};
+
+import intern.interner.{SymId};
+
+import num.rat.{Rat};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
+
+import zir.facts.{DomainSummary, EdgeFact, ZirType};
+
+import check.elab.block_elab.ty_cache.{
+  dedup_zir_union,
+  int_domain_to_summary,
+  lower_type_to_edge_fact_dag,
+  pick_inter_representative,
+};
+
+import check.s4_core.util.{parse_rat_lit, unescape_string_lit};
+
+/// Translates semantic [root] into an explicit `EdgeFact` carrying runtime representation (`ZirType`) and
+/// `zed-domains` refinement bounds (`DomainSummary`) iteratively without recursion.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ty.rs::lower_type_to_edge_fact`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [root]: Semantic `TypeId`.
+///
+/// ## Returns
+/// Lowered `EdgeFact`.
+lower_type_to_edge_fact(arena: TypeArena, root: TypeId) -> EdgeFact = lower_type_to_edge_fact_dag(
+  arena,
+  root,
+);
+
+/// Re-exports `dedup_zir_union` from `ty_cache` matching Rust `lower_ty::dedup_zir_union`.
+lower_ty_dedup_zir_union(raw: [ZirType]) -> [ZirType] = dedup_zir_union(raw);
+
+/// Re-exports `pick_inter_representative` matching Rust `lower_ty::pick_inter_representative`.
+lower_ty_pick_inter(arena: TypeArena, arms: [TypeId]) -> TypeId = pick_inter_representative(arena, arms);
+
+/// Re-exports `int_domain_to_summary` matching Rust `lower_ty::int_domain_to_summary`.
+lower_ty_int_domain_summary(dom: IntDomain) -> DomainSummary | #none = int_domain_to_summary(dom);
+
+/// Parses a rational literal lexeme matching Rust `lower_ty::parse_rat_lit`.
+lower_ty_parse_rat(raw: Utf8String) -> Rat | #none = parse_rat_lit(raw);
+
+/// Unescapes a string literal lexeme matching Rust `lower_ty::unescape_string_lit`.
+lower_ty_unescape_str(raw: Utf8String) -> Utf8String | #none = unescape_string_lit(raw);
+
+/// Iterative step for read-only record field type projection.
+local type FieldStep = #enter(TypeId) | #finish(int, bool);
+
+/// Read-only iterative field-type projection over immutable [arena].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ty.rs::readonly_record_field_type`. Returns `TypeId` only when
+/// every non-atom union branch guarantees [field] and agrees on the exact same `TypeId`; otherwise `#none`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [root]: Record or union/inter/diff `TypeId`.
+/// - [field]: Target field name symbol.
+///
+/// ## Returns
+/// Agreed field `TypeId`, or `#none`.
+readonly_record_field_type(arena: TypeArena, root: TypeId, field: SymId) -> TypeId | #none {
+  empty_w: [FieldStep] = [];
+  st = loop {
+    initial work: [FieldStep] = [#enter(root)];
+    initial .vals: [TypeId | #none] = [];
+    while work.len > 0;
+    (w0, step) = work.pop() else #empty -> (empty_w, #finish(0, true));
+    match step {
+      #enter(cur) -> match arena_get(arena, cur) {
+        #record(rec) -> {
+          work' = w0;
+          vals' = vals.push(record_lookup_field(rec.fields, field));
+        },
+        #union(arms) -> {
+          live = filter_non_atom_arms(arena, arms);
+          if live.len == 0 {
+            work' = w0;
+            vals' = vals.push(#none);
+          } else {
+            work' = push_field_enters_rev(w0.push(#finish(live.len, true)), live);
+          };
+        },
+        #inter(arms) -> {
+          pos = filter_non_neg_arms(arena, arms);
+          if pos.len == 0 {
+            work' = w0;
+            vals' = vals.push(#none);
+          } else {
+            work' = push_field_enters_rev(w0.push(#finish(pos.len, false)), pos);
+          };
+        },
+        #diff(lhs, _) -> {
+          work' = w0.push(#enter(lhs));
+        },
+        _ -> {
+          work' = w0;
+          vals' = vals.push(#none);
+        },
+      },
+      #finish(n, req_all) -> {
+        start = if n >= vals.len then 0 else vals.len - n;
+        slice = vals.slice(start, vals.len);
+        agreed = agree_opt_types(slice, req_all);
+        work' = w0;
+        vals' = vals.slice(0, start).push(agreed);
+      },
+    };
+  };
+  st.vals[st.vals.len - 1] else #outOfBounds -> #none
+}
+
+/// Looks up [field] inside a sorted `RecordField` list.
+local record_lookup_field(fields: [RecordField], field: SymId) -> TypeId | #none = loop i {
+  initial .found: TypeId | #none = #none;
+  while i < fields.len && match found { #none -> true, _ -> false };
+  f = fields[i] else #outOfBounds -> RecordField(name: -1, ty: TypeId(raw: 0));
+  if f.name == field.raw {
+    found' = f.ty;
+  };
+}.found;
+
+/// Filters out `#never`, `#atom`, `#anyAtom`, and `#atomPayload` union arms.
+local filter_non_atom_arms(arena: TypeArena, arms: [TypeId]) -> [TypeId] = loop i {
+  initial .out: [TypeId] = [];
+  while i < arms.len;
+  a = arms[i] else #outOfBounds -> arena.never;
+  is_atom = match arena_get(arena, a) {
+    #never -> true,
+    #atom(_) -> true,
+    #anyAtom -> true,
+    #atomPayload(_, _) -> true,
+    _ -> false,
+  };
+  if !is_atom {
+    out' = out.push(a);
+  };
+}.out;
+
+/// Filters out `#neg(_)` intersection arms.
+local filter_non_neg_arms(arena: TypeArena, arms: [TypeId]) -> [TypeId] = loop i {
+  initial .out: [TypeId] = [];
+  while i < arms.len;
+  a = arms[i] else #outOfBounds -> arena.never;
+  is_neg = match arena_get(arena, a) { #neg(_) -> true, _ -> false };
+  if !is_neg {
+    out' = out.push(a);
+  };
+}.out;
+
+/// Pushes `#enter` frames in reverse order.
+local push_field_enters_rev(work: [FieldStep], items: [TypeId]) -> [FieldStep] = loop i {
+  initial .w = work;
+  while i < items.len;
+  w' = w.push(#enter(items[items.len - 1 - i] else #outOfBounds -> TypeId(raw: 0)));
+}.w;
+
+/// Checks agreement across optional projected field types.
+local agree_opt_types(items: [TypeId | #none], require_all: bool) -> TypeId | #none {
+  st = loop i {
+    initial .agreed: TypeId | #none = #none;
+    initial .failed = false;
+    while i < items.len && !failed;
+    item = items[i] else #outOfBounds -> #none;
+    match item {
+      #none -> if require_all {
+        failed' = true;
+      },
+      t -> match agreed {
+        #none -> {
+          agreed' = t;
+        },
+        prev -> if prev.raw != t.raw {
+          failed' = true;
+        },
+      },
+    };
+  };
+  if st.failed then #none else st.agreed
+}

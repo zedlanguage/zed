@@ -1,0 +1,160 @@
+//! Checked generation `loop`, `for`-with-stops, and recursive `.fold`/`.map` ZIR lowering facade and
+//! validated `ThetaLoopPlan` attachment (`R4-01a`, `R4-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen.rs
+
+import intern.interner.{StringInterner};
+
+import resolve.lookup.{ResolvedUnit};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.theta.{ThetaLoopPlan};
+
+import zir.validate.{validate_module};
+
+import check.elab.{ElabError};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import check.elab.lower_gen.resume.{GenLowerFrame, resume_gen_frame};
+
+import check.elab.lower_gen_for.{for_lower_state_new};
+
+import check.elab.lower_gen_plan.{extract_unit_theta_plans};
+
+import check.s4_core.plan_types.{RecShapeGraph};
+
+import check.s4_core.typed_unit.{TypedUnit};
+
+/// Generation lowering stack state owned across iterative ZIR lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen.rs::GenLowerState`.
+struct GenLowerState { frames: [GenLowerFrame] }
+
+/// Creates an empty [GenLowerState].
+gen_lower_state_new() -> GenLowerState = GenLowerState(frames: []);
+
+/// Verified generation-elaborated unit bundle combining `ZirModule`, RC plan, and attached `ThetaLoopPlan`s.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen.rs::LoweredGenUnit`.
+///
+/// ## Fields
+/// - [module]: Validated, RC-verified `ZirModule` with attached `theta_plans`.
+/// - [rc_plan]: Verified Perceus `ModuleRcPlan`.
+/// - [theta_plans]: Ordered `(ExprId, ThetaLoopPlan)` pairs extracted from `typed.gen_plans`.
+/// - [func_ids]: Map from raw callable `DefId` to emitted `FuncId`.
+struct LoweredGenUnit {
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  theta_plans: [(ExprId, ThetaLoopPlan)],
+  func_ids: Map(int, FuncId),
+}
+
+/// Checks whether [eid] is a `#for` expression and prepares a [GenLowerFrame] for lowering.
+///
+/// Mirrors `try_enter_gen_expr`.
+try_enter_gen_expr(ctx: ZirLowerer, eid: ExprId, out_fact: EdgeFact, span: Span) -> GenLowerFrame
+  | #none = match arena_expr(ctx.ast, eid) {
+  #for(fe) -> GenLowerFrame(
+    kind: #forFrame(for_lower_state_new(eid, fe.gens, fe.guard, fe.body, out_fact, span)),
+  ),
+  _ -> #none,
+};
+
+/// Drains suspended [GenLowerFrame]s on [gst] until empty.
+///
+/// Mirrors `drain_gen_frames`.
+drain_gen_frames(ctx: ZirLowerer, gst: GenLowerState, vals: [ValueId]) -> (
+  ZirLowerer,
+  GenLowerState,
+  [ValueId],
+) {
+  def_frame = GenLowerFrame(
+    kind: #recShape(
+      RecShapeGraph(
+        is_fold: true,
+        root_member: 0,
+        members: [],
+        nodes: [],
+        mapper_aborts: [],
+        recv_valid_atom_tags: [],
+        recv_has_loose_atoms: false,
+        pure_euler_fold: #none,
+        pure_euler_map: #none,
+      ),
+      edge_fact_unknown(),
+      span_synthetic(),
+    ),
+  );
+  empty_f: [GenLowerFrame] = [];
+  st = loop {
+    initial .c = ctx;
+    initial .frames = gst.frames;
+    initial .vs = vals;
+    while frames.len > 0;
+    (rest, top) = frames.pop() else #empty -> (empty_f, def_frame);
+    (c1, vs1, next_opt) = resume_gen_frame(c, top, vs);
+    c' = c1;
+    vs' = vs1;
+    frames' = match next_opt { #none -> rest, f -> rest.push(f) };
+  };
+  (st.c, GenLowerState(frames: st.frames), st.vs)
+}
+
+/// Attaches extracted `ThetaLoopPlan`s onto [module] and runs `validate_module`, `plan_module_rc`,
+/// `apply_alias_facts`, and `verify_rc_balance`.
+///
+/// Mirrors `lower_gen_checked` / `lower_gen_unit_to_zir` verification stage in `lower_gen.rs`.
+finalize_gen_unit_checked(
+  ast: AstArena,
+  _top_decls: [DeclId],
+  _resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  module: ZirModule,
+  func_ids: Map(int, FuncId),
+) -> #ok(LoweredGenUnit) | #err(ElabError) {
+  match extract_unit_theta_plans(ast, typed, interner) {
+    #err(te) -> #err(#theta(te)),
+    #ok(pairs) -> {
+      plans = loop i {
+        initial .acc: [ThetaLoopPlan] = [];
+        while i < pairs.len;
+        acc' = match pairs[i] { #outOfBounds -> acc, (_, tp) -> acc.push(tp) };
+      }.acc;
+      m1 = module with { theta_plans = plans };
+      match validate_module(m1) {
+        #err(ze) -> #err(#zir(ze)),
+        #ok -> match plan_module_rc(m1) {
+          #err(re) -> #err(#rcPlan(re)),
+          #ok(rc_plan) -> {
+            m2 = apply_alias_facts(m1, rc_plan);
+            match verify_rc_balance(m2, rc_plan) {
+              #err(re) -> #err(#rcPlan(re)),
+              #ok -> #ok(LoweredGenUnit(module: m2, rc_plan:, theta_plans: pairs, func_ids:)),
+            }
+          },
+        },
+      }
+    },
+  }
+}

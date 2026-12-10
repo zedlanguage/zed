@@ -1,0 +1,140 @@
+//! Strict written-order argument scattering helpers for indirect calls and reordered built-in collection/scan
+//! calls (`R9-04c` Bucket `A7`).
+//!
+//! Mirrors: crates/zed-check/src/elab/call_reorder.rs
+
+import kernel.value_types.{TermId};
+
+import zir.ir_ids.{ValueId};
+
+import check.s4_core.check_types.{AtomBubblePolicy};
+
+import check.s4_core.util.{get_int_or, set_int_at};
+
+/// Scatters ZIR `args` according to [perm] (`written_idx -> formal_slot`).
+///
+/// Mirrors `crates/zed-check/src/elab/call_reorder.rs::reorder_zir_vals`.
+///
+/// ## Params
+/// - [perm]: Optional written-to-formal permutation.
+/// - [args]: Evaluated ZIR argument values in written order.
+///
+/// ## Returns
+/// Reordered `[ValueId]` in formal parameter slot order.
+reorder_zir_vals(perm: [int] | #none, args: [ValueId]) -> [ValueId] = match perm {
+  #none -> args,
+  arg_to_slot -> if arg_to_slot.len != args.len || args.len == 0 { args } else {
+    v0 = get_int_or(args, 0, 0);
+    init = for _i in 0..<args.len { v0 };
+    loop i {
+      initial .ordered = init;
+      while i < args.len;
+      slot = get_int_or(arg_to_slot, i, -1);
+      val = get_int_or(args, i, 0);
+      ordered' = if slot >= 0 && slot < ordered.len { set_int_at(ordered, slot, val) } else { ordered };
+    }.ordered
+  },
+};
+
+/// Scatters ZIR built-in method arguments (`args[1..]`) while keeping `args[0]` (receiver) at slot 0.
+///
+/// Mirrors `crates/zed-check/src/elab/call_reorder.rs::reorder_zir_coll_args`.
+///
+/// ## Params
+/// - [perm]: Optional written-to-formal permutation for trailing arguments.
+/// - [args]: `[receiver, arg1, ...]`.
+///
+/// ## Returns
+/// `[receiver]` followed by scattered trailing arguments.
+reorder_zir_coll_args(perm: [int] | #none, args: [ValueId]) -> [ValueId] = match perm {
+  #none -> args,
+  arg_to_slot -> if args.len <= 1 || arg_to_slot.len + 1 != args.len { args } else {
+    recv = get_int_or(args, 0, 0);
+    tail = reorder_zir_vals(arg_to_slot, args.slice(1, args.len));
+    loop i {
+      initial .out: [ValueId] = [recv];
+      while i < tail.len;
+      out' = out.push(get_int_or(tail, i, 0));
+    }.out
+  },
+};
+
+/// Finds the written argument index supplying formal [slot] under [perm].
+///
+/// Mirrors `crates/zed-check/src/elab/call_reorder.rs::written_index_for_slot`.
+///
+/// ## Params
+/// - [perm]: Optional written-to-formal permutation.
+/// - [slot]: Target formal parameter slot index.
+///
+/// ## Returns
+/// Written argument index, or [slot] when [perm] is `#none` or lacks [slot].
+written_index_for_slot(perm: [int] | #none, slot: int) -> int = match perm {
+  #none -> slot,
+  p -> {
+    found = loop i {
+      initial .idx = -1;
+      while i < p.len && idx < 0;
+      if get_int_or(p, i, -1) == slot {
+        idx' = i;
+      };
+    }.idx;
+    if found >= 0 then found else slot
+  },
+};
+
+/// Maps formal-slot [bubbles] into written-argument order under [perm] so short-circuit failure-atom guards
+/// run in strict written order.
+///
+/// Mirrors `crates/zed-check/src/elab/call_reorder.rs::reorder_bubbles_to_written`.
+///
+/// ## Params
+/// - [perm]: Optional written-to-formal permutation.
+/// - [bubbles]: Optional per-formal-slot bubbling policies.
+///
+/// ## Returns
+/// Reordered `[AtomBubblePolicy]` in written order, or `#none`.
+reorder_bubbles_to_written(perm: [int] | #none, bubbles: [AtomBubblePolicy] | #none) -> [AtomBubblePolicy]
+  | #none = match perm {
+  #none -> #none,
+  arg_to_slot -> match bubbles {
+    #none -> #none,
+    policies -> if arg_to_slot.len == 0 || policies.len == 0 { #none } else {
+      loop i {
+        initial .out: [AtomBubblePolicy] = [];
+        while i < arg_to_slot.len;
+        slot = get_int_or(arg_to_slot, i, -1);
+        pol: AtomBubblePolicy = if slot >= 0 && slot < policies.len {
+          policies[slot] else #outOfBounds -> #none
+        } else { #none };
+        out' = out.push(pol);
+      }.out
+    },
+  },
+};
+
+/// Scatters written-order kernel [terms] into formal-slot order under [arg_to_slot].
+///
+/// Mirrors `crates/zed-check/src/elab/call_reorder.rs::reorder_kernel_terms`.
+///
+/// ## Params
+/// - [arg_to_slot]: Written-to-formal slot permutation.
+/// - [terms]: Kernel `TermId` arguments in written order.
+///
+/// ## Returns
+/// Scattered `[TermId]` in formal parameter slot order.
+reorder_kernel_terms(arg_to_slot: [int], terms: [TermId]) -> [TermId] {
+  if arg_to_slot.len != terms.len || terms.len == 0 { terms } else {
+    t0 = terms[0] else #outOfBounds -> TermId(raw: 0);
+    init = for _i in 0..<terms.len { t0 };
+    loop i {
+      initial .ordered = init;
+      while i < terms.len;
+      slot = get_int_or(arg_to_slot, i, -1);
+      t = terms[i] else #outOfBounds -> t0;
+      ordered' = if slot >= 0 && slot < ordered.len { ordered.set(slot, t) else #outOfBounds -> [] } else {
+        ordered
+      };
+    }.ordered
+  }
+}

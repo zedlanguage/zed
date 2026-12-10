@@ -1,0 +1,227 @@
+//! Generation loop body parser decomposing `initial`, `while`, `until`, `break;`, step-local bindings, and
+//! primed next-state updates (`x' = ...`, `x'[k] <- ...`, `x*.m(...)`) for ZIR and kernel lowering.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_parse.rs
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen.{primed_base_name};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import check.elab.lower_gen_break.{is_direct_break_block, subtree_has_break};
+
+/// Classification of one `initial` target inside a loop body.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_parse.rs::InitTargetKind`.
+type InitTargetKind = #typed(SymId) | #names([SymId]) | #frameBoundary(SymId, int) | #indexed(SymId);
+
+/// Classification of one primed next-state update inside a loop body.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_parse.rs::PrimedUpdateKind`.
+type PrimedUpdateKind = #assign(SymId, ExprId, Span)
+  | #keyedPush(SymId, [ExprId], ExprId, Span)
+  | #mutCall(SymId, ExprId, Span);
+
+/// Parsed `initial` statement entry inside [ParsedLoopBody].
+struct ParsedInitStmt { stmt: StmtId, kind: InitTargetKind, value: ExprId, carry_forward: bool, span: Span }
+
+/// Parsed step-local binding entry inside [ParsedLoopBody].
+struct ParsedStepLocal { stmt: StmtId, name: SymId, value: ExprId, is_local: bool, span: Span }
+
+/// Parsed `break;` reach entry inside [ParsedLoopBody].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_parse.rs::BreakEntry`.
+struct BreakEntry { stmt: StmtId, cond_expr: ExprId | #none, level: int, span: Span }
+
+/// Complete parsed decomposition of a `loop` body block.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_parse.rs::ParsedLoopBody`.
+struct ParsedLoopBody {
+  initials: [ParsedInitStmt],
+  while_guards: [(StmtId, ExprId)],
+  until_guards: [(StmtId, ExprId)],
+  breaks: [BreakEntry],
+  step_local_stmts: [ParsedStepLocal],
+  step_local_by_slot: [int | #none],
+  primed_updates: [PrimedUpdateKind],
+  bare_tail: ExprId | #none,
+}
+
+/// Parses a `loop` body expression [body_expr] into its structured [ParsedLoopBody].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_parse.rs::parse_loop_body`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [body_expr]: Loop body `#block` expression handle.
+///
+/// ## Returns
+/// Parsed [ParsedLoopBody].
+parse_loop_body(ast: AstArena, interner: StringInterner, body_expr: ExprId) -> ParsedLoopBody {
+  match arena_expr(ast, body_expr) {
+    #block(b) -> parse_loop_stmts(ast, interner, b.stmts, b.tail),
+    _ -> ParsedLoopBody(
+      initials: [],
+      while_guards: [],
+      until_guards: [],
+      breaks: [],
+      step_local_stmts: [],
+      step_local_by_slot: [],
+      primed_updates: [],
+      bare_tail: body_expr,
+    ),
+  }
+}
+
+/// Parses one statement inside a `loop` body and updates accumulator tables.
+local parse_loop_stmts(
+  ast: AstArena,
+  interner: StringInterner,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+) -> ParsedLoopBody {
+  init_b = ParsedLoopBody(
+    initials: [],
+    while_guards: [],
+    until_guards: [],
+    breaks: [],
+    step_local_stmts: [],
+    step_local_by_slot: [],
+    primed_updates: [],
+    bare_tail: tail,
+  );
+  loop i {
+    initial .acc = init_b;
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    sp = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), s -> s };
+    acc' = parse_one_loop_stmt(ast, interner, sid, sp, acc);
+  }.acc
+}
+
+/// Incorporates one statement [sid] into [acc].
+local parse_one_loop_stmt(
+  ast: AstArena,
+  interner: StringInterner,
+  sid: StmtId,
+  sp: Span,
+  acc: ParsedLoopBody,
+) -> ParsedLoopBody = match arena_stmt(ast, sid) {
+  #initial(init) -> {
+    kind: InitTargetKind = match init.target {
+      #typed(t) -> #typed(t.name),
+      #names(ns) -> #names(ns),
+      #frameBoundary(fb) -> #frameBoundary(fb.field, 1),
+      #indexed(ix) -> #indexed(ix.name),
+    };
+    entry = ParsedInitStmt(stmt: sid, kind:, value: init.value, carry_forward: init.carry_forward, span: sp);
+    acc with { initials = acc.initials.push(entry) }
+  },
+  #while(c) -> acc with { while_guards = acc.while_guards.push((sid, c)) },
+  #until(c) -> acc with { until_guards = acc.until_guards.push((sid, c)) },
+  #break -> {
+    be = BreakEntry(stmt: sid, cond_expr: #none, level: 1, span: sp);
+    acc with { breaks = acc.breaks.push(be) }
+  },
+  #bind(b) -> {
+    (l1, s1, p1) = classify_loop_bind(
+      interner,
+      sid,
+      b.targets,
+      b.value,
+      b.is_local,
+      sp,
+      acc.step_local_stmts,
+      acc.step_local_by_slot,
+      acc.primed_updates,
+    );
+    acc with { step_local_stmts = l1, step_local_by_slot = s1, primed_updates = p1 }
+  },
+  #push(p) -> if p.target.path.len == 1 {
+    head = p.target.path[0] else #outOfBounds -> SymId(raw: 0);
+    match primed_base_name(interner, head) {
+      #none -> acc,
+      base -> {
+        bsym = match interner_get(interner, base) { #none -> head, s -> s };
+        acc with { primed_updates = acc.primed_updates.push(#keyedPush(bsym, p.target.keys, p.value, sp)) }
+      },
+    }
+  } else { acc },
+  #expr(e) -> acc with { breaks = collect_if_breaks(ast, sid, e, sp, acc.breaks) },
+  _ -> acc,
+};
+
+/// Classifies one `#bind` statement as either primed generation updates or step-local bindings.
+local classify_loop_bind(
+  interner: StringInterner,
+  sid: StmtId,
+  targets: [BindTarget],
+  val_e: ExprId,
+  is_local: bool,
+  sp: Span,
+  locals: [ParsedStepLocal],
+  slots: [int | #none],
+  primed: [PrimedUpdateKind],
+) -> ([ParsedStepLocal], [int | #none], [PrimedUpdateKind]) {
+  st = loop j {
+    initial .ls = locals;
+    initial .sl = slots;
+    initial .pr = primed;
+    while j < targets.len;
+    (nl, ns, np) = match targets[j] else #outOfBounds -> #wild {
+      #wild -> (ls, sl, pr),
+      #name(sym) -> match primed_base_name(interner, sym) {
+        #none -> {
+          idx = ls.len;
+          entry = ParsedStepLocal(stmt: sid, name: sym, value: val_e, is_local:, span: sp);
+          (ls.push(entry), sl.push(idx), pr)
+        },
+        base -> {
+          bsym = match interner_get(interner, base) { #none -> sym, s -> s };
+          (ls, sl, pr.push(#assign(bsym, val_e, sp)))
+        },
+      },
+    };
+    ls' = nl;
+    sl' = ns;
+    pr' = np;
+  };
+  (st.ls, st.sl, st.pr)
+}
+
+/// Records conditional `if cond { break; }` entries from a loop statement expression.
+local collect_if_breaks(
+  ast: AstArena,
+  sid: StmtId,
+  eid: ExprId,
+  sp: Span,
+  breaks: [BreakEntry],
+) -> [BreakEntry] = match arena_expr(ast, eid) {
+  #if(ix) -> if is_direct_break_block(ast, ix.then_branch) {
+    breaks.push(BreakEntry(stmt: sid, cond_expr: ix.cond, level: 1, span: sp))
+  } else if subtree_has_break(ast, eid) {
+    breaks.push(BreakEntry(stmt: sid, cond_expr: ix.cond, level: 1, span: sp))
+  } else { breaks },
+  _ -> breaks,
+};
+
+/// Constructs an array `EdgeFact` wrapping [elem_ty].
+///
+/// Mirrors `dedup_array_fact`.
+dedup_array_fact(elem_ty: ZirType) -> EdgeFact = edge_fact_typed(#array(elem_ty));
+
+/// Resolves [sym] to its UTF-8 spelling or `""`.
+loop_sym_text(interner: StringInterner, sym: SymId) -> Utf8String = match interner_resolve(interner, sym) {
+  #none -> "",
+  s -> s,
+};

@@ -1,0 +1,421 @@
+//! Worklist items, scratch state, and compound expression/statement/pattern traversal helpers for minimal
+//! `O(|body|)` free-variable closure conversion (`check.elab.lower_closure`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_closure_walk.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_pat, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, Param, RecordField};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import check.elab.{unwrap_annotated};
+
+import check.s4_core.closure_types.{CapWork, CaptureInputs, CaptureScratch, scratch_mark_bound};
+
+import check.s4_core.util.{sym_span_key};
+
+/// Pushes child work items for compound expression [expr] onto [work].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_closure_walk.rs::visit_compound_expr`.
+visit_compound_expr(eid: ExprId, span: Span, expr: Expr, work: [CapWork]) -> [CapWork] = match expr {
+  #call(c) -> push_call_args_work(eid, c.args, work).push(#expr(c.callee)),
+  #methodCall(mc) -> push_call_args_work(eid, mc.args, work).push(#expr(mc.receiver)),
+  #mutMethodCall(mc) -> push_call_args_work(eid, mc.args, work).push(#expr(mc.receiver)),
+  #withFacet(wf) -> push_call_args_work(eid, wf.args, work).push(#expr(wf.base)),
+  #without(wo) -> match wo.args {
+    #none -> work.push(#expr(wo.base)),
+    args -> push_call_args_work(eid, args, work).push(#expr(wo.base)),
+  },
+  #tuple(xs) -> push_exprs_rev(work, xs),
+  #array(xs) -> push_exprs_rev(work, xs),
+  #parBool(pb) -> push_exprs_rev(work, pb.operands),
+  #display(d) -> match d {
+    #empty -> work,
+    #set(xs) -> push_exprs_rev(work, xs),
+    #map(ps) -> push_map_pairs_rev(work, ps),
+  },
+  #record(fs) -> push_record_work_rev(eid, fs, work),
+  #with(w) -> push_with_work_rev(w.updates, work).push(#expr(w.base)),
+  #block(b) -> {
+    w0 = work.push(#popBoundScope);
+    w1 = match b.tail { #none -> w0, t -> w0.push(#expr(t)) };
+    push_stmts_rev(w1, b.stmts).push(#pushBoundScope)
+  },
+  #lambda(l) -> {
+    w0 = work.push(#popBoundScope).push(#expr(l.body)).push(#bindLambdaParams(eid)).push(#pushBoundScope);
+    push_param_defaults_rev(w0, l.params)
+  },
+  #if(ix) -> {
+    w0 = match ix.else_branch { #none -> work, eb -> work.push(#expr(eb)) };
+    w0.push(#expr(ix.then_branch)).push(#expr(ix.cond))
+  },
+  #else(el) -> push_else_arms_rev(el.arms, work).push(#expr(el.expr)),
+  #match(m) -> push_match_arms_rev(m.arms, work).push(#expr(m.scrutinee)),
+  #for(fe) -> push_for_work(fe.gens, fe.guard, fe.body, work),
+  #loop(lp) -> {
+    w0 = work.push(#popBoundScope).push(#expr(lp.body));
+    w1 = match lp.step_var { #none -> w0, s -> w0.push(#bindName(s, span)) };
+    w1.push(#pushBoundScope)
+  },
+  _ -> work,
+};
+
+/// Pushes child work items for statement [sid] onto [work].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_closure_walk.rs::visit_stmt`.
+visit_stmt(inputs: CaptureInputs, sid: StmtId, work: [CapWork]) -> [CapWork] = match arena_stmt(
+  inputs.ast,
+  sid,
+) {
+  #bind(b) -> work.push(#bindStmtTargets(sid)).push(#expr(b.value)),
+  #initial(init) -> work.push(#bindStmtTargets(sid)).push(#expr(init.value)),
+  #while(c) -> work.push(#expr(c)),
+  #until(c) -> work.push(#expr(c)),
+  #return(vs) -> push_exprs_rev(work, vs),
+  #push(p) -> push_exprs_rev(work.push(#expr(p.value)), p.target.keys),
+  #emit(em) -> match em.target {
+    #none -> work.push(#expr(em.value)),
+    t -> push_exprs_rev(work.push(#expr(em.value)), t.keys),
+  },
+  #expr(e) -> work.push(#expr(e)),
+  #indexedDef(ix) -> push_indexed_work(ix.keys, ix.value, ix.boundaries, work),
+  #decl(did) -> visit_nested_decl(inputs.ast, did, work),
+  _ -> work,
+};
+
+/// Pushes work items for a nested declaration inside a block.
+local visit_nested_decl(ast: AstArena, raw_did: DeclId, work: [CapWork]) -> [CapWork] {
+  did = unwrap_annotated(ast, raw_did);
+  match arena_decl(ast, did) {
+    #function(f) -> {
+      w0 = work.push(#popBoundScope).push(#expr(f.body)).push(#bindDeclParams(did)).push(#pushBoundScope);
+      push_param_defaults_rev(w0, f.params).push(#bindDeclTargets(did))
+    },
+    #bind(b) -> work.push(#bindDeclTargets(did)).push(#expr(b.value)),
+    #indexedDef(ix) -> push_indexed_work(ix.keys, ix.value, ix.boundaries, work).push(#bindDeclTargets(did)),
+    _ -> work,
+  }
+}
+
+/// Binds statement targets into `(bound_names, scratch)`.
+bind_stmt_targets(inputs: CaptureInputs, sid: StmtId, bound_names: [SymId], sc: CaptureScratch) -> (
+  [SymId],
+  CaptureScratch,
+) {
+  sp = match arena_stmt_span(inputs.ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_stmt(inputs.ast, sid) {
+    #bind(b) -> bind_target_list(inputs, b.targets, sp, bound_names, sc),
+    #initial(init) -> match init.target {
+      #typed(t) -> bind_one_sym(inputs, t.name, sp, bound_names, sc),
+      #names(ns) -> bind_sym_list(inputs, ns, sp, bound_names, sc),
+      #frameBoundary(_) -> (bound_names, sc),
+      #indexed(ix) -> bind_one_sym(inputs, ix.name, sp, bound_names, sc),
+    },
+    _ -> (bound_names, sc),
+  }
+}
+
+/// Binds declaration targets into `(bound_names, scratch)`.
+bind_decl_targets(inputs: CaptureInputs, did: DeclId, bound_names: [SymId], sc: CaptureScratch) -> (
+  [SymId],
+  CaptureScratch,
+) {
+  sp = match arena_decl_span(inputs.ast, did) { #none -> span_synthetic(), s -> s };
+  match arena_decl(inputs.ast, did) {
+    #function(f) -> bind_one_sym(inputs, f.name, sp, bound_names, sc),
+    #bind(b) -> bind_target_list(inputs, b.targets, sp, bound_names, sc),
+    #indexedDef(ix) -> bind_one_sym(inputs, ix.name, sp, bound_names, sc),
+    _ -> (bound_names, sc),
+  }
+}
+
+/// Binds lambda parameters of [eid] into `(bound_names, scratch)`.
+bind_lambda_params(inputs: CaptureInputs, eid: ExprId, bound_names: [SymId], sc: CaptureScratch) -> (
+  [SymId],
+  CaptureScratch,
+) = match arena_expr(inputs.ast, eid) {
+  #lambda(l) -> bind_params_list(inputs, l.params, bound_names, sc),
+  _ -> (bound_names, sc),
+};
+
+/// Binds nested declaration parameters of [did] into `(bound_names, scratch)`.
+bind_decl_params(inputs: CaptureInputs, did: DeclId, bound_names: [SymId], sc: CaptureScratch) -> (
+  [SymId],
+  CaptureScratch,
+) = match arena_decl(inputs.ast, did) {
+  #function(f) -> bind_params_list(inputs, f.params, bound_names, sc),
+  _ -> (bound_names, sc),
+};
+
+/// Visits pattern [pid], binding any introduced pattern variable names and queueing nested sub-patterns.
+visit_pat(inputs: CaptureInputs, pid: PatId, bound_names: [SymId], sc: CaptureScratch, work: [CapWork]) -> (
+  [SymId],
+  CaptureScratch,
+  [CapWork],
+) {
+  sp = inputs.ast.pat_spans[pid] else #outOfBounds -> span_synthetic();
+  match arena_pat(inputs.ast, pid) {
+    #name(sym) -> {
+      (bn1, sc1) = bind_one_sym(inputs, sym, sp, bound_names, sc);
+      (bn1, sc1, work)
+    },
+    #atom(pa) -> {
+      w1 = push_pat_fields(pa.fields, push_pats_rev(work, pa.ordered));
+      (bound_names, sc, w1)
+    },
+    #ctor(pc) -> (bound_names, sc, push_pat_fields(pc.fields, work)),
+    #tuple(ps) -> (bound_names, sc, push_pats_rev(work, ps)),
+    #or(ps) -> (bound_names, sc, push_pats_rev(work, ps)),
+    #record(fs) -> (bound_names, sc, push_pat_fields(fs, work)),
+    #list(pl) -> {
+      (bn1, sc1) = match pl.rest {
+        #none -> (bound_names, sc),
+        rs -> bind_one_sym(inputs, rs, sp, bound_names, sc),
+      };
+      (bn1, sc1, push_pats_rev(work, pl.items))
+    },
+    #is(pi) -> match pi.binder {
+      #none -> (bound_names, sc, work),
+      b -> {
+        (bn1, sc1) = bind_one_sym(inputs, b, sp, bound_names, sc);
+        (bn1, sc1, work)
+      },
+    },
+    _ -> (bound_names, sc, work),
+  }
+}
+
+/// Binds one `(sym, span)` pair into `(bound_names, sc)`.
+bind_one_sym(inputs: CaptureInputs, sym: SymId, sp: Span, bound_names: [SymId], sc: CaptureScratch) -> (
+  [SymId],
+  CaptureScratch,
+) {
+  bn1 = bound_names.push(sym);
+  sc1 = match inputs.binder_defs.get(sym_span_key(sym, sp)) {
+    #notFound -> sc,
+    d -> scratch_mark_bound(sc, d),
+  };
+  (bn1, sc1)
+}
+
+/// Binds a slice of `SymId`s.
+local bind_sym_list(
+  inputs: CaptureInputs,
+  syms: [SymId],
+  sp: Span,
+  bound_names: [SymId],
+  sc: CaptureScratch,
+) -> ([SymId], CaptureScratch) {
+  st = loop i {
+    initial .bn = bound_names;
+    initial .cur = sc;
+    while i < syms.len;
+    (bn1, cur1) = match syms[i] { #outOfBounds -> (bn, cur), sym -> bind_one_sym(inputs, sym, sp, bn, cur) };
+    bn' = bn1;
+    cur' = cur1;
+  };
+  (st.bn, st.cur)
+}
+
+/// Binds a slice of `BindTarget`s.
+local bind_target_list(
+  inputs: CaptureInputs,
+  targets: [BindTarget],
+  sp: Span,
+  bound_names: [SymId],
+  sc: CaptureScratch,
+) -> ([SymId], CaptureScratch) {
+  st = loop i {
+    initial .bn = bound_names;
+    initial .cur = sc;
+    while i < targets.len;
+    (bn1, cur1) = match targets[i] else #outOfBounds -> #wild {
+      #name(sym) -> bind_one_sym(inputs, sym, sp, bn, cur),
+      #wild -> (bn, cur),
+    };
+    bn' = bn1;
+    cur' = cur1;
+  };
+  (st.bn, st.cur)
+}
+
+/// Binds a list of `Param`s.
+local bind_params_list(inputs: CaptureInputs, params: [Param], bound_names: [SymId], sc: CaptureScratch) -> (
+  [SymId],
+  CaptureScratch,
+) {
+  def_p = Param(name: SymId(raw: -1), ty: #none, default: #none, span: span_synthetic());
+  st = loop i {
+    initial .bn = bound_names;
+    initial .cur = sc;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    (bn1, cur1) = bind_one_sym(inputs, p.name, p.span, bn, cur);
+    bn' = bn1;
+    cur' = cur1;
+  };
+  (st.bn, st.cur)
+}
+
+/// Pushes call arguments, expressions, statements, or patterns in reverse onto [work].
+local push_call_args_work(eid: ExprId, args: [CallArg], work: [CapWork]) -> [CapWork] = loop i {
+  initial .w = work;
+  while i < args.len;
+  idx = args.len - 1 - i;
+  a = args[idx] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  w' = match a.value {
+    #none -> match a.label { #none -> w, sym -> w.push(#punArg(sym, #callArg(eid, idx))) },
+    ve -> w.push(#expr(ve)),
+  };
+}.w;
+
+/// Pushes `[ExprId]` in reverse onto [work].
+local push_exprs_rev(work: [CapWork], xs: [ExprId]) -> [CapWork] = loop i {
+  initial .w = work;
+  while i < xs.len;
+  w' = w.push(#expr(xs[xs.len - 1 - i] else #outOfBounds -> -1));
+}.w;
+
+/// Pushes `[StmtId]` in reverse onto [work].
+local push_stmts_rev(work: [CapWork], xs: [StmtId]) -> [CapWork] = loop i {
+  initial .w = work;
+  while i < xs.len;
+  w' = w.push(#stmt(xs[xs.len - 1 - i] else #outOfBounds -> -1));
+}.w;
+
+/// Pushes `[PatId]` in reverse onto [work].
+local push_pats_rev(work: [CapWork], xs: [PatId]) -> [CapWork] = loop i {
+  initial .w = work;
+  while i < xs.len;
+  w' = w.push(#pat(xs[xs.len - 1 - i] else #outOfBounds -> -1));
+}.w;
+
+/// Pushes pattern fields in reverse onto [work].
+local push_pat_fields(fs: [PatField], work: [CapWork]) -> [CapWork] {
+  def_f = PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+  loop i {
+    initial .w = work;
+    while i < fs.len;
+    f = fs[fs.len - 1 - i] else #outOfBounds -> def_f;
+    w' = match f.pat { #none -> w.push(#bindName(f.name, f.span)), p -> w.push(#pat(p)) };
+  }.w
+}
+
+/// Pushes parameter default expressions in reverse onto [work].
+local push_param_defaults_rev(work: [CapWork], params: [Param]) -> [CapWork] {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .w = work;
+    while i < params.len;
+    p = params[params.len - 1 - i] else #outOfBounds -> def_p;
+    w' = match p.default { #none -> w, d -> w.push(#expr(d)) };
+  }.w
+}
+
+/// Pushes map pairs in reverse onto [work].
+local push_map_pairs_rev(work: [CapWork], ps: [(ExprId, ExprId)]) -> [CapWork] = loop i {
+  initial .w = work;
+  while i < ps.len;
+  (k, v) = ps[ps.len - 1 - i] else #outOfBounds -> (-1, -1);
+  w' = w.push(#expr(v)).push(#expr(k));
+}.w;
+
+/// Pushes record literal fields in reverse onto [work].
+local push_record_work_rev(eid: ExprId, fs: [RecordField], work: [CapWork]) -> [CapWork] = loop i {
+  initial .w = work;
+  while i < fs.len;
+  idx = fs.len - 1 - i;
+  f = fs[idx] else #outOfBounds -> RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+  w' = match f.value { #none -> w.push(#punArg(f.name, #recordField(eid, idx))), v -> w.push(#expr(v)) };
+}.w;
+
+/// Pushes `with` updates, `else` arms, or `match` arms in reverse onto [work].
+local push_with_work_rev(us: [FieldUpdate], work: [CapWork]) -> [CapWork] = loop i {
+  initial .w = work;
+  while i < us.len;
+  u = us[us.len - 1 - i] else #outOfBounds -> FieldUpdate(path: [], value: -1, span: span_synthetic());
+  w' = w.push(#expr(u.value));
+}.w;
+
+/// Pushes `else` arms in reverse onto [work].
+local push_else_arms_rev(arms: [ElseArm], work: [CapWork]) -> [CapWork] = loop i {
+  initial .w = work;
+  while i < arms.len;
+  arm = arms[arms.len - 1 - i] else #outOfBounds -> ElseArm(pat: #none, body: -1, span: span_synthetic());
+  w0 = w.push(#popBoundScope).push(#expr(arm.body));
+  w1 = match arm.pat { #none -> w0, p -> w0.push(#pat(p)) };
+  w' = w1.push(#pushBoundScope);
+}.w;
+
+/// Pushes `match` arms in reverse onto [work].
+local push_match_arms_rev(arms: [MatchArm], work: [CapWork]) -> [CapWork] = loop i {
+  initial .w = work;
+  while i < arms.len;
+  arm = arms[arms.len - 1 - i]
+    else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+  w0 = w.push(#popBoundScope).push(#expr(arm.body));
+  w1 = match arm.guard { #none -> w0, g -> w0.push(#expr(g)) };
+  w' = w1.push(#pat(arm.pat)).push(#pushBoundScope);
+}.w;
+
+/// Pushes `for` generator work items onto [work].
+local push_for_work(gens: [ForGen], guard: ExprId | #none, body: ExprId, work: [CapWork]) -> [CapWork] {
+  w0 = work.push(#popBoundScope).push(#expr(body));
+  w1 = match guard { #none -> w0, g -> w0.push(#expr(g)) };
+  empty_b: [BindTarget] = [];
+  w2 = loop i {
+    initial .w = w1;
+    while i < gens.len;
+    g: ForGen = gens[gens.len - 1 - i]
+      else #outOfBounds -> ForGen(binders: empty_b, iter: -1, span: span_synthetic());
+    wb = loop j {
+      initial .acc = w;
+      while j < g.binders.len;
+      acc' = match g.binders[j] else #outOfBounds -> #wild {
+        #name(sym) -> acc.push(#bindName(sym, g.span)),
+        #wild -> acc,
+      };
+    }.acc;
+    w' = wb.push(#expr(g.iter));
+  }.w;
+  w2.push(#pushBoundScope)
+}
+
+/// Pushes indexed-definition key/value/boundary work items onto [work].
+local push_indexed_work(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  work: [CapWork],
+) -> [CapWork] {
+  def_k: IndexKey = #expr(IndexKeyExpr(expr: -1, span: span_synthetic()));
+  w0 = work.push(#popBoundScope).push(#expr(value));
+  w1 = loop i {
+    initial .w = w0;
+    while i < keys.len;
+    w' = match keys[keys.len - 1 - i] else #outOfBounds -> def_k {
+      #bound(b) -> w.push(#bindName(b.name, b.span)).push(#expr(b.iter)),
+      #expr(e) -> w.push(#expr(e.expr)),
+    };
+  }.w;
+  loop i {
+    initial .w = w1.push(#pushBoundScope);
+    while i < boundaries.len;
+    b = boundaries[boundaries.len - 1 - i]
+      else #outOfBounds -> BoundaryItem(name: SymId(raw: 0), keys: [], value: -1, span: span_synthetic());
+    w' = w.push(#expr(b.value));
+  }.w
+}

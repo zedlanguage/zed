@@ -1,0 +1,109 @@
+//! ZIR lowering for local and top-level `IndexedDef` (`a[i in 0..<n] = expr [with ...]`) via wavefront
+//! `Theta` construction following `derive_indexed_axis_schedule`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import check.elab.lower_local_decl.indexed_sched.{
+  AxisBound,
+  derive_indexed_axis_schedule,
+  extract_axis_bound,
+};
+
+import check.s4_core.plan_types.{SignedAxisStep};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+/// Looks up the primary `DefId` bound to `(sym, sp)` in `ctx.binder_defs`.
+///
+/// Mirrors `first_scope_def`.
+first_scope_def(ctx: ZirLowerer, sym: SymId, sp: Span) -> DefId | #none = ctx.binder_defs.get(
+  sym_span_key(sym, sp),
+)
+  else #notFound -> #none;
+
+/// Extracts axis bounds and derives a hyperplane traversal schedule for an indexed family definition.
+///
+/// Mirrors `lower_indexed_def_plan` in `indexed.rs`.
+plan_indexed_family_schedule(ctx: ZirLowerer, family_name: SymId, keys: [IndexKey], rhs_expr: ExprId) -> (
+  [AxisBound],
+  [SignedAxisStep],
+)
+  | #none {
+  st = loop i {
+    initial .bounds: [AxisBound] = [];
+    initial .vars: [SymId] = [];
+    initial .ok = true;
+    while i < keys.len && ok;
+    match keys[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      k -> match extract_axis_bound(ctx.ast, ctx.interner, k) {
+        #none -> {
+          ok' = false;
+        },
+        ab -> {
+          bounds' = bounds.push(ab);
+          vars' = vars.push(ab.var);
+        },
+      },
+    };
+  };
+  if !st.ok || st.bounds.len == 0 { #none } else {
+    match derive_indexed_axis_schedule(ctx.ast, ctx.interner, family_name, st.vars, rhs_expr) {
+      #none -> #none,
+      sched -> (st.bounds, sched),
+    }
+  }
+}
+
+/// Emits a dense 1D `Theta` loop initializing `lo..hi_excl` entries into a map carrier in `ctx.cur_region`.
+emit_zir_indexed_1d_shell(ctx: ZirLowerer, ab: AxisBound, ascending: bool, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  parent = ctx.cur_region;
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  start_i = if ascending then ab.lo else ab.hi_excl - 1;
+  step_i = if ascending then 1 else -1;
+  (c1, init_map) = zir_emit_prim(ctx, parent, #mapMake, [], fact, span);
+  (c2, s_v) = zir_emit_const(c1, parent, #int(start_i), int_f, span);
+  (c3, d_v) = zir_emit_const(c2, parent, #int(step_i), int_f, span);
+  (c4, lim_v) = zir_emit_const(c3, parent, #int(if ascending then ab.hi_excl else ab.lo), int_f, span);
+  (c5, body_rid, pvals) = zir_create_region(c4, #thetaBody, [param_spec_new(int_f), param_spec_new(fact)]);
+  idx_p = get_int_or(pvals, 0, 0);
+  cur_m = get_int_or(pvals, 1, 0);
+  (c6, next_m) = zir_emit_prim(c5, body_rid, #mapSet, [cur_m, idx_p, idx_p], fact, span);
+  (c7, next_i) = zir_emit_prim(c6, body_rid, #add, [idx_p, d_v], int_f, span);
+  cmp = if ascending then #lt else #ge;
+  (c8, cond_v) = zir_emit_prim(c7, body_rid, cmp, [next_i, lim_v], bool_f, span);
+  c9 = zir_set_region_results(c8, body_rid, [cond_v, next_i, next_m]);
+  (c10, outs) = zir_emit_theta(c9, parent, body_rid, [s_v, init_map], [int_f, fact], span);
+  (c10, get_int_or(outs, 1, init_map))
+}

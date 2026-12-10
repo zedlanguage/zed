@@ -1,0 +1,195 @@
+//! Lowering helpers for surface `m.stdout <- expr;` / `m.stderr <- expr;` push statements into RVSDG
+//! `PortCall(Push)` nodes with linear `ZirType::State(port)` token threading and matching kernel `Port` terms
+//! (`R9-05/aot-cli-stdio`).
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/stdio_push.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import check.elab.{ElabError};
+
+import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs};
+
+/// Returns the interned `"stdout"` or `"stderr"` symbol when [target] is an unkeyed stdio push target
+/// (`stdout`, `m.stdout`, `m::stdout`, `stderr`, `m.stderr`, `m::stderr`), or `#none`.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::stdio_push_port_sym`.
+///
+/// ## Params
+/// - [interner]: Symbol interner.
+/// - [target]: Push target from `Stmt::Push` or `Decl::Push`.
+///
+/// ## Returns
+/// Interned stdio port `SymId`, or `#none`.
+stdio_push_port_sym(interner: StringInterner, target: PushTarget) -> SymId | #none {
+  if target.keys.len > 0 { #none } else {
+    sym_opt: SymId | #none = match target.port {
+      #none -> if target.path.len > 0 && target.path.len <= 2 {
+        target.path[target.path.len - 1] else #outOfBounds -> #none
+      } else { #none },
+      p -> p,
+    };
+    match sym_opt {
+      #none -> #none,
+      sym -> {
+        nm = match interner_resolve(interner, sym) { #none -> "", s -> s };
+        if nm == "stdout" || nm == "stderr" then sym else #none
+      },
+    }
+  }
+}
+
+/// Classifies [target] as `(port_sym, qualified)` where `qualified` is `true` for `m.stdout` / `m::stdout` /
+/// `m.stderr` / `m::stderr` and `false` for bare `stdout` / `stderr`.
+///
+/// Mirrors `stdio_push_port_info`.
+stdio_push_port_info(interner: StringInterner, target: PushTarget) -> (SymId, bool) | #none {
+  match stdio_push_port_sym(interner, target) {
+    #none -> #none,
+    sym -> {
+      qualified = match target.port { #none -> false, _ -> true } || target.path.len == 2;
+      (sym, qualified)
+    },
+  }
+}
+
+/// Validates [target] as a qualified stdio push (`m.stdout <-` / `m.stderr <-`), rejecting bare ambient
+/// `stdout <-` / `stderr <-` with `#ambientStdioCapability`.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::checked_stdio_push_port`.
+///
+/// ## Params
+/// - [interner]: Symbol interner.
+/// - [target]: Surface `PushTarget`.
+/// - [span]: Statement source span.
+///
+/// ## Returns
+/// `#ok(port_sym | #none)` or `#err(#ambientStdioCapability(..))`.
+checked_stdio_push_port(interner: StringInterner, target: PushTarget, span: Span) -> #ok(SymId | #none)
+  | #err(ElabError) = match stdio_push_port_info(interner, target) {
+  #none -> #ok(#none),
+  (sym, qualified) -> if qualified { #ok(sym) } else {
+    nm = match interner_resolve(interner, sym) { #none -> "stdout", s -> s };
+    #err(#ambientStdioCapability(nm, span))
+  },
+};
+
+/// Collects sorted unique stdio port symbols (`stderr` / `stdout`) pushed anywhere inside [root].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::collect_stdio_push_ports`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [root]: Root expression handle (e.g. function or loop body).
+///
+/// ## Returns
+/// Deduplicated list of pushed stdio port `SymId`s.
+collect_stdio_push_ports(ast: AstArena, interner: StringInterner, root: ExprId) -> [SymId] {
+  st = loop {
+    initial stack: [ExprId] = [root];
+    initial .seen: Set(int) = Set();
+    initial .out: [SymId] = [];
+    while stack.len > 0;
+    (rest, eid) = stack.pop() else #empty -> ([], -1);
+    match arena_expr(ast, eid) {
+      #block(b) -> {
+        (seen1, out1, next_s) = scan_block_stdio_stmts(ast, interner, b.stmts, b.tail, seen, out, rest);
+        seen' = seen1;
+        out' = out1;
+        stack' = next_s;
+      },
+      _ -> {
+        stack' = push_expr_children(ast, eid, rest);
+      },
+    };
+  };
+  st.out
+}
+
+/// Scans block statements for stdio `#push` targets and pushes child expressions onto [stack].
+local scan_block_stdio_stmts(
+  ast: AstArena,
+  interner: StringInterner,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  seen: Set(int),
+  out: [SymId],
+  stack: [ExprId],
+) -> (Set(int), [SymId], [ExprId]) {
+  s0 = match tail { #none -> stack, t -> stack.push(t) };
+  st = loop i {
+    initial .sn = seen;
+    initial .acc = out;
+    initial .wk = s0;
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    match arena_stmt(ast, sid) {
+      #push(p) -> {
+        match stdio_push_port_sym(interner, p.target) {
+          #none -> {
+            wk' = push_stmt_body_exprs(ast, sid, wk);
+          },
+          sym -> {
+            if !sn.contains(sym.raw) {
+              sn' = sn.insert(sym.raw);
+              acc' = acc.push(sym);
+            };
+            wk' = wk.push(p.value);
+          },
+        };
+      },
+      _ -> {
+        wk' = push_stmt_body_exprs(ast, sid, wk);
+      },
+    };
+  };
+  (st.sn, st.acc, st.wk)
+}
+
+/// Appends linear `ZirType::State(port)` `ParamSpec` entries onto [params] for each port in [ports].
+///
+/// Mirrors `with_port_facts` / `seed_region_ports` parameter preparation.
+append_port_param_specs(params: [ParamSpec], ports: [SymId]) -> [ParamSpec] = loop i {
+  initial .out = params;
+  while i < ports.len;
+  p = ports[i] else #outOfBounds -> SymId(raw: 0);
+  out' = out.push(param_spec_new(edge_fact_typed(#state(p))));
+}.out;
+
+/// Appends linear `ZirType::State(port)` `EdgeFact` entries onto [facts] for each port in [ports].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::with_port_facts`.
+with_port_facts(facts: [EdgeFact], ports: [SymId]) -> [EdgeFact] = loop i {
+  initial .out = facts;
+  while i < ports.len;
+  p = ports[i] else #outOfBounds -> SymId(raw: 0);
+  out' = out.push(edge_fact_typed(#state(p)));
+}.out;
+
+/// Returns `true` when [sid] is a loop-body `Stmt::Push` or `Stmt::Emit` carrying an unkeyed stdio push.
+///
+/// Mirrors `stmt_loop_push_or_emit`.
+stmt_loop_push_or_emit(ast: AstArena, interner: StringInterner, sid: StmtId) -> bool = match arena_stmt(
+  ast,
+  sid,
+) {
+  #push(p) -> match stdio_push_port_sym(interner, p.target) { #none -> false, _ -> true },
+  #emit(em) -> match em.target {
+    #none -> false,
+    t -> match stdio_push_port_sym(interner, t) { #none -> false, _ -> true },
+  },
+  _ -> false,
+};

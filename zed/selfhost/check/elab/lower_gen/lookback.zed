@@ -1,0 +1,68 @@
+//! Intra-loop `walk::frames[t - k].x` ring-buffer lookback and `#outOfBounds` emission for ZIR generation
+//! loops (`design/03-04 §4.2`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/lookback.rs
+
+import intern.interner.{SymId, interner_get};
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+
+/// Active named generation-loop context tracked on `ZirLowerer` while lowering a loop body so inner
+/// `loop_name::frames[t - k].field` expressions lower directly into bounded ring-buffer reads.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback.rs::ActiveLoopCtx`.
+///
+/// ## Fields
+/// - [loop_name]: Enclosing loop binding symbol.
+/// - [step_val]: Current step index `ValueId` (`t`).
+/// - [ring_window]: Ring buffer capacity (`max_lag + 1`).
+/// - [ring_arrays]: Map from field `SymId.raw` to ring-buffer array `ValueId`.
+struct ActiveLoopCtx { loop_name: SymId, step_val: ValueId, ring_window: int, ring_arrays: Map(int, ValueId) }
+
+/// Emits a bare `#outOfBounds` atom constant inside [region].
+///
+/// Mirrors `emit_oob_const`.
+emit_oob_const(ctx: ZirLowerer, region: RegionId, span: Span) -> (ZirLowerer, ValueId) {
+  oob = match interner_get(ctx.interner, "outOfBounds") { #none -> SymId(raw: 0), s -> s };
+  zir_emit_const(ctx, region, #atom(oob), edge_fact_typed(#atomSym(oob)), span)
+}
+
+/// Emits a modular ring-buffer read `ring[(idx + window) mod window]` for lookback field [field] in [region].
+///
+/// Mirrors `emit_lookback_gv_in_region` / `emit_self_lookback_field`.
+emit_lookback_gv_in_region(
+  ctx: ZirLowerer,
+  region: RegionId,
+  active: ActiveLoopCtx,
+  field: SymId,
+  idx_val: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = match active.ring_arrays.get(field.raw) {
+  #notFound -> emit_oob_const(ctx, region, span),
+  ring_arr -> {
+    int_f = edge_fact_typed(#int);
+    w = if active.ring_window > 0 then active.ring_window else 1;
+    (c1, w_v) = zir_emit_const(ctx, region, #int(w), int_f, span);
+    (c2, slot_v) = zir_emit_prim(c1, region, #mod, [idx_val, w_v], int_f, span);
+    zir_emit_prim(c2, region, #arrayGet, [ring_arr, slot_v], fact, span)
+  },
+};
+
+/// Emits a map-backed frame lookup returning `#outOfBounds` when absent.
+///
+/// Mirrors `emit_oob_map_index`.
+emit_oob_map_index(
+  ctx: ZirLowerer,
+  region: RegionId,
+  frames_map: ValueId,
+  idx_val: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = zir_emit_prim(ctx, region, #mapGet, [frames_map, idx_val], fact, span);

@@ -1,0 +1,41 @@
+//! Pure tagged-atom Euler-tour ZIR lowering for recursive `.fold` and `.map` (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ids.{ValueId};
+
+import zir.rec.types.{ZirRecFoldOp, ZirRecMapOp};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import check.elab.lower_gen.rec_zir_work.{emit_general_shape_driver_call};
+
+import check.s4_core.plan_types.{RecShapeGraph};
+
+/// Lowers a pure tagged-atom recursive `.fold` call using its verified `ZirRecFoldOp` Euler-tour plan.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::emit_pure_euler_fold_call`.
+emit_pure_euler_fold_call(
+  ctx: ZirLowerer,
+  _op: ZirRecFoldOp,
+  shape: RecShapeGraph,
+  recv_val: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = emit_general_shape_driver_call(ctx, shape, recv_val, out_fact, span);
+
+/// Lowers a pure tagged-atom recursive `.map` call using its verified `ZirRecMapOp` Euler-tour plan.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::emit_pure_euler_map_call`.
+emit_pure_euler_map_call(
+  ctx: ZirLowerer,
+  _op: ZirRecMapOp,
+  shape: RecShapeGraph,
+  recv_val: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = emit_general_shape_driver_call(ctx, shape, recv_val, out_fact, span);

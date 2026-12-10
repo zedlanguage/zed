@@ -1,0 +1,147 @@
+//! Two-phase call argument planning and ZIR entry for labeled, punned, reordered, and dependent-default call
+//! arguments (`R9-04c`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_call_args.rs
+
+import intern.interner.{sym_id};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact};
+
+import check.elab.{ArgPun, ArgSource, match_call_args_at};
+
+import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
+
+import check.s4_core.ast_walk.{push_expr_children};
+
+import check.s4_core.util.{get_int_or};
+
+import check.s4_core.zir_step_types.{CallFinishKind, ZirCallArgsState};
+
+/// Two-phase evaluation plan separating written explicit arguments from dependent parameter defaults.
+///
+/// ## Fields
+/// - [written_sources]: Explicit/punned argument sources in strict source evaluation order.
+/// - [written_slots]: Target formal slot index for each written argument.
+/// - [default_slots]: Formal slots supplied by parameter defaults.
+struct TwoPhaseCallPlan { written_sources: [ArgSource], written_slots: [int], default_slots: [int] }
+
+/// Builds raw `[ArgSource]` directly from written [args] without signature matching.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_call_args.rs::raw_arg_sources`.
+raw_arg_sources(call_id: ExprId, receiver: ExprId | #none, args: [CallArg]) -> [ArgSource] {
+  s0: [ArgSource] = match receiver { #none -> [], r -> [#expr(r)] };
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  loop idx {
+    initial .out = s0;
+    while idx < args.len;
+    a = args[idx] else #outOfBounds -> def_a;
+    out' = match a.value {
+      #none -> match a.label {
+        #none -> out,
+        sym -> out.push(#pun(ArgPun(sym:, span: a.span, site: #callArg(call_id, idx)))),
+      },
+      ve -> out.push(#expr(ve)),
+    };
+  }.out
+}
+
+/// Plans two-phase evaluation for a call targeting formal [params] with optional [receiver] and [args].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_call_args.rs::plan_two_phase_call_args`.
+plan_two_phase_call_args(
+  call_id: ExprId,
+  params: [Param],
+  is_method: bool,
+  receiver: ExprId | #none,
+  args: [CallArg],
+) -> TwoPhaseCallPlan {
+  matched = match_call_args_at(call_id, 0, params, is_method, receiver, args);
+  st = loop i {
+    initial .ws: [ArgSource] = [];
+    initial .wsl: [int] = [];
+    initial .ds: [int] = [];
+    while i < matched.len;
+    src = matched[i] else #outOfBounds -> #expr(-1);
+    match src {
+      #default(_) -> {
+        ds' = ds.push(i);
+      },
+      _ -> {
+        ws' = ws.push(src);
+        wsl' = wsl.push(i);
+      },
+    };
+  };
+  TwoPhaseCallPlan(written_sources: st.ws, written_slots: st.wsl, default_slots: st.ds)
+}
+
+/// Collects parameter slot indices referenced inside default expression [def_expr].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_call_args.rs::collect_default_dep_slots`.
+collect_default_dep_slots(ast: AstArena, params: [Param], def_expr: ExprId) -> [int] {
+  param_slots = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < params.len;
+    def_p = Param(name: sym_id(-1), ty: #none, default: #none, span: span_synthetic());
+    p = params[i] else #outOfBounds -> def_p;
+    m' = m.set(p.name.raw, i);
+  }.m;
+  empty_s: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [def_expr];
+    initial seen: Set(int) = Set();
+    initial .deps: [int] = [];
+    while stack.len > 0;
+    (rest, eid) = stack.pop() else #empty -> (empty_s, -1);
+    match arena_expr(ast, eid) {
+      #name(sym) -> {
+        slot = param_slots.get(sym.raw) else #notFound -> -1;
+        if slot >= 0 && !seen.contains(slot) {
+          seen' = seen.insert(slot);
+          deps' = deps.push(slot);
+        };
+        stack' = rest;
+      },
+      _ -> {
+        stack' = push_expr_children(ast, eid, rest);
+      },
+    };
+  }.deps
+}
+
+/// Schedules two-phase ZIR call argument evaluation onto [work].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_call_args.rs::enter_zir_two_phase_call`.
+enter_zir_two_phase_call(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  kind: CallFinishKind,
+  sources: [ArgSource],
+  ret_fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  w0 = work.push(#finishCall(call_id, kind, sources.len, ret_fact, span));
+  w1 = loop i {
+    initial .w = w0;
+    while i < sources.len;
+    src = sources[sources.len - 1 - i] else #outOfBounds -> #expr(-1);
+    w' = w.push(#evalArg(src));
+  }.w;
+  (ctx, w1)
+}
+
+/// Advances a boxed `#callArgs` step on [work].
+step_zir_call_args(ctx: ZirLowerer, st: ZirCallArgsState, work: [LowerStep]) -> (ZirLowerer, [LowerStep]) {
+  perm_arr: [int] = match st.perm { #none -> [], p -> p };
+  _ = get_int_or(perm_arr, 0, 0);
+  enter_zir_two_phase_call(ctx, st.call_id, st.kind, st.sources, st.ret_fact, st.span, work)
+}

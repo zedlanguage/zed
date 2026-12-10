@@ -1,0 +1,233 @@
+//! Immutable [TypedUnit] output container consumed by ZIR and kernel elaboration.
+//!
+//! Mirrors: crates/zed-check/src/env.rs (`TypedUnit` fields and every elaboration accessor).
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import check.s4_core.check_facets.{UnitRewrite};
+
+import check.s4_core.check_types.{
+  AtomBubblePolicy,
+  BlockForm,
+  BlockTable,
+  CollectionOp,
+  EffectTable,
+  InterpHolePlan,
+  PatGuardPlan,
+  PunSite,
+  StructInfo,
+  block_table_new,
+  effect_table_new,
+  pun_site_key,
+};
+
+import check.s4_core.plan_types.{
+  CheckedJoinPlan,
+  CheckedOrderPlan,
+  CheckedScanPlan,
+  GenLoopPlan,
+  GenTable,
+  JoinTable,
+  OrderTable,
+  RecCallPlan,
+  RecFoldTable,
+  RecUnitSummary,
+  RemapPlan,
+  ScanTable,
+  gen_table_new,
+  join_table_new,
+  order_table_new,
+  rec_fold_table_new,
+  rec_unit_summary_new,
+  scan_table_new,
+};
+
+import check.s4_core.util.{span_key};
+
+/// Immutable checking result produced for ZIR and kernel elaboration.
+///
+/// Mirrors `crates/zed-check/src/env.rs::TypedUnit`.
+struct TypedUnit {
+  arena: TypeArena,
+  expr_types: Map(ExprId, TypeId),
+  def_types: Map(int, TypeId),
+  selected_calls: Map(ExprId, DefId),
+  selected_puns: Map((int, int, int), DefId | #none),
+  structs: Map(int, StructInfo),
+  ctor_arg_bubbles: Map((ExprId, int), AtomBubblePolicy),
+  call_arg_bubbles: Map(ExprId, [AtomBubblePolicy]),
+  indirect_call_arg_order: Map(ExprId, [int]),
+  interp_holes: Map(ExprId, [InterpHolePlan]),
+  pat_guard_plans: Map(PatId, PatGuardPlan),
+  coll_ops: Map(ExprId, CollectionOp),
+  is_test_types: Map(ExprId, TypeId),
+  pat_is_types: Map(PatId, TypeId),
+  remaps: Map(ExprId, RemapPlan),
+  unit_rewrites: Map(ExprId, UnitRewrite),
+  user_facets: Set(int),
+  orders: OrderTable,
+  scans: ScanTable,
+  joins: JoinTable,
+  gen_plans: GenTable,
+  rec_summary: RecUnitSummary,
+  rec_fold: RecFoldTable,
+  resolved_builtin_spans: Set((int, int, int)),
+  effects: EffectTable,
+  blocks: BlockTable,
+  error_count: int,
+}
+
+/// Creates an empty error-free [TypedUnit] owning [arena].
+///
+/// ## Params
+/// - [arena]: Hash-consed semantic `TypeArena`.
+///
+/// ## Returns
+/// Fresh [TypedUnit].
+typed_unit_new(arena: TypeArena) -> TypedUnit = TypedUnit(
+  arena:,
+  expr_types: Map(),
+  def_types: Map(),
+  selected_calls: Map(),
+  selected_puns: Map(),
+  structs: Map(),
+  ctor_arg_bubbles: Map(),
+  call_arg_bubbles: Map(),
+  indirect_call_arg_order: Map(),
+  interp_holes: Map(),
+  pat_guard_plans: Map(),
+  coll_ops: Map(),
+  is_test_types: Map(),
+  pat_is_types: Map(),
+  remaps: Map(),
+  unit_rewrites: Map(),
+  user_facets: Set(),
+  orders: order_table_new(),
+  scans: scan_table_new(),
+  joins: join_table_new(),
+  gen_plans: gen_table_new(),
+  rec_summary: rec_unit_summary_new(),
+  rec_fold: rec_fold_table_new(),
+  resolved_builtin_spans: Set(),
+  effects: effect_table_new(),
+  blocks: block_table_new(),
+  error_count: 0,
+);
+
+/// Returns the semantic `TypeId` assigned to [expr], or `#none`.
+typed_expr_type(u: TypedUnit, expr: ExprId) -> TypeId | #none = u.expr_types.get(expr)
+  else #notFound -> #none;
+
+/// Returns the semantic `TypeId` assigned to [def_id], or `#none`.
+typed_def_type(u: TypedUnit, def_id: DefId) -> TypeId | #none = u.def_types.get(def_id.raw)
+  else #notFound -> #none;
+
+/// Returns the uniquely selected callable `DefId` for [expr], or `#none`.
+typed_selected_call(u: TypedUnit, expr: ExprId) -> DefId | #none = u.selected_calls.get(expr)
+  else #notFound -> #none;
+
+/// Returns the recorded pun-resolution entry (`#some(DefId | #none)` or `#absent`) for [site].
+typed_selected_pun_entry(u: TypedUnit, site: PunSite) -> #some(DefId | #none) | #absent {
+  match u.selected_puns.get(pun_site_key(site)) { #notFound -> #absent, entry -> #some(entry) }
+}
+
+/// Returns the lowered [StructInfo] for [def_id], or `#none`.
+typed_struct_info(u: TypedUnit, def_id: DefId) -> StructInfo | #none = u.structs.get(def_id.raw)
+  else #notFound -> #none;
+
+/// Returns the atom-bubbling policy for constructor argument `(call_id, field)`.
+typed_ctor_arg_bubble(u: TypedUnit, call_id: ExprId, field: SymId) -> AtomBubblePolicy {
+  u.ctor_arg_bubbles.get((call_id, field.raw)) else #notFound -> #none
+}
+
+/// Returns per-slot atom-bubbling policies for [call_id], or `#none`.
+typed_call_arg_bubbles(u: TypedUnit, call_id: ExprId) -> [AtomBubblePolicy] | #none = u.call_arg_bubbles.get(
+  call_id,
+)
+  else #notFound -> #none;
+
+/// Returns written-to-formal argument slot permutation for [call_id], or `#none`.
+typed_indirect_call_arg_order(u: TypedUnit, call_id: ExprId) -> [int] | #none = u.indirect_call_arg_order.get(
+  call_id,
+)
+  else #notFound -> #none;
+
+/// Returns interpolation hole plans for `#stringInterp` expression [eid], or `#none`.
+typed_interp_holes(u: TypedUnit, eid: ExprId) -> [InterpHolePlan] | #none = u.interp_holes.get(eid)
+  else #notFound -> #none;
+
+/// Returns the checked pattern guard plan for [pid], or `#none`.
+typed_pat_guard_plan(u: TypedUnit, pid: PatId) -> PatGuardPlan | #none = u.pat_guard_plans.get(pid)
+  else #notFound -> #none;
+
+/// Returns the resolved built-in `CollectionOp` for [eid], or `#none`.
+typed_coll_op(u: TypedUnit, eid: ExprId) -> CollectionOp | #none = u.coll_ops.get(eid)
+  else #notFound -> #none;
+
+/// Returns the lowered target type for `expr is [not] T` expression [eid], or `#none`.
+typed_is_test_type(u: TypedUnit, eid: ExprId) -> TypeId | #none = u.is_test_types.get(eid)
+  else #notFound -> #none;
+
+/// Returns the lowered target type for pattern `(x is T)` [pid], or `#none`.
+typed_pat_is_type(u: TypedUnit, pid: PatId) -> TypeId | #none = u.pat_is_types.get(pid)
+  else #notFound -> #none;
+
+/// Returns the checked `RemapPlan` for [eid], or `#none`.
+typed_remap_plan(u: TypedUnit, eid: ExprId) -> RemapPlan | #none = u.remaps.get(eid) else #notFound -> #none;
+
+/// Returns the checked `UnitRewrite` program for [eid], or `#none`.
+typed_unit_rewrite(u: TypedUnit, eid: ExprId) -> UnitRewrite | #none = u.unit_rewrites.get(eid)
+  else #notFound -> #none;
+
+/// Returns the checked `CheckedOrderPlan` for [eid], or `#none`.
+typed_order_plan(u: TypedUnit, eid: ExprId) -> CheckedOrderPlan | #none = u.orders.plans.get(eid)
+  else #notFound -> #none;
+
+/// Returns the checked `CheckedScanPlan` for [eid], or `#none`.
+typed_scan_plan(u: TypedUnit, eid: ExprId) -> CheckedScanPlan | #none = u.scans.plans.get(eid)
+  else #notFound -> #none;
+
+/// Returns the checked `CheckedJoinPlan` for [eid], or `#none`.
+typed_join_plan(u: TypedUnit, eid: ExprId) -> CheckedJoinPlan | #none = u.joins.plans.get(eid)
+  else #notFound -> #none;
+
+/// Returns the checked `GenLoopPlan` for [eid], or `#none`.
+typed_gen_loop_plan(u: TypedUnit, eid: ExprId) -> GenLoopPlan | #none = u.gen_plans.loops.get(eid)
+  else #notFound -> #none;
+
+/// Returns the checked `.fold` plan for [eid], or `#none`.
+typed_rec_fold_plan(u: TypedUnit, eid: ExprId) -> RecCallPlan | #none = u.rec_fold.fold_plans.get(eid)
+  else #notFound -> #none;
+
+/// Returns the checked `.map` plan for [eid], or `#none`.
+typed_rec_map_plan(u: TypedUnit, eid: ExprId) -> RecCallPlan | #none = u.rec_fold.map_plans.get(eid)
+  else #notFound -> #none;
+
+/// Returns the classified `BlockForm` for block [eid], or `#none`.
+typed_block_form(u: TypedUnit, eid: ExprId) -> BlockForm | #none = u.blocks.forms.get(eid)
+  else #notFound -> #none;
+
+/// Returns `true` when [eid] was statically proved dead during checking.
+typed_is_branch_dead(u: TypedUnit, eid: ExprId) -> bool = u.effects.dead_branches.dead_exprs.contains(eid);
+
+/// Returns `true` when `ParBool` [eid] requires constant-time full scan under `@cryptosafe`.
+typed_is_cryptosafe_full_scan_par_bool(
+  u: TypedUnit,
+  eid: ExprId,
+) -> bool = u.effects.dead_branches.cryptosafe_full_scan_par_bool.contains(eid);
+
+/// Returns `true` when [sp] was accepted as a built-in type or call span.
+typed_is_resolved_builtin_span(u: TypedUnit, sp: Span) -> bool = u.resolved_builtin_spans.contains(
+  span_key(sp),
+);
+
+/// Returns `true` when checking recorded at least one diagnostic error.
+typed_has_errors(u: TypedUnit) -> bool = u.error_count > 0;

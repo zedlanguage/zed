@@ -1,0 +1,82 @@
+//! Enter-opcode dispatch branch builders for general recursive `.fold` / `.map` ZIR worklist drivers.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs
+
+import span.types.{Span};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_prim};
+
+import check.elab.lower_gen.rec_zir_work_ops.{push_frame, rec_op_collect, rec_op_enter};
+
+import check.s4_core.plan_types.{ShapeNode};
+
+/// Emits the enter-opcode expansion for one [ShapeNode] inside [region], updating `(work_stack, val_stack)`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::build_enter_op_branch`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [region]: Destination `RegionId`.
+/// - [node_idx]: Shape node index inside `RecShapeGraph.nodes`.
+/// - [node]: `ShapeNode` descriptor.
+/// - [cur_val]: Current input value being traversed.
+/// - [work_stack]: Worklist stack `ValueId`.
+/// - [val_stack]: Result accumulator stack `ValueId`.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Triple `(updated_ctx, next_work_stack, next_val_stack)`.
+build_enter_op_branch(
+  ctx: ZirLowerer,
+  region: RegionId,
+  node_idx: int,
+  node: ShapeNode,
+  cur_val: ValueId,
+  work_stack: ValueId,
+  val_stack: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId) {
+  unk = edge_fact_unknown();
+  match node {
+    #passThrough -> {
+      (c1, vs1) = zir_emit_prim(ctx, region, #arrayPush, [val_stack, cur_val], unk, span);
+      (c1, work_stack, vs1)
+    },
+    #memberRef(target_idx) -> {
+      (c1, ws1) = push_frame(ctx, region, work_stack, rec_op_enter(), target_idx, cur_val, span);
+      (c1, ws1, val_stack)
+    },
+    #atom(_, slots) -> {
+      (c1, ws1) = push_frame(ctx, region, work_stack, rec_op_collect(), node_idx, cur_val, span);
+      if slots.len == 0 { (c1, ws1, val_stack) } else {
+        (c2, pay) = zir_emit_prim(c1, region, #atomPayload, [cur_val], unk, span);
+        s0 = slots[0] else #outOfBounds -> 0;
+        (c3, ws2) = push_frame(c2, region, ws1, rec_op_enter(), s0, pay, span);
+        (c3, ws2, val_stack)
+      }
+    },
+    #tuple(elems) -> {
+      (c1, ws1) = push_frame(ctx, region, work_stack, rec_op_collect(), node_idx, cur_val, span);
+      st = loop i {
+        initial .c = c1;
+        initial .ws = ws1;
+        while i < elems.len;
+        idx = elems.len - 1 - i;
+        child_nd = elems[idx] else #outOfBounds -> 0;
+        (ca, ev) = zir_emit_prim(c, region, #tupleGet(idx), [cur_val], unk, span);
+        (cb, ws_next) = push_frame(ca, region, ws, rec_op_enter(), child_nd, ev, span);
+        c' = cb;
+        ws' = ws_next;
+      };
+      (st.c, st.ws, val_stack)
+    },
+    _ -> {
+      (c1, vs1) = zir_emit_prim(ctx, region, #arrayPush, [val_stack, cur_val], unk, span);
+      (c1, work_stack, vs1)
+    },
+  }
+}

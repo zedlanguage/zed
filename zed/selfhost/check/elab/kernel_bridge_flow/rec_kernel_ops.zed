@@ -1,0 +1,38 @@
+//! Worklist stack-frame helper operations for constant-stack recursive `.fold`/`.map` kernel lowering
+//! (`design/04-01 §5.3`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel_ops.rs
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_flow.gen_loop.{kint, kprim};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+
+/// Pushes a 3-tuple worklist frame `(op_tag, node_idx, payload)` onto kernel stack term [stack_t].
+///
+/// Mirrors `kpush_frame`.
+kpush_frame(
+  ctx: KernelLowerer,
+  stack_t: TermId,
+  op_tag: int,
+  node_idx: int,
+  payload_t: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, op_t) = kint(ctx, op_tag, span);
+  (c2, nd_t) = kint(c1, node_idx, span);
+  (c3, fr_t) = kalloc(c2, #tuple([op_t, nd_t, payload_t]), span);
+  kprim(c3, #arrayPush, [stack_t, fr_t], span)
+}
+
+/// Builds the next `(work_stack, val_stack)` pair returned by one step of a kernel worklist `Term::Gen`.
+///
+/// Mirrors `tail_step`.
+tail_step(ctx: KernelLowerer, work_t: TermId, val_t: TermId, span: Span) -> (KernelLowerer, TermId) = kalloc(
+  ctx,
+  #tuple([work_t, val_t]),
+  span,
+);

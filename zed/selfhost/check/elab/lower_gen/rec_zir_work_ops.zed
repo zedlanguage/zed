@@ -1,0 +1,70 @@
+//! Worklist stack-frame operations for general recursive `.fold` / `.map` ZIR `Theta` drivers
+//! (`design/04-01 §5.3`, `R4-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_work_ops.rs
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+
+/// Opcode tag for entering a recursive node on the explicit ZIR work stack (`0`).
+rec_op_enter() -> int = 0;
+
+/// Opcode tag for collecting evaluated child values of an atom/record/tuple (`1`).
+rec_op_collect() -> int = 1;
+
+/// Opcode tag for collecting mapped array elements (`2`).
+rec_op_arr_collect() -> int = 2;
+
+/// Opcode tag for collecting mapped map values (`3`).
+rec_op_map_collect() -> int = 3;
+
+/// Emits an `int` constant [n] inside [region].
+///
+/// Mirrors `emit_i64`.
+emit_i64(ctx: ZirLowerer, region: RegionId, n: int, span: Span) -> (ZirLowerer, ValueId) = zir_emit_const(
+  ctx,
+  region,
+  #int(n),
+  edge_fact_typed(#int),
+  span,
+);
+
+/// Pushes a 3-tuple worklist frame `(op_tag, node_idx, payload)` onto ZIR stack array [stack_val].
+///
+/// Mirrors `push_frame`.
+push_frame(
+  ctx: ZirLowerer,
+  region: RegionId,
+  stack_val: ValueId,
+  op_tag: int,
+  node_idx: int,
+  payload_val: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, op_v) = emit_i64(ctx, region, op_tag, span);
+  (c2, nd_v) = emit_i64(c1, region, node_idx, span);
+  unk = edge_fact_unknown();
+  (c3, tup_v) = zir_emit_prim(c2, region, #tupleMake, [op_v, nd_v, payload_val], unk, span);
+  zir_emit_prim(c3, region, #arrayPush, [stack_val, tup_v], unk, span)
+}
+
+/// Pops the top frame from ZIR work stack [stack_val], returning `(rest_stack, top_frame)`.
+pop_frame(ctx: ZirLowerer, region: RegionId, stack_val: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+  ValueId,
+) {
+  unk = edge_fact_unknown();
+  (c1, popped) = zir_emit_prim(ctx, region, #arrayPop, [stack_val], unk, span);
+  (c2, rest_v) = zir_emit_prim(c1, region, #tupleGet(0), [popped], unk, span);
+  (c3, top_v) = zir_emit_prim(c2, region, #tupleGet(1), [popped], unk, span);
+  (c3, rest_v, top_v)
+}
+
+/// Returns the canonical `EdgeFact` for an integer frame opcode.
+rec_frame_int_fact() -> EdgeFact = edge_fact_typed(#int);

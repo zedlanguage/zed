@@ -1,0 +1,138 @@
+//! Plan-flag encoding helpers for R3 sequence ordering, prefix scans, and 3-region / N-way joins shared
+//! between ZIR and `zed-kernel` lowering (`R3-02b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/r3_plan_flags.rs
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
+
+import zir.scan_plan.{ScanIdentity};
+
+import check.s4_core.plan_types.{
+  CheckedJoinPlan,
+  CheckedOrderPlan,
+  CheckedScanPlan,
+  JoinRegionPolicy,
+  OrderOpKind,
+};
+
+/// Encodes a 3-region [JoinRegionPolicy] into its canonical 2-bit wire tag (`0 = drop`, `1 = keep`,
+/// `2 = assertEmpty`).
+///
+/// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::policy_code`.
+///
+/// ## Params
+/// - [pol]: Join region policy.
+///
+/// ## Returns
+/// Integer code in `0..=2`.
+join_policy_code(pol: JoinRegionPolicy) -> int = match pol { #drop -> 0, #keep -> 1, #assertEmpty -> 2 };
+
+/// Packs a 3-region [CheckedJoinPlan]'s Venn policies into a canonical bitfield
+/// `(left_only) | (both << 2) | (right_only << 4)`.
+///
+/// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::encode_join_policy_flags`.
+///
+/// ## Params
+/// - [plan]: Checked join plan.
+///
+/// ## Returns
+/// Encoded Venn triple integer flag.
+encode_join_policy_flags(plan: CheckedJoinPlan) -> int {
+  l = join_policy_code(plan.left_only);
+  b = join_policy_code(plan.both);
+  r = join_policy_code(plan.right_only);
+  bitOr(l, bitOr(shl(b, 2), shl(r, 4)))
+}
+
+/// Encodes a [CheckedScanPlan]'s execution flags (inclusive bit 0, array-source bit 1, monoid bit 2, affine
+/// bit 3).
+///
+/// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::encode_scan_flags`.
+///
+/// ## Params
+/// - [plan]: Checked scan plan.
+///
+/// ## Returns
+/// Encoded scan flag bitmask.
+encode_scan_flags(plan: CheckedScanPlan) -> int {
+  b0 = if plan.is_inclusive then 1 else 0;
+  b1 = if plan.is_array_src then 2 else 0;
+  b2 = if plan.is_monoid then 4 else 0;
+  b3 = if plan.is_affine then 8 else 0;
+  bitOr(bitOr(b0, b1), bitOr(b2, b3))
+}
+
+/// Returns the canonical integer code for a `ScanIdentity` variant.
+///
+/// ## Params
+/// - [id]: Scan algebraic identity descriptor.
+///
+/// ## Returns
+/// Non-negative discriminant code.
+scan_identity_tag(id: ScanIdentity) -> int = match id {
+  #noIdentity -> 0,
+  #intZero -> 1,
+  #intOne -> 2,
+  #intMinusOne -> 3,
+  #ratZero -> 4,
+  #ratOne -> 5,
+  #boolTrue -> 6,
+  #boolFalse -> 7,
+  #floatNegZero -> 8,
+  #floatOne -> 9,
+  #floatPosInf -> 10,
+  #floatNegInf -> 11,
+  #emptyStr -> 12,
+  #emptyBytes -> 13,
+  #emptyArray -> 14,
+  _ -> 15,
+};
+
+/// Returns the carrier hint byte (`0 = generic`, `1 = int`, `2 = f64`, `3 = bool`, `4 = str`) for range
+/// summary lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::range_summary_carrier_hint`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [elem_ty]: Element semantic `TypeId`.
+///
+/// ## Returns
+/// Carrier hint tag in `0..=4`.
+range_summary_carrier_hint(arena: TypeArena, elem_ty: TypeId) -> int {
+  na = carrier_mask_diff(arena_carriers(arena, elem_ty), carrier_mask(#atom));
+  if carrier_mask_is_empty(na) { 0 } else if carrier_mask_is_empty(
+    carrier_mask_diff(na, carrier_mask(#int)),
+  ) { 1 } else if carrier_mask_is_empty(carrier_mask_diff(na, carrier_mask(#f64))) {
+    2
+  } else if carrier_mask_is_empty(carrier_mask_diff(na, carrier_mask(#bool))) {
+    3
+  } else if carrier_mask_is_empty(carrier_mask_diff(na, carrier_mask(#utf8String))) { 4 } else { 0 }
+}
+
+/// Returns the canonical operation code for an [OrderOpKind].
+///
+/// ## Params
+/// - [op]: Checked order operation kind.
+///
+/// ## Returns
+/// Operation code in `0..=8`.
+order_op_code(op: OrderOpKind) -> int = match op {
+  #orderedValues -> 0,
+  #sort(_) -> 1,
+  #chunkBy -> 2,
+  #seqSlice -> 3,
+  #seqSliceByKey -> 4,
+  #first -> 5,
+  #last -> 6,
+  #minBy -> 7,
+  #maxBy -> 8,
+};
+
+/// Returns `true` when [plan] represents a descending sort order.
+order_plan_is_descending(plan: CheckedOrderPlan) -> bool = match plan.op {
+  #sort(is_desc) -> is_desc,
+  _ -> false,
+};

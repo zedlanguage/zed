@@ -1,0 +1,261 @@
+//! Elaboration hooks for `@intrinsic("<id>")`, `@cryptosafe`, and `target::has_intrinsic("<id>")` into ZIR
+//! and `zed-kernel` (`R9-04b/target-intrinsics-rust`, `design/05-04 §5b.1 & §5b.5`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_intrinsic.rs
+
+import intern.interner.{StringInterner, interner_resolve, sym_id};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.builder.{ModuleBuilder, builder_record_cryptosafe, builder_record_intrinsic};
+
+import zir.intrinsics.{IntrinsicId, intrinsic_from_canonical};
+
+import zir.ir_ids.{FuncId};
+
+import check.elab.{ElabError, unwrap_annotated};
+
+import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs};
+
+import check.s4_core.util.{unescape_string_lit};
+
+/// Returns `true` iff [raw_decl] carries a declaration-level `@cryptosafe` annotation.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [raw_decl]: Outer declaration handle.
+///
+/// ## Returns
+/// `true` when `@cryptosafe` appears in the outer annotation chain.
+decl_has_cryptosafe_annot(ast: AstArena, interner: StringInterner, raw_decl: DeclId) -> bool = loop {
+  initial cur = raw_decl;
+  initial .found = false;
+  initial .done = false;
+  while !done && !found;
+  match arena_decl(ast, cur) {
+    #annotated(an) -> {
+      if annots_have_name(interner, an.annots, "cryptosafe") {
+        found' = true;
+      } else {
+        cur' = an.decl;
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;
+
+/// Extracts an `@intrinsic("<id>")` annotation from [raw_decl], returning its canonical `IntrinsicId`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [raw_decl]: Outer declaration handle.
+///
+/// ## Returns
+/// Canonical `IntrinsicId`, or `#none`.
+extract_decl_intrinsic_id(ast: AstArena, interner: StringInterner, raw_decl: DeclId) -> IntrinsicId
+  | #none = loop {
+  initial cur = raw_decl;
+  initial .found: IntrinsicId | #none = #none;
+  initial .done = false;
+  while !done && match found { #none -> true, _ -> false };
+  match arena_decl(ast, cur) {
+    #annotated(an) -> {
+      found' = find_intrinsic_in_annots(ast, interner, an.annots);
+      cur' = an.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;
+
+/// Returns `true` if any annotation in [annots] has name [target].
+local annots_have_name(interner: StringInterner, annots: [Annot], target: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < annots.len && !hit;
+  a = annots[i]
+    else #outOfBounds -> Annot(name: sym_id(0), args: [], has_parens: false, span: span_synthetic());
+  nm = match interner_resolve(interner, a.name) { #none -> "", s -> s };
+  if nm == target {
+    hit' = true;
+  };
+}.hit;
+
+/// Searches [annots] for `@intrinsic("...")` and decodes its canonical `IntrinsicId`.
+local find_intrinsic_in_annots(ast: AstArena, interner: StringInterner, annots: [Annot]) -> IntrinsicId
+  | #none = loop i {
+  initial .out: IntrinsicId | #none = #none;
+  while i < annots.len && match out { #none -> true, _ -> false };
+  a = annots[i]
+    else #outOfBounds -> Annot(name: sym_id(0), args: [], has_parens: false, span: span_synthetic());
+  nm = match interner_resolve(interner, a.name) { #none -> "", s -> s };
+  if nm == "intrinsic" {
+    out' = parse_intrinsic_arg_id(ast, interner, a.args);
+  };
+}.out;
+
+/// Decodes a single string-literal argument in [args] into a canonical `IntrinsicId`.
+local parse_intrinsic_arg_id(ast: AstArena, interner: StringInterner, args: [CallArg]) -> IntrinsicId
+  | #none {
+  if args.len != 1 { #none } else {
+    a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    match a0.value {
+      #none -> #none,
+      eid -> match arena_expr(ast, eid) {
+        #string(s) -> match interner_resolve(interner, s) {
+          #none -> #none,
+          raw -> match unescape_string_lit(raw) { #none -> #none, txt -> intrinsic_from_canonical(txt) },
+        },
+        _ -> #none,
+      },
+    }
+  }
+}
+
+/// Returns `true` iff [root] contains any expression-level `@cryptosafe` annotation, `with cryptosafe(...)`
+/// facet, or nested `@cryptosafe` declaration.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_intrinsic.rs::expr_contains_cryptosafe`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// `true` iff `@cryptosafe` appears anywhere inside [root].
+expr_contains_cryptosafe(ast: AstArena, interner: StringInterner, root: ExprId) -> bool {
+  empty_s: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, eid) = stack.pop() else #empty -> (empty_s, -1);
+    match arena_expr(ast, eid) {
+      #annotated(an) -> if annots_have_name(interner, an.annots, "cryptosafe") {
+        stack' = rest;
+        found' = true;
+      } else {
+        stack' = rest.push(an.expr);
+      },
+      #withFacet(wf) -> {
+        nm = match interner_resolve(interner, wf.facet) { #none -> "", s -> s };
+        if nm == "cryptosafe" {
+          stack' = rest;
+          found' = true;
+        } else {
+          stack' = push_expr_children(ast, eid, rest);
+        };
+      },
+      #block(b) -> {
+        (hit, next_s) = scan_block_cryptosafe(ast, interner, b.stmts, b.tail, rest);
+        found' = hit;
+        stack' = next_s;
+      },
+      _ -> {
+        stack' = push_expr_children(ast, eid, rest);
+      },
+    };
+  }.found
+}
+
+/// Scans statements of a block for nested `@cryptosafe` declarations and queues child expressions.
+local scan_block_cryptosafe(
+  ast: AstArena,
+  interner: StringInterner,
+  stmts: [int],
+  tail: ExprId | #none,
+  stack: [ExprId],
+) -> (bool, [ExprId]) {
+  s0 = match tail { #none -> stack, t -> stack.push(t) };
+  st = loop i {
+    initial .s = s0;
+    initial .hit = false;
+    while i < stmts.len && !hit;
+    sid = stmts[i] else #outOfBounds -> -1;
+    match arena_stmt(ast, sid) {
+      #decl(did) -> if decl_has_cryptosafe_annot(ast, interner, did) {
+        hit' = true;
+      } else {
+        inner = unwrap_annotated(ast, did);
+        s' = match arena_decl(ast, inner) {
+          #function(f) -> s.push(f.body),
+          #method(m) -> s.push(m.body),
+          _ -> s,
+        };
+      },
+      _ -> {
+        s' = push_stmt_body_exprs(ast, sid, s);
+      },
+    };
+  };
+  (st.hit, st.s)
+}
+
+/// Records `@intrinsic` and `@cryptosafe` tags on [fid] inside [builder].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_intrinsic.rs::record_decl_intrinsic_and_cryptosafe`.
+record_decl_intrinsic_and_cryptosafe(
+  builder: ModuleBuilder,
+  ast: AstArena,
+  interner: StringInterner,
+  raw_decl: DeclId,
+  fid: FuncId,
+  body: ExprId | #none,
+) -> ModuleBuilder {
+  b1 = match extract_decl_intrinsic_id(ast, interner, raw_decl) {
+    #none -> builder,
+    id -> builder_record_intrinsic(builder, fid, id),
+  };
+  is_cs = decl_has_cryptosafe_annot(ast, interner, raw_decl)
+    || match body { #none -> false, b -> expr_contains_cryptosafe(ast, interner, b) };
+  if is_cs then builder_record_cryptosafe(b1, fid) else b1
+}
+
+/// Parses a `target::has_intrinsic("<id>")` call when [callee] matches `target::has_intrinsic`.
+///
+/// Mirrors `try_enter_target_has_intrinsic_zir` / `try_enter_target_has_intrinsic_kernel` classification.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [callee]: Callee expression handle.
+/// - [args]: Call argument list.
+/// - [span]: Source span of the call.
+///
+/// ## Returns
+/// `#notQuery` if not `target::has_intrinsic`, `#ok(IntrinsicId)` when valid, or `#err(ElabError)`.
+classify_target_has_intrinsic_call(
+  ast: AstArena,
+  interner: StringInterner,
+  callee: ExprId,
+  args: [CallArg],
+  span: Span,
+) -> #notQuery | #ok(IntrinsicId) | #err(ElabError) = match arena_expr(ast, callee) {
+  #readFacet(rf) -> {
+    fnm = match interner_resolve(interner, rf.facet) { #none -> "", s -> s };
+    is_target = match arena_expr(ast, rf.receiver) {
+      #name(sym) -> match interner_resolve(interner, sym) { #none -> "", s -> s } == "target",
+      _ -> false,
+    };
+    if is_target && fnm == "has_intrinsic" {
+      match parse_intrinsic_arg_id(ast, interner, args) {
+        #none -> #err(#unsupportedExpr("invalid target::has_intrinsic argument", span)),
+        id -> #ok(id),
+      }
+    } else { #notQuery }
+  },
+  _ -> #notQuery,
+};

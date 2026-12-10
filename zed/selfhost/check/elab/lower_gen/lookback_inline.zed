@@ -1,0 +1,42 @@
+//! Inline loop-body helper call specialization allowing zero-overhead lookback access inside single-use local
+//! helper calls (`design/03-04 §4.2`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/lookback_inline.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import check.elab.lower_gen.lookback.{ActiveLoopCtx};
+
+/// Descriptor recording whether a call expression [call_id] inside [active] targets an inlineable local
+/// helper taking the active loop context.
+///
+/// ## Fields
+/// - [call_id]: Call expression handle.
+/// - [callee_def]: Resolved local helper `DefId`.
+/// - [loop_name]: Enclosing named loop symbol.
+struct InlineLoopCallCandidate { call_id: ExprId, callee_def: DefId, loop_name: SymId }
+
+/// Checks whether call [call_id] targeting [callee_def] inside active loop [active] is eligible for inline
+/// lookback lowering.
+///
+/// Mirrors `try_enter_inline_loop_call` eligibility check in `lookback_inline.rs`.
+try_match_inline_loop_call(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  callee_def: DefId,
+  active: ActiveLoopCtx | #none,
+) -> InlineLoopCallCandidate | #none = match active {
+  #none -> #none,
+  act -> match ctx.func_metas.get(callee_def.raw) {
+    #notFound -> #none,
+    meta -> if !meta.is_method {
+      InlineLoopCallCandidate(call_id:, callee_def:, loop_name: act.loop_name)
+    } else { #none },
+  },
+};

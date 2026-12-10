@@ -1,0 +1,26 @@
+//! Kernel-bridge lowering for functional `.patch` overlays on closures (`fn.patch(delta)`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_coll/patch_fn.rs
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+/// Lowers `base_fn.patch(delta_map)` into a kernel `#lambda` checking `delta_map.contains(k)` before invoking
+/// `base_fn(k)`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_coll/patch_fn.rs::emit_kfn_patch`.
+emit_kfn_patch(ctx: KernelLowerer, base_fn: TermId, delta_map: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, k_sym) = kfresh_sym(ctx);
+  (c2, k_var) = kalloc(c1, #var(k_sym), span);
+  (c3, has_k) = kalloc(c2, #prim(#containsKey, [delta_map, k_var]), span);
+  (c4, hit_v) = kalloc(c3, #prim(#mapGet, [delta_map, k_var]), span);
+  (c5, miss_v) = kalloc(c4, #app(base_fn, [k_var]), span);
+  (c6, body_t) = kalloc(c5, #ifExpr(has_k, hit_v, miss_v), span);
+  kalloc(c6, #lambda([k_sym], body_t), span)
+}

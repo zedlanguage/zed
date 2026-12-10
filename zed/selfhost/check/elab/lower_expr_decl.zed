@@ -1,0 +1,230 @@
+//! Top-level declaration registration, live-reachability filtering, and function-body lowering for
+//! `ZirLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_decl.rs
+
+import intern.interner.{SymId, interner_get};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.builder.{ParamSpec, builder_begin_function, builder_set_entry, param_spec_named};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import check.elab.{ElabError, unwrap_annotated};
+
+import check.elab.block_elab.{is_implicit_exit0_main, wrap_zir_implicit_exit0_main};
+
+import check.elab.lower_expr.{lower_expr_iter};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_bind_def,
+  zir_def_fact_ro,
+  zir_expr_fact,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.lower_intrinsic.{record_decl_intrinsic_and_cryptosafe};
+
+import check.elab.reach.{ElabReachSummary};
+
+import check.s4_core.ast_walk.{resolved_decl_def};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+import check.s4_core.zir_step_types.{FuncMeta};
+
+/// Pre-registers all reachable top-level functions and methods into [ctx] so mutual recursion and forward
+/// calls resolve to concrete `FuncId`s before any body lowers.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_decl.rs::register_top_decls_filtered`.
+register_top_decls_filtered(ctx: ZirLowerer, top_decls: [DeclId], reach: ElabReachSummary) -> ZirLowerer {
+  main_sym = interner_get(ctx.interner, "main");
+  loop i {
+    initial .c = ctx;
+    while i < top_decls.len && match c.err { #none -> true, _ -> false };
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    did = unwrap_annotated(c.ast, raw_id);
+    sp = match arena_decl_span(c.ast, did) { #none -> span_synthetic(), s -> s };
+    c' = register_one_top_decl(c, raw_id, did, sp, main_sym, reach);
+  }.c
+}
+
+/// Registers one top-level function/method declaration when live under [reach].
+local register_one_top_decl(
+  ctx: ZirLowerer,
+  raw_id: DeclId,
+  did: DeclId,
+  sp: Span,
+  main_sym: SymId | #none,
+  reach: ElabReachSummary,
+) -> ZirLowerer = match arena_decl(ctx.ast, did) {
+  #function(f) -> register_callable_decl(
+    ctx,
+    raw_id,
+    did,
+    f.name,
+    f.params,
+    !f.is_local,
+    false,
+    match f.ret_ty { #none -> false, _ -> true },
+    f.body,
+    sp,
+    main_sym,
+    reach,
+  ),
+  #method(m) -> register_callable_decl(
+    ctx,
+    raw_id,
+    did,
+    m.name,
+    m.params,
+    !m.is_local,
+    true,
+    match m.ret_ty { #none -> false, _ -> true },
+    m.body,
+    sp,
+    main_sym,
+    reach,
+  ),
+  _ -> ctx,
+};
+
+/// Allocates a ZIR `FuncId` and body `#function` region for one live callable declaration.
+local register_callable_decl(
+  ctx: ZirLowerer,
+  raw_id: DeclId,
+  did: DeclId,
+  name: SymId,
+  params: [Param],
+  exported: bool,
+  is_method: bool,
+  has_ret_ty: bool,
+  body: ExprId,
+  sp: Span,
+  main_sym: SymId | #none,
+  reach: ElabReachSummary,
+) -> ZirLowerer = match resolved_decl_def(ctx.resolved, did) {
+  #none -> ctx,
+  def_id -> {
+    live = reach.kept_all_fallback || reach.live_defs.contains(def_id.raw);
+    if !live { ctx } else {
+      (pspecs, pfacts) = build_func_param_specs(ctx, params, is_method);
+      match builder_begin_function(ctx.builder, name, pspecs, exported, sp) {
+        #err(ze) -> ctx with { err = #zir(ze) },
+        (b1, fid, body_rid, pvals) -> {
+          b2 = record_decl_intrinsic_and_cryptosafe(b1, ctx.ast, ctx.interner, raw_id, fid, body);
+          is_main = !is_method && match main_sym { #none -> false, ms -> ms.raw == name.raw };
+          b3 = if is_main then builder_set_entry(b2, fid) else b2;
+          (c1, rfact0) = zir_expr_fact(ctx with { builder = b3 }, body);
+          is_exit0 = is_implicit_exit0_main(c1.interner, c1.typed, name, has_ret_ty, body);
+          rfact = if is_exit0 then edge_fact_typed(#int) else rfact0;
+          meta = FuncMeta(
+            func_id: fid,
+            body_rid:,
+            param_vids: pvals,
+            param_facts: pfacts,
+            ret_fact: rfact,
+            ast_params: params,
+            is_method:,
+            body_expr: body,
+          );
+          c1 with {
+            func_metas = c1.func_metas.set(def_id.raw, meta),
+            func_ids = c1.func_ids.set(def_id.raw, fid),
+            func_order = c1.func_order.push(def_id),
+            exit0_main_def = if is_exit0 then def_id else c1.exit0_main_def,
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Builds `(param_specs, param_facts)` for a top-level function or method.
+local build_func_param_specs(ctx: ZirLowerer, params: [Param], is_method: bool) -> ([ParamSpec], [EdgeFact]) {
+  s0: [ParamSpec] = if is_method then [param_spec_named(SymId(raw: 0), edge_fact_unknown())] else [];
+  f0: [EdgeFact] = if is_method then [edge_fact_unknown()] else [];
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  st = loop i {
+    initial .sp = s0;
+    initial .fs = f0;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    ef = match ctx.binder_defs.get(sym_span_key(p.name, p.span)) {
+      #notFound -> edge_fact_unknown(),
+      d -> zir_def_fact_ro(ctx, d),
+    };
+    sp' = sp.push(param_spec_named(p.name, ef));
+    fs' = fs.push(ef);
+  };
+  (st.sp, st.fs)
+}
+
+/// Lowers every registered function body in `ctx.func_order` into its `#function` region.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_decl.rs::lower_registered_decls_filtered`.
+lower_registered_decls_filtered(ctx: ZirLowerer) -> #ok(ZirLowerer) | #err(ElabError) {
+  st = loop i {
+    initial .c = ctx;
+    while i < c.func_order.len && match c.err { #none -> true, _ -> false };
+    def_id = c.func_order[i] else #outOfBounds -> DefId(raw: -1);
+    c' = lower_one_registered_func(c, def_id);
+  }.c;
+  match st.err { #none -> #ok(st), e -> #err(e) }
+}
+
+/// Lowers the body of registered callable [def_id] into its pre-allocated `#function` region.
+local lower_one_registered_func(ctx: ZirLowerer, def_id: DefId) -> ZirLowerer = match ctx.func_metas.get(
+  def_id.raw,
+) {
+  #notFound -> ctx,
+  meta -> {
+    mk = zir_scope_mark(ctx);
+    c0 = bind_func_body_params(ctx with { cur_region = meta.body_rid }, meta);
+    match lower_expr_iter(c0, meta.body_expr) {
+      #err(e) -> zir_rollback_scope(c0, mk) with { err = e },
+      #ok((c1, body_val)) -> {
+        is_exit0 = match c1.exit0_main_def { #none -> false, d -> d.raw == def_id.raw };
+        (c2, final_v) = if is_exit0 {
+          match wrap_zir_implicit_exit0_main(c1.builder, meta.body_rid, span_synthetic()) {
+            #err(e) -> (c1 with { err = e }, body_val),
+            (b1, zv) -> (c1 with { builder = b1 }, zv),
+          }
+        } else { (c1, body_val) };
+        c3 = zir_set_region_results(c2, meta.body_rid, [final_v]);
+        zir_rollback_scope(c3, mk) with { this_val = #none }
+      },
+    }
+  },
+};
+
+/// Binds method `this` (when applicable) and formal parameters into `ctx`'s lexical scope.
+local bind_func_body_params(ctx: ZirLowerer, meta: FuncMeta) -> ZirLowerer {
+  offset = if meta.is_method then 1 else 0;
+  c0 = if meta.is_method { ctx with { this_val = get_int_or(meta.param_vids, 0, 0) } } else {
+    ctx with { this_val = #none }
+  };
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .c = c0;
+    while i < meta.ast_params.len;
+    p = meta.ast_params[i] else #outOfBounds -> def_p;
+    pv = get_int_or(meta.param_vids, offset + i, 0);
+    c' = match c.binder_defs.get(sym_span_key(p.name, p.span)) {
+      #notFound -> c,
+      d -> zir_bind_def(c, d, p.name, pv),
+    };
+  }.c
+}

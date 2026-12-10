@@ -1,0 +1,455 @@
+//! Strictly iterative `O(V + E)` AST live-reachability analysis for checked ZIR elaboration
+//! (`R9-04b/tree-shake-pipeline-cg`).
+//!
+//! Mirrors: crates/zed-check/src/elab/reach.rs
+//!
+//! Computes the exact set of top-level declarations reachable from the active [ElabReachRoots] policy while
+//! skipping statically dead branches recorded in `TypedUnit.effects.dead_branches`.
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
+
+import resolve.model.{DefId, OverloadSetId};
+
+import resolve.overload_slice.{candidate_view_to_raw_vec};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import check.elab.{build_binder_index, match_call_args, unwrap_annotated};
+
+import check.elab.reach_walk.{push_indexed_def_exprs, push_live_expr_children};
+
+import check.s4_core.ast_walk.{resolved_decl_def, resolved_expr_res};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_interp_holes, typed_selected_call, typed_struct_info};
+
+import check.s4_core.util.{sym_span_key};
+
+/// Root-selection policy for AST-level live-reachability filtering during IR generation.
+///
+/// Mirrors `crates/zed-check/src/elab/reach.rs::ElabReachRoots`.
+///
+/// ## Variants
+/// - [#entryAndExported]: Retain `main`, top-level exprs/pushes, and non-`local` callables.
+/// - [#entryAndExplicitExports]: Retain `main`/top-level exprs plus `@export(...)` callables.
+/// - [#explicit]: Retain strictly the specified root `DefId`s and their transitive callees.
+type ElabReachRoots = #entryAndExported | #entryAndExplicitExports | #explicit([DefId]);
+
+/// Summary of AST live-reachability filtering computed prior to ZIR lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/reach.rs::ElabReachSummary`.
+///
+/// ## Fields
+/// - [live_defs]: Set of reachable top-level raw `DefId` handles.
+/// - [callables_total]: Total top-level callables (`Function` / `Method`) in the unit.
+/// - [callables_live]: Number of reachable top-level callables kept.
+/// - [callables_skipped]: Number of unreachable top-level callables skipped.
+/// - [kept_all_fallback]: `true` when filtering bypassed due to rootless library fallback.
+struct ElabReachSummary {
+  live_defs: Set(int),
+  callables_total: int,
+  callables_live: int,
+  callables_skipped: int,
+  kept_all_fallback: bool,
+}
+
+/// Indexed callable descriptor stored in [TopDeclIndex].
+local struct CallableEntry { body: ExprId, params: [Param], is_method: bool }
+
+/// Top-level declaration index built once in `O(|top_decls|)`.
+local struct TopDeclIndex {
+  callables: Map(int, CallableEntry),
+  def_exprs: Map(int, [ExprId]),
+  all_callable_defs: [DefId],
+  entry_defs: [DefId],
+  exported_defs: [DefId],
+  explicit_export_defs: [DefId],
+  root_exprs: [ExprId],
+}
+
+/// Returns `true` when [decl_id] carries an explicit `@export(...)` annotation.
+///
+/// Mirrors `crates/zed-check/src/elab/reach.rs::decl_has_export_annot`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [decl_id]: Outer declaration handle.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `true` iff `@export` appears in the outer annotation chain.
+decl_has_export_annot(ast: AstArena, decl_id: DeclId, interner: StringInterner) -> bool = loop {
+  initial cur = decl_id;
+  initial .found = false;
+  initial .done = false;
+  while !done && !found;
+  match arena_decl(ast, cur) {
+    #annotated(an) -> if annots_has_export(interner, an.annots) {
+      found' = true;
+    } else {
+      cur' = an.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;
+
+/// Returns `true` iff [annots] includes `"export"`.
+local annots_has_export(interner: StringInterner, annots: [Annot]) -> bool = loop i {
+  initial .hit = false;
+  while i < annots.len && !hit;
+  a = annots[i]
+    else #outOfBounds -> Annot(name: SymId(raw: -1), args: [], has_parens: false, span: span_synthetic());
+  nm = match interner_resolve(interner, a.name) { #none -> "", s -> s };
+  if nm == "export" {
+    hit' = true;
+  };
+}.hit;
+
+/// Computes the exact transitive set of live top-level declarations reachable from [roots] in strictly
+/// iterative `O(V + E)` time, skipping statically dead branches.
+///
+/// Mirrors `crates/zed-check/src/elab/reach.rs::compute_live_top_decls`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [top_decls]: Unit top-level declaration handles.
+/// - [resolved]: Resolved unit tables.
+/// - [typed]: Checked `TypedUnit`.
+/// - [interner]: Symbol interner.
+/// - [roots]: Active [ElabReachRoots] policy.
+///
+/// ## Returns
+/// Computed [ElabReachSummary].
+compute_live_top_decls(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  roots: ElabReachRoots,
+) -> ElabReachSummary {
+  idx = index_top_decls(ast, top_decls, resolved, typed, interner);
+  total = idx.all_callable_defs.len;
+  (seed_defs, seed_exprs, fallback) = select_seed_roots(idx, roots);
+  if fallback {
+    all_set = loop i {
+      initial .s: Set(int) = Set();
+      while i < total;
+      d = idx.all_callable_defs[i] else #outOfBounds -> DefId(raw: -1);
+      s' = s.insert(d.raw);
+    }.s;
+    ElabReachSummary(
+      live_defs: all_set,
+      callables_total: total,
+      callables_live: total,
+      callables_skipped: 0,
+      kept_all_fallback: true,
+    )
+  } else {
+    live = trace_live_defs(ast, resolved, typed, idx, seed_defs, seed_exprs);
+    live_cnt = loop i {
+      initial .c = 0;
+      while i < total;
+      d = idx.all_callable_defs[i] else #outOfBounds -> DefId(raw: -1);
+      if live.contains(d.raw) {
+        c' = c + 1;
+      };
+    }.c;
+    skipped = if total >= live_cnt then total - live_cnt else 0;
+    ElabReachSummary(
+      live_defs: live,
+      callables_total: total,
+      callables_live: live_cnt,
+      callables_skipped: skipped,
+      kept_all_fallback: false,
+    )
+  }
+}
+
+/// Builds a [TopDeclIndex] in one linear pass over [top_decls].
+local index_top_decls(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+) -> TopDeclIndex {
+  main_sym = interner_get(interner, "main");
+  binder_defs = build_binder_index(resolved);
+  init = TopDeclIndex(
+    callables: Map(),
+    def_exprs: Map(),
+    all_callable_defs: [],
+    entry_defs: [],
+    exported_defs: [],
+    explicit_export_defs: [],
+    root_exprs: [],
+  );
+  loop i {
+    initial .idx = init;
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    has_exp = decl_has_export_annot(ast, raw_id, interner);
+    did = unwrap_annotated(ast, raw_id);
+    sp = match arena_decl_span(ast, did) { #none -> span_synthetic(), s -> s };
+    idx' = index_one_decl(ast, did, sp, has_exp, main_sym, resolved, typed, binder_defs, idx);
+  }.idx
+}
+
+/// Registers one unwrapped top-level declaration into [idx].
+local index_one_decl(
+  ast: AstArena,
+  did: DeclId,
+  span: Span,
+  has_exp: bool,
+  main_sym: SymId | #none,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  binder_defs: Map((int, int, int, int), DefId),
+  idx: TopDeclIndex,
+) -> TopDeclIndex = match arena_decl(ast, did) {
+  #function(f) -> match resolved_decl_def(resolved, did) {
+    #none -> idx,
+    def_id -> {
+      is_main = match main_sym { #none -> false, ms -> ms.raw == f.name.raw };
+      register_callable(idx, def_id, f.is_local, is_main, has_exp, false, f.body, f.params)
+    },
+  },
+  #method(m) -> match resolved_decl_def(resolved, did) {
+    #none -> idx,
+    def_id -> register_callable(idx, def_id, m.is_local, false, has_exp, true, m.body, m.params),
+  },
+  #bind(b) -> record_top_bind_refs(did, b.targets, b.value, span, resolved, binder_defs, idx),
+  #indexedDef(ix) -> match resolved_decl_def(resolved, did) {
+    #none -> idx,
+    def_id -> {
+      es = push_indexed_def_exprs(ix.keys, ix.value, ix.boundaries, []);
+      idx with { def_exprs = idx.def_exprs.set(def_id.raw, es) }
+    },
+  },
+  #struct(_) -> record_struct_defaults(did, resolved, typed, idx),
+  #expr(e) -> idx with { root_exprs = idx.root_exprs.push(e) },
+  #push(p) -> {
+    r1 = idx.root_exprs.push(p.value);
+    r2 = loop k {
+      initial .acc = r1;
+      while k < p.target.keys.len;
+      acc' = acc.push(p.target.keys[k] else #outOfBounds -> -1);
+    }.acc;
+    idx with { root_exprs = r2 }
+  },
+  _ -> idx,
+};
+
+/// Registers a callable into [idx]'s root and callable tables.
+local register_callable(
+  idx: TopDeclIndex,
+  def_id: DefId,
+  is_local: bool,
+  is_entry: bool,
+  has_exp: bool,
+  is_method: bool,
+  body: ExprId,
+  params: [Param],
+) -> TopDeclIndex {
+  entry = CallableEntry(body:, params:, is_method:);
+  idx with {
+    callables = idx.callables.set(def_id.raw, entry),
+    all_callable_defs = idx.all_callable_defs.push(def_id),
+    entry_defs = if is_entry then idx.entry_defs.push(def_id) else idx.entry_defs,
+    exported_defs = if !is_local then idx.exported_defs.push(def_id) else idx.exported_defs,
+    explicit_export_defs = if has_exp { idx.explicit_export_defs.push(def_id) } else {
+      idx.explicit_export_defs
+    },
+  }
+}
+
+/// Records top-level `Decl::Bind` value expression under every bound `DefId`.
+local record_top_bind_refs(
+  did: DeclId,
+  targets: [BindTarget],
+  val_e: ExprId,
+  span: Span,
+  resolved: ResolvedUnit,
+  binder_defs: Map((int, int, int, int), DefId),
+  idx: TopDeclIndex,
+) -> TopDeclIndex {
+  m0 = match resolved_decl_def(resolved, did) {
+    #none -> idx.def_exprs,
+    d -> idx.def_exprs.set(d.raw, [val_e]),
+  };
+  m1 = loop i {
+    initial .m = m0;
+    while i < targets.len;
+    m' = match targets[i] else #outOfBounds -> #wild {
+      #name(sym) -> match binder_defs.get(sym_span_key(sym, span)) {
+        #notFound -> m,
+        d -> m.set(d.raw, [val_e]),
+      },
+      #wild -> m,
+    };
+  }.m;
+  idx with { def_exprs = m1 }
+}
+
+/// Records struct field default expressions under the struct's `DefId`.
+local record_struct_defaults(
+  did: DeclId,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  idx: TopDeclIndex,
+) -> TopDeclIndex = match resolved_decl_def(resolved, did) {
+  #none -> idx,
+  def_id -> match typed_struct_info(typed, def_id) {
+    #none -> idx,
+    info -> {
+      es = loop i {
+        initial .acc: [ExprId] = [];
+        while i < info.fields.len;
+        acc' = match info.fields[i] {
+          #outOfBounds -> acc,
+          f -> match f.default { #none -> acc, d -> acc.push(d) },
+        };
+      }.acc;
+      if es.len == 0 then idx else idx with { def_exprs = idx.def_exprs.set(def_id.raw, es) }
+    },
+  },
+};
+
+/// Selects initial seed `(defs, exprs, fallback)` from [idx] according to [roots].
+local select_seed_roots(idx: TopDeclIndex, roots: ElabReachRoots) -> ([DefId], [ExprId], bool) = match roots {
+  #explicit(defs) -> (defs, [], false),
+  #entryAndExported -> {
+    seeds = concat_defs(idx.entry_defs, idx.exported_defs);
+    if seeds.len == 0 && idx.root_exprs.len == 0 then ([], [], true) else (seeds, idx.root_exprs, false)
+  },
+  #entryAndExplicitExports -> {
+    seeds = concat_defs(idx.entry_defs, idx.explicit_export_defs);
+    if seeds.len > 0 || idx.root_exprs.len > 0 {
+      (seeds, idx.root_exprs, false)
+    } else if idx.exported_defs.len > 0 { (idx.exported_defs, [], false) } else { ([], [], true) }
+  },
+};
+
+/// Concatenates two `[DefId]` lists.
+local concat_defs(a: [DefId], b: [DefId]) -> [DefId] = loop i {
+  initial .out = a;
+  while i < b.len;
+  out' = out.push(b[i] else #outOfBounds -> DefId(raw: -1));
+}.out;
+
+/// Iteratively traces all top-level definitions reachable from [seed_defs] and [seed_exprs].
+local trace_live_defs(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  idx: TopDeclIndex,
+  seed_defs: [DefId],
+  seed_exprs: [ExprId],
+) -> Set(int) {
+  (live0, exprs0) = enqueue_defs(idx, Set(), seed_exprs, seed_defs);
+  loop {
+    initial .live = live0;
+    initial work: [ExprId] = exprs0;
+    while work.len > 0;
+    (w0, eid) = work.pop() else #empty -> ([], -1);
+    refs = collect_expr_def_refs(ast, resolved, typed, idx, eid);
+    (live1, w1) = enqueue_defs(idx, live, w0, refs);
+    w2 = push_live_expr_children(ast, typed, eid, w1);
+    live' = live1;
+    work' = w2;
+  }.live
+}
+
+/// Marks each unseen `DefId` in [defs] live and queues its body/default expressions.
+local enqueue_defs(idx: TopDeclIndex, live: Set(int), work: [ExprId], defs: [DefId]) -> (Set(int), [ExprId]) {
+  st = loop i {
+    initial .lv = live;
+    initial .wk = work;
+    while i < defs.len;
+    d = defs[i] else #outOfBounds -> DefId(raw: -1);
+    if d.raw >= 0 && !lv.contains(d.raw) {
+      lv' = lv.insert(d.raw);
+      wk1 = match idx.callables.get(d.raw) {
+        #notFound -> wk,
+        ce -> push_param_defaults(ce.params, wk.push(ce.body)),
+      };
+      wk' = match idx.def_exprs.get(d.raw) {
+        #notFound -> wk1,
+        es -> loop j {
+          initial .a = wk1;
+          while j < es.len;
+          a' = a.push(es[j] else #outOfBounds -> -1);
+        }.a,
+      };
+    };
+  };
+  (st.lv, st.wk)
+}
+
+/// Pushes default expressions of parameters [params] onto [work].
+local push_param_defaults(params: [Param], work: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = work;
+  while i < params.len;
+  acc' = match params[i] { #outOfBounds -> acc, p -> match p.default { #none -> acc, d -> acc.push(d) } };
+}.acc;
+
+/// Collects direct `DefId` references from expression [eid] (resolutions, selected calls, interp holes).
+local collect_expr_def_refs(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  idx: TopDeclIndex,
+  eid: ExprId,
+) -> [DefId] {
+  d0: [DefId] = match typed_selected_call(typed, eid) { #none -> [], d -> [d] };
+  d1 = match resolved_expr_res(resolved, eid) {
+    #resSingle(d) -> d0.push(d),
+    #resOverload(os_id) -> push_overload_cands(resolved, os_id, d0),
+    #resUfcs(u) -> push_overload_cands(resolved, u.candidates, d0),
+    _ -> d0,
+  };
+  d2 = match typed_interp_holes(typed, eid) {
+    #none -> d1,
+    holes -> loop i {
+      initial .acc = d1;
+      while i < holes.len;
+      acc' = match holes[i] { #outOfBounds -> acc, h -> match h.callee { #none -> acc, c -> acc.push(c) } };
+    }.acc,
+  };
+  // Include default-expression dependencies when a call omits defaulted parameters.
+  match typed_selected_call(typed, eid) {
+    #none -> d2,
+    callee_def -> match idx.callables.get(callee_def.raw) {
+      #notFound -> d2,
+      ce -> match arena_expr(ast, eid) {
+        #call(c) -> {
+          _ = match_call_args(ce.params, ce.is_method, #none, c.args);
+          d2
+        },
+        _ -> d2,
+      },
+    },
+  }
+}
+
+/// Appends candidate `DefId`s from an interned overload set onto [out].
+local push_overload_cands(resolved: ResolvedUnit, os_id: OverloadSetId, out: [DefId]) -> [DefId] {
+  raws = candidate_view_to_raw_vec(resolved_unit_overload_candidates(resolved, os_id));
+  loop i {
+    initial .acc = out;
+    while i < raws.len;
+    acc' = acc.push(DefId(raw: raws[i] else #outOfBounds -> -1));
+  }.acc
+}

@@ -1,0 +1,365 @@
+//! Main iterative typed-AST expression to canonical RVSDG ZIR lowering loop (`lower_expr_iter`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr.rs
+
+import intern.interner.{sym_id};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.expr_ops.{BinOp, FieldUpdate, UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.elab.{ElabError};
+
+import check.elab.lower_call_args.{step_zir_call_args};
+
+import check.elab.lower_discard.{enter_zir_block};
+
+import check.elab.lower_expr_call.{bind_targets, eval_arg_source, finish_call};
+
+import check.elab.lower_expr_coll.{run_coll_step};
+
+import check.elab.lower_expr_ctrl.{
+  step_after_if_cond,
+  step_after_if_then,
+  step_after_short_circuit_lhs,
+  step_enter_lambda,
+  step_finish_block,
+  step_finish_if_else,
+  step_finish_lambda,
+  step_finish_return,
+  step_finish_short_circuit,
+};
+
+import check.elab.lower_expr_else.{step_zir_else, step_zir_match};
+
+import check.elab.lower_expr_enter.{enter_expr, exec_stmt, finish_is};
+
+import check.elab.lower_expr_record.{run_record_step};
+
+import check.elab.lower_expr_step.{LowerStep, ZirLowerer, binop_to_prim, drain_vals, pop_val, zir_emit_prim};
+
+import check.elab.lower_interp.{finish_zir_string_interp};
+
+import check.elab.lower_par_bool.{step_zir_par_bool};
+
+import check.elab.lower_r3_finish.{run_r3_step};
+
+import check.elab.lower_reduce.{run_zir_reduce};
+
+import check.elab.lower_remap.{run_remap_step};
+
+import check.elab.lower_ty.{lower_type_to_edge_fact};
+
+import check.elab.lower_unit_rw.{emit_zir_unit_rewrite, reject_unplanned_to};
+
+import check.s4_core.check_facets.{build_with_tree};
+
+import check.s4_core.typed_unit.{typed_unit_rewrite};
+
+import check.s4_core.util.{get_int_or};
+
+/// Iteratively lowers expression [root] into canonical RVSDG ZIR nodes inside `ctx.cur_region` using an
+/// explicit heap-allocated worklist (zero native recursion).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr.rs::lower_expr_iter`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// `#ok((updated_ctx, value_id))` or `#err(ElabError)`.
+lower_expr_iter(ctx: ZirLowerer, root: ExprId) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) {
+  st = loop {
+    initial .c = ctx;
+    initial work: [LowerStep] = [#enterExpr(root)];
+    initial .vals: [ValueId] = [];
+    while work.len > 0 && match c.err { #none -> true, _ -> false };
+    (w0, step) = work.pop() else #empty -> ([], #popDiscard);
+    (c1, w1, v1) = dispatch_lower_step(c, step, w0, vals);
+    c' = c1;
+    work' = w1;
+    vals' = v1;
+  };
+  match st.c.err {
+    #none -> {
+      (_, res_v) = pop_val(st.vals);
+      #ok((st.c, res_v))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Dispatches one popped `LowerStep` command cleanly across specialized lowering modules.
+local dispatch_lower_step(ctx: ZirLowerer, step: LowerStep, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) = match step {
+  #enterExpr(eid) -> intercept_unit_rw_or_enter(ctx, eid, work, vals),
+  #unitRw(ustep) -> match ustep {
+    #enterRaw(eid) -> enter_expr(ctx, eid, work, vals),
+    #finish(eid) -> finish_unit_rw_step(ctx, eid, work, vals),
+  },
+  #evalArg(src) -> eval_arg_source(ctx, src, work, vals),
+  #popNonTail -> (
+    ctx with { non_tail_depth = if ctx.non_tail_depth > 0 then ctx.non_tail_depth - 1 else 0 },
+    work,
+    vals,
+  ),
+  #finishUnary(op, fact, sp) -> finish_unary(ctx, op, fact, sp, work, vals),
+  #finishBinary(op, fact, sp) -> finish_binary(ctx, op, fact, sp, work, vals),
+  #finishTuple(cnt, fact, sp) -> {
+    (v_rest, items) = drain_vals(vals, cnt);
+    (c1, tv) = zir_emit_prim(ctx, ctx.cur_region, #tupleMake, items, fact, sp);
+    (c1, work, v_rest.push(tv))
+  },
+  #finishArray(cnt, fact, sp) -> {
+    (v_rest, items) = drain_vals(vals, cnt);
+    (c1, av) = zir_emit_prim(ctx, ctx.cur_region, #arrayMake, items, fact, sp);
+    (c1, work, v_rest.push(av))
+  },
+  #finishIs(neg, kind, fact, sp) -> {
+    (c1, v1) = finish_is(ctx, neg, kind, fact, sp, vals);
+    (c1, work, v1)
+  },
+  #finishCall(cid, kind, argc, rf, sp) -> {
+    (c1, v1) = finish_call(ctx, cid, kind, argc, rf, sp, vals);
+    (c1, work, v1)
+  },
+  #callArgs(cst) -> {
+    (c1, w1) = step_zir_call_args(ctx, cst, work);
+    (c1, w1, vals)
+  },
+  #enterBlock(sl, tail, pd, fact, sp) -> {
+    (c1, w1) = enter_zir_block(ctx, sl, tail, pd, fact, sp, work);
+    (c1, w1, vals)
+  },
+  #execStmt(sid) -> {
+    (c1, w1) = exec_stmt(ctx, sid, work);
+    (c1, w1, vals)
+  },
+  #finishBindStmt(targets, sp) -> {
+    (v_rest, rhs_v) = pop_val(vals);
+    (bind_targets(ctx, targets, rhs_v, sp), work, v_rest)
+  },
+  #finishReturnStmt(cnt, fact, sp) -> {
+    (c1, v1) = step_finish_return(ctx, cnt, fact, sp, vals);
+    (c1, work, v1)
+  },
+  #popDiscard -> {
+    (v_rest, _) = pop_val(vals);
+    (ctx, work, v_rest)
+  },
+  other -> dispatch_lower_step_ctrl(ctx, other, work, vals),
+};
+
+/// Dispatches control-flow, collection, remap, R3, interpolation, and resource completion steps.
+local dispatch_lower_step_ctrl(ctx: ZirLowerer, step: LowerStep, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) = match step {
+  #finishBlock(be, has_r, fact, mk, sp) -> {
+    (c1, v1) = step_finish_block(ctx, be, has_r, fact, mk, sp, vals);
+    (c1, work, v1)
+  },
+  #afterShortCircuitLhs(ia, rhs, fact, sp) -> step_after_short_circuit_lhs(
+    ctx,
+    ia,
+    rhs,
+    fact,
+    sp,
+    work,
+    vals,
+  ),
+  #finishShortCircuitBranch(p, br, mk, ia, lv, fact, sp) -> {
+    (c1, v1) = step_finish_short_circuit(ctx, p, br, mk, ia, lv, fact, sp, vals);
+    (c1, work, v1)
+  },
+  #parBool(pst) -> step_zir_par_bool(ctx, pst, work, vals),
+  #reduce(rst) -> run_zir_reduce(ctx, rst, work, vals),
+  #afterIfCond(tb, eb, fact, sp) -> step_after_if_cond(ctx, tb, eb, fact, sp, work, vals),
+  #afterIfThen(p, cv, tr, tm, eb, fact, sp) -> step_after_if_then(
+    ctx,
+    p,
+    cv,
+    tr,
+    tm,
+    eb,
+    fact,
+    sp,
+    work,
+    vals,
+  ),
+  #finishIfElse(p, cv, tr, er, em, fact, sp) -> {
+    (c1, v1) = step_finish_if_else(ctx, p, cv, tr, er, em, fact, sp, vals);
+    (c1, work, v1)
+  },
+  #enterLambda(ps, body, ff, sp) -> {
+    (c1, w1) = step_enter_lambda(ctx, ps, body, ff, sp, work);
+    (c1, w1, vals)
+  },
+  #finishLambda(saved, br, pc, caps, ff, sp) -> {
+    (c1, v1) = step_finish_lambda(ctx, saved, br, pc, caps, ff, sp, vals);
+    (c1, work, v1)
+  },
+  #stepElse(est) -> step_zir_else(ctx, est, work, vals),
+  #stepMatch(mst) -> if mst.idx == 0 && match mst.active_then { #none -> true, _ -> false } {
+    (vr, sv) = pop_val(vals);
+    step_zir_match(ctx, mst with { scrutinee = sv }, work, vr)
+  } else { step_zir_match(ctx, mst, work, vals) },
+  #finishWith(_base_e, updates, fact, sp) -> finish_with_inline(ctx, updates, fact, sp, work, vals),
+  other -> dispatch_lower_step_tail(ctx, other, work, vals),
+};
+
+/// Dispatches record, collection, remap, R3, interpolation, and resource completion steps.
+local dispatch_lower_step_tail(ctx: ZirLowerer, step: LowerStep, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) = match step {
+  #record(rstep) -> {
+    (c1, v1) = run_record_step(ctx, rstep, vals);
+    (c1, work, v1)
+  },
+  #coll(cstep) -> {
+    (c1, v1) = run_coll_step(ctx, cstep, vals);
+    (c1, work, v1)
+  },
+  #remap(rstep) -> {
+    (c1, v1) = run_remap_step(ctx, rstep, vals);
+    (c1, work, v1)
+  },
+  #r3(rstep) -> {
+    (c1, v1) = run_r3_step(ctx, rstep, vals);
+    (c1, work, v1)
+  },
+  #finishInterp(eid, hc, fact, sp) -> {
+    (c1, v1) = finish_zir_string_interp(ctx, eid, hc, fact, sp, vals);
+    (c1, work, v1)
+  },
+  #finishMustConsume(tag, _sp) -> {
+    top_v = vals[vals.len - 1] else #outOfBounds -> 0;
+    (ctx with { mc_seeds = ctx.mc_seeds.push((top_v, tag)) }, work, vals)
+  },
+  _ -> (ctx, work, vals),
+};
+
+/// Intercepts `#enterExpr(eid)` when a checked `UnitRewrite` is attached, refusing unplanned `.to`.
+local intercept_unit_rw_or_enter(ctx: ZirLowerer, eid: ExprId, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) = match typed_unit_rewrite(ctx.typed, eid) {
+  #none -> match reject_unplanned_to(ctx.ast, ctx.interner, ctx.typed, eid) {
+    #err(e) -> (ctx with { err = e }, work, vals),
+    #ok -> enter_expr(ctx, eid, work, vals),
+  },
+  rw -> {
+    w0 = work.push(#unitRw(#finish(eid))).push(#popNonTail);
+    w1 = loop i {
+      initial .w = w0;
+      while i < rw.operands.len;
+      op_e = rw.operands[rw.operands.len - 1 - i] else #outOfBounds -> -1;
+      w' = w.push(#unitRw(#enterRaw(op_e)));
+    }.w;
+    (ctx with { non_tail_depth = ctx.non_tail_depth + 1 }, w1, vals)
+  },
+};
+
+/// Emits the straight-line `UnitRewrite` program for [eid].
+local finish_unit_rw_step(ctx: ZirLowerer, eid: ExprId, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) = match typed_unit_rewrite(ctx.typed, eid) {
+  #none -> (ctx, work, vals),
+  rw -> {
+    (v_rest, ins) = drain_vals(vals, rw.operands.len);
+    sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
+    nf = lower_type_to_edge_fact(ctx.typed.arena, rw.result_ty);
+    bf = edge_fact_typed(#bool);
+    match emit_zir_unit_rewrite(ctx.builder, ctx.cur_region, rw, ins, nf, bf, sp) {
+      #err(e) -> (ctx with { err = e }, work, v_rest.push(0)),
+      (b1, out_v) -> (ctx with { builder = b1 }, work, v_rest.push(out_v)),
+    }
+  },
+};
+
+/// Emits unary `#neg` or `#not` primitive.
+local finish_unary(
+  ctx: ZirLowerer,
+  op: UnaryOp,
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  (v_rest, operand) = pop_val(vals);
+  zop: PrimOp = match op { #neg -> #neg, #not -> #not };
+  (c1, vid) = zir_emit_prim(ctx, ctx.cur_region, zop, [operand], fact, sp);
+  (c1, work, v_rest.push(vid))
+}
+
+/// Emits binary primitive `lhs op rhs`.
+local finish_binary(
+  ctx: ZirLowerer,
+  op: BinOp,
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  (v_rest, pair) = drain_vals(vals, 2);
+  lhs = get_int_or(pair, 0, 0);
+  rhs = get_int_or(pair, 1, 0);
+  zop: PrimOp = match binop_to_prim(op) { #none -> #add, p -> p };
+  (c1, vid) = zir_emit_prim(ctx, ctx.cur_region, zop, [lhs, rhs], fact, sp);
+  (c1, work, v_rest.push(vid))
+}
+
+/// Applies grouped functional `with` field updates over `base` value and RHS update values.
+local finish_with_inline(
+  ctx: ZirLowerer,
+  updates: [FieldUpdate],
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  (v1, rhs_vals) = drain_vals(vals, updates.len);
+  (v_rest, base_v) = pop_val(v1);
+  tree = build_with_tree(updates);
+  st = loop i {
+    initial .c = ctx;
+    initial .cur = base_v;
+    while i < tree.roots.len;
+    (fname, nid) = tree.roots[i] else #outOfBounds -> (sym_id(0), 0);
+    (c1, next_v) = match tree.nodes[nid] {
+      #outOfBounds -> (c, cur),
+      #leaf(vidx, _) -> zir_emit_prim(
+        c,
+        c.cur_region,
+        #recordWith(fname),
+        [cur, get_int_or(rhs_vals, vidx, 0)],
+        fact,
+        sp,
+      ),
+      #branch(_, _) -> (c, cur),
+    };
+    c' = c1;
+    cur' = next_v;
+  };
+  (st.c, work, v_rest.push(st.cur))
+}

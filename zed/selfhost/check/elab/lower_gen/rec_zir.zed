@@ -1,0 +1,40 @@
+//! Entrypoint dispatch between pure Euler-tour and general worklist ZIR lowering for recursive `.fold` and
+//! `.map` calls (`design/04-01 §5.3`, `R4-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir.rs
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import check.elab.lower_gen.rec_zir_euler.{emit_pure_euler_fold_call, emit_pure_euler_map_call};
+
+import check.elab.lower_gen.rec_zir_work.{emit_general_shape_driver_call};
+
+import check.s4_core.plan_types.{RecShapeGraph};
+
+/// Dispatches recursive `.fold` or `.map` ZIR lowering onto the verified Euler-tour path when applicable,
+/// falling back to the general constant-stack worklist `Theta` driver otherwise.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir.rs::emit_rec_fold_or_map_zir`.
+emit_rec_fold_or_map_zir(
+  ctx: ZirLowerer,
+  shape: RecShapeGraph,
+  recv_val: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = if shape.is_fold {
+  match shape.pure_euler_fold {
+    #none -> emit_general_shape_driver_call(ctx, shape, recv_val, out_fact, span),
+    (op, _) -> emit_pure_euler_fold_call(ctx, op, shape, recv_val, out_fact, span),
+  }
+} else {
+  match shape.pure_euler_map {
+    #none -> emit_general_shape_driver_call(ctx, shape, recv_val, out_fact, span),
+    (op, _) -> emit_pure_euler_map_call(ctx, op, shape, recv_val, out_fact, span),
+  }
+};

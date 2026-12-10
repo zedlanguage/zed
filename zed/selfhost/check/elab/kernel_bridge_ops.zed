@@ -1,0 +1,469 @@
+//! Compound kernel expression entry (`call`, `methodCall`, `if`, `block`, `lambda`, `record`, `with`, `else`,
+//! `match`, `parBool`, `stringInterp`) and control-step execution for `KernelLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_ops.rs
+
+import intern.interner.{SymId};
+
+import kernel.term as kt;
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, FieldUpdate, Param, StringPart};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.block_plan.{block_stmt_slice_full, block_stmt_slice_resolve};
+
+import check.elab.call_reorder.{reorder_kernel_terms};
+
+import check.elab.kernel_bridge_coll.{enter_kcoll_op, run_kcoll_step};
+
+import check.elab.kernel_bridge_flow.{enter_kselected_call, eval_karg, push_kprefix_stmt};
+
+import check.elab.kernel_bridge_r3.{enter_kr3_join, enter_kr3_order, enter_kr3_scan, run_kr3_step};
+
+import check.elab.kernel_bridge_record.{enter_krecord_lit, run_krecord_step};
+
+import check.elab.kernel_bridge_reduce.{finish_kreduce};
+
+import check.elab.kernel_bridge_remap.{enter_kremap_op, run_kremap_step};
+
+import check.elab.kernel_bridge_step.{
+  KBlockItem,
+  KCallKind,
+  KStep,
+  KernelLowerer,
+  binop_to_kprim,
+  drain_terms,
+  emit_kbool,
+  emit_kprelude,
+  emit_kunit,
+  kalloc,
+  kbind_scope,
+  kbinder_or_fresh,
+  krollback_scope,
+  pop_term,
+};
+
+import check.elab.kernel_bridge_with.{finish_kwith};
+
+import check.elab.kernel_call_args.{enter_kernel_two_phase_call};
+
+import check.elab.lower_intrinsic.{classify_target_has_intrinsic_call};
+
+import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
+
+import check.elab.lower_reduce.{unwrap_op_func};
+
+import check.s4_core.ast_walk.{resolved_expr_res};
+
+import check.s4_core.typed_unit.{
+  typed_coll_op,
+  typed_indirect_call_arg_order,
+  typed_is_cryptosafe_full_scan_par_bool,
+  typed_join_plan,
+  typed_order_plan,
+  typed_remap_plan,
+  typed_scan_plan,
+  typed_selected_call,
+};
+
+/// Schedules compound expression [expr] at [eid] onto [work].
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_ops.rs::lower_compound_kexpr`.
+lower_compound_kexpr(
+  ctx: KernelLowerer,
+  eid: ExprId,
+  expr: Expr,
+  sp: Span,
+  work: [KStep],
+  vals: [TermId],
+) -> (KernelLowerer, [KStep], [TermId]) = match expr {
+  #unary(u) -> (ctx, work.push(#finishUnary(u.op, sp)).push(#enterExpr(u.operand)), vals),
+  #binary(b) -> enter_kbinary(ctx, eid, b.op, b.lhs, b.rhs, sp, work, vals),
+  #tuple(xs) -> (ctx, push_kexprs_rev(work.push(#finishTuple(xs.len, sp)), xs), vals),
+  #array(xs) -> (ctx, push_kexprs_rev(work.push(#finishArray(xs.len, sp)), xs), vals),
+  #record(fs) -> {
+    (c1, w1) = enter_krecord_lit(ctx, eid, fs, sp, work);
+    (c1, w1, vals)
+  },
+  #field(f) -> (ctx, work.push(#record(#finishField(f.field, false, sp))).push(#enterExpr(f.receiver)), vals),
+  #safeField(f) -> (
+    ctx,
+    work.push(#record(#finishField(f.field, true, sp))).push(#enterExpr(f.receiver)),
+    vals,
+  ),
+  #with(w) -> enter_kwith_expr(ctx, w.base, w.updates, sp, work, vals),
+  #block(b) -> (ctx, work.push(#enterBlock(block_stmt_slice_full(ctx.ast, eid), b.tail, sp)), vals),
+  #lambda(l) -> enter_klambda(ctx, l.params, l.body, sp, work, vals),
+  #if(ix) -> enter_kif(ctx, ix.cond, ix.then_branch, ix.else_branch, sp, work, vals),
+  #call(c) -> enter_kcall_or_special(ctx, eid, c.callee, #none, c.args, sp, work, vals),
+  #methodCall(mc) -> enter_kcall_or_special(ctx, eid, eid, mc.receiver, mc.args, sp, work, vals),
+  #parBool(pb) -> {
+    fs = typed_is_cryptosafe_full_scan_par_bool(ctx.typed, eid);
+    w0 = work.push(#finishParBool(pb.op, fs, pb.operands.len, sp));
+    (ctx, push_kexprs_rev(w0, pb.operands), vals)
+  },
+  #stringInterp(si) -> {
+    holes = collect_kinterp_holes(si.parts);
+    (ctx, push_kexprs_rev(work.push(#finishInterp(eid, holes.len, sp)), holes), vals)
+  },
+  #annotated(an) -> (ctx, work.push(#enterExpr(an.expr)), vals),
+  _ -> (ctx with { err = #unsupportedExpr("kernel expression", sp) }, work, vals),
+};
+
+/// Schedules binary kernel lowering (`&&`, `||`, `><`, or direct `Prim`).
+local enter_kbinary(
+  ctx: KernelLowerer,
+  _eid: ExprId,
+  op: BinOp,
+  lhs: ExprId,
+  rhs: ExprId,
+  sp: Span,
+  work: [KStep],
+  vals: [TermId],
+) -> (KernelLowerer, [KStep], [TermId]) = match op {
+  #and -> (ctx, work.push(#finishShortCircuit(true, sp)).push(#enterExpr(rhs)).push(#enterExpr(lhs)), vals),
+  #or -> (ctx, work.push(#finishShortCircuit(false, sp)).push(#enterExpr(rhs)).push(#enterExpr(lhs)), vals),
+  #reduce -> match unwrap_op_func(ctx.ast, rhs) {
+    #none -> (ctx, work.push(#finishReduce(rhs, sp)).push(#enterExpr(rhs)).push(#enterExpr(lhs)), vals),
+    _ -> (ctx, work.push(#finishReduce(rhs, sp)).push(#enterExpr(lhs)), vals),
+  },
+  _ -> (ctx, work.push(#finishBinary(op, sp)).push(#enterExpr(rhs)).push(#enterExpr(lhs)), vals),
+};
+
+/// Schedules `base with { ... }` updates onto [work].
+local enter_kwith_expr(
+  ctx: KernelLowerer,
+  base: ExprId,
+  updates: [FieldUpdate],
+  sp: Span,
+  work: [KStep],
+  vals: [TermId],
+) -> (KernelLowerer, [KStep], [TermId]) {
+  def_u = FieldUpdate(path: [], value: -1, span: span_synthetic());
+  w0 = work.push(#finishWith(base, updates, sp));
+  w1 = loop i {
+    initial .w = w0;
+    while i < updates.len;
+    u = updates[updates.len - 1 - i] else #outOfBounds -> def_u;
+    w' = w.push(#enterExpr(u.value));
+  }.w;
+  (ctx, w1.push(#enterExpr(base)), vals)
+}
+
+/// Binds lambda parameters and schedules lambda body lowering.
+local enter_klambda(
+  ctx: KernelLowerer,
+  params: [Param],
+  body: ExprId,
+  sp: Span,
+  work: [KStep],
+  vals: [TermId],
+) -> (KernelLowerer, [KStep], [TermId]) {
+  mk = ctx.sym_undo.len;
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  st = loop i {
+    initial .c = ctx;
+    initial .psyms: [SymId] = [];
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    (c1, synth) = kbinder_or_fresh(c, p.name, p.span);
+    c' = kbind_scope(c1, p.name, synth);
+    psyms' = psyms.push(synth);
+  };
+  (st.c, work.push(#finishLambda(st.psyms, mk, sp)).push(#enterExpr(body)), vals)
+}
+
+/// Schedules kernel `#ifExpr` lowering.
+local enter_kif(
+  ctx: KernelLowerer,
+  cond: ExprId,
+  then_b: ExprId,
+  else_b: ExprId | #none,
+  sp: Span,
+  work: [KStep],
+  vals: [TermId],
+) -> (KernelLowerer, [KStep], [TermId]) = match else_b {
+  #none -> {
+    (c1, ut) = emit_kunit(ctx, sp);
+    (c1, work.push(#finishIf(sp)).push(#enterExpr(then_b)).push(#enterExpr(cond)), vals.push(ut))
+  },
+  eb -> (
+    ctx,
+    work.push(#finishIf(sp)).push(#enterExpr(eb)).push(#enterExpr(then_b)).push(#enterExpr(cond)),
+    vals,
+  ),
+};
+
+/// Dispatches calls through remap / R3 / collection-op / intrinsic / selected-call handlers.
+local enter_kcall_or_special(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  callee: ExprId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  sp: Span,
+  work: [KStep],
+  vals: [TermId],
+) -> (KernelLowerer, [KStep], [TermId]) {
+  match classify_target_has_intrinsic_call(ctx.ast, ctx.interner, callee, args, sp) {
+    #ok(_) -> (ctx, work.push(#finishCall(call_id, #targetHasIntrinsic, 0, sp)), vals),
+    #err(e) -> (ctx with { err = e }, work, vals),
+    #notQuery -> match typed_remap_plan(ctx.typed, call_id) {
+      #none -> match typed_order_plan(ctx.typed, call_id) {
+        #none -> match typed_scan_plan(ctx.typed, call_id) {
+          #none -> match typed_join_plan(ctx.typed, call_id) {
+            #none -> match typed_coll_op(ctx.typed, call_id) {
+              #none -> enter_kcall_plain(ctx, call_id, callee, receiver, args, sp, work, vals),
+              cop -> {
+                (c1, w1) = enter_kcoll_op(ctx, call_id, cop, receiver, args, sp, work);
+                (c1, w1, vals)
+              },
+            },
+            jp -> {
+              (c1, w1) = enter_kr3_join(ctx, call_id, jp, receiver, args, sp, work);
+              (c1, w1, vals)
+            },
+          },
+          sp_p -> {
+            (c1, w1) = enter_kr3_scan(ctx, call_id, sp_p, receiver, args, sp, work);
+            (c1, w1, vals)
+          },
+        },
+        op_p -> {
+          (c1, w1) = enter_kr3_order(ctx, call_id, op_p, receiver, args, sp, work);
+          (c1, w1, vals)
+        },
+      },
+      rp -> {
+        (c1, w1) = enter_kremap_op(ctx, call_id, rp, receiver, args, sp, work);
+        (c1, w1, vals)
+      },
+    },
+  }
+}
+
+/// Dispatches non-specialized calls (atoms, selected callables, indirect closures).
+local enter_kcall_plain(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  callee: ExprId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  sp: Span,
+  work: [KStep],
+  vals: [TermId],
+) -> (KernelLowerer, [KStep], [TermId]) = match arena_expr(ctx.ast, callee) {
+  #atom(tag) -> {
+    srcs = raw_karg_sources(call_id, receiver, args);
+    (c1, w1) = enter_kernel_two_phase_call(ctx, call_id, #atomWrap(tag), srcs, sp, work);
+    (c1, w1, vals)
+  },
+  _ -> match typed_selected_call(ctx.typed, call_id) {
+    #none -> match resolved_expr_res(ctx.resolved, callee) {
+      #resSingle(d) -> {
+        (c1, w1) = enter_kselected_call(ctx, call_id, d, receiver, args, sp, work);
+        (c1, w1, vals)
+      },
+      _ -> {
+        srcs = raw_karg_sources(call_id, receiver, args);
+        (c1, w1) = enter_kernel_two_phase_call(ctx, call_id, #indirect, srcs, sp, work);
+        (c1, w1.push(#enterExpr(callee)), vals)
+      },
+    },
+    d -> {
+      (c1, w1) = enter_kselected_call(ctx, call_id, d, receiver, args, sp, work);
+      (c1, w1, vals)
+    },
+  },
+};
+
+/// Executes one non-entry `KStep` completion command.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_ops.rs::run_k_ctrl_step`.
+run_k_ctrl_step(ctx: KernelLowerer, step: KStep, work: [KStep], vals: [TermId]) -> (
+  KernelLowerer,
+  [KStep],
+  [TermId],
+) = match step {
+  #evalArg(src) -> eval_karg(ctx, src, work, vals),
+  #pushNonTail -> (ctx with { non_tail_depth = ctx.non_tail_depth + 1 }, work, vals),
+  #popNonTail -> (
+    ctx with { non_tail_depth = if ctx.non_tail_depth > 0 then ctx.non_tail_depth - 1 else 0 },
+    work,
+    vals,
+  ),
+  #finishUnary(op, sp) -> {
+    (v_rest, op_t) = pop_term(vals);
+    kp = match op { #neg -> #neg, #not -> #not };
+    (c1, t) = kalloc(ctx, #prim(kp, [op_t]), sp);
+    (c1, work, v_rest.push(t))
+  },
+  #finishBinary(op, sp) -> {
+    (v_rest, pair) = drain_terms(vals, 2);
+    kp = match binop_to_kprim(op) { #none -> #add, p -> p };
+    (c1, t) = kalloc(ctx, #prim(kp, pair), sp);
+    (c1, work, v_rest.push(t))
+  },
+  #finishTuple(cnt, sp) -> {
+    (v_rest, items) = drain_terms(vals, cnt);
+    (c1, t) = kalloc(ctx, #tuple(items), sp);
+    (c1, work, v_rest.push(t))
+  },
+  #finishArray(cnt, sp) -> {
+    (v_rest, items) = drain_terms(vals, cnt);
+    (c1, t) = kalloc(ctx, #tuple(items), sp);
+    (c1, work, v_rest.push(t))
+  },
+  #finishCall(cid, kind, argc, sp) -> finish_kcall(ctx, cid, kind, argc, sp, work, vals),
+  #finishIf(sp) -> {
+    (v_rest, triple) = drain_terms(vals, 3);
+    c_t = triple[0] else #outOfBounds -> TermId(raw: 0);
+    t_t = triple[1] else #outOfBounds -> TermId(raw: 0);
+    e_t = triple[2] else #outOfBounds -> TermId(raw: 0);
+    (c1, it) = kalloc(ctx, #ifExpr(c_t, t_t, e_t), sp);
+    (c1, work, v_rest.push(it))
+  },
+  #finishShortCircuit(is_and, sp) -> {
+    (v_rest, pair) = drain_terms(vals, 2);
+    lhs = pair[0] else #outOfBounds -> TermId(raw: 0);
+    rhs = pair[1] else #outOfBounds -> TermId(raw: 0);
+    (c1, abs_t) = emit_kbool(ctx, !is_and, sp);
+    (c2, it) = if is_and { kalloc(c1, #ifExpr(lhs, rhs, abs_t), sp) } else {
+      kalloc(c1, #ifExpr(lhs, abs_t, rhs), sp)
+    };
+    (c2, work, v_rest.push(it))
+  },
+  #finishLambda(psyms, mk, sp) -> {
+    (v_rest, body_t) = pop_term(vals);
+    c1 = krollback_scope(ctx, mk);
+    (c2, lt) = kalloc(c1, #lambda(psyms, body_t), sp);
+    (c2, work, v_rest.push(lt))
+  },
+  other -> run_k_ctrl_step_ext(ctx, other, work, vals),
+};
+
+/// Executes block, record, collection, remap, R3, and reduce completion steps.
+local run_k_ctrl_step_ext(ctx: KernelLowerer, step: KStep, work: [KStep], vals: [TermId]) -> (
+  KernelLowerer,
+  [KStep],
+  [TermId],
+) = match step {
+  #finishParBool(op, full_scan, cnt, sp) -> {
+    (v_rest, items) = drain_terms(vals, cnt);
+    kop: kt.ParBoolOp = match op { #and -> #and, #or -> #or };
+    (c1, pt) = kalloc(ctx, #parBool(kop, full_scan, items), sp);
+    (c1, work, v_rest.push(pt))
+  },
+  #enterBlock(sl, tail, sp) -> {
+    mk = ctx.sym_undo.len;
+    ids = block_stmt_slice_resolve(ctx.ast, sl);
+    has_r = match tail { #none -> false, _ -> true };
+    empty_b: [KBlockItem] = [];
+    w0 = work.push(#finishBlock(sl.block_expr, mk, empty_b, has_r, sp));
+    w1 = match tail { #none -> w0, t -> w0.push(#enterExpr(t)) };
+    w2 = loop i {
+      initial .w = w1;
+      while i < ids.len;
+      w' = push_kprefix_stmt(ctx, ids[ids.len - 1 - i] else #outOfBounds -> -1, w);
+    }.w;
+    (ctx, w2, vals)
+  },
+  #finishBlock(_be, mk, _binds, has_r, sp) -> {
+    c1 = krollback_scope(ctx, mk);
+    if has_r { (c1, work, vals) } else {
+      (c2, ut) = emit_kunit(c1, sp);
+      (c2, work, vals.push(ut))
+    }
+  },
+  #finishWith(be, updates, sp) -> {
+    (c1, v1) = finish_kwith(ctx, be, updates, sp, vals);
+    (c1, work, v1)
+  },
+  #record(rs) -> {
+    (c1, v1) = run_krecord_step(ctx, rs, vals);
+    (c1, work, v1)
+  },
+  #coll(cs) -> {
+    (c1, v1) = run_kcoll_step(ctx, cs, vals);
+    (c1, work, v1)
+  },
+  #remap(rs) -> {
+    (c1, v1) = run_kremap_step(ctx, rs, vals);
+    (c1, work, v1)
+  },
+  #r3(rs) -> {
+    (c1, v1) = run_kr3_step(ctx, rs, vals);
+    (c1, work, v1)
+  },
+  #finishReduce(rhs_e, sp) -> {
+    (c1, v1) = finish_kreduce(ctx, rhs_e, sp, vals);
+    (c1, work, v1)
+  },
+  _ -> (ctx, work, vals),
+};
+
+/// Finalizes a kernel call expression after argument terms are evaluated.
+local finish_kcall(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  kind: KCallKind,
+  argc: int,
+  sp: Span,
+  work: [KStep],
+  vals: [TermId],
+) -> (KernelLowerer, [KStep], [TermId]) {
+  perm = typed_indirect_call_arg_order(ctx.typed, call_id);
+  match kind {
+    #direct(fn_sym) -> {
+      (v_rest, raw) = drain_terms(vals, argc);
+      args = match perm { #none -> raw, p -> reorder_kernel_terms(p, raw) };
+      (c1, fn_v) = kalloc(ctx, #var(fn_sym), sp);
+      (c2, app_t) = kalloc(c1, #app(fn_v, args), sp);
+      (c2, work, v_rest.push(app_t))
+    },
+    #indirect -> {
+      (v_rest, raw) = drain_terms(vals, argc);
+      (v_rest2, callee_t) = pop_term(v_rest);
+      args = match perm { #none -> raw, p -> reorder_kernel_terms(p, raw) };
+      (c1, app_t) = kalloc(ctx, #app(callee_t, args), sp);
+      (c1, work, v_rest2.push(app_t))
+    },
+    #atomWrap(tag) -> {
+      (v_rest, args) = drain_terms(vals, argc);
+      (c1, at) = kalloc(ctx, #atom(tag, args), sp);
+      (c1, work, v_rest.push(at))
+    },
+    #targetHasIntrinsic -> {
+      (c1, bt) = emit_kbool(ctx, false, sp);
+      (c1, work, vals.push(bt))
+    },
+    #prelude(name_sym, cast_k) -> {
+      (v_rest, args) = drain_terms(vals, argc);
+      (c1, pt) = emit_kprelude(ctx, name_sym, cast_k, args, sp);
+      (c1, work, v_rest.push(pt))
+    },
+  }
+}
+
+/// Pushes `#enterExpr(e)` in reverse order onto [work].
+local push_kexprs_rev(work: [KStep], xs: [ExprId]) -> [KStep] = loop i {
+  initial .w = work;
+  while i < xs.len;
+  w' = w.push(#enterExpr(xs[xs.len - 1 - i] else #outOfBounds -> -1));
+}.w;
+
+/// Collects hole expressions from `#stringInterp` parts.
+local collect_kinterp_holes(parts: [StringPart]) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [];
+  while i < parts.len;
+  out' = match parts[i] else #outOfBounds -> #literal(SymId(raw: 0)) { #hole(e) -> out.push(e), _ -> out };
+}.out;

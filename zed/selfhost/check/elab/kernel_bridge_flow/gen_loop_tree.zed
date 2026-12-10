@@ -1,0 +1,21 @@
+//! Branch-tree expression lowering for conditional primed state updates inside kernel `Term::Gen` bodies.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_tree.rs
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+
+/// Emits a kernel conditional `#ifExpr(cond_t, then_tuple_t, else_tuple_t)` merging primed generation state
+/// tuples across conditional branches with automatic carry-forward.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_tree.rs::lower_ktree_expr`.
+emit_ktree_state_if(
+  ctx: KernelLowerer,
+  cond_t: TermId,
+  then_state_t: TermId,
+  else_state_t: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) = kalloc(ctx, #ifExpr(cond_t, then_state_t, else_state_t), span);

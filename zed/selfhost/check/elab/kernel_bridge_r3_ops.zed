@@ -1,0 +1,65 @@
+//! Kernel-bridge R3 sequence-order, prefix-scan, and join primitive flag emitters (`R3-02b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_r3_ops.rs
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+
+import check.elab.r3_plan_flags.{encode_join_policy_flags, encode_scan_flags, scan_identity_tag};
+
+import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
+
+/// Emits the kernel primitive for a checked `CheckedOrderPlan`.
+///
+/// Mirrors `emit_korder_op` in `kernel_bridge_r3_ops.rs`.
+emit_korder_op(ctx: KernelLowerer, plan: CheckedOrderPlan, args: [TermId], span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  prim: Prim = match plan.op {
+    #orderedValues -> #seqOrderedValues,
+    #sort(_) -> #seqSort,
+    #chunkBy -> #seqChunkBy,
+    #seqSlice -> #seqSlice,
+    #seqSliceByKey -> #seqSliceByKey,
+    #first -> #first,
+    #last -> #last,
+    #minBy -> #seqSort,
+    #maxBy -> #seqSort,
+  };
+  kalloc(ctx, #prim(prim, args), span)
+}
+
+/// Emits kernel `#prefixScan` with encoded scan-mode and identity flag literals.
+///
+/// Mirrors `emit_kscan_op`.
+emit_kscan_op(ctx: KernelLowerer, plan: CheckedScanPlan, args: [TermId], span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (va1, fv) = val_int(ctx.va, int_from_zed(encode_scan_flags(plan)));
+  (va2, iv) = val_int(va1, int_from_zed(scan_identity_tag(plan.identity)));
+  (c1, ft) = kalloc(ctx with { va = va2 }, #lit(fv), span);
+  (c2, it) = kalloc(c1, #lit(iv), span);
+  kalloc(c2, #prim(#prefixScan, args.push(ft).push(it)), span)
+}
+
+/// Emits kernel `#join3` or `#joinNWay` with encoded Venn region policy flags.
+///
+/// Mirrors `emit_kjoin_op`.
+emit_kjoin_op(ctx: KernelLowerer, plan: CheckedJoinPlan, args: [TermId], span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (va1, fv) = val_int(ctx.va, int_from_zed(encode_join_policy_flags(plan)));
+  (c1, ft) = kalloc(ctx with { va = va1 }, #lit(fv), span);
+  prim: Prim = if plan.is_nway then #joinNWay else #join3;
+  kalloc(c1, #prim(prim, args.push(ft)), span)
+}

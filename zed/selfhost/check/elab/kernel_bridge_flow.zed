@@ -1,0 +1,130 @@
+//! Kernel-bridge call argument evaluation, selected-call entry, and block prefix-statement pushing.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow.rs
+
+import intern.interner.{SymId, interner_resolve};
+
+import kernel.value_types.{TermId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_stmt};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import check.elab.{ArgSource, match_call_args_at};
+
+import check.elab.kernel_bridge_record.{enter_kstruct_ctor};
+
+import check.elab.kernel_bridge_step.{KStep, KernelLowerer, def_sym, kalloc};
+
+import check.elab.kernel_call_args.{enter_kernel_two_phase_call};
+
+import check.elab.lower_cast.{classify_prelude_cast, reject_if_ambient_stdio, resolve_arg_source_type};
+
+import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
+
+import check.s4_core.ast_walk.{resolved_call_arg_pun};
+
+import check.s4_core.check_types.{PunSite};
+
+import check.s4_core.typed_unit.{typed_selected_pun_entry, typed_struct_info};
+
+/// Schedules kernel lowering for a call targeting resolved definition [def_id].
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_flow.rs::enter_kselected_call`.
+enter_kselected_call(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  def_id: DefId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  span: Span,
+  work: [KStep],
+) -> (KernelLowerer, [KStep]) = match typed_struct_info(ctx.typed, def_id) {
+  #none -> match ctx.func_infos.get(def_id.raw) {
+    #notFound -> enter_kprelude_selected(ctx, call_id, def_id, receiver, args, span, work),
+    info -> {
+      srcs = match_call_args_at(call_id, 0, info.params, info.is_method, receiver, args);
+      enter_kernel_two_phase_call(ctx, call_id, #direct(def_sym(def_id)), srcs, span, work)
+    },
+  },
+  sinfo -> enter_kstruct_ctor(ctx, call_id, sinfo, args, span, work),
+};
+
+/// Schedules kernel lowering for a prelude builtin or cast call, enforcing ambient stdio rejection.
+local enter_kprelude_selected(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  def_id: DefId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  span: Span,
+  work: [KStep],
+) -> (KernelLowerer, [KStep]) {
+  name_sym = match ctx.resolved.defs[def_id.raw] { #outOfBounds -> SymId(raw: 0), info -> info.name };
+  name_str = match interner_resolve(ctx.interner, name_sym) { #none -> "", s -> s };
+  match reject_if_ambient_stdio(name_str, span) {
+    #err(e) -> (ctx with { err = e }, work),
+    #ok -> {
+      srcs = raw_karg_sources(call_id, receiver, args);
+      first_ty = if srcs.len > 0 {
+        resolve_arg_source_type(ctx.typed, ctx.resolved, srcs[0] else #outOfBounds -> #expr(-1))
+      } else { #none };
+      cast_k = classify_prelude_cast(ctx.typed.arena, name_str, first_ty);
+      enter_kernel_two_phase_call(ctx, call_id, #prelude(name_sym, cast_k), srcs, span, work)
+    },
+  }
+}
+
+/// Evaluates one [ArgSource] onto [work] or directly onto [vals] for punned arguments.
+///
+/// Mirrors `eval_karg`.
+eval_karg(ctx: KernelLowerer, src: ArgSource, work: [KStep], vals: [TermId]) -> (
+  KernelLowerer,
+  [KStep],
+  [TermId],
+) = match src {
+  #expr(eid) -> (ctx, work.push(#enterExpr(eid)), vals),
+  #default(eid) -> (ctx, work.push(#enterExpr(eid)), vals),
+  #pun(p) -> {
+    synth = resolve_kpun_sym(ctx, p.sym, p.site);
+    (c1, vt) = kalloc(ctx, #var(synth), p.span);
+    (c1, work, vals.push(vt))
+  },
+};
+
+/// Resolves the synthetic kernel variable symbol for a punned argument.
+local resolve_kpun_sym(ctx: KernelLowerer, sym: SymId, site_opt: PunSite | #none) -> SymId {
+  def_opt: DefId | #none = match site_opt {
+    #none -> #none,
+    st -> match typed_selected_pun_entry(ctx.typed, st) {
+      #some(d_opt) -> d_opt,
+      #absent -> match st {
+        #callArg(cid, idx) -> match resolved_call_arg_pun(ctx.resolved, cid, idx) {
+          #resSingle(d) -> d,
+          _ -> #none,
+        },
+        #recordField(_, _) -> #none,
+      },
+    },
+  };
+  match def_opt { #none -> ctx.scope_syms.get(sym.raw) else #notFound -> sym, d -> def_sym(d) }
+}
+
+/// Queues the RHS expression of a prefix block statement [sid] onto [work].
+///
+/// Mirrors `push_kprefix_stmt`.
+push_kprefix_stmt(ctx: KernelLowerer, sid: StmtId, work: [KStep]) -> [KStep] = match arena_stmt(
+  ctx.ast,
+  sid,
+) {
+  #bind(b) -> work.push(#enterExpr(b.value)),
+  #expr(e) -> work.push(#enterExpr(e)),
+  #return(vs) -> if vs.len > 0 { work.push(#enterExpr(vs[0] else #outOfBounds -> -1)) } else { work },
+  _ -> work,
+};

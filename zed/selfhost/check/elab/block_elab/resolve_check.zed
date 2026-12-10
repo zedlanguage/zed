@@ -1,0 +1,208 @@
+//! Resolution-error filtering for uniform four-form blocks (`design/03-02 §2.1`).
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/resolve_check.rs
+//!
+//! Excuses typechecker-resolved builtin spans, Form 2 exposed record fields, and `local` primed generation
+//! loop updates from blocking elaboration, while leaving unread local bindings strictly blocking.
+
+import intern.interner.{StringInterner};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefKind};
+
+import resolve.model_err.{ResolveError};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign_arena.{arena_syntax_mode};
+
+import syntax.ast.gen.{primed_base_name};
+
+import syntax.ast.ids.{StmtId};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_is_resolved_builtin_span};
+
+import check.s4_core.util.{sym_span_key};
+
+/// Prunes excused `ResolveError` entries (resolved builtins, Form 2 exposed record fields, and `local` primed
+/// loop updates) from [resolved].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/resolve_check.rs::prune_uniform_excused_resolve_errors`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [typed]: Checked `TypedUnit`.
+/// - [interner]: Symbol interner.
+/// - [resolved]: Resolved unit to filter.
+///
+/// ## Returns
+/// Updated `ResolvedUnit` with excused errors removed.
+prune_uniform_excused_resolve_errors(
+  ast: AstArena,
+  typed: TypedUnit,
+  interner: StringInterner,
+  resolved: ResolvedUnit,
+) -> ResolvedUnit {
+  excused = collect_excused_bind_keys(ast, resolved, typed, interner);
+  kept = loop i {
+    initial .out: [ResolveError] = [];
+    while i < resolved.errors.len;
+    out' = match resolved.errors[i] {
+      #outOfBounds -> out,
+      err -> if is_error_excused(typed, excused, err) then out else out.push(err),
+    };
+  }.out;
+  resolved with { errors = kept }
+}
+
+/// Counts resolution errors that block elaboration after excusing builtins, Form 2 exposed fields, and
+/// `local` primed loop updates.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/resolve_check.rs::count_blocking_resolve_errors`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [resolved]: Resolved unit.
+/// - [typed]: Checked `TypedUnit`.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// Number of remaining blocking resolution errors (`0` when elaboration may proceed).
+count_blocking_resolve_errors(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+) -> int {
+  if resolved.errors.len == 0 { 0 } else {
+    excused = collect_excused_bind_keys(ast, resolved, typed, interner);
+    loop i {
+      initial .cnt = 0;
+      while i < resolved.errors.len;
+      add = match resolved.errors[i] {
+        #outOfBounds -> 0,
+        err -> if is_error_excused(typed, excused, err) then 0 else 1,
+      };
+      cnt' = cnt + add;
+    }.cnt
+  }
+}
+
+/// Returns `true` when [err] is excused by resolved builtins or [excused] bind spans.
+local is_error_excused(
+  typed: TypedUnit,
+  excused: Set((int, int, int, int)),
+  err: ResolveError,
+) -> bool = match err {
+  #errUnresolvedName(u) -> typed_is_resolved_builtin_span(typed, u.span),
+  #errUnusedBinding(ub) -> excused.contains(sym_span_key(ub.name, ub.span)),
+  _ -> false,
+};
+
+/// Collects `(sym, span)` keys excused from `UnusedBinding` errors.
+local collect_excused_bind_keys(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+) -> Set((int, int, int, int)) {
+  is_dot = match arena_syntax_mode(ast) { #dotAssign -> true, #legacy -> false };
+  if is_dot {
+    loop i {
+      initial .out: Set((int, int, int, int)) = Set();
+      while i < resolved.defs.len;
+      out' = match resolved.defs[i] {
+        #outOfBounds -> out,
+        d -> if !d.is_top && !is_type_or_struct_kind(d.kind) {
+          out.insert(sym_span_key(d.name, d.span))
+        } else { out },
+      };
+    }.out
+  } else { collect_legacy_excused_binds(ast, typed, interner) }
+}
+
+/// Returns `true` when `DefKind` is `#dkType` or `#dkStruct`.
+local is_type_or_struct_kind(k: DefKind) -> bool = match k { #dkType -> true, #dkStruct -> true, _ -> false };
+
+/// Collects Form 2 exposed fields and `local` primed loop bindings in `#legacy` mode.
+local collect_legacy_excused_binds(ast: AstArena, typed: TypedUnit, interner: StringInterner) -> Set(
+  (int, int, int, int),
+) {
+  ks = typed.blocks.forms.keys();
+  loop i {
+    initial .out: Set((int, int, int, int)) = Set();
+    while i < ks.len;
+    eid = ks[i] else #outOfBounds -> -1;
+    out' = match arena_expr(ast, eid) {
+      #block(b) -> match typed.blocks.forms.get(eid) {
+        #exposedRecord -> collect_form2_stmts(ast, b.stmts, out),
+        _ -> out,
+      },
+      #loop(lp) -> match arena_expr(ast, lp.body) {
+        #block(b) -> collect_primed_stmts(ast, b.stmts, interner, out),
+        _ -> out,
+      },
+      _ -> out,
+    };
+  }.out
+}
+
+/// Inserts non-local bind target `(sym, span)` keys from Form 2 [stmts] into [acc].
+local collect_form2_stmts(ast: AstArena, stmts: [StmtId], acc: Set((int, int, int, int))) -> Set(
+  (int, int, int, int),
+) = loop i {
+  initial .s = acc;
+  while i < stmts.len;
+  sid = stmts[i] else #outOfBounds -> -1;
+  sp = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), x -> x };
+  s' = match arena_stmt(ast, sid) {
+    #bind(b) -> if !b.is_local then insert_targets(b.targets, sp, s) else s,
+    _ -> s,
+  };
+}.s;
+
+/// Inserts primed loop-update `(sym, span)` keys from [stmts] into [acc].
+local collect_primed_stmts(
+  ast: AstArena,
+  stmts: [StmtId],
+  interner: StringInterner,
+  acc: Set((int, int, int, int)),
+) -> Set((int, int, int, int)) = loop i {
+  initial .s = acc;
+  while i < stmts.len;
+  sid = stmts[i] else #outOfBounds -> -1;
+  sp = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), x -> x };
+  s' = match arena_stmt(ast, sid) { #bind(b) -> insert_primed_targets(b.targets, sp, interner, s), _ -> s };
+}.s;
+
+/// Inserts all named targets in [targets] at [sp] into [acc].
+local insert_targets(targets: [BindTarget], sp: Span, acc: Set((int, int, int, int))) -> Set(
+  (int, int, int, int),
+) = loop i {
+  initial .s = acc;
+  while i < targets.len;
+  s' = match targets[i] else #outOfBounds -> #wild {
+    #name(sym) -> s.insert(sym_span_key(sym, sp)),
+    #wild -> s,
+  };
+}.s;
+
+/// Inserts primed named targets (`x'`) in [targets] at [sp] into [acc].
+local insert_primed_targets(
+  targets: [BindTarget],
+  sp: Span,
+  interner: StringInterner,
+  acc: Set((int, int, int, int)),
+) -> Set((int, int, int, int)) = loop i {
+  initial .s = acc;
+  while i < targets.len;
+  s' = match targets[i] else #outOfBounds -> #wild {
+    #name(sym) -> match primed_base_name(interner, sym) { #none -> s, _ -> s.insert(sym_span_key(sym, sp)) },
+    #wild -> s,
+  };
+}.s;

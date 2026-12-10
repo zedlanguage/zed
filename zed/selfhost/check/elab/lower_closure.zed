@@ -1,0 +1,317 @@
+//! Minimal `O(|body|)` free-variable closure conversion analyzer (`R1-07b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_closure.rs
+//!
+//! Uses reusable `BitSet` tables with sparse `O(touched)` reset so lowering closure-heavy modules stays
+//! strictly linear `O(V + E)` without capturing unused outer bindings.
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{Param, StringPart};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.lower_closure_walk.{
+  bind_decl_params,
+  bind_decl_targets,
+  bind_lambda_params,
+  bind_one_sym,
+  bind_stmt_targets,
+  visit_compound_expr,
+  visit_pat,
+  visit_stmt,
+};
+
+import check.s4_core.ast_walk.{resolved_expr_res};
+
+import check.s4_core.check_types.{PunSite};
+
+import check.s4_core.closure_types.{
+  CapWork,
+  CaptureInputs,
+  CaptureScratch,
+  CaptureSet,
+  capture_set_empty,
+  scratch_mark_bound,
+  scratch_record_free,
+  scratch_reset,
+};
+
+import check.s4_core.typed_unit.{
+  TypedUnit,
+  typed_interp_holes,
+  typed_selected_call,
+  typed_selected_pun_entry,
+};
+
+import check.s4_core.util.{sym_span_key};
+
+/// Computes the exact minimal free variables of `Lambda { params, body }` iteratively in `O(|body|)` time.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_closure.rs::compute_lambda_captures`.
+///
+/// ## Params
+/// - [inputs]: Enclosing scope and AST/resolution context.
+/// - [params]: Lambda parameter list.
+/// - [body]: Lambda body expression handle.
+/// - [scratch]: Reusable `O(touched)` scratch buffers.
+///
+/// ## Returns
+/// Pair `(reset_scratch, CaptureSet)`.
+compute_lambda_captures(inputs: CaptureInputs, params: [Param], body: ExprId, scratch: CaptureScratch) -> (
+  CaptureScratch,
+  CaptureSet,
+) = compute_lambda_captures_typed(inputs, #none, params, body, scratch);
+
+/// Computes exact minimal free variables including selected overloaded callees and interpolation converters
+/// from optional [typed].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_closure.rs::compute_lambda_captures_typed`.
+///
+/// ## Params
+/// - [inputs]: Enclosing scope and AST/resolution context.
+/// - [typed]: Optional checked `TypedUnit`.
+/// - [params]: Lambda parameter list.
+/// - [body]: Lambda body expression handle.
+/// - [scratch]: Reusable scratch buffers.
+///
+/// ## Returns
+/// Pair `(reset_scratch, CaptureSet)`.
+compute_lambda_captures_typed(
+  inputs: CaptureInputs,
+  typed: TypedUnit | #none,
+  params: [Param],
+  body: ExprId,
+  scratch: CaptureScratch,
+) -> (CaptureScratch, CaptureSet) {
+  sc0 = scratch_reset(scratch);
+  def_p = Param(name: SymId(raw: -1), ty: #none, default: #none, span: span_synthetic());
+  seeded = loop i {
+    initial .bn: [SymId] = [];
+    initial .sc = sc0;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    bn' = bn.push(p.name);
+    sc' = match inputs.binder_defs.get(sym_span_key(p.name, p.span)) {
+      #notFound -> sc,
+      d -> scratch_mark_bound(sc, d),
+    };
+  };
+  res = loop {
+    initial work: [CapWork] = [#expr(body)];
+    initial .sc = seeded.sc;
+    initial .bn = seeded.bn;
+    initial marks: [int] = [];
+    initial .caps = capture_set_empty();
+    while work.len > 0;
+    (w0, step) = work.pop() else #empty -> ([], #popBoundScope);
+    (sc1, bn1, m1, caps1, w1) = step_cap_work(inputs, typed, step, sc, bn, marks, caps, w0);
+    sc' = sc1;
+    bn' = bn1;
+    marks' = m1;
+    caps' = caps1;
+    work' = w1;
+  };
+  (scratch_reset(res.sc), res.caps)
+}
+
+/// Processes one popped `CapWork` command for `compute_lambda_captures_typed`.
+local step_cap_work(
+  inputs: CaptureInputs,
+  typed: TypedUnit | #none,
+  step: CapWork,
+  sc: CaptureScratch,
+  bn: [SymId],
+  marks: [int],
+  caps: CaptureSet,
+  w0: [CapWork],
+) -> (CaptureScratch, [SymId], [int], CaptureSet, [CapWork]) = match step {
+  #expr(eid) -> {
+    (sc1, caps1, w1) = visit_cap_expr(inputs, typed, eid, caps, sc, w0);
+    (sc1, bn, marks, caps1, w1)
+  },
+  #stmt(sid) -> (sc, bn, marks, caps, visit_stmt(inputs, sid, w0)),
+  #bindStmtTargets(sid) -> {
+    (bn1, sc1) = bind_stmt_targets(inputs, sid, bn, sc);
+    (sc1, bn1, marks, caps, w0)
+  },
+  #bindDeclTargets(did) -> {
+    (bn1, sc1) = bind_decl_targets(inputs, did, bn, sc);
+    (sc1, bn1, marks, caps, w0)
+  },
+  #bindLambdaParams(eid) -> {
+    (bn1, sc1) = bind_lambda_params(inputs, eid, bn, sc);
+    (sc1, bn1, marks, caps, w0)
+  },
+  #bindDeclParams(did) -> {
+    (bn1, sc1) = bind_decl_params(inputs, did, bn, sc);
+    (sc1, bn1, marks, caps, w0)
+  },
+  #bindName(sym, sp) -> {
+    (bn1, sc1) = bind_one_sym(inputs, sym, sp, bn, sc);
+    (sc1, bn1, marks, caps, w0)
+  },
+  #pat(pid) -> {
+    (bn1, sc1, w1) = visit_pat(inputs, pid, bn, sc, w0);
+    (sc1, bn1, marks, caps, w1)
+  },
+  #punArg(sym, site_opt) -> {
+    (sc1, caps1) = handle_pun_arg(inputs, typed, sym, site_opt, bn, caps, sc);
+    (sc1, bn, marks, caps1, w0)
+  },
+  #pushBoundScope -> (sc, bn, marks.push(bn.len), caps, w0),
+  #popBoundScope -> {
+    (m1, mk) = marks.pop() else #empty -> ([], bn.len);
+    (sc, bn.slice(0, if mk < bn.len then mk else bn.len), m1, caps, w0)
+  },
+};
+
+/// Processes one `#expr(eid)` step during free-variable discovery.
+local visit_cap_expr(
+  inputs: CaptureInputs,
+  typed: TypedUnit | #none,
+  eid: ExprId,
+  caps: CaptureSet,
+  sc: CaptureScratch,
+  work: [CapWork],
+) -> (CaptureScratch, CaptureSet, [CapWork]) {
+  (sc1, caps1) = match typed {
+    #none -> (sc, caps),
+    t -> record_typed_call_captures(inputs, t, eid, caps, sc),
+  };
+  sp = match arena_expr_span(inputs.ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(inputs.ast, eid) {
+    #none -> (sc1, caps1, work),
+    expr -> match expr {
+      #this -> (sc1, if inputs.has_this then caps1 with { captures_this = true } else caps1, work),
+      #name(_) -> match resolved_expr_res(inputs.resolved, eid) {
+        #resSingle(d) -> record_if_outer(inputs, d, caps1, sc1, work),
+        _ -> (sc1, caps1, work),
+      },
+      #unary(u) -> (sc1, caps1, work.push(#expr(u.operand))),
+      #binary(b) -> (sc1, caps1, work.push(#expr(b.rhs)).push(#expr(b.lhs))),
+      #is(ix) -> (sc1, caps1, work.push(#expr(ix.expr))),
+      #range(r) -> {
+        w1 = match r.end { #none -> work, hi -> work.push(#expr(hi)) };
+        (sc1, caps1, w1.push(#expr(r.start)))
+      },
+      #infixCall(ic) -> (sc1, caps1, work.push(#expr(ic.rhs)).push(#expr(ic.lhs))),
+      #field(f) -> (sc1, caps1, work.push(#expr(f.receiver))),
+      #safeField(f) -> (sc1, caps1, work.push(#expr(f.receiver))),
+      #readFacet(f) -> (sc1, caps1, work.push(#expr(f.receiver))),
+      #index(ix) -> (sc1, caps1, work.push(#expr(ix.index)).push(#expr(ix.receiver))),
+      #annotated(an) -> (sc1, caps1, work.push(#expr(an.expr))),
+      #stringInterp(si) -> (sc1, caps1, push_interp_holes_rev(work, si.parts)),
+      other -> (sc1, caps1, visit_compound_expr(eid, sp, other, work)),
+    },
+  }
+}
+
+/// Records free captures from typed call selections and interpolation hole converters.
+local record_typed_call_captures(
+  inputs: CaptureInputs,
+  typed: TypedUnit,
+  eid: ExprId,
+  caps: CaptureSet,
+  sc: CaptureScratch,
+) -> (CaptureScratch, CaptureSet) {
+  (sc1, f1) = match typed_selected_call(typed, eid) {
+    #none -> (sc, caps.free_defs),
+    d -> if inputs.outer_locals.contains(d.raw) { scratch_record_free(sc, d, caps.free_defs) } else {
+      (sc, caps.free_defs)
+    },
+  };
+  (sc2, f2) = match typed_interp_holes(typed, eid) {
+    #none -> (sc1, f1),
+    holes -> {
+      st = loop i {
+        initial .s = sc1;
+        initial .fd = f1;
+        while i < holes.len;
+        (ns, nfd) = match holes[i] {
+          #outOfBounds -> (s, fd),
+          h -> match h.callee {
+            #none -> (s, fd),
+            d -> if inputs.outer_locals.contains(d.raw) then scratch_record_free(s, d, fd) else (s, fd),
+          },
+        };
+        s' = ns;
+        fd' = nfd;
+      };
+      (st.s, st.fd)
+    },
+  };
+  (sc2, caps with { free_defs = f2 })
+}
+
+/// Records [d] if it belongs to `inputs.outer_locals`.
+local record_if_outer(
+  inputs: CaptureInputs,
+  d: DefId,
+  caps: CaptureSet,
+  sc: CaptureScratch,
+  work: [CapWork],
+) -> (CaptureScratch, CaptureSet, [CapWork]) {
+  if inputs.outer_locals.contains(d.raw) {
+    (sc1, f1) = scratch_record_free(sc, d, caps.free_defs);
+    (sc1, caps with { free_defs = f1 }, work)
+  } else { (sc, caps, work) }
+}
+
+/// Resolves a punned argument symbol against typed pun records or lexical outer scope.
+local handle_pun_arg(
+  inputs: CaptureInputs,
+  typed: TypedUnit | #none,
+  sym: SymId,
+  site_opt: PunSite | #none,
+  bn: [SymId],
+  caps: CaptureSet,
+  sc: CaptureScratch,
+) -> (CaptureScratch, CaptureSet) {
+  typed_hit: #absent | #some(DefId | #none) = match site_opt {
+    #none -> #absent,
+    st -> match typed { #none -> #absent, t -> typed_selected_pun_entry(t, st) },
+  };
+  match typed_hit {
+    #some(d_opt) -> match d_opt {
+      #none -> (sc, caps),
+      d -> if inputs.outer_locals.contains(d.raw) {
+        (sc1, f1) = scratch_record_free(sc, d, caps.free_defs);
+        (sc1, caps with { free_defs = f1 })
+      } else { (sc, caps) },
+    },
+    #absent -> if !sym_in_list(bn, sym) {
+      match inputs.outer_scope_syms.get(sym.raw) {
+        #notFound -> (sc, caps),
+        d -> if inputs.outer_locals.contains(d.raw) {
+          (sc1, f1) = scratch_record_free(sc, d, caps.free_defs);
+          (sc1, caps with { free_defs = f1 })
+        } else { (sc, caps) },
+      }
+    } else { (sc, caps) },
+  }
+}
+
+/// Returns `true` iff [sym] is currently bound in [bn].
+local sym_in_list(bn: [SymId], sym: SymId) -> bool = loop i {
+  initial .hit = false;
+  while i < bn.len && !hit;
+  cur = bn[i] else #outOfBounds -> SymId(raw: -1);
+  if cur.raw == sym.raw {
+    hit' = true;
+  };
+}.hit;
+
+/// Pushes `#stringInterp` holes in reverse order onto [work].
+local push_interp_holes_rev(work: [CapWork], parts: [StringPart]) -> [CapWork] = loop i {
+  initial .w = work;
+  while i < parts.len;
+  p = parts[parts.len - 1 - i] else #outOfBounds -> #literal(SymId(raw: 0));
+  w' = match p { #hole(e) -> w.push(#expr(e)), #literal(_) -> w };
+}.w;

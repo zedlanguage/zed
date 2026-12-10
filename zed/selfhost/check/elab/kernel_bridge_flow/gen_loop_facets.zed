@@ -1,0 +1,35 @@
+//! Kernel-bridge facet projection helpers (`loop::len`, `loop::frames`, `with bound(n)`) for generation loops
+//! (`design/03-04 §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_facets.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import kernel.value_types.{TermId, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+
+/// Classification of a generation-loop facet read (`loop::len`, `loop::frames`).
+type LoopFacetKind = #lenFacet | #framesFacet | #otherFacet;
+
+/// Classifies facet symbol [facet] on a loop binding receiver.
+///
+/// Mirrors `classify_kloop_facet` in `gen_loop_facets.rs`.
+classify_kloop_facet(interner: StringInterner, facet: SymId) -> LoopFacetKind {
+  nm = match interner_resolve(interner, facet) { #none -> "", s -> s };
+  if nm == "len" then #lenFacet else if nm == "frames" then #framesFacet else #otherFacet
+}
+
+/// Projects the `::len` slot (slot `0`) or `::frames` map slot (`slot_idx`) from a kernel loop state tuple.
+emit_kloop_facet_proj(ctx: KernelLowerer, loop_tup_t: TermId, slot_idx: int, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (va1, iv) = val_int(ctx.va, int_from_zed(slot_idx));
+  (c1, it) = kalloc(ctx with { va = va1 }, #lit(iv), span);
+  kalloc(c1, #prim(#tupleGet, [loop_tup_t, it]), span)
+}

@@ -1,0 +1,202 @@
+//! Uniform four-form block normalization, trailing-effect splitting, and post-sequence tail resolution shared
+//! by `ZirLowerer` and `KernelLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/block_norm.rs
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import check.elab.block_plan.{
+  BlockPlan,
+  BlockStmtSlice,
+  block_stmt_slice_empty,
+  block_stmt_slice_len,
+  block_stmt_slice_resolve,
+  block_stmt_slice_subrange,
+  block_stmt_slice_suffix_from,
+  plan_block,
+};
+
+import check.s4_core.ast_walk.{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_block_form};
+
+/// Result of normalizing a uniform-checked block's statements and tail across Forms 0-3, including bare
+/// values followed by statement-only effects or private helper bindings.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/block_norm.rs::NormalizedBlock`.
+///
+/// ## Fields
+/// - [stmts]: Statements up to and including the value-producing construct.
+/// - [tail]: Normalized tail expression (if any).
+/// - [post_stmts]: Trailing statements executed after the bare value is produced.
+/// - [post_tail]: Optional trailing statement-only tail expression.
+struct NormalizedBlock {
+  stmts: BlockStmtSlice,
+  tail: ExprId | #none,
+  post_stmts: BlockStmtSlice,
+  post_tail: ExprId | #none,
+}
+
+/// Constructs an unsplit [NormalizedBlock] wrapping `(stmts, tail)`.
+normalized_block_raw(stmts: BlockStmtSlice, tail: ExprId | #none) -> NormalizedBlock = NormalizedBlock(
+  stmts:,
+  tail:,
+  post_stmts: block_stmt_slice_empty(stmts.block_expr),
+  post_tail: #none,
+);
+
+/// Returns `true` when [nb] contains trailing post-value statements or a trailing post-tail expression.
+normalized_block_has_post(nb: NormalizedBlock) -> bool {
+  block_stmt_slice_len(nb.post_stmts) > 0 || match nb.post_tail { #none -> false, _ -> true }
+}
+
+/// Returns `true` when [eid] is a statement-only effect expression (Form 0 block/conditional/loop or builtin
+/// write sink call).
+///
+/// Mirrors `is_stmt_only_expr` in `block_elab.rs`.
+is_stmt_only_expr(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  eid: ExprId,
+) -> bool = match typed_block_form(typed, eid) {
+  #empty -> true,
+  _ -> match arena_expr(ast, eid) {
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(sym) -> {
+        nm = match interner_resolve(interner, sym) { #none -> "", s -> s };
+        is_builtin_write_sink_name(nm) && is_builtin_or_unresolved_callee(resolved, c.callee)
+      },
+      _ -> false,
+    },
+    _ -> false,
+  },
+};
+
+/// Normalizes a uniform-checked block's statement slice and optional tail across Forms 0-3.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/block_norm.rs::normalize_uniform_block`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [resolved]: Resolved unit.
+/// - [typed]: Checked `TypedUnit`.
+/// - [interner]: Symbol interner.
+/// - [stmts]: Active statement slice.
+/// - [tail]: Optional surface tail expression.
+///
+/// ## Returns
+/// Normalized [NormalizedBlock].
+normalize_uniform_block(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  stmts: BlockStmtSlice,
+  tail: ExprId | #none,
+) -> NormalizedBlock {
+  form_opt = typed_block_form(typed, stmts.block_expr);
+  match form_opt {
+    #exposedRecord -> match tail {
+      #none -> normalized_block_raw(stmts, #none),
+      t -> if is_stmt_only_expr(ast, resolved, typed, interner, t) {
+        NormalizedBlock(
+          stmts:,
+          tail: #none,
+          post_stmts: block_stmt_slice_empty(stmts.block_expr),
+          post_tail: t,
+        )
+      } else { normalized_block_raw(stmts, t) },
+    },
+    #bareExpr -> normalize_bare_block(ast, resolved, typed, interner, stmts, tail),
+    #maskedBareExpr -> normalize_bare_block(ast, resolved, typed, interner, stmts, tail),
+    _ -> normalized_block_raw(stmts, tail),
+  }
+}
+
+/// Splits Form 1/3 blocks where a semicoloned value-producing expression precedes trailing effect-only
+/// statements.
+local normalize_bare_block(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  stmts: BlockStmtSlice,
+  tail: ExprId | #none,
+) -> NormalizedBlock = match tail {
+  #none -> {
+    ids = block_stmt_slice_resolve(ast, stmts);
+    val_idx = find_bare_value_stmt(ast, resolved, typed, interner, ids);
+    if val_idx < 0 { normalized_block_raw(stmts, #none) } else {
+      sid = ids[val_idx] else #outOfBounds -> -1;
+      expr_opt = match arena_stmt(ast, sid) { #expr(e) -> e, _ -> #none };
+      NormalizedBlock(
+        stmts: block_stmt_slice_subrange(stmts, 0, val_idx),
+        tail: expr_opt,
+        post_stmts: block_stmt_slice_suffix_from(stmts, val_idx + 1),
+        post_tail: #none,
+      )
+    }
+  },
+  t -> if is_stmt_only_expr(ast, resolved, typed, interner, t) {
+    ids = block_stmt_slice_resolve(ast, stmts);
+    val_idx = find_bare_value_stmt(ast, resolved, typed, interner, ids);
+    if val_idx < 0 { normalized_block_raw(stmts, t) } else {
+      sid = ids[val_idx] else #outOfBounds -> -1;
+      expr_opt = match arena_stmt(ast, sid) { #expr(e) -> e, _ -> #none };
+      NormalizedBlock(
+        stmts: block_stmt_slice_subrange(stmts, 0, val_idx),
+        tail: expr_opt,
+        post_stmts: block_stmt_slice_suffix_from(stmts, val_idx + 1),
+        post_tail: t,
+      )
+    }
+  } else { normalized_block_raw(stmts, t) },
+};
+
+/// Finds the unique value-producing `Stmt::Expr` index in [ids], or `-1`.
+local find_bare_value_stmt(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  ids: [StmtId],
+) -> int = loop i {
+  initial .found = -1;
+  while i < ids.len && found < 0;
+  sid = ids[i] else #outOfBounds -> -1;
+  hit = match arena_stmt(ast, sid) {
+    #expr(e) -> !is_stmt_only_expr(ast, resolved, typed, interner, e),
+    _ -> false,
+  };
+  if hit {
+    found' = i;
+  };
+}.found;
+
+/// Normalizes [stmts]/[tail] and builds a structured [BlockPlan] for ZIR lowering.
+///
+/// Mirrors `plan_zir_block_with_norm`.
+plan_zir_block_with_norm(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  stmts: BlockStmtSlice,
+  tail: ExprId | #none,
+  prefix_discard: ExprId | #none,
+  span: Span,
+) -> (NormalizedBlock, BlockPlan) {
+  nb = normalize_uniform_block(ast, resolved, typed, interner, stmts, tail);
+  plan = plan_block(ast, typed, nb.stmts, nb.tail, prefix_discard, span);
+  (nb, plan)
+}

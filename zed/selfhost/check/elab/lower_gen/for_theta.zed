@@ -1,0 +1,77 @@
+//! `Theta` region initialization for `for` comprehensions over ranges, arrays, maps, and sets.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/for_theta.rs
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_create_region, zir_emit_const, zir_emit_prim};
+
+import check.elab.lower_gen_for_ops.{ForIterKind, for_iter_is_range, for_rank_fact};
+
+import check.s4_core.util.{get_int_or};
+
+/// Initialized `Theta` header bundle for lowering one `for` generator.
+///
+/// Mirrors `init_for_lower_state` output in `for_theta.rs`.
+struct ForThetaInit {
+  for_expr: ExprId,
+  parent: RegionId,
+  body_rid: RegionId,
+  iter_val: ValueId,
+  len_val: ValueId,
+  zero_val: ValueId,
+  init_out: ValueId,
+  rank_param: ValueId,
+  acc_param: ValueId,
+  elem_val: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Initializes a `Theta` body region and element projection for a `for` loop iterating over [iter_val].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::init_for_lower_state`.
+init_for_lower_state(
+  ctx: ZirLowerer,
+  for_expr: ExprId,
+  iter_val: ValueId,
+  kind: ForIterKind,
+  out_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ForThetaInit) {
+  parent = ctx.cur_region;
+  int_f = for_rank_fact();
+  len_op = if for_iter_is_range(kind) then #rangeLen else #arrayLen;
+  get_op = if for_iter_is_range(kind) then #rangeGet else #arrayGet;
+  (c1, len_v) = zir_emit_prim(ctx, parent, len_op, [iter_val], int_f, span);
+  (c2, zero_v) = zir_emit_const(c1, parent, #int(0), int_f, span);
+  (c3, init_out) = zir_emit_prim(c2, parent, #arrayMake, [], out_fact, span);
+  specs = [param_spec_new(int_f), param_spec_new(out_fact)];
+  (c4, body_rid, pvals) = zir_create_region(c3, #thetaBody, specs);
+  rank_p = get_int_or(pvals, 0, 0);
+  acc_p = get_int_or(pvals, 1, 0);
+  (c5, elem_v) = zir_emit_prim(c4, body_rid, get_op, [iter_val, rank_p], edge_fact_unknown(), span);
+  init = ForThetaInit(
+    for_expr:,
+    parent:,
+    body_rid:,
+    iter_val:,
+    len_val: len_v,
+    zero_val: zero_v,
+    init_out:,
+    rank_param: rank_p,
+    acc_param: acc_p,
+    elem_val: elem_v,
+    out_fact:,
+    span:,
+  );
+  (c5, init)
+}

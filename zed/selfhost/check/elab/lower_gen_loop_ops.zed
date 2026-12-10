@@ -1,0 +1,87 @@
+//! Generation `Theta` loop initialization, dense ring-buffer array helpers, and pre-`while` guard scheduling.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_loop_ops.rs
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+
+import check.elab.lower_gen_parse.{ParsedLoopBody};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+/// Emits `#arrayGet` reading slot [idx_val] from ring-buffer array [arr_val] in [region].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_loop_ops.rs::emit_array_get`.
+emit_array_get(
+  ctx: ZirLowerer,
+  region: RegionId,
+  arr_val: ValueId,
+  idx_val: ValueId,
+  elem_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = zir_emit_prim(ctx, region, #arrayGet, [arr_val, idx_val], elem_fact, span);
+
+/// Emits `#arraySet` writing [elem_val] into slot [idx_val] of [arr_val] in [region].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_loop_ops.rs::emit_array_set`.
+emit_array_set(
+  ctx: ZirLowerer,
+  region: RegionId,
+  arr_val: ValueId,
+  idx_val: ValueId,
+  elem_val: ValueId,
+  arr_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = zir_emit_prim(
+  ctx,
+  region,
+  #arraySet,
+  [arr_val, idx_val, elem_val],
+  arr_fact,
+  span,
+);
+
+/// Emits an empty initial ring buffer `[elem_init]` or empty array `[]` of [elem_fact] in [region].
+emit_ring_buffer_init(
+  ctx: ZirLowerer,
+  region: RegionId,
+  sentinels: [ValueId],
+  arr_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = zir_emit_prim(ctx, region, #arrayMake, sentinels, arr_fact, span);
+
+/// Emits the integer step increment `step_var + 1` inside a `Theta` body region.
+emit_loop_step_inc(ctx: ZirLowerer, region: RegionId, step_val: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  int_f = edge_fact_typed(#int);
+  (c1, one_v) = zir_emit_const(ctx, region, #int(1), int_f, span);
+  zir_emit_prim(c1, region, #add, [step_val, one_v], int_f, span)
+}
+
+/// Extracts ordered `initial` RHS expressions matching [parsed.initials].
+collect_loop_init_exprs(parsed: ParsedLoopBody) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [];
+  while i < parsed.initials.len;
+  out' = match parsed.initials[i] { #outOfBounds -> out, init -> out.push(init.value) };
+}.out;
+
+/// Computes the initial carried-slot count (`1 + gen_vars.len + break_flag`) for [plan].
+loop_carried_slot_count(plan: GenLoopPlan) -> int {
+  extra = if plan.checkpoints.checkpoints.len > 0 then 1 else 0;
+  1 + plan.gen_vars.len + extra
+}
+
+/// Emits a zero-initialized default value of [fact] for uninitialized loop sentinel slots.
+emit_loop_default_sentinel(ctx: ZirLowerer, region: RegionId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = zir_emit_const(ctx, region, #unit, edge_fact_unknown(), span);

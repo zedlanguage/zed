@@ -1,0 +1,62 @@
+//! Post-`Theta` bare-expression evaluation sites and completion frames for generation loops.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/finish_ops.rs
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Site where a Form 1/3 bare loop return expression evaluates after a generation `Theta` exits.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/finish_ops.rs::BareEvalSite`.
+///
+/// ## Variants
+/// - [#postTheta]: Evaluated once after the `Theta` node using final committed generation values.
+/// - [#inStep]: Evaluated inside the step body on every iteration.
+type BareEvalSite = #postTheta | #inStep;
+
+/// Post-`Theta` bare-expression completion frame.
+///
+/// Mirrors `PostThetaBareFrame`.
+///
+/// ## Fields
+/// - [site]: Evaluation site classification.
+/// - [parent]: Enclosing region receiving the loop result.
+/// - [bare_expr]: Bare tail expression to lower after `Theta`.
+/// - [final_vals]: Final committed generation variable `ValueId`s.
+/// - [out_fact]: Loop result `EdgeFact`.
+/// - [span]: Loop source span.
+struct PostThetaBareFrame {
+  site: BareEvalSite,
+  parent: RegionId,
+  bare_expr: ExprId,
+  final_vals: [ValueId],
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Constructs a post-`Theta` [PostThetaBareFrame].
+post_theta_bare_frame_new(
+  parent: RegionId,
+  bare_expr: ExprId,
+  final_vals: [ValueId],
+  out_fact: EdgeFact,
+  span: Span,
+) -> PostThetaBareFrame = PostThetaBareFrame(
+  site: #postTheta,
+  parent:,
+  bare_expr:,
+  final_vals:,
+  out_fact:,
+  span:,
+);
+
+/// Returns `true` when [frame] evaluates strictly after the `Theta` exits.
+bare_frame_is_post_theta(frame: PostThetaBareFrame) -> bool = match frame.site {
+  #postTheta -> true,
+  #inStep -> false,
+};

@@ -1,0 +1,127 @@
+//! Atomic ZIR pattern-predicate building blocks (literal equality, range bounds, atom-tag tests, and boolean
+//! conjunction/disjunction) backing `lower_expr_pat`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_pat_pred.rs
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_pat};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ids.{PatId};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+
+import check.s4_core.util.{parse_float_lexeme, parse_int_lexeme, parse_rat_lit, unescape_string_lit};
+
+/// Emits boolean conjunction `a && b` via `#and` in `ctx.cur_region`.
+emit_zir_pat_and(ctx: ZirLowerer, a: ValueId, b: ValueId, span: Span) -> (ZirLowerer, ValueId) {
+  zir_emit_prim(ctx, ctx.cur_region, #and, [a, b], edge_fact_typed(#bool), span)
+}
+
+/// Emits boolean disjunction `a || b` via `#or` in `ctx.cur_region`.
+emit_zir_pat_or(ctx: ZirLowerer, a: ValueId, b: ValueId, span: Span) -> (ZirLowerer, ValueId) = zir_emit_prim(
+  ctx,
+  ctx.cur_region,
+  #or,
+  [a, b],
+  edge_fact_typed(#bool),
+  span,
+);
+
+/// Emits literal equality test `scrut == lit` for literal pattern [pid].
+///
+/// Mirrors `emit_lit_eq`.
+emit_zir_lit_eq(ctx: ZirLowerer, scrut: ValueId, pid: PatId, span: Span) -> (ZirLowerer, ValueId) {
+  r = ctx.cur_region;
+  bool_f = edge_fact_typed(#bool);
+  match arena_pat(ctx.ast, pid) {
+    #bool(v) -> {
+      (c1, cv) = zir_emit_const(ctx, r, #bool(v), bool_f, span);
+      zir_emit_prim(c1, r, #eq, [scrut, cv], bool_f, span)
+    },
+    #int(pi) -> {
+      txt = match interner_resolve(ctx.interner, pi.text) { #none -> "0", s -> s };
+      n = match parse_int_lexeme(txt, pi.neg) { #none -> 0, v -> v };
+      (c1, cv) = zir_emit_const(ctx, r, #int(n), edge_fact_typed(#int), span);
+      zir_emit_prim(c1, r, #eq, [scrut, cv], bool_f, span)
+    },
+    #rat(pr) -> {
+      txt = match interner_resolve(ctx.interner, pr.text) { #none -> "0r", s -> s };
+      full = if pr.neg then "-" ++ txt else txt;
+      match parse_rat_lit(full) {
+        #none -> zir_emit_const(ctx, r, #bool(false), bool_f, span),
+        rv -> {
+          (c1, cv) = zir_emit_const(ctx, r, #rat(rv), edge_fact_typed(#rat), span);
+          zir_emit_prim(c1, r, #eq, [scrut, cv], bool_f, span)
+        },
+      }
+    },
+    #float(pf) -> {
+      txt = match interner_resolve(ctx.interner, pf.text) { #none -> "0.0", s -> s };
+      match parse_float_lexeme(txt, pf.neg) {
+        #none -> zir_emit_const(ctx, r, #bool(false), bool_f, span),
+        (fv, _) -> {
+          (c1, cv) = zir_emit_const(ctx, r, #f64(fv), edge_fact_typed(#f64), span);
+          zir_emit_prim(c1, r, #eq, [scrut, cv], bool_f, span)
+        },
+      }
+    },
+    #string(sym) -> {
+      raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+      s = match unescape_string_lit(raw) { #none -> raw, u -> u };
+      (c1, cv) = zir_emit_const(ctx, r, #str(s), edge_fact_typed(#str), span);
+      zir_emit_prim(c1, r, #eq, [scrut, cv], bool_f, span)
+    },
+    _ -> zir_emit_const(ctx, r, #bool(true), bool_f, span),
+  }
+}
+
+/// Emits an atom tag check `scrut is #tag` via `#atomIs(tag)`.
+emit_zir_atom_tag_pred(ctx: ZirLowerer, scrut: ValueId, tag: SymId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = zir_emit_prim(ctx, ctx.cur_region, #atomIs(tag), [scrut], edge_fact_typed(#bool), span);
+
+/// Emits an integer range membership predicate for pattern `(low ..< high)` / `(low ..= high)` / `(low..)`.
+emit_zir_range_pat_pred(
+  ctx: ZirLowerer,
+  scrut: ValueId,
+  low_pat: PatId,
+  kind: RangeKind,
+  high_pat: PatId | #none,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  r = ctx.cur_region;
+  bool_f = edge_fact_typed(#bool);
+  int_f = edge_fact_typed(#int);
+  lo_v = pat_int_val(ctx, low_pat);
+  (c1, lo_c) = zir_emit_const(ctx, r, #int(lo_v), int_f, span);
+  (c2, ge_v) = zir_emit_prim(c1, r, #ge, [scrut, lo_c], bool_f, span);
+  match high_pat {
+    #none -> (c2, ge_v),
+    hp -> {
+      hi_v = pat_int_val(c2, hp);
+      (c3, hi_c) = zir_emit_const(c2, r, #int(hi_v), int_f, span);
+      cmp_op = match kind { #below -> #lt, _ -> #le };
+      (c4, hi_ok) = zir_emit_prim(c3, r, cmp_op, [scrut, hi_c], bool_f, span);
+      emit_zir_pat_and(c4, ge_v, hi_ok, span)
+    },
+  }
+}
+
+/// Decodes an integer literal pattern [pid] or returns `0`.
+local pat_int_val(ctx: ZirLowerer, pid: PatId) -> int = match arena_pat(ctx.ast, pid) {
+  #int(pi) -> {
+    txt = match interner_resolve(ctx.interner, pi.text) { #none -> "0", s -> s };
+    match parse_int_lexeme(txt, pi.neg) { #none -> 0, v -> v }
+  },
+  _ -> 0,
+};

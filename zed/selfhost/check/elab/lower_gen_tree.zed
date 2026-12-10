@@ -1,0 +1,99 @@
+//! Loop-carried state-fact construction, step-local binding, and primed-value commit helpers for generation
+//! `Theta` lowering.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_tree.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_bind_def};
+
+import check.elab.lower_gen_parse.{ParsedLoopBody, ParsedStepLocal};
+
+import check.elab.lower_ty.{lower_type_to_edge_fact};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+import check.s4_core.util.{get_int_or, set_int_at, sym_span_key};
+
+/// Builds ordered `EdgeFact`s for generation state variables (`[step_idx, gv_0, ...]`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_tree.rs::build_loop_state_facts`.
+build_loop_state_facts(ctx: ZirLowerer, plan: GenLoopPlan) -> [EdgeFact] = loop i {
+  initial .out: [EdgeFact] = [];
+  while i < plan.gen_vars.len;
+  out' = match plan.gen_vars[i] {
+    #outOfBounds -> out.push(edge_fact_unknown()),
+    gv -> out.push(lower_type_to_edge_fact(ctx.typed.arena, gv.ty)),
+  };
+}.out;
+
+/// Builds the full `Theta` loop-carried `EdgeFact` vector: `[step_idx_int, gv_facts..., broke_bool]`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_tree.rs::build_loop_carried_facts`.
+build_loop_carried_facts(ctx: ZirLowerer, plan: GenLoopPlan, track_break: bool) -> [EdgeFact] {
+  gv_fs = build_loop_state_facts(ctx, plan);
+  base = loop i {
+    initial .out: [EdgeFact] = [edge_fact_typed(#int)];
+    while i < gv_fs.len;
+    out' = out.push(gv_fs[i] else #outOfBounds -> edge_fact_unknown());
+  }.out;
+  if track_break then base.push(edge_fact_typed(#bool)) else base
+}
+
+/// Peeks the next step-local RHS expression at index [pos] inside [slots], or `#none`.
+///
+/// Mirrors `peek_next_local_expr`.
+peek_next_local_expr(parsed: ParsedLoopBody, slots: [int], pos: int) -> ExprId | #none {
+  if pos < 0 || pos >= slots.len { #none } else {
+    slot = get_int_or(slots, pos, -1);
+    stmt_i = parsed.step_local_by_slot[slot] else #outOfBounds -> #none;
+    match stmt_i {
+      #none -> #none,
+      idx -> match parsed.step_local_stmts[idx] { #outOfBounds -> #none, sl -> sl.value },
+    }
+  }
+}
+
+/// Binds a completed step-local [sl] value [val] into [ctx].
+///
+/// Mirrors `bind_completed_local`.
+bind_completed_local(ctx: ZirLowerer, sl: ParsedStepLocal, val: ValueId) -> ZirLowerer {
+  match ctx.binder_defs.get(sym_span_key(sl.name, sl.span)) {
+    #notFound -> ctx,
+    def_id -> zir_bind_def(ctx, def_id, sl.name, val),
+  }
+}
+
+/// Commits primed next-state value [val] into generation slot [slot] of [primed_vals] at `RC=1`.
+///
+/// Mirrors `commit_primed_val`.
+commit_primed_val(primed_vals: [ValueId], slot: int, val: ValueId) -> [ValueId] = set_int_at(
+  primed_vals,
+  slot,
+  val,
+);
+
+/// Looks up the dense generation-variable slot index for [sym], or `-1`.
+find_gen_var_slot(plan: GenLoopPlan, sym: SymId) -> int = loop i {
+  initial .found = -1;
+  while i < plan.gen_vars.len && found < 0;
+  match plan.gen_vars[i] {
+    #outOfBounds -> {
+      found' = -1;
+    },
+    gv -> if gv.name.raw == sym.raw {
+      found' = i;
+    },
+  };
+}.found;
+
+/// Returns a synthetic span fallback helper for gen-tree consumers.
+gen_tree_span(sp: Span) -> Span = sp;

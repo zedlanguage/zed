@@ -1,0 +1,103 @@
+//! ZIR completion lowering for R3 sequence ordering, prefix scans, and 3-region / N-way joins (`R3-02b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_r3_finish.rs
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.elab.call_reorder.{reorder_zir_coll_args};
+
+import check.elab.lower_expr_step.{ZirLowerer, drain_vals, zir_emit_const, zir_emit_prim};
+
+import check.elab.r3_plan_flags.{encode_join_policy_flags, encode_scan_flags, scan_identity_tag};
+
+import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
+
+import check.s4_core.typed_unit.{typed_indirect_call_arg_order};
+
+import check.s4_core.zir_step_types.{R3Step};
+
+/// Finalizes one `R3Step` (`#order`, `#scan`, or `#join`), emitting the corresponding ZIR sequence, scan, or
+/// join primitive node with its checked plan flag constants.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r3_finish.rs::run_r3_step`.
+run_r3_step(ctx: ZirLowerer, step: R3Step, vals: [ValueId]) -> (ZirLowerer, [ValueId]) = match step {
+  #order(call_id, plan, count, fact, span) -> {
+    (v_rest, raw) = drain_vals(vals, count);
+    args = reorder_zir_coll_args(typed_indirect_call_arg_order(ctx.typed, call_id), raw);
+    (c1, out_v) = emit_zir_order_op(ctx, plan, args, fact, span);
+    (c1, v_rest.push(out_v))
+  },
+  #scan(call_id, plan, count, fact, span) -> {
+    (v_rest, raw) = drain_vals(vals, count);
+    args = reorder_zir_coll_args(typed_indirect_call_arg_order(ctx.typed, call_id), raw);
+    (c1, out_v) = emit_zir_scan_op(ctx, plan, args, fact, span);
+    (c1, v_rest.push(out_v))
+  },
+  #join(call_id, plan, count, fact, span) -> {
+    (v_rest, raw) = drain_vals(vals, count);
+    args = reorder_zir_coll_args(typed_indirect_call_arg_order(ctx.typed, call_id), raw);
+    (c1, out_v) = emit_zir_join_op(ctx, plan, args, fact, span);
+    (c1, v_rest.push(out_v))
+  },
+};
+
+/// Emits the ZIR primitive for an ordered sequence operation.
+local emit_zir_order_op(
+  ctx: ZirLowerer,
+  plan: CheckedOrderPlan,
+  args: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  op: PrimOp = match plan.op {
+    #orderedValues -> #seqOrderedValues,
+    #sort(_) -> #seqSort,
+    #chunkBy -> #seqChunkBy,
+    #seqSlice -> #seqSlice,
+    #seqSliceByKey -> #seqSliceByKey,
+    #first -> #arrayGet,
+    #last -> #arrayGet,
+    #minBy -> #seqSort,
+    #maxBy -> #seqSort,
+  };
+  zir_emit_prim(ctx, ctx.cur_region, op, args, fact, span)
+}
+
+/// Emits `#prefixScan` with encoded scan-mode and identity flag operands.
+local emit_zir_scan_op(
+  ctx: ZirLowerer,
+  plan: CheckedScanPlan,
+  args: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  int_f = edge_fact_typed(#int);
+  (c1, fl_v) = zir_emit_const(ctx, ctx.cur_region, #int(encode_scan_flags(plan)), int_f, span);
+  (c2, id_v) = zir_emit_const(c1, c1.cur_region, #int(scan_identity_tag(plan.identity)), int_f, span);
+  zir_emit_prim(c2, c2.cur_region, #prefixScan, args.push(fl_v).push(id_v), fact, span)
+}
+
+/// Emits `#join3` or `#joinNWay` with encoded Venn policy flags.
+local emit_zir_join_op(
+  ctx: ZirLowerer,
+  plan: CheckedJoinPlan,
+  args: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, fl_v) = zir_emit_const(
+    ctx,
+    ctx.cur_region,
+    #int(encode_join_policy_flags(plan)),
+    edge_fact_typed(#int),
+    span,
+  );
+  op: PrimOp = if plan.is_nway then #joinNWay else #join3;
+  zir_emit_prim(c1, c1.cur_region, op, args.push(fl_v), fact, span)
+}

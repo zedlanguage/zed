@@ -1,0 +1,145 @@
+//! Grouped functional `with` update lowering and top-level `lower_unit_to_zir` /
+//! `lower_unit_to_zir_with_seeds_and_roots` entrypoints (`R1-07b`, `R2-01`, `R9-04b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_with.rs
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{FieldUpdate};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.builder.{builder_finish};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+import check.elab.{ElabError};
+
+import check.elab.lower_expr_decl.{lower_registered_decls_filtered, register_top_decls_filtered};
+
+import check.elab.lower_expr_step.{ZirLowerer, drain_vals, pop_val, zir_emit_prim, zir_lowerer_new};
+
+import check.elab.reach.{ElabReachRoots, compute_live_top_decls};
+
+import check.s4_core.check_facets.{build_with_tree};
+
+import check.s4_core.typed_unit.{TypedUnit};
+
+import check.s4_core.util.{get_int_or};
+
+/// Lowered ZIR module, callable `DefId -> FuncId` map, and per-site `mustConsume` value seeds.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_with.rs::LoweredZirWithSeeds`.
+struct LoweredZirWithSeeds { module: ZirModule, func_ids: Map(int, FuncId), mc_seeds: [(ValueId, SymId)] }
+
+/// Lowers a grouped functional `with` update (`base with { path = expr, ... }`) into `#recordGet` /
+/// `#recordWith` primitives in `ctx.cur_region`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_with.rs::finish_with`.
+finish_with(
+  ctx: ZirLowerer,
+  _base_expr: ExprId,
+  updates: [FieldUpdate],
+  fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  (v1, rhs_vals) = drain_vals(vals, updates.len);
+  (v_rest, base_v) = pop_val(v1);
+  tree = build_with_tree(updates);
+  st = loop i {
+    initial .c = ctx;
+    initial .cur = base_v;
+    while i < tree.roots.len;
+    (fname, nid) = tree.roots[i] else #outOfBounds -> (SymId(raw: 0), 0);
+    is_last = i + 1 == tree.roots.len;
+    sf = if is_last then fact else edge_fact_unknown();
+    (c1, nxt) = match tree.nodes[nid] {
+      #outOfBounds -> (c, cur),
+      #leaf(vidx, _) -> zir_emit_prim(
+        c,
+        c.cur_region,
+        #recordWith(fname),
+        [cur, get_int_or(rhs_vals, vidx, 0)],
+        sf,
+        span,
+      ),
+      #branch(_, _) -> (c, cur),
+    };
+    c' = c1;
+    cur' = nxt;
+  };
+  (st.c, v_rest.push(st.cur))
+}
+
+/// Lowers a typechecked compilation unit into a canonical RVSDG `ZirModule`, skipping unreachable private
+/// callables and dead-branch-only callees under [roots].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_with.rs::lower_unit_to_zir_with_seeds_and_roots`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit tables.
+/// - [typed]: Checked `TypedUnit`.
+/// - [roots]: Active `ElabReachRoots` filtering policy.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(LoweredZirWithSeeds)` or `#err(ElabError)`.
+lower_unit_to_zir_with_seeds_and_roots(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  roots: ElabReachRoots,
+  interner: StringInterner,
+) -> #ok(LoweredZirWithSeeds) | #err(ElabError) {
+  reach = compute_live_top_decls(ast, top_decls, resolved, typed, interner, roots);
+  ctx0 = zir_lowerer_new(ast, resolved, typed, interner);
+  ctx1 = register_top_decls_filtered(ctx0, top_decls, reach);
+  match ctx1.err {
+    #none -> match lower_registered_decls_filtered(ctx1) {
+      #err(e) -> #err(e),
+      #ok(done) -> #ok(
+        LoweredZirWithSeeds(
+          module: builder_finish(done.builder),
+          func_ids: done.func_ids,
+          mc_seeds: done.mc_seeds,
+        ),
+      ),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Lowers a typechecked compilation unit into `(ZirModule, func_ids)` using `#entryAndExported` reachability.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_with.rs::lower_unit_to_zir`.
+lower_unit_to_zir(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+) -> #ok((ZirModule, Map(int, FuncId))) | #err(ElabError) = match lower_unit_to_zir_with_seeds_and_roots(
+  ast,
+  top_decls,
+  resolved,
+  typed,
+  #entryAndExported,
+  interner,
+) {
+  #err(e) -> #err(e),
+  #ok(res) -> #ok((res.module, res.func_ids)),
+};

@@ -1,0 +1,92 @@
+//! Kernel-bridge lowering for remap, grouping, filtering, inversion, image, and connected-component
+//! operations into `Term::Reindex`, `Term::Discard`, and `Term::Prim` (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_remap.rs
+
+import kernel.term.{DiscardMode, ReindexWitness};
+
+import kernel.term_prim.{ClassesMode};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.remap.{ZirClassesMode};
+
+import check.elab.kernel_bridge_step.{KRemapStep, KStep, KernelLowerer, drain_terms, kalloc, kfresh_sym};
+
+import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
+
+import check.s4_core.plan_types.{RemapPlan};
+
+/// Schedules kernel lowering for a checked `RemapPlan` operation onto [work].
+///
+/// Mirrors `enter_kremap_op`.
+enter_kremap_op(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  plan: RemapPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  span: Span,
+  work: [KStep],
+) -> (KernelLowerer, [KStep]) {
+  srcs = raw_karg_sources(call_id, receiver, args);
+  w0 = work.push(#remap(KRemapStep(plan:, count: srcs.len, span:)));
+  w1 = loop i {
+    initial .w = w0;
+    while i < srcs.len;
+    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(-1);
+    w' = w.push(#evalArg(s));
+  }.w;
+  (ctx, w1)
+}
+
+/// Finalizes one [KRemapStep] into its corresponding 7-generator kernel term.
+///
+/// Mirrors `run_kremap_step`.
+run_kremap_step(ctx: KernelLowerer, step: KRemapStep, vals: [TermId]) -> (KernelLowerer, [TermId]) {
+  (v_rest, args) = drain_terms(vals, step.count);
+  src_t = args[0] else #outOfBounds -> TermId(raw: 0);
+  fn_t = args[1] else #outOfBounds -> TermId(raw: 0);
+  sp = step.span;
+  (c_out, out_t) = match step.plan.op {
+    #rekey(rk) -> {
+      (c1, k_sym) = kfresh_sym(ctx);
+      (c2, v_sym) = kfresh_sym(c1);
+      (c3, k_var) = kalloc(c2, #var(k_sym), sp);
+      (c4, v_var) = kalloc(c3, #var(v_sym), sp);
+      (c5, call_t) = kalloc(c4, #app(fn_t, if rk.key_two_arg then [k_var, v_var] else [v_var]), sp);
+      wit: ReindexWitness = match rk.move_kind { #widen -> #residue, _ -> #identity };
+      if rk.value_only { kalloc(c5, #reindex(src_t, k_sym, v_sym, k_var, call_t, #identity), sp) } else {
+        kalloc(c5, #reindex(src_t, k_sym, v_sym, call_t, v_var, wit), sp)
+      }
+    },
+    #group(_, _) -> kalloc(ctx, #prim(#group, [src_t, fn_t]), sp),
+    #discard(td, two_arg, _) -> {
+      (c1, k_sym) = kfresh_sym(ctx);
+      (c2, v_sym) = kfresh_sym(c1);
+      (c3, k_var) = kalloc(c2, #var(k_sym), sp);
+      (c4, v_var) = kalloc(c3, #var(v_sym), sp);
+      (c5, pred_t) = kalloc(c4, #app(fn_t, if two_arg then [k_var, v_var] else [v_var]), sp);
+      dm: DiscardMode = if td then #topDown else #shallow;
+      kalloc(c5, #discard(src_t, k_sym, v_sym, pred_t, dm), sp)
+    },
+    #inverse -> kalloc(ctx, #prim(#mapInverse, [src_t]), sp),
+    #image -> kalloc(ctx, #prim(#mapImage, [src_t]), sp),
+    #classes(mode) -> kalloc(ctx, #prim(#classes(zir_to_kernel_classes_mode(mode)), [src_t]), sp),
+  };
+  (c_out, v_rest.push(out_t))
+}
+
+/// Maps ZIR `ZirClassesMode` to kernel `ClassesMode`.
+local zir_to_kernel_classes_mode(m: ZirClassesMode) -> ClassesMode = match m {
+  #pairSeq -> #pairSeq,
+  #pairSet -> #pairSet,
+  #linkMap -> #linkMap,
+  #adjMap -> #adjMap,
+};

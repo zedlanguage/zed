@@ -177,7 +177,8 @@ pub(crate) fn finish_kmatch(
     }
 
     let s_sym = ctx.fresh_sym();
-    let rest = build_guarded_kmatch(ctx, s_sym, scrutinee_ty, lowered, span)?;
+    let default_rest = ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span);
+    let rest = build_guarded_kmatch(ctx, s_sym, scrutinee_ty, lowered, default_rest)?;
     vals.push(ctx.arena.alloc_spanned(
         Term::Let {
             name: s_sym,
@@ -189,14 +190,14 @@ pub(crate) fn finish_kmatch(
     Ok(())
 }
 
-fn build_guarded_kmatch(
+pub(crate) fn build_guarded_kmatch(
     ctx: &mut KernelLowerer<'_>,
     s_sym: SymId,
     scrutinee_ty: zed_types::TypeId,
     lowered: Vec<(&MatchArm, Option<TermId>, TermId)>,
-    span: Span,
+    default_rest: TermId,
 ) -> Result<TermId, ElabError> {
-    let mut rest = ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span);
+    let mut rest = default_rest;
     for (arm, guard_opt, body) in lowered.into_iter().rev() {
         if pat_needs_decision_lowering(ctx.ast, ctx.typed, arm.pat) {
             rest = lower_karm_decision(

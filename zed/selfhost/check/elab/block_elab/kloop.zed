@@ -1,0 +1,53 @@
+//! Uniform four-form kernel `loop` result synthesis (Form 0 unit, Form 2 exposed record, Form 1/3 bare tail
+//! expression).
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/kloop.rs
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.block_elab.{emit_kernel_form2_record};
+
+import check.elab.block_elab.zloop.{LoopBodyMode};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, emit_kunit, kalloc};
+
+/// Context for evaluating a Form 1 / Form 3 bare tail expression after a kernel `Term::Gen` completes.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kloop.rs::BareSiteCtx`.
+///
+/// ## Fields
+/// - [loop_expr]: Owning `#loop` expression handle.
+/// - [mode]: Classified `LoopBodyMode`.
+/// - [gen_syms]: Committed generation variable synthetic symbols.
+/// - [span]: Loop source span.
+struct BareSiteCtx { loop_expr: ExprId, mode: LoopBodyMode, gen_syms: [SymId], span: Span }
+
+/// Emits the final kernel result term for a completed generation loop according to [mode].
+///
+/// Mirrors `finish_kloop_result` in `kloop.rs`.
+finish_kloop_result(
+  ctx: KernelLowerer,
+  mode: LoopBodyMode,
+  exposed_fields: [(SymId, TermId)],
+  bare_term: TermId | #none,
+  span: Span,
+) -> (KernelLowerer, TermId) = match mode {
+  #emptyEffect -> emit_kunit(ctx, span),
+  #exposedRecord -> {
+    (ta1, rec_t) = emit_kernel_form2_record(ctx.arena, exposed_fields, span);
+    (ctx with { arena = ta1 }, rec_t)
+  },
+  #bareExpr(_) -> match bare_term { #none -> emit_kunit(ctx, span), bt -> (ctx, bt) },
+};
+
+/// Projects final field `idx` out of a kernel `Term::Gen` result tuple.
+project_kloop_tuple_slot(ctx: KernelLowerer, tup_t: TermId, idx_t: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kalloc(ctx, #prim(#tupleGet, [tup_t, idx_t]), span);

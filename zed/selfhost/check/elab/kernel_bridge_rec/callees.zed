@@ -1,0 +1,49 @@
+//! Direct callee and binding dependency extraction for Tarjan SCC ordering of top-level kernel items.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_rec/callees.rs
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
+
+import check.s4_core.typed_unit.{TypedUnit};
+
+/// Direct dependency summary collected for one top-level function or binding expression.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_rec/callees.rs::CalleeDeps`.
+///
+/// ## Fields
+/// - [callees]: Sorted deduplicated `DefId`s referenced directly inside the item body.
+/// - [self_recursive]: `true` when [owner_def] appears in [callees].
+struct CalleeDeps { callees: [DefId], self_recursive: bool }
+
+/// Collects all direct `DefId` dependencies referenced inside expression [body] in `O(|body| log |refs|)`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_rec/callees.rs::collect_direct_callees`.
+collect_direct_callees(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  owner_def: DefId | #none,
+  body: ExprId,
+) -> CalleeDeps {
+  refs = visit_expr_def_refs(ast, resolved, typed, body);
+  self_rec = match owner_def {
+    #none -> false,
+    od -> loop i {
+      initial .hit = false;
+      while i < refs.len && !hit;
+      d = refs[i] else #outOfBounds -> DefId(raw: -1);
+      if d.raw == od.raw {
+        hit' = true;
+      };
+    }.hit,
+  };
+  CalleeDeps(callees: refs, self_recursive: self_rec)
+}

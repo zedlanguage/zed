@@ -1,0 +1,66 @@
+//! Retained `::frames` map trimming (`with bound(n)`) and broken post-`Theta` frame insertion for ZIR
+//! generation loops (`design/03-04 §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/loop_guards.rs
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+
+/// Inserts frame record [frame_val] at absolute step key [step_val] into [frames_map] and trims the oldest
+/// key `step_val - bound` when `bound > 0`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/loop_guards.rs::insert_and_trim_frame_map_raw`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [region]: Owning `RegionId`.
+/// - [frames_map]: Current retained frames `Map(int, Frame)` `ValueId`.
+/// - [step_val]: Current integer step index `t`.
+/// - [frame_val]: Record value for step `t`.
+/// - [bound]: Explicit history retention cap (`0` means retain all).
+/// - [map_fact]: `EdgeFact` of `frames_map`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_frames_map_value_id)`.
+insert_and_trim_frame_map_raw(
+  ctx: ZirLowerer,
+  region: RegionId,
+  frames_map: ValueId,
+  step_val: ValueId,
+  frame_val: ValueId,
+  bound: int,
+  map_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, inserted) = zir_emit_prim(ctx, region, #mapSet, [frames_map, step_val, frame_val], map_fact, span);
+  if bound <= 0 { (c1, inserted) } else {
+    int_f = edge_fact_typed(#int);
+    (c2, b_v) = zir_emit_const(c1, region, #int(bound), int_f, span);
+    (c3, evict_k) = zir_emit_prim(c2, region, #sub, [step_val, b_v], int_f, span);
+    zir_emit_prim(c3, region, #mapRemove, [inserted, evict_k], map_fact, span)
+  }
+}
+
+/// Appends the final broken-step frame record (containing `#skippedByBreak` sentinels for post-barrier
+/// bindings) into [frames_map] when `has_break` is `true`.
+///
+/// Mirrors `maybe_append_broken_post_theta_frame`.
+maybe_append_broken_post_theta_frame(
+  ctx: ZirLowerer,
+  region: RegionId,
+  frames_map: ValueId,
+  step_val: ValueId,
+  frame_val: ValueId,
+  bound: int,
+  has_break: bool,
+  map_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = if has_break {
+  insert_and_trim_frame_map_raw(ctx, region, frames_map, step_val, frame_val, bound, map_fact, span)
+} else { (ctx, frames_map) };

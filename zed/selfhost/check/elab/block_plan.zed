@@ -1,0 +1,355 @@
+//! Structured block planning and diverging-return analysis shared by `ZirLowerer` and `KernelLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/block_plan.rs
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import check.s4_core.ast_walk.{has_explicit_loose_atoms, tuple_slot_has_loose_atoms};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_expr_type};
+
+/// Returns `true` when evaluating [root] is guaranteed to exit via `return` on every path (iterative).
+///
+/// Mirrors `crates/zed-check/src/elab/block_plan.rs::expr_always_returns`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// `true` iff every control-flow path exits via `return`.
+expr_always_returns(ast: AstArena, root: ExprId) -> bool {
+  empty_s: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, eid) = stack.pop() else #empty -> (empty_s, -1);
+    match arena_expr(ast, eid) {
+      #block(b) -> {
+        found = block_stmts_have_return(ast, b.stmts);
+        if found {
+          stack' = rest;
+        } else {
+          match b.tail {
+            #none -> {
+              stack' = rest;
+              ok' = false;
+            },
+            t -> {
+              stack' = rest.push(t);
+            },
+          };
+        };
+      },
+      #if(ix) -> match ix.else_branch {
+        #none -> {
+          stack' = rest;
+          ok' = false;
+        },
+        eb -> {
+          stack' = rest.push(ix.then_branch).push(eb);
+        },
+      },
+      _ -> {
+        stack' = rest;
+        ok' = false;
+      },
+    };
+  }.ok
+}
+
+/// Returns `true` when any statement in [stmts] unconditionally returns.
+local block_stmts_have_return(ast: AstArena, stmts: [StmtId]) -> bool = loop i {
+  initial .hit = false;
+  while i < stmts.len && !hit;
+  sid = stmts[i] else #outOfBounds -> -1;
+  hit' = match arena_stmt(ast, sid) {
+    #return(_) -> true,
+    #expr(sub) -> expr_always_returns(ast, sub),
+    _ -> false,
+  };
+}.hit;
+
+/// Zero-copy slice handle into an `#block` statement list in `AstArena`.
+///
+/// Mirrors `crates/zed-check/src/elab/block_plan.rs::BlockStmtSlice`.
+///
+/// ## Fields
+/// - [block_expr]: Owning `#block` expression handle.
+/// - [start]: Inclusive start statement index.
+/// - [end]: Exclusive end statement index.
+struct BlockStmtSlice { block_expr: ExprId, start: int, end: int }
+
+/// Constructs a [BlockStmtSlice] covering every statement of [block_expr].
+block_stmt_slice_full(ast: AstArena, block_expr: ExprId) -> BlockStmtSlice {
+  n = match arena_expr(ast, block_expr) { #block(b) -> b.stmts.len, _ -> 0 };
+  BlockStmtSlice(block_expr:, start: 0, end: n)
+}
+
+/// Constructs an empty [BlockStmtSlice] for [block_expr].
+block_stmt_slice_empty(block_expr: ExprId) -> BlockStmtSlice = BlockStmtSlice(block_expr:, start: 0, end: 0);
+
+/// Returns the number of statements covered by [sl].
+block_stmt_slice_len(sl: BlockStmtSlice) -> int = if sl.end > sl.start then sl.end - sl.start else 0;
+
+/// Extracts the concrete `[StmtId]` slice referenced by [sl] from [ast].
+block_stmt_slice_resolve(ast: AstArena, sl: BlockStmtSlice) -> [StmtId] = match arena_expr(
+  ast,
+  sl.block_expr,
+) {
+  #block(b) -> {
+    hi = if sl.end < b.stmts.len then sl.end else b.stmts.len;
+    lo = if sl.start < hi then sl.start else hi;
+    b.stmts.slice(lo, hi)
+  },
+  _ -> [],
+};
+
+/// Slices a relative subrange `[rel_start..rel_end)` of [sl].
+block_stmt_slice_subrange(sl: BlockStmtSlice, rel_start: int, rel_end: int) -> BlockStmtSlice {
+  s = if sl.start + rel_start < sl.end then sl.start + rel_start else sl.end;
+  e0 = if sl.start + rel_end < sl.end then sl.start + rel_end else sl.end;
+  e = if e0 > s then e0 else s;
+  BlockStmtSlice(block_expr: sl.block_expr, start: s, end: e)
+}
+
+/// Slices the suffix of [sl] starting at relative offset [rel_start].
+block_stmt_slice_suffix_from(sl: BlockStmtSlice, rel_start: int) -> BlockStmtSlice {
+  block_stmt_slice_subrange(sl, rel_start, block_stmt_slice_len(sl))
+}
+
+/// Payload for `#seq` inside [BranchSpec].
+struct BranchSeq { stmts: BlockStmtSlice, tail: ExprId | #none, prefix_discard: ExprId | #none, span: Span }
+
+/// Branch body representation shared by regular `if` and guard-clause blocks.
+///
+/// Mirrors `crates/zed-check/src/elab/block_plan.rs::BranchSpec`.
+type BranchSpec = #expr(ExprId) | #seq(BranchSeq) | #unit;
+
+/// Payload for `#guardIf` inside [BlockEnding].
+struct GuardIfEnding { cond: ExprId, then_spec: BranchSpec, else_spec: BranchSpec, span: Span }
+
+/// Payload for `#guardDiscard` inside [BlockEnding].
+struct GuardDiscardEnding {
+  value_expr: ExprId,
+  targets: [BindTarget],
+  wild_tuple_slots: [int] | #none,
+  rest_stmts: BlockStmtSlice,
+  tail: ExprId | #none,
+  stmt_span: Span,
+}
+
+/// How a planned block terminates.
+///
+/// Mirrors `crates/zed-check/src/elab/block_plan.rs::BlockEnding`.
+type BlockEnding = #tail(ExprId | #none)
+  | #directReturn(StmtId)
+  | #guardIf(GuardIfEnding)
+  | #guardDiscard(GuardDiscardEnding);
+
+/// Structured plan for lowering a block without dropping guard-clause returns or fallible discards.
+///
+/// Mirrors `crates/zed-check/src/elab/block_plan.rs::BlockPlan`.
+///
+/// ## Fields
+/// - [prefix_stmts]: Prefix statements executed before [ending].
+/// - [ending]: Terminating construct of the block.
+struct BlockPlan { prefix_stmts: BlockStmtSlice, ending: BlockEnding }
+
+/// Returns `true` when [eid] has a statically inferred type carrying explicit loose failure atoms.
+///
+/// Mirrors `crates/zed-check/src/elab/block_plan.rs::expr_has_loose_atoms`.
+expr_has_loose_atoms(typed: TypedUnit, eid: ExprId) -> bool = match typed_expr_type(typed, eid) {
+  #none -> false,
+  ty -> has_explicit_loose_atoms(typed.arena, ty),
+};
+
+/// Returns left-to-right indices of `#wild` tuple slots in [targets] whose projected types may carry explicit
+/// loose failure atoms, or `#none` when no wildcard slot is fallible.
+///
+/// Mirrors `crates/zed-check/src/elab/block_plan.rs::wild_tuple_atom_slots`.
+wild_tuple_atom_slots(typed: TypedUnit, value_expr: ExprId, targets: [BindTarget]) -> [int] | #none {
+  if targets.len <= 1 { #none } else {
+    match typed_expr_type(typed, value_expr) {
+      #none -> #none,
+      ty -> {
+        slots = loop i {
+          initial .acc: [int] = [];
+          while i < targets.len;
+          is_wild = match targets[i] else #outOfBounds -> #wild { #wild -> true, _ -> false };
+          if is_wild && tuple_slot_has_loose_atoms(typed.arena, ty, i) {
+            acc' = acc.push(i);
+          };
+        }.acc;
+        if slots.len == 0 then #none else slots
+      },
+    }
+  }
+}
+
+/// Plans [stmts] and [tail] into prefix statements plus a structured [BlockEnding].
+///
+/// Mirrors `crates/zed-check/src/elab/block_plan.rs::plan_block`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [typed]: Checked `TypedUnit`.
+/// - [stmts]: Active statement slice.
+/// - [tail]: Optional trailing expression.
+/// - [prefix_discard]: Optional leading discarded expression from a guard-clause split.
+/// - [span]: Enclosing block span.
+///
+/// ## Returns
+/// Structured [BlockPlan].
+plan_block(
+  ast: AstArena,
+  typed: TypedUnit,
+  stmts: BlockStmtSlice,
+  tail: ExprId | #none,
+  prefix_discard: ExprId | #none,
+  span: Span,
+) -> BlockPlan {
+  match prefix_discard {
+    #none -> scan_plan_stmts(ast, typed, stmts, tail, span),
+    pd -> if expr_has_loose_atoms(typed, pd) {
+      BlockPlan(
+        prefix_stmts: block_stmt_slice_empty(stmts.block_expr),
+        ending: #guardDiscard(
+          GuardDiscardEnding(
+            value_expr: pd,
+            targets: [#wild],
+            wild_tuple_slots: #none,
+            rest_stmts: stmts,
+            tail:,
+            stmt_span: span,
+          ),
+        ),
+      )
+    } else { scan_plan_stmts(ast, typed, stmts, tail, span) },
+  }
+}
+
+/// Scans [stmts] for the earliest `return`, diverging guard `if`, or fallible discard statement.
+local scan_plan_stmts(
+  ast: AstArena,
+  typed: TypedUnit,
+  stmts: BlockStmtSlice,
+  tail: ExprId | #none,
+  span: Span,
+) -> BlockPlan {
+  ids = block_stmt_slice_resolve(ast, stmts);
+  found = loop i {
+    initial .plan: BlockPlan | #none = #none;
+    while i < ids.len && match plan { #none -> true, _ -> false };
+    sid = ids[i] else #outOfBounds -> -1;
+    sp = match arena_stmt_span(ast, sid) { #none -> span, s -> s };
+    plan' = classify_plan_stmt(ast, typed, stmts, i, sid, tail, sp, span);
+  }.plan;
+  match found { #none -> BlockPlan(prefix_stmts: stmts, ending: #tail(tail)), p -> p }
+}
+
+/// Classifies statement `i` as a terminating plan split or `#none` to continue scanning prefix statements.
+local classify_plan_stmt(
+  ast: AstArena,
+  typed: TypedUnit,
+  stmts: BlockStmtSlice,
+  i: int,
+  sid: StmtId,
+  tail: ExprId | #none,
+  sp: Span,
+  blk_span: Span,
+) -> BlockPlan | #none = match arena_stmt(ast, sid) {
+  #return(_) -> BlockPlan(prefix_stmts: block_stmt_slice_subrange(stmts, 0, i), ending: #directReturn(sid)),
+  #expr(sub) -> classify_expr_plan_stmt(ast, typed, stmts, i, sub, tail, sp, blk_span),
+  #bind(b) -> classify_bind_plan_stmt(typed, stmts, i, b.targets, b.value, tail, sp),
+  _ -> #none,
+};
+
+/// Classifies an `#expr(sub)` statement for guard-clause `if` or fallible discard splitting.
+local classify_expr_plan_stmt(
+  ast: AstArena,
+  typed: TypedUnit,
+  stmts: BlockStmtSlice,
+  i: int,
+  sub: ExprId,
+  tail: ExprId | #none,
+  sp: Span,
+  blk_span: Span,
+) -> BlockPlan | #none = match arena_expr(ast, sub) {
+  #if(ix) -> {
+    then_ret = expr_always_returns(ast, ix.then_branch);
+    else_ret = match ix.else_branch { #none -> false, eb -> expr_always_returns(ast, eb) };
+    if then_ret || else_ret {
+      rest = block_stmt_slice_suffix_from(stmts, i + 1);
+      t_spec: BranchSpec = if then_ret { #expr(ix.then_branch) } else {
+        #seq(BranchSeq(stmts: rest, tail:, prefix_discard: ix.then_branch, span: blk_span))
+      };
+      e_spec: BranchSpec = match ix.else_branch {
+        #none -> #seq(BranchSeq(stmts: rest, tail:, prefix_discard: #none, span: blk_span)),
+        eb -> if else_ret { #expr(eb) } else {
+          #seq(BranchSeq(stmts: rest, tail:, prefix_discard: eb, span: blk_span))
+        },
+      };
+      BlockPlan(
+        prefix_stmts: block_stmt_slice_subrange(stmts, 0, i),
+        ending: #guardIf(GuardIfEnding(cond: ix.cond, then_spec: t_spec, else_spec: e_spec, span: sp)),
+      )
+    } else if expr_has_loose_atoms(typed, sub) {
+      make_guard_discard_plan(stmts, i, sub, [#wild], #none, tail, sp)
+    } else { #none }
+  },
+  _ -> if expr_has_loose_atoms(typed, sub) {
+    make_guard_discard_plan(stmts, i, sub, [#wild], #none, tail, sp)
+  } else { #none },
+};
+
+/// Classifies a `#bind` statement for fallible wildcard discard splitting.
+local classify_bind_plan_stmt(
+  typed: TypedUnit,
+  stmts: BlockStmtSlice,
+  i: int,
+  targets: [BindTarget],
+  val_e: ExprId,
+  tail: ExprId | #none,
+  sp: Span,
+) -> BlockPlan | #none {
+  single_wild = targets.len == 1 && match targets[0] else #outOfBounds -> #wild { #wild -> true, _ -> false };
+  if single_wild && expr_has_loose_atoms(typed, val_e) {
+    make_guard_discard_plan(stmts, i, val_e, targets, #none, tail, sp)
+  } else {
+    match wild_tuple_atom_slots(typed, val_e, targets) {
+      #none -> #none,
+      wslots -> make_guard_discard_plan(stmts, i, val_e, targets, wslots, tail, sp),
+    }
+  }
+}
+
+/// Builds a `#guardDiscard` [BlockPlan] splitting [stmts] around index [i].
+local make_guard_discard_plan(
+  stmts: BlockStmtSlice,
+  i: int,
+  value_expr: ExprId,
+  targets: [BindTarget],
+  wild_tuple_slots: [int] | #none,
+  tail: ExprId | #none,
+  stmt_span: Span,
+) -> BlockPlan = BlockPlan(
+  prefix_stmts: block_stmt_slice_subrange(stmts, 0, i),
+  ending: #guardDiscard(
+    GuardDiscardEnding(
+      value_expr:,
+      targets:,
+      wild_tuple_slots:,
+      rest_stmts: block_stmt_slice_suffix_from(stmts, i + 1),
+      tail:,
+      stmt_span:,
+    ),
+  ),
+);

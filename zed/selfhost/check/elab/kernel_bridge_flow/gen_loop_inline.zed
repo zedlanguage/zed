@@ -1,0 +1,28 @@
+//! Inline local-helper call detection inside named kernel generation loops for `::frames` lookbacks.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_inline.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import check.elab.kernel_bridge_step.{KernelLowerer};
+
+/// Descriptor for an inlineable local helper call inside a named kernel generation loop.
+struct KInlineLoopCall { callee_def: DefId, loop_name: SymId }
+
+/// Checks whether top-level/local callee [callee_def] inside active loop [loop_name] has a recorded
+/// `KFuncInfo` eligible for inline lookback expansion.
+///
+/// Mirrors `try_match_kinline_loop_call` in `gen_loop_inline.rs`.
+try_match_kinline_loop_call(
+  ctx: KernelLowerer,
+  callee_def: DefId,
+  loop_name: SymId | #none,
+) -> KInlineLoopCall | #none = match loop_name {
+  #none -> #none,
+  lname -> match ctx.func_infos.get(callee_def.raw) {
+    #notFound -> #none,
+    info -> if !info.is_method then KInlineLoopCall(callee_def:, loop_name: lname) else #none,
+  },
+};

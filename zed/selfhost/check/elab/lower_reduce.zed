@@ -1,0 +1,153 @@
+//! ZIR lowering for deterministic parallel reductions (`xs >< op`, `xs >< (+)`) via structured `Theta` folds
+//! over arrays and maps.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_reduce.rs
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  binop_to_prim,
+  pop_val,
+  zir_create_region,
+  zir_emit_apply,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import check.s4_core.util.{get_int_or};
+
+import check.s4_core.zir_step_types.{ZirReduceStep};
+
+/// Extracts the element semantic `TypeId` from a collection type (`#array`, `#set`, `#range`, `#morphism`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_reduce.rs::extract_coll_elem_ty`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [coll_ty]: Collection semantic `TypeId`.
+///
+/// ## Returns
+/// Element `TypeId`, or `arena.any` if unknown.
+extract_coll_elem_ty(arena: TypeArena, coll_ty: TypeId) -> TypeId = match arena_get(arena, coll_ty) {
+  #array(elem, _) -> elem,
+  #set(elem) -> elem,
+  #range(elem, _) -> elem,
+  #morphism(_, _, val_ty, _) -> val_ty,
+  #diff(lhs, _) -> extract_coll_elem_ty(arena, lhs),
+  _ -> arena.any,
+};
+
+/// Unwraps `#opFunc(op)` when [rhs] is a parenthesized operator value `(+)`, `(*)`, etc.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_reduce.rs::unwrap_op_func`.
+unwrap_op_func(ast: AstArena, rhs: ExprId) -> BinOp | #none = match arena_expr(ast, rhs) {
+  #opFunc(op) -> op,
+  #annotated(an) -> unwrap_op_func(ast, an.expr),
+  _ -> #none,
+};
+
+/// Advances one step of ZIR reduction (`xs >< op`) lowering, emitting a canonical `Theta` loop folding the
+/// collection elements with either a primitive operator or closure application.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_reduce.rs::run_zir_reduce`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [st]: Current `ZirReduceStep`.
+/// - [work]: Active worklist stack.
+/// - [vals]: Active SSA value stack.
+///
+/// ## Returns
+/// Triple `(updated_ctx, updated_work, updated_vals)`.
+run_zir_reduce(ctx: ZirLowerer, st: ZirReduceStep, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) {
+  if !st.has_lhs {
+    (v_rest, lhs_v) = pop_val(vals);
+    match unwrap_op_func(ctx.ast, st.rhs) {
+      #none -> {
+        next_st = st with { has_lhs = true, lhs_val = lhs_v };
+        (ctx, work.push(#reduce(next_st)).push(#enterExpr(st.rhs)), v_rest)
+      },
+      bop -> {
+        (c1, out_v) = emit_prim_reduce_theta(ctx, lhs_v, bop, st);
+        (c1, work, v_rest.push(out_v))
+      },
+    }
+  } else {
+    (v_rest, fn_v) = pop_val(vals);
+    (c1, out_v) = emit_fn_reduce_theta(ctx, st.lhs_val, fn_v, st);
+    (c1, work, v_rest.push(out_v))
+  }
+}
+
+/// Emits a `Theta` fold applying primitive [bop] over array elements `0..len`.
+local emit_prim_reduce_theta(ctx: ZirLowerer, arr_v: ValueId, bop: BinOp, st: ZirReduceStep) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  parent = ctx.cur_region;
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c1, len_v) = zir_emit_prim(ctx, parent, #arrayLen, [arr_v], int_f, st.span);
+  (c2, zero_v) = zir_emit_const(c1, parent, #int(0), int_f, st.span);
+  (c3, one_v) = zir_emit_const(c2, parent, #int(1), int_f, st.span);
+  (c4, init_acc) = zir_emit_prim(c3, parent, #arrayGet, [arr_v, zero_v], st.fact, st.span);
+  specs = [param_spec_new(int_f), param_spec_new(st.fact)];
+  (c5, body_rid, pvals) = zir_create_region(c4, #thetaBody, specs);
+  idx_p = get_int_or(pvals, 0, 0);
+  acc_p = get_int_or(pvals, 1, 0);
+  (c6, elem_v) = zir_emit_prim(c5, body_rid, #arrayGet, [arr_v, idx_p], st.fact, st.span);
+  op: PrimOp = match binop_to_prim(bop) { #none -> #add, p -> p };
+  (c7, next_acc) = zir_emit_prim(c6, body_rid, op, [acc_p, elem_v], st.fact, st.span);
+  (c8, next_idx) = zir_emit_prim(c7, body_rid, #add, [idx_p, one_v], int_f, st.span);
+  (c9, cond_v) = zir_emit_prim(c8, body_rid, #lt, [next_idx, len_v], bool_f, st.span);
+  c10 = zir_set_region_results(c9, body_rid, [cond_v, next_idx, next_acc]);
+  (c11, outs) = zir_emit_theta(c10, parent, body_rid, [one_v, init_acc], [int_f, st.fact], st.span);
+  (c11, get_int_or(outs, 1, init_acc))
+}
+
+/// Emits a `Theta` fold applying closure [fn_v] over array elements `0..len`.
+local emit_fn_reduce_theta(ctx: ZirLowerer, arr_v: ValueId, fn_v: ValueId, st: ZirReduceStep) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  parent = ctx.cur_region;
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c1, len_v) = zir_emit_prim(ctx, parent, #arrayLen, [arr_v], int_f, st.span);
+  (c2, zero_v) = zir_emit_const(c1, parent, #int(0), int_f, st.span);
+  (c3, one_v) = zir_emit_const(c2, parent, #int(1), int_f, st.span);
+  (c4, init_acc) = zir_emit_prim(c3, parent, #arrayGet, [arr_v, zero_v], st.fact, st.span);
+  specs = [param_spec_new(int_f), param_spec_new(st.fact)];
+  (c5, body_rid, pvals) = zir_create_region(c4, #thetaBody, specs);
+  idx_p = get_int_or(pvals, 0, 0);
+  acc_p = get_int_or(pvals, 1, 0);
+  (c6, elem_v) = zir_emit_prim(c5, body_rid, #arrayGet, [arr_v, idx_p], edge_fact_unknown(), st.span);
+  (c7, next_acc) = zir_emit_apply(c6, body_rid, #indirect, [fn_v, acc_p, elem_v], st.fact, st.span);
+  (c8, next_idx) = zir_emit_prim(c7, body_rid, #add, [idx_p, one_v], int_f, st.span);
+  (c9, cond_v) = zir_emit_prim(c8, body_rid, #lt, [next_idx, len_v], bool_f, st.span);
+  c10 = zir_set_region_results(c9, body_rid, [cond_v, next_idx, next_acc]);
+  (c11, outs) = zir_emit_theta(c10, parent, body_rid, [one_v, init_acc], [int_f, st.fact], st.span);
+  (c11, get_int_or(outs, 1, init_acc))
+}

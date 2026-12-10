@@ -1,0 +1,452 @@
+//! Per-unit DAG-memoized `TypeId` -> `EdgeFact` lowering cache (`O(|DAG|)` over shared type-DAG prefixes).
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/ty_cache.rs
+
+import domains.product.{IntDomain};
+
+import intern.interner.{SymId};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.facts.{
+  DomainSummary,
+  EdgeFact,
+  IntInterval,
+  OptCongruence,
+  OptFiniteSet,
+  OptInterval,
+  ZirRecordField,
+  ZirType,
+  congruence_new,
+  domain_summary_bottom,
+  edge_fact_typed,
+  edge_fact_unknown,
+  edge_fact_with_domain,
+};
+
+/// Internal integer-domain extraction result during DAG memoization.
+local type IntExtract = #nonInt | #empty | #unknown | #dom(IntDomain);
+
+/// Reusable per-unit memoization cache for translating semantic `TypeId`s into `EdgeFact`s.
+///
+/// Mirrors `crate::elab::block_elab::ty_cache::TypeFactCache`.
+///
+/// ## Fields
+/// - [zir_ty]: Memoized `TypeId.raw -> ZirType`.
+/// - [int_dom]: Memoized `TypeId.raw -> IntExtract`.
+/// - [facts]: Memoized `TypeId.raw -> EdgeFact`.
+struct TypeFactCache { zir_ty: Map(int, ZirType), int_dom: Map(int, IntExtract), facts: Map(int, EdgeFact) }
+
+/// Creates an empty [TypeFactCache].
+type_fact_cache_new() -> TypeFactCache = TypeFactCache(zir_ty: Map(), int_dom: Map(), facts: Map());
+
+/// Deduplicates a union arm list of `ZirType` values preserving first-encounter order.
+///
+/// Mirrors `crate::elab::lower_ty::dedup_zir_union`.
+///
+/// ## Params
+/// - [raw]: Un-deduplicated union arm list.
+///
+/// ## Returns
+/// Deduplicated `[ZirType]`.
+dedup_zir_union(raw: [ZirType]) -> [ZirType] = loop i {
+  initial .dedup: [ZirType] = [];
+  initial seen_tags: Set(int) = Set();
+  initial seen_atoms: Set(int) = Set();
+  while i < raw.len;
+  item = raw[i] else #outOfBounds -> #unknown;
+  tag = scalar_zir_tag(item);
+  if tag >= 0 {
+    if !seen_tags.contains(tag) {
+      seen_tags' = seen_tags.insert(tag);
+      dedup' = dedup.push(item);
+    };
+  } else {
+    match item {
+      #atomAny -> if !seen_atoms.contains(-1) {
+        seen_atoms' = seen_atoms.insert(-1);
+        dedup' = dedup.push(item);
+      },
+      #atomSym(s) -> if !seen_atoms.contains(s.raw) {
+        seen_atoms' = seen_atoms.insert(s.raw);
+        dedup' = dedup.push(item);
+      },
+      other -> if !contains_zir_ty(dedup, other) {
+        dedup' = dedup.push(other);
+      },
+    };
+  };
+}.dedup;
+
+/// Maps scalar `ZirType` variants to compact tag codes (`-1` for atoms/compounds).
+local scalar_zir_tag(t: ZirType) -> int = match t {
+  #unit -> 0,
+  #bool -> 1,
+  #int -> 2,
+  #rat -> 3,
+  #f32 -> 4,
+  #f64 -> 5,
+  #str -> 6,
+  #bytes -> 7,
+  #unknown -> 8,
+  _ -> -1,
+};
+
+/// Structural containment check for compound `ZirType` union arms.
+local contains_zir_ty(xs: [ZirType], target: ZirType) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  cur = xs[i] else #outOfBounds -> #unknown;
+  if zir_type_eq(cur, target) {
+    hit' = true;
+  };
+}.hit;
+
+/// Selects the best representative arm from an intersection type for ZIR lowering.
+///
+/// Mirrors `crate::elab::lower_ty::pick_inter_representative`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [arms]: Intersection arm `TypeId`s.
+///
+/// ## Returns
+/// Selected representative `TypeId`.
+pick_inter_representative(arena: TypeArena, arms: [TypeId]) -> TypeId {
+  int_arm = loop i {
+    initial .found: TypeId | #none = #none;
+    while i < arms.len && match found { #none -> true, _ -> false };
+    a = arms[i] else #outOfBounds -> arena.any;
+    found' = match arena_get(arena, a) { #int(_) -> a, _ -> found };
+  }.found;
+  match int_arm {
+    #none -> {
+      pos_arm = loop i {
+        initial .found: TypeId | #none = #none;
+        while i < arms.len && match found { #none -> true, _ -> false };
+        a = arms[i] else #outOfBounds -> arena.any;
+        found' = match arena_get(arena, a) { #any -> found, #neg(_) -> found, _ -> a };
+      }.found;
+      match pos_arm { #none -> arms[0] else #outOfBounds -> arena.any, p -> p }
+    },
+    ia -> ia,
+  }
+}
+
+/// Converts a semantic `IntDomain` into a canonical ZIR `DomainSummary`, or `#none` when top.
+///
+/// Mirrors `crate::elab::lower_ty::int_domain_to_summary`.
+///
+/// ## Params
+/// - [dom]: Semantic `IntDomain`.
+///
+/// ## Returns
+/// Compact `DomainSummary` or `#none` for unbounded integer top.
+int_domain_to_summary(dom: IntDomain) -> DomainSummary | #none {
+  iv_res: #bottom | #ok(OptInterval) = match dom.interval {
+    #empty -> #bottom,
+    #range(lo, hi) -> {
+      lo_opt: #none | #some(int) = match lo { #finite(v) -> #some(v), _ -> #none };
+      hi_opt: #none | #some(int) = match hi { #finite(v) -> #some(v), _ -> #none };
+      has_lo = match lo_opt { #none -> false, #some(_) -> true };
+      has_hi = match hi_opt { #none -> false, #some(_) -> true };
+      if !has_lo && !has_hi then #ok(#none) else #ok(IntInterval(lo: lo_opt, hi: hi_opt))
+    },
+  };
+  match iv_res {
+    #bottom -> domain_summary_bottom(),
+    #ok(interval) -> {
+      c_raw = dom.congruence;
+      congruence: OptCongruence = if c_raw.modulus == 1 { #none } else {
+        congruence_new(c_raw.residue, c_raw.modulus)
+      };
+      finite_set: OptFiniteSet = match dom.finite { #none -> #none, #some(fs) -> #some(fs.elems) };
+      no_iv = match interval { #none -> true, _ -> false };
+      no_cg = match congruence { #none -> true, _ -> false };
+      no_fs = match finite_set { #none -> true, _ -> false };
+      if no_iv && no_cg && no_fs { #none } else {
+        DomainSummary(interval:, congruence:, finite_set:, is_bottom: false)
+      }
+    },
+  }
+}
+
+/// Unary collection wrapper tag for iterative ZIR type lowering.
+local type UnaryCollTy = #array | #set | #range;
+
+/// Post-order completion frame for iterative `TypeId -> ZirType` lowering.
+local type TyFrame = #unary(UnaryCollTy) | #map | #tuple(int) | #record([SymId]) | #union(int) | #fnTy(int);
+
+/// Worklist item for iterative DAG-memoized `TypeId -> ZirType` lowering.
+local type TyStep = #enter(TypeId) | #alias(TypeId) | #finish(TypeId, TyFrame);
+
+/// Lowers [root] into an `EdgeFact` using a fresh local DAG cache.
+///
+/// Mirrors `crate::elab::block_elab::ty_cache::lower_type_to_edge_fact_dag`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [root]: Semantic `TypeId`.
+///
+/// ## Returns
+/// Lowered `EdgeFact`.
+lower_type_to_edge_fact_dag(arena: TypeArena, root: TypeId) -> EdgeFact {
+  (_, fact) = cache_lower_fact(type_fact_cache_new(), arena, root);
+  fact
+}
+
+/// Lowers optional [ty] using [cache], returning `edge_fact_unknown()` on `#none`.
+cache_lower_opt(cache: TypeFactCache, arena: TypeArena, ty: TypeId | #none) -> (
+  TypeFactCache,
+  EdgeFact,
+) = match ty { #none -> (cache, edge_fact_unknown()), t -> cache_lower_fact(cache, arena, t) };
+
+/// Read-only lookup on [cache], falling back to a local DAG pass on miss.
+cache_lower_opt_readonly(cache: TypeFactCache, arena: TypeArena, ty: TypeId | #none) -> EdgeFact = match ty {
+  #none -> edge_fact_unknown(),
+  t -> match cache.facts.get(t.raw) { #notFound -> lower_type_to_edge_fact_dag(arena, t), f -> f },
+};
+
+/// Lowers [root] into an `EdgeFact`, reusing and extending [cache].
+///
+/// Mirrors `TypeFactCache::lower_fact`.
+///
+/// ## Params
+/// - [cache]: Active [TypeFactCache].
+/// - [arena]: Semantic `TypeArena`.
+/// - [root]: Target `TypeId`.
+///
+/// ## Returns
+/// Pair `(updated_cache, EdgeFact)`.
+cache_lower_fact(cache: TypeFactCache, arena: TypeArena, root: TypeId) -> (
+  TypeFactCache,
+  EdgeFact,
+) = match cache.facts.get(root.raw) {
+  #notFound -> {
+    (zt_map, zty) = lower_zir_type_cached(arena, root, cache.zir_ty);
+    (id_map, dom_opt) = extract_domain_summary_cached(arena, root, cache.int_dom);
+    fact0 = edge_fact_typed(zty);
+    fact = match dom_opt { #none -> fact0, d -> edge_fact_with_domain(fact0, d) };
+    next_cache = cache with { zir_ty = zt_map, int_dom = id_map, facts = cache.facts.set(root.raw, fact) };
+    (next_cache, fact)
+  },
+  cached -> (cache, cached),
+};
+
+/// Iteratively translates [root] to `ZirType` with memoization in [cache].
+local lower_zir_type_cached(arena: TypeArena, root: TypeId, cache: Map(int, ZirType)) -> (
+  Map(int, ZirType),
+  ZirType,
+) = match cache.get(root.raw) {
+  #notFound -> {
+    empty_w: [TyStep] = [];
+    st = loop {
+      initial work: [TyStep] = [#enter(root)];
+      initial .vals: [ZirType] = [];
+      initial .zt = cache;
+      while work.len > 0;
+      (w0, step) = work.pop() else #empty -> (empty_w, #alias(root));
+      match step {
+        #enter(id) -> match zt.get(id.raw) {
+          #notFound -> {
+            (w1, v1, zt1) = enter_type_node(arena, id, w0, vals, zt);
+            work' = w1;
+            vals' = v1;
+            zt' = zt1;
+          },
+          hit -> {
+            work' = w0;
+            vals' = vals.push(hit);
+          },
+        },
+        #alias(id) -> {
+          ty = vals[vals.len - 1] else #outOfBounds -> #unknown;
+          work' = w0;
+          zt' = zt.set(id.raw, ty);
+        },
+        #finish(id, frame) -> {
+          (v1, ty) = finish_type_frame(frame, vals);
+          work' = w0;
+          vals' = v1.push(ty);
+          zt' = zt.set(id.raw, ty);
+        },
+      };
+    };
+    out = st.vals[st.vals.len - 1] else #outOfBounds -> #unknown;
+    (st.zt, out)
+  },
+  hit -> (cache, hit),
+};
+
+/// Expands one `TypeNode` into immediate values or post-order frames.
+local enter_type_node(
+  arena: TypeArena,
+  id: TypeId,
+  work: [TyStep],
+  vals: [ZirType],
+  zt: Map(int, ZirType),
+) -> ([TyStep], [ZirType], Map(int, ZirType)) = match arena_get(arena, id) {
+  #unit -> (work, vals.push(#unit), zt.set(id.raw, #unit)),
+  #bool -> (work, vals.push(#bool), zt.set(id.raw, #bool)),
+  #boolLit(_) -> (work, vals.push(#bool), zt.set(id.raw, #bool)),
+  #int(_) -> (work, vals.push(#int), zt.set(id.raw, #int)),
+  #rat -> (work, vals.push(#rat), zt.set(id.raw, #rat)),
+  #float(fd) -> {
+    ft: ZirType = match fd.kind { #f32 -> #f32, _ -> #f64 };
+    (work, vals.push(ft), zt.set(id.raw, ft))
+  },
+  #utf8String -> (work, vals.push(#str), zt.set(id.raw, #str)),
+  #bytes -> (work, vals.push(#bytes), zt.set(id.raw, #bytes)),
+  #anyAtom -> (work, vals.push(#atomAny), zt.set(id.raw, #atomAny)),
+  #atom(tag) -> (work, vals.push(#atomSym(SymId(raw: tag))), zt.set(id.raw, #atomSym(SymId(raw: tag)))),
+  #atomPayload(tag, _) -> (
+    work,
+    vals.push(#atomSym(SymId(raw: tag))),
+    zt.set(id.raw, #atomSym(SymId(raw: tag))),
+  ),
+  #array(elem, _) -> (work.push(#finish(id, #unary(#array))).push(#enter(elem)), vals, zt),
+  #set(elem) -> (work.push(#finish(id, #unary(#set))).push(#enter(elem)), vals, zt),
+  #range(elem, _) -> (work.push(#finish(id, #unary(#range))).push(#enter(elem)), vals, zt),
+  #morphism(_, perm, val_ty, _) -> (
+    work.push(#finish(id, #map)).push(#enter(val_ty)).push(#enter(perm)),
+    vals,
+    zt,
+  ),
+  #tuple(elems) -> (push_enter_rev(work.push(#finish(id, #tuple(elems.len))), elems), vals, zt),
+  #record(rec) -> {
+    names = loop i {
+      initial .acc: [SymId] = [];
+      while i < rec.fields.len;
+      f = rec.fields[i] else #outOfBounds -> RecordField(name: 0, ty: arena.any);
+      acc' = acc.push(SymId(raw: f.name));
+    }.acc;
+    ftys = loop i {
+      initial .acc: [TypeId] = [];
+      while i < rec.fields.len;
+      f = rec.fields[i] else #outOfBounds -> RecordField(name: 0, ty: arena.any);
+      acc' = acc.push(f.ty);
+    }.acc;
+    (push_enter_rev(work.push(#finish(id, #record(names))), ftys), vals, zt)
+  },
+  #fnTy(params, ret) -> {
+    w1 = work.push(#finish(id, #fnTy(params.len))).push(#enter(ret));
+    (push_enter_rev(w1, params), vals, zt)
+  },
+  #union(arms) -> (push_enter_rev(work.push(#finish(id, #union(arms.len))), arms), vals, zt),
+  #inter(arms) -> (work.push(#alias(id)).push(#enter(pick_inter_representative(arena, arms))), vals, zt),
+  #diff(lhs, _) -> (work.push(#alias(id)).push(#enter(lhs)), vals, zt),
+  _ -> (work, vals.push(#unknown), zt.set(id.raw, #unknown)),
+};
+
+/// Pushes `#enter(t)` for [items] in reverse order so they pop left-to-right.
+local push_enter_rev(work: [TyStep], items: [TypeId]) -> [TyStep] = loop i {
+  initial .w = work;
+  while i < items.len;
+  t = items[items.len - 1 - i] else #outOfBounds -> TypeId(raw: 0);
+  w' = w.push(#enter(t));
+}.w;
+
+/// Pops `count` elements from [vals], returning `(remaining, popped_in_order)`.
+local pop_n_ztypes(vals: [ZirType], count: int) -> ([ZirType], [ZirType]) {
+  n = vals.len;
+  start = if count >= n then 0 else n - count;
+  (vals.slice(0, start), vals.slice(start, n))
+}
+
+/// Finishes one post-order compound [TyFrame].
+local finish_type_frame(frame: TyFrame, vals: [ZirType]) -> ([ZirType], ZirType) = match frame {
+  #unary(kind) -> {
+    (rest, popped) = pop_n_ztypes(vals, 1);
+    elem = popped[0] else #outOfBounds -> #unknown;
+    ty: ZirType = match kind { #array -> #array(elem), #set -> #set(elem), #range -> #range(elem) };
+    (rest, ty)
+  },
+  #map -> {
+    (rest, popped) = pop_n_ztypes(vals, 2);
+    k = popped[0] else #outOfBounds -> #unknown;
+    v = popped[1] else #outOfBounds -> #unknown;
+    (rest, #map(k, v))
+  },
+  #tuple(n) -> {
+    (rest, items) = pop_n_ztypes(vals, n);
+    (rest, #tuple(items))
+  },
+  #record(names) -> {
+    (rest, tys) = pop_n_ztypes(vals, names.len);
+    fields = loop i {
+      initial .acc: [ZirRecordField] = [];
+      while i < names.len;
+      fnm = names[i] else #outOfBounds -> SymId(raw: 0);
+      fty = tys[i] else #outOfBounds -> #unknown;
+      acc' = acc.push(ZirRecordField(field: fnm, ty: fty));
+    }.acc;
+    (rest, #record(fields))
+  },
+  #union(n) -> {
+    (rest, raw) = pop_n_ztypes(vals, n);
+    dedup = dedup_zir_union(raw);
+    ty: ZirType = if dedup.len == 0 { #unknown } else if dedup.len == 1 {
+      dedup[0] else #outOfBounds -> #unknown
+    } else { #union(dedup) };
+    (rest, ty)
+  },
+  #fnTy(n) -> {
+    (rest, all) = pop_n_ztypes(vals, n + 1);
+    params = all.slice(0, n);
+    ret = all[n] else #outOfBounds -> #unknown;
+    (rest, #func(params, [ret]))
+  },
+};
+
+/// Extracts an optional `DomainSummary` for integer/never types with memoization.
+local extract_domain_summary_cached(arena: TypeArena, root: TypeId, cache: Map(int, IntExtract)) -> (
+  Map(int, IntExtract),
+  DomainSummary | #none,
+) {
+  (c1, ext) = extract_int_domain(arena, root, cache);
+  dom: DomainSummary | #none = match ext {
+    #empty -> domain_summary_bottom(),
+    #dom(d) -> int_domain_to_summary(d),
+    _ -> #none,
+  };
+  (c1, dom)
+}
+
+/// Extracts an [IntExtract] summary directly from [root] (iteratively unwrapping `Diff` and `Inter`).
+local extract_int_domain(arena: TypeArena, root: TypeId, cache: Map(int, IntExtract)) -> (
+  Map(int, IntExtract),
+  IntExtract,
+) = match cache.get(root.raw) {
+  #notFound -> {
+    res: IntExtract = loop {
+      initial cur = root;
+      initial .out: IntExtract = #unknown;
+      initial .done = false;
+      while !done;
+      match arena_get(arena, cur) {
+        #never -> {
+          out' = #empty;
+          done' = true;
+        },
+        #int(d) -> {
+          out' = #dom(d);
+          done' = true;
+        },
+        #diff(lhs, _) -> {
+          cur' = lhs;
+        },
+        #inter(arms) -> {
+          cur' = pick_inter_representative(arena, arms);
+        },
+        _ -> {
+          out' = #nonInt;
+          done' = true;
+        },
+      };
+    }.out;
+    (cache.set(root.raw, res), res)
+  },
+  hit -> (cache, hit),
+};

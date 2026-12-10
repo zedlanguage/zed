@@ -1,0 +1,75 @@
+//! Block-local function, binding, and indexed declaration lowering coordination for ZIR and kernel bridge.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{TermArena, term_alloc_spanned};
+
+import kernel.value_types.{TermId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_decl};
+
+import syntax.ast.ids.{DeclId};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_bind_def, zir_emit_lambda, zir_set_region_results};
+
+/// Completion payload for a lifted block-local function in `ZirLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::LocalFuncStep`.
+struct LocalFuncStep {
+  def_id: DefId,
+  name: SymId,
+  body_rid: RegionId,
+  param_count: int,
+  captures: [ValueId],
+  fn_fact: EdgeFact,
+  span: Span,
+}
+
+/// Closes [step.body_rid], emits a `#lambda` closure, and binds `step.def_id` in [ctx].
+///
+/// Mirrors `finish_zir_local_func`.
+finish_zir_local_func(ctx: ZirLowerer, step: LocalFuncStep, body_val: ValueId) -> ZirLowerer {
+  c1 = zir_set_region_results(ctx, step.body_rid, [body_val]);
+  (c2, lam_v) = zir_emit_lambda(
+    c1,
+    c1.cur_region,
+    step.body_rid,
+    step.param_count,
+    step.captures,
+    step.fn_fact,
+    step.span,
+  );
+  zir_bind_def(c2, step.def_id, step.name, lam_v)
+}
+
+/// Wraps kernel [body] in `Term::Let { name, value, body }`.
+///
+/// Mirrors `wrap_kdef_let`.
+wrap_kdef_let(ta: TermArena, name: SymId, value: TermId, body: TermId, span: Span) -> (
+  TermArena,
+  TermId,
+) = term_alloc_spanned(ta, #letBind(name, value, body), span);
+
+/// Emits a kernel `#lambda` term for local function declaration [decl_id].
+///
+/// Mirrors `enter_klambda_impl` / `enter_kernel_local_decl`.
+emit_klambda_term(ta: TermArena, param_syms: [SymId], body_term: TermId, span: Span) -> (
+  TermArena,
+  TermId,
+) = term_alloc_spanned(ta, #lambda(param_syms, body_term), span);
+
+/// Returns `true` when [decl_id] is a nested `#function` declaration inside [ctx.ast].
+is_local_func_decl(ctx: ZirLowerer, decl_id: DeclId) -> bool = match arena_decl(ctx.ast, decl_id) {
+  #function(_) -> true,
+  _ -> false,
+};

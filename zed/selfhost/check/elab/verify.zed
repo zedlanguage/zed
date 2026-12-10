@@ -1,0 +1,231 @@
+//! Checked end-to-end elaboration entrypoint (`elab-check`, `R1-07b`, `F-11`, `R9-04b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/verify.rs
+//!
+//! Enforces the hard compiler invariant that Zed NEVER generates IR from untypechecked inputs, guaranteeing
+//! every returned `ZirModule` passes `validate_module`, linear `validate_must_consume`, `plan_module_rc`,
+//! `apply_alias_facts`, and `verify_rc_balance` alongside `lower_unit_to_kernel`.
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{ValueId};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+import zir.validate_ports.consume.{validate_must_consume};
+
+import zir.validate_ports.consume_types.{ConsumeViolation, ConsumeViolationKind, MustConsumeSpec};
+
+import check.elab.{ElabError, ElaboratedUnit, collect_top_decls};
+
+import check.elab.block_elab.resolve_check.{count_blocking_resolve_errors};
+
+import check.elab.kernel_bridge.{lower_unit_to_kernel};
+
+import check.elab.lower_expr_with.{lower_unit_to_zir_with_seeds_and_roots};
+
+import check.elab.reach.{ElabReachRoots};
+
+import check.s4_core.check_facets.{
+  MustConsumeDecl,
+  collect_unit_must_consume_decls,
+  must_consume_to_zir_spec,
+};
+
+import check.s4_core.typed_unit.{TypedUnit};
+
+/// Elaborates a checked unit into a validated, RC-verified `ZirModule`, its `ModuleRcPlan`, and a
+/// differential `KernelOracle`, refusing untypechecked inputs with `#untypecheckedInput`.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::elaborate_checked`.
+elaborate_checked(ast: AstArena, resolved: ResolvedUnit, typed: TypedUnit, interner: StringInterner) -> #ok(
+  ElaboratedUnit,
+)
+  | #err(ElabError) {
+  top_decls = collect_top_decls(ast);
+  elaborate_unit_checked(ast, top_decls, resolved, typed, interner)
+}
+
+/// Elaborates a checked unit using an explicit [top_decls] slice.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::elaborate_unit_checked`.
+elaborate_unit_checked(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+) -> #ok(ElaboratedUnit) | #err(ElabError) = elaborate_unit_checked_with_must_consume(
+  ast,
+  top_decls,
+  resolved,
+  typed,
+  [],
+  interner,
+);
+
+/// Elaborates a checked unit with explicit [extra_must_consume] resource contracts (`F-11`).
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::elaborate_unit_checked_with_must_consume`.
+elaborate_unit_checked_with_must_consume(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  extra_must_consume: [MustConsumeDecl],
+  interner: StringInterner,
+) -> #ok(ElaboratedUnit) | #err(ElabError) = elaborate_unit_checked_with_roots(
+  ast,
+  top_decls,
+  resolved,
+  typed,
+  extra_must_consume,
+  #entryAndExported,
+  interner,
+);
+
+/// Elaborates a checked unit using explicit [top_decls], linear [extra_must_consume] contracts, and an
+/// explicit [roots] live-reachability filter (`R9-04b/tree-shake-pipeline-cg`).
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::elaborate_unit_checked_with_roots`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit tables.
+/// - [typed]: Checked `TypedUnit`.
+/// - [extra_must_consume]: Additional linear resource contracts.
+/// - [roots]: Active `ElabReachRoots` filter.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(ElaboratedUnit)` or `#err(ElabError)`.
+elaborate_unit_checked_with_roots(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  extra_must_consume: [MustConsumeDecl],
+  roots: ElabReachRoots,
+  interner: StringInterner,
+) -> #ok(ElaboratedUnit) | #err(ElabError) {
+  type_errors = typed.error_count;
+  resolve_errors = count_blocking_resolve_errors(ast, resolved, typed, interner);
+  if type_errors > 0 || resolve_errors > 0 { #err(#untypecheckedInput(type_errors + resolve_errors)) } else {
+    match lower_unit_to_zir_with_seeds_and_roots(ast, top_decls, resolved, typed, roots, interner) {
+      #err(e) -> #err(e),
+      #ok(zir_res) -> match validate_module(zir_res.module) {
+        #err(ze) -> #err(#zir(ze)),
+        #ok -> {
+          mc_decls = append_mc_decls(
+            collect_unit_must_consume_decls(ast, top_decls, interner),
+            extra_must_consume,
+          );
+          match verify_module_must_consume(zir_res.module, mc_decls, zir_res.mc_seeds) {
+            #err(e) -> #err(e),
+            #ok -> match plan_module_rc(zir_res.module) {
+              #err(re) -> #err(#rcPlan(re)),
+              #ok(rc_plan) -> {
+                m_final = apply_alias_facts(zir_res.module, rc_plan);
+                match verify_rc_balance(m_final, rc_plan) {
+                  #err(re) -> #err(#rcPlan(re)),
+                  #ok -> match lower_unit_to_kernel(ast, top_decls, resolved, typed, interner) {
+                    #err(e) -> #err(e),
+                    #ok(kernel) -> #ok(
+                      ElaboratedUnit(module: m_final, rc_plan:, kernel:, func_ids: zir_res.func_ids),
+                    ),
+                  },
+                }
+              },
+            },
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Appends [extra] onto [base].
+local append_mc_decls(base: [MustConsumeDecl], extra: [MustConsumeDecl]) -> [MustConsumeDecl] = loop i {
+  initial .out = base;
+  while i < extra.len;
+  out' = match extra[i] { #outOfBounds -> out, d -> out.push(d) };
+}.out;
+
+/// Validates linear `mustConsume` resource consumption across [module] without permanently overwriting
+/// `module.edge_facts`.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::verify_module_must_consume`.
+verify_module_must_consume(
+  module: ZirModule,
+  mc_decls: [MustConsumeDecl],
+  mc_seeds: [(ValueId, SymId)],
+) -> #ok | #err(ElabError) {
+  if mc_decls.len == 0 { #ok } else {
+    seeded_facts = loop i {
+      initial .fs = module.edge_facts;
+      while i < mc_seeds.len;
+      (vid, tag) = mc_seeds[i] else #outOfBounds -> (-1, SymId(raw: 0));
+      fs' = if vid >= 0 && vid < fs.len {
+        fs.set(vid, edge_fact_typed(#state(tag))) else #outOfBounds -> []
+      } else { fs };
+    }.fs;
+    specs = loop i {
+      initial .out: [MustConsumeSpec] = [];
+      while i < mc_decls.len;
+      out' = match mc_decls[i] { #outOfBounds -> out, d -> out.push(must_consume_to_zir_spec(d)) };
+    }.out;
+    match validate_must_consume(module with { edge_facts = seeded_facts }, specs) {
+      #ok -> #ok,
+      #err(violations) -> match pick_primary_violation(violations) {
+        #none -> #ok,
+        v -> {
+          msg = must_consume_violation_reason(v.kind);
+          #err(#zir(#portStateViolation(v.region, v.node, v.value, msg)))
+        },
+      },
+    }
+  }
+}
+
+/// Prefers `#unauthorizedConsumer` when multiple violations exist (`verify_module_must_consume`).
+local pick_primary_violation(vs: [ConsumeViolation]) -> ConsumeViolation | #none {
+  unauth = loop i {
+    initial .hit: ConsumeViolation | #none = #none;
+    while i < vs.len && match hit { #none -> true, _ -> false };
+    hit' = match vs[i] { #outOfBounds -> hit, v -> match v.kind { #unauthorizedConsumer(_) -> v, _ -> hit } };
+  }.hit;
+  match unauth { #none -> match vs[0] { #outOfBounds -> #none, v0 -> v0 }, u -> u }
+}
+
+/// Maps a ZIR `ConsumeViolationKind` to its canonical human-readable reason string.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::must_consume_violation_reason`.
+must_consume_violation_reason(kind: ConsumeViolationKind) -> Utf8String = match kind {
+  #emptyConsumerSet -> "mustConsume contract lists no consumers",
+  #unconsumedAtExit -> "mustConsume linear resource unconsumed at exit",
+  #doubleConsumed -> "mustConsume linear resource consumed twice",
+  #unauthorizedConsumer(u) -> if u.is_on_abort { "onAbort handler cannot satisfy normal mustConsume" } else {
+    "mustConsume linear resource passed to unauthorized consumer"
+  },
+  #capturedByLambda -> "mustConsume linear resource captured by closure",
+  #leakedInLoop -> "mustConsume linear resource leaked in loop",
+  #branchConsumptionMismatch -> "branches disagree on consuming mustConsume linear resource",
+  #packedIntoPrimitive -> "mustConsume linear resource packed into primitive",
+};

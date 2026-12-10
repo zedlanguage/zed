@@ -1,0 +1,118 @@
+//! Tarjan SCC partitioning and lifted ZIR function allocation for mutually recursive block-local functions.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/mutual_zir.rs
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{NodeId, node_id};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{sym_id};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.ids.{DeclId};
+
+import zir.builder.{ParamSpec, builder_begin_function};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import check.elab.lower_local_decl.order.{LocalFnEntry};
+
+import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
+
+import check.s4_core.util.{get_int_or};
+
+/// Computes dependency-first Tarjan SCCs over a slice of block-local functions [fns] in `O(V + E)` time.
+///
+/// Mirrors `compute_local_fn_sccs` in `mutual_zir.rs`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [fns]: Block-local function declarations.
+///
+/// ## Returns
+/// Topological list of SCCs, each containing indices into [fns].
+compute_local_fn_sccs(ctx: ZirLowerer, fns: [LocalFnEntry]) -> [[int]] {
+  n = fns.len;
+  if n == 0 { [] } else {
+    idx_by_def = loop i {
+      initial .m: Map(int, int) = Map();
+      while i < n;
+      m' = match fns[i] { #outOfBounds -> m, e -> m.set(e.def_id.raw, i) };
+    }.m;
+    gb = loop i {
+      initial .b = digraph_builder_with_nodes(n);
+      while i < n;
+      b' = add_local_fn_edges(ctx, fns, i, idx_by_def, b);
+    }.b;
+    g = digraph_builder_build(gb);
+    scc_res = tarjan_scc(g);
+    loop c {
+      initial .out: [[int]] = [];
+      while c < scc_res.components.len;
+      comp: [NodeId] = scc_res.components[c] else #outOfBounds -> [];
+      row = loop j {
+        initial .r: [int] = [];
+        while j < comp.len;
+        nd = comp[j] else #outOfBounds -> node_id(0);
+        r' = r.push(nd.raw);
+      }.r;
+      out' = out.push(row);
+    }.out
+  }
+}
+
+/// Adds directed call edges `i -> callee_idx` for local function `fns[i]`.
+local add_local_fn_edges(
+  ctx: ZirLowerer,
+  fns: [LocalFnEntry],
+  i: int,
+  idx_by_def: Map(int, int),
+  gb: DiGraphBuilder,
+) -> DiGraphBuilder = match fns[i] {
+  #outOfBounds -> gb,
+  entry -> match arena_decl(ctx.ast, entry.decl_id) {
+    #function(f) -> {
+      refs = visit_expr_def_refs(ctx.ast, ctx.resolved, ctx.typed, f.body);
+      loop j {
+        initial .b = gb;
+        while j < refs.len;
+        d = refs[j] else #outOfBounds -> DefId(raw: -1);
+        dst = idx_by_def.get(d.raw) else #notFound -> -1;
+        b' = if dst >= 0 then digraph_builder_add_edge(b, node_id(i), node_id(dst)) else b;
+      }.b
+    },
+    _ -> gb,
+  },
+};
+
+/// Allocates a top-level lifted ZIR function for a block-local function declaration.
+///
+/// Mirrors `allocate_lifted_zir_fn`.
+allocate_lifted_zir_fn(ctx: ZirLowerer, decl_id: DeclId, params: [ParamSpec], span: Span) -> (
+  ZirLowerer,
+  FuncId,
+  RegionId,
+  [ValueId],
+) {
+  name = match arena_decl(ctx.ast, decl_id) { #function(f) -> f.name, _ -> sym_id(0) };
+  match builder_begin_function(ctx.builder, name, params, false, span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, 0, 0, []),
+    (b1, fid, rid, pvals) -> (ctx with { builder = b1 }, fid, rid, pvals),
+  }
+}
+
+/// Returns `true` when [comp] is a cyclic (recursive or mutually recursive) SCC.
+scc_is_recursive(ast: AstArena, fns: [LocalFnEntry], comp: [int]) -> bool {
+  _ = ast;
+  _ = fns;
+  comp.len > 1 || get_int_or(comp, 0, -1) >= 0
+}

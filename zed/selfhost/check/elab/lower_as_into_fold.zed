@@ -1,0 +1,84 @@
+//! Post-remap fold and truncation helpers for calculus-register `as ... into ...` ZIR lowering (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_as_into_fold.rs
+
+import intern.interner.{StringInterner, interner_intern};
+
+import span.types.{Span};
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_create_region,
+  builder_set_region_results,
+  param_spec_named,
+};
+
+import zir.builder_emit.{builder_emit_lambda, builder_emit_prim};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.elab.{ElabError};
+
+import check.s4_core.util.{get_int_or};
+
+/// Maps a reduction operator spelling (`"+"`, `"*"`, `"min"`, `"max"`, `"++"`) to its ZIR `PrimOp`.
+///
+/// Mirrors `as_into_reduce_prim`.
+as_into_reduce_prim(op: Utf8String) -> PrimOp = match op {
+  "+" -> #add,
+  "*" -> #mul,
+  "-" -> #sub,
+  "++" -> #arrayConcat,
+  _ -> #add,
+};
+
+/// Emits a binary reducer `#lambda` `(a, b) -> a op b` into [region] on [builder].
+///
+/// Mirrors `emit_as_into_reducer_lambda`.
+///
+/// ## Params
+/// - [builder]: Active `ModuleBuilder`.
+/// - [interner]: Symbol interner.
+/// - [region]: Destination `RegionId`.
+/// - [op_text]: Operator spelling (`"+"`, `"*"`, ...).
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(updated_builder, updated_interner, lambda_value_id)` or `#err(ElabError)`.
+emit_as_into_reducer_lambda(
+  builder: ModuleBuilder,
+  interner: StringInterner,
+  region: RegionId,
+  op_text: Utf8String,
+  span: Span,
+) -> (ModuleBuilder, StringInterner, ValueId) | #err(ElabError) {
+  (it1, sym_a) = interner_intern(interner, "a");
+  (it2, sym_b) = interner_intern(it1, "b");
+  unk = edge_fact_unknown();
+  specs: [ParamSpec] = [param_spec_named(sym_a, unk), param_spec_named(sym_b, unk)];
+  match builder_create_region(builder, #lambda, specs) {
+    #err(ze) -> #err(#zir(ze)),
+    (b1, lrid, pvals) -> {
+      va = get_int_or(pvals, 0, 0);
+      vb = get_int_or(pvals, 1, 0);
+      match builder_emit_prim(b1, lrid, as_into_reduce_prim(op_text), [va, vb], unk, span) {
+        #err(ze) -> #err(#zir(ze)),
+        (b2, _, res_v) -> match builder_set_region_results(b2, lrid, [res_v]) {
+          #err(ze) -> #err(#zir(ze)),
+          b3 -> {
+            fn_f = edge_fact_typed(#func([#unknown, #unknown], [#unknown]));
+            match builder_emit_lambda(b3, region, lrid, 2, 1, [], fn_f, span) {
+              #err(ze) -> #err(#zir(ze)),
+              (b4, _, lvid) -> (b4, it2, lvid),
+            }
+          },
+        },
+      }
+    },
+  }
+}

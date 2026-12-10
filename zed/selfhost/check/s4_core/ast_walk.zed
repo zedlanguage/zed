@@ -1,0 +1,401 @@
+//! Iterative AST child collection, resolved-table lookup helpers, prelude carrier flags, and explicit
+//! loose-atom predicates shared across elaboration passes.
+//!
+//! Mirrors: crates/zed-check/src/{atom_bubble,cone_walk,effects,infer_ctrl/wild,order}.rs helpers.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId, Resolution};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, StringPart};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get};
+
+import types.carrier.{carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
+
+/// Looks up the `Resolution` recorded for expression [eid] in [resolved].
+///
+/// ## Params
+/// - [resolved]: Resolved compilation unit.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `Resolution`, or `#none` when unrecorded.
+resolved_expr_res(resolved: ResolvedUnit, eid: ExprId) -> Resolution | #none = resolved.tables.expr_res.get(
+  eid,
+)
+  else #notFound -> #none;
+
+/// Looks up the primary `DefId` recorded for declaration [did] in [resolved].
+///
+/// ## Params
+/// - [resolved]: Resolved compilation unit.
+/// - [did]: Declaration handle.
+///
+/// ## Returns
+/// `DefId`, or `#none` when unrecorded.
+resolved_decl_def(resolved: ResolvedUnit, did: DeclId) -> DefId | #none = resolved.tables.decl_defs.get(did)
+  else #notFound -> #none;
+
+/// Looks up all `DefId`s recorded for declaration [did] in [resolved].
+///
+/// ## Params
+/// - [resolved]: Resolved compilation unit.
+/// - [did]: Declaration handle.
+///
+/// ## Returns
+/// Array of `DefId` handles (empty when absent).
+resolved_decl_all_defs(resolved: ResolvedUnit, did: DeclId) -> [DefId] {
+  empty: [DefId] = [];
+  resolved.tables.decl_all_defs.get(did) else #notFound -> empty
+}
+
+/// Looks up the punned call-argument `Resolution` at `(call_id, arg_idx)` in [resolved].
+///
+/// ## Params
+/// - [resolved]: Resolved compilation unit.
+/// - [call_id]: Call expression handle.
+/// - [arg_idx]: Zero-based argument index.
+///
+/// ## Returns
+/// `Resolution`, or `#none`.
+resolved_call_arg_pun(resolved: ResolvedUnit, call_id: ExprId, arg_idx: int) -> Resolution
+  | #none = resolved.tables.call_arg_pun_res.get((call_id, arg_idx)) else #notFound -> #none;
+
+/// Looks up the punned record-field `Resolution` at `(rec_id, field_idx)` in [resolved].
+///
+/// ## Params
+/// - [resolved]: Resolved compilation unit.
+/// - [rec_id]: Record expression handle.
+/// - [field_idx]: Zero-based field index.
+///
+/// ## Returns
+/// `Resolution`, or `#none`.
+resolved_record_field_pun(resolved: ResolvedUnit, rec_id: ExprId, field_idx: int) -> Resolution
+  | #none = resolved.tables.record_field_pun_res.get((rec_id, field_idx)) else #notFound -> #none;
+
+/// Computes `(arg_is_str, identity_ok)` for prelude call lowering after stripping failure atoms.
+///
+/// Mirrors `crate::atom_bubble::prelude_arg_flags`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [name]: Prelude function spelling.
+/// - [first_ty]: Optional semantic type of the first argument.
+///
+/// ## Returns
+/// Pair `(arg_is_str, identity_ok)`.
+prelude_arg_flags(arena: TypeArena, name: Utf8String, first_ty: TypeId | #none) -> (bool, bool) {
+  match first_ty {
+    #none -> (false, false),
+    ty -> {
+      non_atom = carrier_mask_diff(arena_carriers(arena, ty), carrier_mask(#atom));
+      arg_is_str = carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#utf8String)))
+        || carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#bytes)));
+      identity_ok = match name {
+        "int" -> carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#int))),
+        "f64" -> carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#f64))),
+        "f32" -> carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#f32))),
+        "Utf8String" -> carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#utf8String))),
+        _ -> false,
+      };
+      (arg_is_str, identity_ok)
+    },
+  }
+}
+
+/// Returns `true` when semantic type [root] contains explicit loose failure atoms (`#atom` / `#anyAtom` /
+/// `#atomPayload`) reachable through unions, intersections, or differences.
+///
+/// Mirrors `crate::infer_ctrl::wild::has_explicit_loose_atoms`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [root]: Semantic `TypeId`.
+///
+/// ## Returns
+/// `true` iff explicit loose atoms appear in [root].
+has_explicit_loose_atoms(arena: TypeArena, root: TypeId) -> bool {
+  empty_s: [TypeId] = [];
+  loop {
+    initial stack: [TypeId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, tid) = stack.pop() else #empty -> (empty_s, TypeId(raw: 0));
+    match arena_get(arena, tid) {
+      #atom(_) -> {
+        stack' = rest;
+        found' = true;
+      },
+      #anyAtom -> {
+        stack' = rest;
+        found' = true;
+      },
+      #atomPayload(_, _) -> {
+        stack' = rest;
+        found' = true;
+      },
+      #union(arms) -> {
+        stack' = push_type_ids(rest, arms);
+      },
+      #inter(arms) -> {
+        stack' = push_type_ids(rest, arms);
+      },
+      #diff(lhs, _) -> {
+        stack' = rest.push(lhs);
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.found
+}
+
+/// Appends [items] onto [stack].
+local push_type_ids(stack: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .out = stack;
+  while i < items.len;
+  out' = out.push(items[i] else #outOfBounds -> TypeId(raw: 0));
+}.out;
+
+/// Returns `true` when tuple slot [slot] of semantic type [ty] may carry explicit loose failure atoms.
+///
+/// Mirrors `crate::infer_ctrl::wild::tuple_slot_has_loose_atoms`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [ty]: Tuple (or union of tuples) semantic type.
+/// - [slot]: Zero-based tuple slot index.
+///
+/// ## Returns
+/// `true` iff element [slot] may carry explicit loose atoms.
+tuple_slot_has_loose_atoms(arena: TypeArena, ty: TypeId, slot: int) -> bool {
+  match arena_get(arena, ty) {
+    #tuple(elems) -> if slot >= 0 && slot < elems.len {
+      has_explicit_loose_atoms(arena, elems[slot] else #outOfBounds -> TypeId(raw: 0))
+    } else { false },
+    #union(arms) -> loop i {
+      initial .hit = false;
+      while i < arms.len && !hit;
+      arm = arms[i] else #outOfBounds -> TypeId(raw: 0);
+      if tuple_slot_has_loose_atoms(arena, arm, slot) {
+        hit' = true;
+      };
+    }.hit,
+    _ -> false,
+  }
+}
+
+/// Returns `true` when [name] is a known built-in write sink (`print`, `println`, `eprint`, `eprintln`,
+/// `write`).
+///
+/// Mirrors `crate::effects::is_builtin_write_sink_name`.
+is_builtin_write_sink_name(name: Utf8String) -> bool = name == "print"
+  || name == "println"
+  || name == "eprint"
+  || name == "eprintln"
+  || name == "write";
+
+/// Returns `true` when [eid] resolves to a prelude builtin or unresolved name.
+///
+/// Mirrors `crate::effects::is_builtin_or_unresolved_callee`.
+is_builtin_or_unresolved_callee(resolved: ResolvedUnit, eid: ExprId) -> bool = match resolved_expr_res(
+  resolved,
+  eid,
+) {
+  #none -> true,
+  #resError -> true,
+  #resSingle(def_id) -> match resolved.defs[def_id.raw] {
+    #outOfBounds -> true,
+    info -> match info.kind { #dkPrelude(_) -> true, _ -> false },
+  },
+  _ -> false,
+};
+
+/// Appends all direct value-expression children of call arguments [args] onto [out].
+push_call_arg_exprs(args: [CallArg], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < args.len;
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  acc' = match a.value { #none -> acc, e -> acc.push(e) };
+}.acc;
+
+/// Appends all direct child expression IDs of [stmt_id] onto [out].
+///
+/// Mirrors `crate::effects::push_stmt_body_exprs`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [stmt_id]: Statement handle.
+/// - [out]: Target expression stack.
+///
+/// ## Returns
+/// Extended expression stack.
+push_stmt_body_exprs(ast: AstArena, stmt_id: StmtId, out: [ExprId]) -> [ExprId] = match arena_stmt(
+  ast,
+  stmt_id,
+) {
+  #bind(b) -> out.push(b.value),
+  #initial(init) -> out.push(init.value),
+  #while(c) -> out.push(c),
+  #until(c) -> out.push(c),
+  #return(vs) -> push_expr_ids(out, vs),
+  #push(p) -> push_expr_ids(out.push(p.value), p.target.keys),
+  #emit(em) -> match em.target {
+    #none -> out.push(em.value),
+    t -> push_expr_ids(out.push(em.value), t.keys),
+  },
+  #expr(e) -> out.push(e),
+  #indexedDef(idx) -> out.push(idx.value),
+  _ -> out,
+};
+
+/// Appends all direct child expression IDs of [eid] onto [out].
+///
+/// Mirrors `crate::order::push_expr_children`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [eid]: Expression handle.
+/// - [out]: Target expression stack.
+///
+/// ## Returns
+/// Extended expression stack.
+push_expr_children(ast: AstArena, eid: ExprId, out: [ExprId]) -> [ExprId] = match arena_expr(ast, eid) {
+  #unary(u) -> out.push(u.operand),
+  #binary(b) -> out.push(b.lhs).push(b.rhs),
+  #is(x) -> out.push(x.expr),
+  #range(r) -> match r.end { #none -> out.push(r.start), hi -> out.push(r.start).push(hi) },
+  #call(c) -> push_call_arg_exprs(c.args, out.push(c.callee)),
+  #infixCall(ic) -> out.push(ic.lhs).push(ic.rhs),
+  #methodCall(mc) -> push_call_arg_exprs(mc.args, out.push(mc.receiver)),
+  #mutMethodCall(mc) -> push_call_arg_exprs(mc.args, out.push(mc.receiver)),
+  #field(f) -> out.push(f.receiver),
+  #safeField(f) -> out.push(f.receiver),
+  #readFacet(f) -> out.push(f.receiver),
+  #index(ix) -> out.push(ix.receiver).push(ix.index),
+  #tuple(xs) -> push_expr_ids(out, xs),
+  #array(xs) -> push_expr_ids(out, xs),
+  #record(fs) -> push_record_field_exprs(fs, out),
+  #display(d) -> match d {
+    #empty -> out,
+    #set(xs) -> push_expr_ids(out, xs),
+    #map(ps) -> push_pair_exprs(ps, out),
+  },
+  #block(b) -> push_block_exprs(ast, b.stmts, b.tail, out),
+  #lambda(l) -> out.push(l.body),
+  #if(ix) -> push_if_exprs(ix.cond, ix.then_branch, ix.else_branch, out),
+  #else(el) -> push_else_exprs(el.expr, el.arms, out),
+  #match(m) -> push_match_exprs(m.scrutinee, m.arms, out),
+  #with(w) -> push_with_exprs(w.base, w.updates, out),
+  #withFacet(wf) -> push_call_arg_exprs(wf.args, out.push(wf.base)),
+  #without(wo) -> match wo.args {
+    #none -> out.push(wo.base),
+    args -> push_call_arg_exprs(args, out.push(wo.base)),
+  },
+  #for(fe) -> push_for_exprs(fe.gens, fe.guard, fe.body, out),
+  #loop(lp) -> out.push(lp.body),
+  #parBool(pb) -> push_expr_ids(out, pb.operands),
+  #annotated(an) -> out.push(an.expr),
+  #stringInterp(si) -> push_string_part_exprs(si.parts, out),
+  _ -> out,
+};
+
+/// Appends `[ExprId]` [items] onto [out].
+local push_expr_ids(out: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < items.len;
+  acc' = acc.push(items[i] else #outOfBounds -> -1);
+}.acc;
+
+/// Appends record field value expressions onto [out].
+local push_record_field_exprs(fs: [RecordField], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < fs.len;
+  f = fs[i] else #outOfBounds -> RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+  acc' = match f.value { #none -> acc, e -> acc.push(e) };
+}.acc;
+
+/// Appends map-display `(key, val)` expressions onto [out].
+local push_pair_exprs(ps: [(ExprId, ExprId)], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < ps.len;
+  (k, v) = ps[i] else #outOfBounds -> (-1, -1);
+  acc' = acc.push(k).push(v);
+}.acc;
+
+/// Appends block statement expressions and optional tail onto [out].
+local push_block_exprs(ast: AstArena, stmts: [StmtId], tail: ExprId | #none, out: [ExprId]) -> [ExprId] {
+  s1 = loop i {
+    initial .acc = out;
+    while i < stmts.len;
+    acc' = push_stmt_body_exprs(ast, stmts[i] else #outOfBounds -> -1, acc);
+  }.acc;
+  match tail { #none -> s1, t -> s1.push(t) }
+}
+
+/// Appends `if` cond/then/else expressions onto [out].
+local push_if_exprs(cond: ExprId, then_b: ExprId, else_b: ExprId | #none, out: [ExprId]) -> [ExprId] {
+  s1 = out.push(cond).push(then_b);
+  match else_b { #none -> s1, e -> s1.push(e) }
+}
+
+/// Appends `else` base and arm body expressions onto [out].
+local push_else_exprs(base: ExprId, arms: [ElseArm], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out.push(base);
+  while i < arms.len;
+  a = arms[i] else #outOfBounds -> ElseArm(pat: #none, body: -1, span: span_synthetic());
+  acc' = acc.push(a.body);
+}.acc;
+
+/// Appends `match` scrutinee, arm guards, and arm bodies onto [out].
+local push_match_exprs(scrut: ExprId, arms: [MatchArm], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out.push(scrut);
+  while i < arms.len;
+  a = arms[i] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+  acc' = match a.guard { #none -> acc.push(a.body), g -> acc.push(g).push(a.body) };
+}.acc;
+
+/// Appends `with` base and update RHS expressions onto [out].
+local push_with_exprs(base: ExprId, updates: [FieldUpdate], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out.push(base);
+  while i < updates.len;
+  u = updates[i] else #outOfBounds -> FieldUpdate(path: [], value: -1, span: span_synthetic());
+  acc' = acc.push(u.value);
+}.acc;
+
+/// Appends `for` generator iterators, optional guard, and body onto [out].
+local push_for_exprs(gens: [ForGen], guard: ExprId | #none, body: ExprId, out: [ExprId]) -> [ExprId] {
+  s1 = loop i {
+    initial .acc = out;
+    while i < gens.len;
+    g = gens[i] else #outOfBounds -> ForGen(binders: [], iter: -1, span: span_synthetic());
+    acc' = acc.push(g.iter);
+  }.acc;
+  s2 = match guard { #none -> s1, g -> s1.push(g) };
+  s2.push(body)
+}
+
+/// Appends interpolation hole expressions from `#stringInterp` parts onto [out].
+local push_string_part_exprs(parts: [StringPart], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < parts.len;
+  p = parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+  acc' = match p { #hole(e) -> acc.push(e), #literal(_) -> acc };
+}.acc;
+
+/// Resolves [sym] to its UTF-8 text or `""` when missing.
+sym_text(interner: StringInterner, sym: SymId) -> Utf8String = match interner_resolve(interner, sym) {
+  #none -> "",
+  s -> s,
+};

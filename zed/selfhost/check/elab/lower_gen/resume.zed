@@ -1,0 +1,66 @@
+//! Frame resumption dispatch for active `GenLowerFrame` entries (generation `loop`, `for` comprehension,
+//! post-`Theta` bare expression, and recursive `.fold`/`.map`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/resume.rs
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, pop_val};
+
+import check.elab.lower_gen.finish_ops.{PostThetaBareFrame};
+
+import check.elab.lower_gen.rec_zir.{emit_rec_fold_or_map_zir};
+
+import check.elab.lower_gen_body.{LoopLowerState, advance_loop_theta};
+
+import check.elab.lower_gen_for.{ForLowerState, finish_for_theta_push};
+
+import check.s4_core.plan_types.{RecShapeGraph};
+
+/// Kind of active generation/comprehension/recursion frame suspended on `GenLowerState`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen.rs::GenFrameKind`.
+type GenFrameKind = #loopFrame(LoopLowerState)
+  | #forFrame(ForLowerState)
+  | #postBare(PostThetaBareFrame)
+  | #recShape(RecShapeGraph, EdgeFact, Span);
+
+/// Active generation-lowering frame waiting for a subexpression result.
+///
+/// Mirrors `GenLowerFrame`.
+struct GenLowerFrame { kind: GenFrameKind }
+
+/// Resumes one [GenLowerFrame] after its awaited subexpression pushed a value onto [vals].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/resume.rs::resume_gen_frame`.
+resume_gen_frame(ctx: ZirLowerer, frame: GenLowerFrame, vals: [ValueId]) -> (
+  ZirLowerer,
+  [ValueId],
+  GenLowerFrame | #none,
+) = match frame.kind {
+  #loopFrame(lst) -> {
+    (c1, lst1, adv) = advance_loop_theta(ctx, lst);
+    match adv {
+      #evalExpr(_) -> (c1, vals, GenLowerFrame(kind: #loopFrame(lst1))),
+      #finished(v) -> (c1, vals.push(v), #none),
+    }
+  },
+  #forFrame(fst) -> match fst.theta {
+    #none -> (ctx, vals, #none),
+    init -> {
+      (v_rest, elem_v) = pop_val(vals);
+      (c1, out_v) = finish_for_theta_push(ctx, init, elem_v);
+      (c1, v_rest.push(out_v), #none)
+    },
+  },
+  #postBare(_) -> (ctx, vals, #none),
+  #recShape(shape, fact, span) -> {
+    (v_rest, recv_v) = pop_val(vals);
+    (c1, out_v) = emit_rec_fold_or_map_zir(ctx, shape, recv_v, fact, span);
+    (c1, v_rest.push(out_v), #none)
+  },
+};

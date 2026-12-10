@@ -1,0 +1,445 @@
+//! End-to-end pure-Zed elaboration differential and `1x -> 8x` scaling probes (`compute_live_top_decls`,
+//! `compute_lambda_captures`, `lower_unit_to_zir`, `lower_unit_to_kernel`, and `elaborate_unit_checked`).
+//!
+//! Mirrors: crates/zed-check/src/elab/verify.rs (end-to-end pipeline probes).
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId, DefInfo, DefKind, OverloadSetId, Resolution, ScopeId, UnitId, Visibility};
+
+import resolve.overload_arena.{OverloadArena};
+
+import resolve.unit_exports.{unit_exports_new};
+
+import resolve.walk_tables.{ResolutionTables};
+
+import span.types.{BytePos, FileId, Span, span_int_to_dec, span_new};
+
+import syntax.ast.{AstArena, arena_alloc_decl, arena_alloc_expr, arena_new};
+
+import syntax.ast.decl_item.{DeclFunction};
+
+import syntax.ast.expr.{ExprBinary, ExprCall, ExprLambda};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_intern as tai;
+
+import types.arena_node.{TypeArena, TypeId};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+import check.elab.{build_binder_index};
+
+import check.elab.kernel_bridge.{lower_unit_to_kernel};
+
+import check.elab.lower_closure.{compute_lambda_captures};
+
+import check.elab.lower_expr_with.{lower_unit_to_zir};
+
+import check.elab.reach.{compute_live_top_decls};
+
+import check.elab.verify.{elaborate_unit_checked};
+
+import check.s4_core.closure_types.{CaptureInputs, capture_scratch_with_defs};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_unit_new};
+
+import check.shard4.{elab_subsystem_module_count};
+
+/// Pre-built checked N-function chain fixture (`f_0 .. f_{n-1}`, `main`, plus one unreachable private helper
+/// `dead_helper`) constructed outside measured scaling closures.
+struct ChainElabFixture {
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  n_funcs: int,
+}
+
+/// Intermediate state threaded while building the N-function chain fixture.
+local struct ChainBuildAcc {
+  it: StringInterner,
+  ast: AstArena,
+  top_decls: [DeclId],
+  defs: [DefInfo],
+  decl_defs: Map(int, DefId),
+  expr_res: Map(int, Resolution),
+  expr_tys: Map(ExprId, TypeId),
+  def_tys: Map(int, TypeId),
+  sel_calls: Map(ExprId, DefId),
+  prev_fn_def: int,
+  prev_fn_sym: SymId,
+}
+
+/// Formats decimal label `"f" ++ digits(k)` without ambient formatting.
+local fn_name_for(k: int) -> Utf8String = "f" ++ span_int_to_dec(k);
+
+/// Appends one chain function `f_i(x) = ... + 1` onto [acc].
+local append_chain_fn(
+  acc: ChainBuildAcc,
+  i: int,
+  sym_x: SymId,
+  sym_one: SymId,
+  int_ty: TypeId,
+) -> ChainBuildAcc {
+  f0 = FileId(raw: 0);
+  (it_n, fname) = interner_intern(acc.it, fn_name_for(i));
+  sp_fn = span_new(f0, BytePos(raw: i * 10), BytePos(raw: i * 10 + 1));
+  sp_p = span_new(f0, BytePos(raw: i * 10 + 2), BytePos(raw: i * 10 + 3));
+  fn_def = DefId(raw: acc.defs.len);
+  p_def = DefId(raw: acc.defs.len + 1);
+  d_fn = DefInfo(
+    name: fname,
+    kind: #dkFunc,
+    visibility: #visLocal,
+    unit: UnitId(raw: 0),
+    scope: ScopeId(raw: 0),
+    span: sp_fn,
+    is_top: true,
+  );
+  d_p = DefInfo(
+    name: sym_x,
+    kind: #dkParam,
+    visibility: #visLocal,
+    unit: UnitId(raw: 0),
+    scope: ScopeId(raw: 0),
+    span: sp_p,
+    is_top: false,
+  );
+  (a1, e_x) = arena_alloc_expr(acc.ast, #name(sym_x), sp_p);
+  (a2, e_1) = arena_alloc_expr(a1, #int(sym_one), sp_p);
+  er1 = acc.expr_res.set(e_x, #resSingle(p_def));
+  et1 = acc.expr_tys.set(e_x, int_ty).set(e_1, int_ty);
+  (a3, lhs_e, er2, et2, sc1) = if i == 0 { (a2, e_x, er1, et1, acc.sel_calls) } else {
+    (aa, e_cal) = arena_alloc_expr(a2, #name(acc.prev_fn_sym), sp_fn);
+    arg0 = CallArg(label: #none, value: e_x, span: sp_p);
+    (ab, e_call) = arena_alloc_expr(aa, #call(ExprCall(callee: e_cal, args: [arg0])), sp_fn);
+    prev_d = DefId(raw: acc.prev_fn_def);
+    (
+      ab,
+      e_call,
+      er1.set(e_cal, #resSingle(prev_d)).set(e_call, #resSingle(prev_d)),
+      et1.set(e_cal, int_ty).set(e_call, int_ty),
+      acc.sel_calls.set(e_call, prev_d),
+    )
+  };
+  (a4, body_e) = arena_alloc_expr(a3, #binary(ExprBinary(op: #add, lhs: lhs_e, rhs: e_1)), sp_fn);
+  prm = Param(name: sym_x, ty: #none, default: #none, span: sp_p);
+  fdecl = DeclFunction(is_local: true, name: fname, params: [prm], ret_ty: #none, body: body_e, tests: []);
+  (a5, did) = arena_alloc_decl(a4, #function(fdecl), sp_fn);
+  ChainBuildAcc(
+    it: it_n,
+    ast: a5,
+    top_decls: acc.top_decls.push(did),
+    defs: acc.defs.push(d_fn).push(d_p),
+    decl_defs: acc.decl_defs.set(did, fn_def),
+    expr_res: er2,
+    expr_tys: et2.set(body_e, int_ty),
+    def_tys: acc.def_tys.set(fn_def.raw, int_ty).set(p_def.raw, int_ty),
+    sel_calls: sc1,
+    prev_fn_def: fn_def.raw,
+    prev_fn_sym: fname,
+  )
+}
+
+/// Constructs a `DefInfo` in unit 0, scope 0.
+local mk_def(name: SymId, kind: DefKind, vis: Visibility, span: Span, is_top: bool) -> DefInfo = DefInfo(
+  name:,
+  kind:,
+  visibility: vis,
+  unit: UnitId(raw: 0),
+  scope: ScopeId(raw: 0),
+  span:,
+  is_top:,
+);
+
+/// Packs resolved tables into a `ResolvedUnit` with empty error list.
+local build_resolved_unit(
+  defs: [DefInfo],
+  expr_res: Map(int, Resolution),
+  decl_defs: Map(int, DefId),
+) -> ResolvedUnit {
+  tables = ResolutionTables(
+    expr_res:,
+    type_res: Map(),
+    pat_res: Map(),
+    decl_defs:,
+    decl_all_defs: Map(),
+    call_arg_pun_res: Map(),
+    record_field_pun_res: Map(),
+    struct_import_res: Map(),
+  );
+  ResolvedUnit(
+    unit: UnitId(raw: 0),
+    root_scope: ScopeId(raw: 0),
+    defs:,
+    scopes: [],
+    overloads: OverloadArena(chains: [], entries: []),
+    exports: unit_exports_new(),
+    tables:,
+    errors: [],
+  )
+}
+
+/// Appends public `main() = f_{n-1}(10)` and unreachable `local dead_helper(x) = x + 1` onto [st].
+local finalize_chain_fixture(
+  st: ChainBuildAcc,
+  count: int,
+  sym_x: SymId,
+  sym_one: SymId,
+  sym_ten: SymId,
+  sym_main: SymId,
+  sym_dead: SymId,
+  ta: TypeArena,
+) -> ChainElabFixture {
+  f0 = FileId(raw: 0);
+  int_ty = ta.int_ty;
+  base_off = count * 10 + 10;
+  sp_m = span_new(f0, BytePos(raw: base_off), BytePos(raw: base_off + 1));
+  sp_d = span_new(f0, BytePos(raw: base_off + 2), BytePos(raw: base_off + 3));
+  sp_dp = span_new(f0, BytePos(raw: base_off + 4), BytePos(raw: base_off + 5));
+  main_def = DefId(raw: st.defs.len);
+  dead_def = DefId(raw: st.defs.len + 1);
+  dead_p = DefId(raw: st.defs.len + 2);
+  (a1, e_ten) = arena_alloc_expr(st.ast, #int(sym_ten), sp_m);
+  (a2, e_last) = arena_alloc_expr(a1, #name(st.prev_fn_sym), sp_m);
+  m_arg = CallArg(label: #none, value: e_ten, span: sp_m);
+  (a3, e_mcall) = arena_alloc_expr(a2, #call(ExprCall(callee: e_last, args: [m_arg])), sp_m);
+  m_decl = DeclFunction(is_local: false, name: sym_main, params: [], ret_ty: #none, body: e_mcall, tests: []);
+  (a4, did_m) = arena_alloc_decl(a3, #function(m_decl), sp_m);
+  (a5, e_dx) = arena_alloc_expr(a4, #name(sym_x), sp_dp);
+  (a6, e_d1) = arena_alloc_expr(a5, #int(sym_one), sp_dp);
+  (a7, e_dbody) = arena_alloc_expr(a6, #binary(ExprBinary(op: #add, lhs: e_dx, rhs: e_d1)), sp_d);
+  d_prm = Param(name: sym_x, ty: #none, default: #none, span: sp_dp);
+  d_decl = DeclFunction(
+    is_local: true,
+    name: sym_dead,
+    params: [d_prm],
+    ret_ty: #none,
+    body: e_dbody,
+    tests: [],
+  );
+  (a8, did_d) = arena_alloc_decl(a7, #function(d_decl), sp_d);
+  prev_d = DefId(raw: st.prev_fn_def);
+  defs_all = st.defs
+    .push(mk_def(sym_main, #dkFunc, #visPublic, sp_m, true))
+    .push(mk_def(sym_dead, #dkFunc, #visLocal, sp_d, true))
+    .push(mk_def(sym_x, #dkParam, #visLocal, sp_dp, false));
+  eres = st.expr_res
+    .set(e_last, #resSingle(prev_d))
+    .set(e_mcall, #resSingle(prev_d))
+    .set(e_dx, #resSingle(dead_p));
+  resolved = build_resolved_unit(defs_all, eres, st.decl_defs.set(did_m, main_def).set(did_d, dead_def));
+  tu = typed_unit_new(ta) with {
+    expr_types = st.expr_tys
+      .set(e_ten, int_ty)
+      .set(e_last, int_ty)
+      .set(e_mcall, int_ty)
+      .set(e_dx, int_ty)
+      .set(e_d1, int_ty)
+      .set(e_dbody, int_ty),
+    def_types = st.def_tys.set(main_def.raw, int_ty).set(dead_def.raw, int_ty).set(dead_p.raw, int_ty),
+    selected_calls = st.sel_calls.set(e_mcall, prev_d),
+  };
+  ChainElabFixture(
+    ast: a8,
+    top_decls: st.top_decls.push(did_m).push(did_d),
+    resolved:,
+    typed: tu,
+    interner: st.it,
+    n_funcs: count,
+  )
+}
+
+/// Builds a checked N-function call-chain unit (`f_0(x) = x + 1`, `f_i(x) = f_{i-1}(x) + 1`,
+/// `main() = f_{n-1}(10)`, plus unreachable `local dead_helper(x) = x + 1`) for parity and scaling tests.
+///
+/// ## Params
+/// - [n]: Number of live chain helper functions (`n >= 1`).
+///
+/// ## Returns
+/// Self-contained [ChainElabFixture].
+bench_build_chain_fixture(n: int) -> ChainElabFixture {
+  count = if n < 1 then 1 else n;
+  (it0, sym_x) = interner_intern(interner_new(), "x");
+  (it1, sym_one) = interner_intern(it0, "1");
+  (it2, sym_ten) = interner_intern(it1, "10");
+  (it3, sym_main) = interner_intern(it2, "main");
+  (it4, sym_dead) = interner_intern(it3, "dead_helper");
+  ta = tai.arena_new();
+  init_acc = ChainBuildAcc(
+    it: it4,
+    ast: arena_new(),
+    top_decls: [],
+    defs: [],
+    decl_defs: Map(),
+    expr_res: Map(),
+    expr_tys: Map(),
+    def_tys: Map(),
+    sel_calls: Map(),
+    prev_fn_def: -1,
+    prev_fn_sym: sym_x,
+  );
+  st = loop i {
+    initial .acc = init_acc;
+    while i < count;
+    acc' = append_chain_fn(acc, i, sym_x, sym_one, ta.int_ty);
+  }.acc;
+  finalize_chain_fixture(st, count, sym_x, sym_one, sym_ten, sym_main, sym_dead, ta)
+}
+
+/// Measures linear `O(N)` `lower_unit_to_zir` elaboration on pre-built [fx] (`1x -> 8x` scaling).
+///
+/// ## Returns
+/// Number of emitted ZIR functions (`n + 1`), or `-1` on error.
+probe_zir_elab_linear(fx: ChainElabFixture) -> int = match lower_unit_to_zir(
+  fx.ast,
+  fx.top_decls,
+  fx.resolved,
+  fx.typed,
+  fx.interner,
+) {
+  #err(_) -> -1,
+  #ok((m, _)) -> m.funcs.len,
+};
+
+/// Measures linear `O(N)` `lower_unit_to_kernel` oracle translation on pre-built [fx] (`1x -> 8x` scaling).
+///
+/// ## Returns
+/// Number of emitted kernel functions (`n + 2`), or `-1` on error.
+probe_kernel_bridge_linear(fx: ChainElabFixture) -> int = match lower_unit_to_kernel(
+  fx.ast,
+  fx.top_decls,
+  fx.resolved,
+  fx.typed,
+  fx.interner,
+) {
+  #err(_) -> -1,
+  #ok(ko) -> ko.functions.len,
+};
+
+/// Measures linear `O(N)` `compute_live_top_decls` live-reachability analysis on pre-built [fx].
+///
+/// ## Returns
+/// Number of live callables (`n + 1`).
+probe_reach_linear(fx: ChainElabFixture) -> int {
+  reach = compute_live_top_decls(fx.ast, fx.top_decls, fx.resolved, fx.typed, fx.interner, #entryAndExported);
+  reach.callables_live
+}
+
+/// Runs full checked end-to-end elaboration (`elaborate_unit_checked`, live reachability skipping
+/// `dead_helper`, minimal closure capture, ZIR validation + Perceus RC balance, kernel oracle, and
+/// fail-closed `#untypecheckedInput` rejection).
+///
+/// ## Returns
+/// Deterministic positive checksum (`1000 + n + elab_subsystem_module_count()`).
+probe_end_to_end_elab(n: int) -> int {
+  fx = bench_build_chain_fixture(n);
+  reach = compute_live_top_decls(fx.ast, fx.top_decls, fx.resolved, fx.typed, fx.interner, #entryAndExported);
+  ok_reach = reach.callables_total == n + 2 && reach.callables_live == n + 1 && reach.callables_skipped == 1;
+  ok_elab = match elaborate_unit_checked(fx.ast, fx.top_decls, fx.resolved, fx.typed, fx.interner) {
+    #err(_) -> false,
+    #ok(eu) -> match validate_module(eu.module) { #ok -> true, #err(_) -> false }
+      && match verify_rc_balance(eu.module, eu.rc_plan) { #ok -> true, #err(_) -> false }
+      && eu.module.funcs.len == n + 1
+      && eu.kernel.functions.len == n + 2
+      && match eu.kernel.entry { #none -> false, _ -> true },
+  };
+  bad_tu = fx.typed with { error_count = 2 };
+  ok_reject = match elaborate_unit_checked(fx.ast, fx.top_decls, fx.resolved, bad_tu, fx.interner) {
+    #err(#untypecheckedInput(2)) -> true,
+    _ -> false,
+  };
+  ok_cap = probe_minimal_capture();
+  _ = OverloadSetId(raw: 0);
+  if ok_reach && ok_elab && ok_reject && ok_cap { 1000 + n + elab_subsystem_module_count() } else { -1 }
+}
+
+/// Verifies `compute_lambda_captures` captures strictly referenced outer local `a` and excludes unused `b`.
+local probe_minimal_capture() -> bool {
+  f0 = FileId(raw: 0);
+  (it0, sym_a) = interner_intern(interner_new(), "a");
+  (it1, sym_b) = interner_intern(it0, "b");
+  (it2, sym_x) = interner_intern(it1, "x");
+  sp_a = span_new(f0, BytePos(raw: 0), BytePos(raw: 1));
+  sp_b = span_new(f0, BytePos(raw: 2), BytePos(raw: 3));
+  sp_x = span_new(f0, BytePos(raw: 4), BytePos(raw: 5));
+  def_a = DefId(raw: 0);
+  def_b = DefId(raw: 1);
+  def_x = DefId(raw: 2);
+  (a1, e_a) = arena_alloc_expr(arena_new(), #name(sym_a), sp_a);
+  (a2, e_x) = arena_alloc_expr(a1, #name(sym_x), sp_x);
+  (a3, e_add) = arena_alloc_expr(a2, #binary(ExprBinary(op: #add, lhs: e_a, rhs: e_x)), sp_x);
+  prm_x = Param(name: sym_x, ty: #none, default: #none, span: sp_x);
+  (a4, _e_lam) = arena_alloc_expr(a3, #lambda(ExprLambda(params: [prm_x], body: e_add)), sp_x);
+  defs = [
+    DefInfo(
+      name: sym_a,
+      kind: #dkLocal,
+      visibility: #visLocal,
+      unit: UnitId(raw: 0),
+      scope: ScopeId(raw: 0),
+      span: sp_a,
+      is_top: false,
+    ),
+    DefInfo(
+      name: sym_b,
+      kind: #dkLocal,
+      visibility: #visLocal,
+      unit: UnitId(raw: 0),
+      scope: ScopeId(raw: 0),
+      span: sp_b,
+      is_top: false,
+    ),
+    DefInfo(
+      name: sym_x,
+      kind: #dkParam,
+      visibility: #visLocal,
+      unit: UnitId(raw: 0),
+      scope: ScopeId(raw: 0),
+      span: sp_x,
+      is_top: false,
+    ),
+  ];
+  tables = ResolutionTables(
+    expr_res: Map().set(e_a, #resSingle(def_a)).set(e_x, #resSingle(def_x)),
+    type_res: Map(),
+    pat_res: Map(),
+    decl_defs: Map(),
+    decl_all_defs: Map(),
+    call_arg_pun_res: Map(),
+    record_field_pun_res: Map(),
+    struct_import_res: Map(),
+  );
+  res = ResolvedUnit(
+    unit: UnitId(raw: 0),
+    root_scope: ScopeId(raw: 0),
+    defs:,
+    scopes: [],
+    overloads: OverloadArena(chains: [], entries: []),
+    exports: unit_exports_new(),
+    tables:,
+    errors: [],
+  );
+  _ = it2;
+  outer_l: Map(int, int) = Map().set(def_a.raw, 10).set(def_b.raw, 20);
+  outer_s: Map(int, DefId) = Map().set(sym_a.raw, def_a).set(sym_b.raw, def_b);
+  cin = CaptureInputs(
+    ast: a4,
+    resolved: res,
+    binder_defs: build_binder_index(res),
+    outer_locals: outer_l,
+    outer_scope_syms: outer_s,
+    has_this: false,
+  );
+  (_, caps) = compute_lambda_captures(cin, [prm_x], e_add, capture_scratch_with_defs(3));
+  !caps.captures_this && caps.free_defs.len == 1 && (caps.free_defs[0] else #outOfBounds -> def_b).raw == 0
+}

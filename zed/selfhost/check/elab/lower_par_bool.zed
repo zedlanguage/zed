@@ -1,0 +1,75 @@
+//! Flat N-ary parallel short-circuit boolean (`&&&` / `|||`) ZIR lowering (`design/05-01 §1.3`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_par_bool.rs
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  pop_val,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_par_bool,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.reach_walk.{is_folded_par_bool};
+
+import check.s4_core.typed_unit.{typed_is_cryptosafe_full_scan_par_bool};
+
+import check.s4_core.zir_step_types.{ZirParBoolStep};
+
+/// Advances one step of flat N-ary `&&&` / `|||` ZIR lowering, emitting `#parBool` or folding dead-branch
+/// absorbing constants (unless `@cryptosafe` requires full scan).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_par_bool.rs::step_zir_par_bool`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [st]: Current `ZirParBoolStep` state.
+/// - [work]: Active worklist stack.
+/// - [vals]: Active SSA value stack.
+///
+/// ## Returns
+/// Triple `(updated_ctx, updated_work, updated_vals)`.
+step_zir_par_bool(ctx: ZirLowerer, st: ZirParBoolStep, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) {
+  if st.idx == 0
+    && match st.active_mark { #none -> true, _ -> false }
+    && is_folded_par_bool(ctx.typed, st.eid, st.op, st.operands) {
+    val_b = match st.op { #or -> true, #and -> false };
+    (c1, vid) = zir_emit_const(ctx, ctx.cur_region, #bool(val_b), edge_fact_typed(#bool), st.span);
+    (c1, work, vals.push(vid))
+  } else {
+    (c1, v1, branches1) = match st.active_mark {
+      #none -> (ctx, vals, st.branches),
+      mk -> {
+        (v_rest, b_val) = pop_val(vals);
+        cur_br = ctx.cur_region;
+        c_res = zir_set_region_results(ctx, cur_br, [b_val]);
+        c_rb = zir_rollback_scope(c_res, mk) with { cur_region = st.parent };
+        (c_rb, v_rest, st.branches.push(cur_br))
+      },
+    };
+    if st.idx < st.operands.len {
+      op_eid = st.operands[st.idx] else #outOfBounds -> -1;
+      (c2, br_rid, _) = zir_create_region(c1, #parBoolBranch, []);
+      mk_new = zir_scope_mark(c2);
+      c3 = c2 with { cur_region = br_rid };
+      next_st = st with { idx = st.idx + 1, branches = branches1, active_mark = mk_new };
+      (c3, work.push(#parBool(next_st)).push(#enterExpr(op_eid)), v1)
+    } else {
+      full_scan = typed_is_cryptosafe_full_scan_par_bool(c1.typed, st.eid);
+      (c2, out_vid) = zir_emit_par_bool(c1, st.parent, st.op, full_scan, branches1, st.fact, st.span);
+      (c2, work, v1.push(out_vid))
+    }
+  }
+}

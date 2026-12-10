@@ -1,0 +1,56 @@
+//! Generation-variable slot binding and state-tuple projection helpers for kernel `Term::Gen` steps.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_step_ops.rs
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{TermId, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kbind_scope, kfresh_sym};
+
+/// Ordered synthetic symbols representing generation-variable slots inside one kernel `Term::Gen` step.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_step_ops.rs::LoopDefs`.
+struct LoopDefs { state_sym: SymId, step_sym: SymId, var_syms: [(SymId, SymId)] }
+
+/// Binds generation variables from [var_names] into `ctx.scope_syms` as tuple projections wrapped via nested
+/// `Term::Let` around [body_term].
+///
+/// Mirrors `bind_kloop_gen_vars`.
+bind_kloop_gen_vars(
+  ctx: KernelLowerer,
+  state_sym: SymId,
+  var_names: [SymId],
+  body_term: TermId,
+  span: Span,
+) -> (KernelLowerer, LoopDefs, TermId) {
+  (c0, step_sym) = kfresh_sym(ctx);
+  st = loop i {
+    initial .c = c0;
+    initial .pairs: [(SymId, SymId)] = [];
+    while i < var_names.len;
+    surface = var_names[i] else #outOfBounds -> SymId(raw: 0);
+    (c1, synth) = kfresh_sym(c);
+    c' = kbind_scope(c1, surface, synth);
+    pairs' = pairs.push((surface, synth));
+  };
+  wrapped = loop k {
+    initial .c = st.c;
+    initial .cur = body_term;
+    while k < st.pairs.len;
+    idx = st.pairs.len - 1 - k;
+    (_, synth) = st.pairs[idx] else #outOfBounds -> (SymId(raw: 0), SymId(raw: 0));
+    (va1, iv) = val_int(c.va, int_from_zed(idx + 1));
+    (c1, it) = kalloc(c with { va = va1 }, #lit(iv), span);
+    (c2, sv) = kalloc(c1, #var(state_sym), span);
+    (c3, proj) = kalloc(c2, #prim(#tupleGet, [sv, it]), span);
+    (c4, nxt) = kalloc(c3, #letBind(synth, proj, cur), span);
+    c' = c4;
+    cur' = nxt;
+  };
+  (wrapped.c, LoopDefs(state_sym:, step_sym:, var_syms: st.pairs), wrapped.cur)
+}

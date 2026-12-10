@@ -1,0 +1,121 @@
+//! Core capture-analysis data structures and `O(touched)` bitset scratch buffers shared by
+//! `lower_closure_walk`, `lower_closure`, and `lower_expr_step`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_closure.rs (`CaptureSet`, `CaptureScratch`, `CaptureInputs`,
+//! `CapWork`).
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_remove, bitset_with_capacity};
+
+import intern.interner.{SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
+
+import zir.ir_ids.{ValueId};
+
+import check.s4_core.check_types.{PunSite};
+
+import check.s4_core.util.{get_int_or};
+
+/// Exact minimal free-variable capture list computed for one `#lambda` expression.
+///
+/// ## Fields
+/// - [captures_this]: `true` when the lambda (or a nested lambda) references `this`.
+/// - [free_defs]: Outer local/parameter `DefId`s referenced free, in first-encounter order.
+struct CaptureSet { captures_this: bool, free_defs: [DefId] }
+
+/// Creates an empty [CaptureSet].
+capture_set_empty() -> CaptureSet = CaptureSet(captures_this: false, free_defs: []);
+
+/// Iterative worklist command for minimal free-variable capture discovery.
+type CapWork = #expr(ExprId)
+  | #stmt(StmtId)
+  | #bindStmtTargets(StmtId)
+  | #bindDeclTargets(DeclId)
+  | #bindLambdaParams(ExprId)
+  | #bindDeclParams(DeclId)
+  | #bindName(SymId, Span)
+  | #pat(PatId)
+  | #punArg(SymId, PunSite | #none)
+  | #pushBoundScope
+  | #popBoundScope;
+
+/// Reusable `O(touched)` scratch buffers for `compute_lambda_captures`.
+struct CaptureScratch {
+  bound_defs: BitSet,
+  seen_free: BitSet,
+  touched_bound: [int],
+  touched_free: [int],
+  work: [CapWork],
+  seen_defaults: Set(ExprId),
+}
+
+/// Creates a fresh [CaptureScratch] sized for [def_count] definitions.
+capture_scratch_with_defs(def_count: int) -> CaptureScratch = CaptureScratch(
+  bound_defs: bitset_with_capacity(def_count),
+  seen_free: bitset_with_capacity(def_count),
+  touched_bound: [],
+  touched_free: [],
+  work: [],
+  seen_defaults: Set(),
+);
+
+/// Marks [def_id] bound in [sc] with `O(1)` sparse undo tracking.
+scratch_mark_bound(sc: CaptureScratch, def_id: DefId) -> CaptureScratch {
+  idx = def_id.raw;
+  if idx >= 0 && !bitset_contains(sc.bound_defs, idx) {
+    (next_bd, _) = bitset_insert(sc.bound_defs, idx);
+    sc with { bound_defs = next_bd, touched_bound = sc.touched_bound.push(idx) }
+  } else { sc }
+}
+
+/// Records free reference [def_id] into `(sc, free_defs)` if unbound and unseen.
+scratch_record_free(sc: CaptureScratch, def_id: DefId, free_defs: [DefId]) -> (CaptureScratch, [DefId]) {
+  idx = def_id.raw;
+  if idx >= 0 && !bitset_contains(sc.bound_defs, idx) && !bitset_contains(sc.seen_free, idx) {
+    (next_sf, _) = bitset_insert(sc.seen_free, idx);
+    sc1 = sc with { seen_free = next_sf, touched_free = sc.touched_free.push(idx) };
+    (sc1, free_defs.push(def_id))
+  } else { (sc, free_defs) }
+}
+
+/// Resets [sc] in `O(touched)` time without re-zeroing the full bitsets.
+scratch_reset(sc: CaptureScratch) -> CaptureScratch {
+  b1 = loop i {
+    initial .bs = sc.bound_defs;
+    while i < sc.touched_bound.len;
+    (next_bs, _) = bitset_remove(bs, get_int_or(sc.touched_bound, i, 0));
+    bs' = next_bs;
+  }.bs;
+  f1 = loop i {
+    initial .bs = sc.seen_free;
+    while i < sc.touched_free.len;
+    (next_bs, _) = bitset_remove(bs, get_int_or(sc.touched_free, i, 0));
+    bs' = next_bs;
+  }.bs;
+  CaptureScratch(
+    bound_defs: b1,
+    seen_free: f1,
+    touched_bound: [],
+    touched_free: [],
+    work: [],
+    seen_defaults: Set(),
+  )
+}
+
+/// Read-only context for iterative minimal free-variable capture discovery.
+struct CaptureInputs {
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  binder_defs: Map((int, int, int, int), DefId),
+  outer_locals: Map(int, ValueId),
+  outer_scope_syms: Map(int, DefId),
+  has_this: bool,
+}

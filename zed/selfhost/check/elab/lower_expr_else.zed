@@ -1,0 +1,250 @@
+//! Iterative ZIR lowering for `Expr::Else` (`ElseHandle`) and `Expr::Match` (nested `Gamma` decision chain).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_else.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops as zops;
+
+import check.elab.lower_expr_else.shared.{collect_else_arm_tags, else_arm_is_default};
+
+import check.elab.lower_expr_pat.{emit_pat_predicate_ty};
+
+import check.elab.lower_expr_pat_bind.{bind_pat_value};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  pop_val,
+  zir_bind_def,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_else,
+  zir_emit_gamma,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.reach_walk.{is_pruned_else_arm, is_pruned_match_arm};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+import check.s4_core.zir_step_types.{ElseBuildState, MatchBuildState, PendingElseTag};
+
+/// Advances one step of `Expr::Else` lowering into a ZIR `ElseHandle` node.
+///
+/// Mirrors `step_else` inside `crates/zed-check/src/elab/lower_expr_else.rs::step_else_or_match`.
+step_zir_else(ctx: ZirLowerer, st: ElseBuildState, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) {
+  if !st.base_done {
+    (v_rest, body_val) = pop_val(vals);
+    c1 = zir_set_region_results(ctx, st.body_rid, [body_val]);
+    c2 = zir_rollback_scope(c1, st.body_mark) with { cur_region = st.parent };
+    next_st = st with { base_done = true };
+    advance_else_arms(c2, next_st, work, v_rest)
+  } else {
+    (c1, v1, st1) = finish_active_else_handler(ctx, st, vals);
+    advance_else_arms(c1, st1, work, v1)
+  }
+}
+
+/// Closes any currently active `ElseHandle` handler arm region and appends it to `st.zir_arms` /
+/// `st.default_arm`.
+local finish_active_else_handler(ctx: ZirLowerer, st: ElseBuildState, vals: [ValueId]) -> (
+  ZirLowerer,
+  [ValueId],
+  ElseBuildState,
+) = match st.active_handler {
+  #none -> (ctx, vals, st),
+  (hrid, tag_opt, hmark) -> {
+    (v_rest, hval) = pop_val(vals);
+    c1 = zir_set_region_results(ctx, hrid, [hval]);
+    c2 = zir_rollback_scope(c1, hmark) with { cur_region = st.parent };
+    st1 = match tag_opt {
+      #none -> st with { default_arm = #some(hrid), active_handler = #none },
+      tag -> st with {
+        zir_arms = st.zir_arms.push(zops.ElseArm(atom: tag, handler: hrid)),
+        active_handler = #none,
+      },
+    };
+    (c2, v_rest, st1)
+  },
+};
+
+/// Schedules the next unpruned `else` handler arm, or finishes by emitting `ElseHandle`.
+local advance_else_arms(ctx: ZirLowerer, st: ElseBuildState, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) {
+  if st.pending_tags.len > 0 {
+    (rest_tags, ptag) = st.pending_tags.pop()
+      else #empty -> ([], PendingElseTag(tag: SymId(raw: 0), payload_binders: [], body: -1));
+    if st.seen_atoms.contains(ptag.tag.raw) {
+      advance_else_arms(ctx, st with { pending_tags = rest_tags }, work, vals)
+    } else {
+      specs = [param_spec_new(edge_fact_unknown())];
+      (c1, hrid, pvals) = zir_create_region(ctx, #elseHandler, specs);
+      mk = zir_scope_mark(c1);
+      c2 = bind_else_payload(
+        c1 with { cur_region = hrid },
+        ptag.payload_binders,
+        get_int_or(pvals, 0, 0),
+        st.span,
+      );
+      next_st = st with {
+        pending_tags = rest_tags,
+        seen_atoms = st.seen_atoms.insert(ptag.tag.raw),
+        active_handler = (hrid, ptag.tag, mk),
+      };
+      (c2, work.push(#stepElse(next_st)).push(#enterExpr(ptag.body)), vals)
+    }
+  } else if st.arm_idx < st.arms.len {
+    def_arm = ElseArm(pat: #none, body: -1, span: span_synthetic());
+    arm = st.arms[st.arm_idx] else #outOfBounds -> def_arm;
+    st_adv = st with { arm_idx = st.arm_idx + 1 };
+    if is_pruned_else_arm(ctx.ast, ctx.typed, -1, arm) {
+      advance_else_arms(ctx, st_adv, work, vals)
+    } else if else_arm_is_default(ctx.ast, arm) {
+      (c1, hrid, _) = zir_create_region(ctx, #elseHandler, [param_spec_new(edge_fact_unknown())]);
+      mk = zir_scope_mark(c1);
+      next_st = st_adv with { active_handler = (hrid, #none, mk) };
+      (c1 with { cur_region = hrid }, work.push(#stepElse(next_st)).push(#enterExpr(arm.body)), vals)
+    } else {
+      tags = collect_else_arm_tags(ctx.ast, arm);
+      advance_else_arms(ctx, st_adv with { pending_tags = tags }, work, vals)
+    }
+  } else {
+    (c1, out_v) = zir_emit_else(
+      ctx,
+      st.parent,
+      st.body_rid,
+      st.zir_arms,
+      st.default_arm,
+      st.out_fact,
+      st.span,
+    );
+    (c1, work, vals.push(out_v))
+  }
+}
+
+/// Binds single-payload `#atom(x)` binder inside an `ElseHandle` handler region.
+local bind_else_payload(
+  ctx: ZirLowerer,
+  binders: [(int, SymId)],
+  param_val: ValueId,
+  span: Span,
+) -> ZirLowerer {
+  if binders.len == 0 { ctx } else {
+    (pid, sym) = binders[0] else #outOfBounds -> (-1, SymId(raw: 0));
+    sp = ctx.ast.pat_spans[pid] else #outOfBounds -> span;
+    match ctx.binder_defs.get(sym_span_key(sym, sp)) {
+      #notFound -> ctx,
+      d -> zir_bind_def(ctx, d, sym, param_val),
+    }
+  }
+}
+
+/// Advances one step of `Expr::Match` lowering into nested binary `Gamma` regions.
+///
+/// Mirrors `step_match` inside `crates/zed-check/src/elab/lower_expr_else.rs::step_else_or_match`.
+step_zir_match(ctx: ZirLowerer, st: MatchBuildState, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) {
+  match st.active_then {
+    #none -> advance_match_arms(ctx, st, work, vals),
+    (then_rid, tmark) -> {
+      (v_rest, arm_v) = pop_val(vals);
+      ca = zir_rollback_scope(ctx, tmark);
+      if st.idx >= st.arms.len { unwind_match_gammas(ca, st, arm_v, work, v_rest) } else {
+        cb = zir_set_region_results(ca, then_rid, [arm_v]);
+        next_else = match st.pending_gammas[st.pending_gammas.len - 1] {
+          #outOfBounds -> st.parent,
+          (_, _, erid, _) -> erid,
+        };
+        advance_match_arms(cb with { cur_region = next_else }, st with { active_then = #none }, work, v_rest)
+      }
+    },
+  }
+}
+
+/// Schedules the next unpruned match arm or unwinds pending `Gamma` frames back to `st.parent`.
+local advance_match_arms(ctx: ZirLowerer, st: MatchBuildState, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) {
+  def_arm = MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+  if st.idx >= st.arms.len {
+    (c_unit, fallback_v) = zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), st.span);
+    unwind_match_gammas(c_unit, st, fallback_v, work, vals)
+  } else {
+    arm = st.arms[st.idx] else #outOfBounds -> def_arm;
+    st_adv = st with { idx = st.idx + 1 };
+    if is_pruned_match_arm(ctx.ast, ctx.typed, arm) {
+      advance_match_arms(ctx, st_adv, work, vals)
+    } else if st_adv.idx >= st.arms.len && match arm.guard { #none -> true, _ -> false } {
+      // Final irrefutable / exhaustive arm runs directly in the active else region.
+      mk = zir_scope_mark(ctx);
+      c1 = bind_pat_value(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span);
+      next_st = st_adv with { active_then = (c1.cur_region, mk) };
+      (c1, work.push(#stepMatch(next_st)).push(#enterExpr(arm.body)), vals)
+    } else {
+      owner = ctx.cur_region;
+      (c1, pred_v) = emit_pat_predicate_ty(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span);
+      (c2, then_rid, _) = zir_create_region(c1, #gammaBranch, []);
+      (c3, else_rid, _) = zir_create_region(c2, #gammaBranch, []);
+      mk = zir_scope_mark(c3);
+      c4 = bind_pat_value(
+        c3 with { cur_region = then_rid },
+        arm.pat,
+        st.scrutinee,
+        st.scrutinee_ty,
+        arm.span,
+      );
+      pg = st_adv.pending_gammas.push((owner, pred_v, else_rid, then_rid));
+      next_st = st_adv with { pending_gammas = pg, active_then = (then_rid, mk) };
+      (c4, work.push(#stepMatch(next_st)).push(#enterExpr(arm.body)), vals)
+    }
+  }
+}
+
+/// Unwinds pending `(owner, pred, else_rid, then_rid)` `Gamma` frames from innermost to outermost.
+local unwind_match_gammas(
+  ctx: ZirLowerer,
+  st: MatchBuildState,
+  last_val: ValueId,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  res = loop {
+    initial .c = ctx;
+    initial .cur_v = last_val;
+    initial pg = st.pending_gammas;
+    while pg.len > 0;
+    (rest, frame) = pg.pop() else #empty -> ([], (0, 0, 0, 0));
+    (owner, pred_v, else_rid, then_rid) = frame;
+    c1 = zir_set_region_results(c, else_rid, [cur_v]);
+    (c2, gv) = zir_emit_gamma(c1, owner, pred_v, [], [else_rid, then_rid], st.out_fact, st.span);
+    c' = c2 with { cur_region = owner };
+    cur_v' = gv;
+    pg' = rest;
+  };
+  (res.c with { cur_region = st.parent }, work, vals.push(res.cur_v))
+}

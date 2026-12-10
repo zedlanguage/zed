@@ -1,0 +1,304 @@
+//! Iterative ZIR pattern matching predicate emitter covering literals, ranges, atoms, tuples, lists, records,
+//! constructors, `is` tests, and `or` patterns.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_pat.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_pat};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena_node.{TypeId};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_pat_pred.{
+  emit_zir_atom_tag_pred,
+  emit_zir_lit_eq,
+  emit_zir_pat_and,
+  emit_zir_pat_or,
+  emit_zir_range_pat_pred,
+};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+
+import check.elab.pat_ty.{pat_list_elem_ty, pat_record_field_ty, pat_tuple_elem_ty};
+
+/// Worklist step for iterative pattern predicate compilation.
+local type PatPredStep = #enter(PatId, ValueId, TypeId) | #joinAnd(int) | #joinOr(int);
+
+/// Emits a boolean ZIR predicate `ValueId` testing whether [root_val] matches [root_pat].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_pat.rs::emit_pat_predicate_ty`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [root_pat]: Root pattern handle.
+/// - [root_val]: Scrutinee `ValueId`.
+/// - [root_ty]: Scrutinee semantic `TypeId`.
+/// - [span]: Match arm source span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, bool_predicate_value_id)`.
+emit_pat_predicate_ty(ctx: ZirLowerer, root_pat: PatId, root_val: ValueId, root_ty: TypeId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  st = loop {
+    initial .c = ctx;
+    initial work: [PatPredStep] = [#enter(root_pat, root_val, root_ty)];
+    initial .preds: [ValueId] = [];
+    while work.len > 0;
+    (w0, step) = work.pop() else #empty -> ([], #joinAnd(0));
+    match step {
+      #enter(pid, val, ty) -> {
+        (c1, w1, p1) = enter_pat_pred(c, pid, val, ty, span, w0, preds);
+        c' = c1;
+        work' = w1;
+        preds' = p1;
+      },
+      #joinAnd(cnt) -> {
+        (c1, p1) = fold_pred_stack(c, preds, cnt, true, span);
+        c' = c1;
+        work' = w0;
+        preds' = p1;
+      },
+      #joinOr(cnt) -> {
+        (c1, p1) = fold_pred_stack(c, preds, cnt, false, span);
+        c' = c1;
+        work' = w0;
+        preds' = p1;
+      },
+    };
+  };
+  out_v = st.preds[st.preds.len - 1] else #outOfBounds -> 0;
+  (st.c, out_v)
+}
+
+/// Convenience wrapper matching `emit_pat_predicate` with `arena.any` scrutinee type.
+emit_pat_predicate(ctx: ZirLowerer, root_pat: PatId, root_val: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = emit_pat_predicate_ty(ctx, root_pat, root_val, ctx.typed.arena.any, span);
+
+/// Dispatches one pattern node into a leaf predicate or nested sub-predicates.
+local enter_pat_pred(
+  ctx: ZirLowerer,
+  pid: PatId,
+  val: ValueId,
+  ty: TypeId,
+  span: Span,
+  work: [PatPredStep],
+  preds: [ValueId],
+) -> (ZirLowerer, [PatPredStep], [ValueId]) {
+  bool_f = edge_fact_typed(#bool);
+  match arena_pat(ctx.ast, pid) {
+    #wild -> emit_true_pred(ctx, span, work, preds),
+    #name(_) -> emit_true_pred(ctx, span, work, preds),
+    #bool(_) -> emit_lit_pred(ctx, val, pid, span, work, preds),
+    #int(_) -> emit_lit_pred(ctx, val, pid, span, work, preds),
+    #rat(_) -> emit_lit_pred(ctx, val, pid, span, work, preds),
+    #float(_) -> emit_lit_pred(ctx, val, pid, span, work, preds),
+    #string(_) -> emit_lit_pred(ctx, val, pid, span, work, preds),
+    #range(rg) -> {
+      (c1, pv) = emit_zir_range_pat_pred(ctx, val, rg.low, rg.kind, rg.high, span);
+      (c1, work, preds.push(pv))
+    },
+    #atom(pa) -> enter_atom_pat_pred(ctx, pa.name, pa.ordered, val, span, work, preds),
+    #tuple(subs) -> enter_tuple_pat_pred(ctx, subs, val, ty, span, work, preds),
+    #record(fs) -> enter_record_pat_pred(ctx, fs, val, ty, span, work, preds),
+    #ctor(pc) -> enter_record_pat_pred(ctx, pc.fields, val, ty, span, work, preds),
+    #list(pl) -> enter_list_pat_pred(ctx, pl.items, pl.rest, val, ty, span, work, preds),
+    #or(alts) -> {
+      if alts.len == 0 {
+        (c1, fv) = zir_emit_const(ctx, ctx.cur_region, #bool(false), bool_f, span);
+        (c1, work, preds.push(fv))
+      } else {
+        w1 = loop i {
+          initial .w = work.push(#joinOr(alts.len));
+          while i < alts.len;
+          ap = alts[alts.len - 1 - i] else #outOfBounds -> -1;
+          w' = w.push(#enter(ap, val, ty));
+        }.w;
+        (ctx, w1, preds)
+      }
+    },
+    _ -> emit_true_pred(ctx, span, work, preds),
+  }
+}
+
+/// Pushes a constant `true` predicate.
+local emit_true_pred(ctx: ZirLowerer, span: Span, work: [PatPredStep], preds: [ValueId]) -> (
+  ZirLowerer,
+  [PatPredStep],
+  [ValueId],
+) {
+  (c1, tv) = zir_emit_const(ctx, ctx.cur_region, #bool(true), edge_fact_typed(#bool), span);
+  (c1, work, preds.push(tv))
+}
+
+/// Emits a literal equality test via `emit_zir_lit_eq`.
+local emit_lit_pred(
+  ctx: ZirLowerer,
+  val: ValueId,
+  pid: PatId,
+  span: Span,
+  work: [PatPredStep],
+  preds: [ValueId],
+) -> (ZirLowerer, [PatPredStep], [ValueId]) {
+  (c1, pv) = emit_zir_lit_eq(ctx, val, pid, span);
+  (c1, work, preds.push(pv))
+}
+
+/// Emits `#atomIs(tag)` plus optional payload sub-pattern checks.
+local enter_atom_pat_pred(
+  ctx: ZirLowerer,
+  tag: SymId,
+  ordered: [PatId],
+  val: ValueId,
+  span: Span,
+  work: [PatPredStep],
+  preds: [ValueId],
+) -> (ZirLowerer, [PatPredStep], [ValueId]) {
+  (c1, tag_ok) = emit_zir_atom_tag_pred(ctx, val, tag, span);
+  if ordered.len == 0 { (c1, work, preds.push(tag_ok)) } else {
+    (c2, pay_v) = zir_emit_prim(c1, c1.cur_region, #atomPayload, [val], edge_fact_unknown(), span);
+    if ordered.len == 1 {
+      p0 = ordered[0] else #outOfBounds -> -1;
+      (c2, work.push(#joinAnd(2)).push(#enter(p0, pay_v, c2.typed.arena.any)), preds.push(tag_ok))
+    } else {
+      enter_tuple_pat_pred(
+        c2,
+        ordered,
+        pay_v,
+        c2.typed.arena.any,
+        span,
+        work.push(#joinAnd(2)),
+        preds.push(tag_ok),
+      )
+    }
+  }
+}
+
+/// Emits elementwise tuple sub-pattern predicates.
+local enter_tuple_pat_pred(
+  ctx: ZirLowerer,
+  subs: [PatId],
+  val: ValueId,
+  ty: TypeId,
+  span: Span,
+  work: [PatPredStep],
+  preds: [ValueId],
+) -> (ZirLowerer, [PatPredStep], [ValueId]) {
+  if subs.len == 0 { emit_true_pred(ctx, span, work, preds) } else {
+    st = loop i {
+      initial .c = ctx;
+      initial .w = work.push(#joinAnd(subs.len));
+      while i < subs.len;
+      idx = subs.len - 1 - i;
+      sub_p = subs[idx] else #outOfBounds -> -1;
+      sub_ty = pat_tuple_elem_ty(c.typed.arena, ty, idx);
+      (c1, pv) = zir_emit_prim(c, c.cur_region, #tupleGet(idx), [val], edge_fact_unknown(), span);
+      c' = c1;
+      w' = w.push(#enter(sub_p, pv, sub_ty));
+    };
+    (st.c, st.w, preds)
+  }
+}
+
+/// Emits fieldwise record/constructor sub-pattern predicates.
+local enter_record_pat_pred(
+  ctx: ZirLowerer,
+  fs: [PatField],
+  val: ValueId,
+  ty: TypeId,
+  span: Span,
+  work: [PatPredStep],
+  preds: [ValueId],
+) -> (ZirLowerer, [PatPredStep], [ValueId]) {
+  def_f = PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+  sub_fs = loop i {
+    initial .acc: [(SymId, PatId)] = [];
+    while i < fs.len;
+    f = fs[i] else #outOfBounds -> def_f;
+    acc' = match f.pat { #none -> acc, p -> acc.push((f.name, p)) };
+  }.acc;
+  if sub_fs.len == 0 { emit_true_pred(ctx, span, work, preds) } else {
+    st = loop i {
+      initial .c = ctx;
+      initial .w = work.push(#joinAnd(sub_fs.len));
+      while i < sub_fs.len;
+      (fname, sub_p) = sub_fs[sub_fs.len - 1 - i] else #outOfBounds -> (SymId(raw: 0), -1);
+      fty = pat_record_field_ty(c.typed.arena, ty, fname);
+      (c1, fv) = zir_emit_prim(c, c.cur_region, #recordGet(fname), [val], edge_fact_unknown(), span);
+      c' = c1;
+      w' = w.push(#enter(sub_p, fv, fty));
+    };
+    (st.c, st.w, preds)
+  }
+}
+
+/// Emits length check (`==` or `>=` with `..rest`) plus fixed element checks for `#list` patterns.
+local enter_list_pat_pred(
+  ctx: ZirLowerer,
+  items: [PatId],
+  rest_sym: SymId | #none,
+  val: ValueId,
+  ty: TypeId,
+  span: Span,
+  work: [PatPredStep],
+  preds: [ValueId],
+) -> (ZirLowerer, [PatPredStep], [ValueId]) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c1, len_v) = zir_emit_prim(ctx, ctx.cur_region, #arrayLen, [val], int_f, span);
+  (c2, need_v) = zir_emit_const(c1, c1.cur_region, #int(items.len), int_f, span);
+  cmp = match rest_sym { #none -> #eq, _ -> #ge };
+  (c3, len_ok) = zir_emit_prim(c2, c2.cur_region, cmp, [len_v, need_v], bool_f, span);
+  if items.len == 0 { (c3, work, preds.push(len_ok)) } else {
+    elem_ty = pat_list_elem_ty(c3.typed.arena, ty);
+    st = loop i {
+      initial .c = c3;
+      initial .w = work.push(#joinAnd(items.len + 1));
+      while i < items.len;
+      idx = items.len - 1 - i;
+      sub_p = items[idx] else #outOfBounds -> -1;
+      (ca, ic) = zir_emit_const(c, c.cur_region, #int(idx), int_f, span);
+      (cb, ev) = zir_emit_prim(ca, ca.cur_region, #arrayGet, [val, ic], edge_fact_unknown(), span);
+      c' = cb;
+      w' = w.push(#enter(sub_p, ev, elem_ty));
+    };
+    (st.c, st.w, preds.push(len_ok))
+  }
+}
+
+/// Folds the top [cnt] predicate values with `#and` (when [is_and]) or `#or`.
+local fold_pred_stack(ctx: ZirLowerer, preds: [ValueId], cnt: int, is_and: bool, span: Span) -> (
+  ZirLowerer,
+  [ValueId],
+) {
+  if cnt <= 1 { (ctx, preds) } else {
+    start = if cnt >= preds.len then 0 else preds.len - cnt;
+    slice = preds.slice(start, preds.len);
+    base = slice[0] else #outOfBounds -> 0;
+    st = loop i {
+      initial .c = ctx;
+      initial .acc = base;
+      while i + 1 < slice.len;
+      rhs = slice[i + 1] else #outOfBounds -> 0;
+      (c1, joined) = if is_and { emit_zir_pat_and(c, acc, rhs, span) } else {
+        emit_zir_pat_or(c, acc, rhs, span)
+      };
+      c' = c1;
+      acc' = joined;
+    };
+    (st.c, preds.slice(0, start).push(st.acc))
+  }
+}

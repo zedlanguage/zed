@@ -1,0 +1,67 @@
+//! Shared `else` atom-tag extraction and payload-binder helpers backing `lower_expr_else`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_else/shared.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_pat};
+
+import syntax.ast.expr_ops.{ElseArm};
+
+import syntax.ast.ids.{PatId};
+
+import check.s4_core.zir_step_types.{PendingElseTag};
+
+/// Collects all `#atom` tag entries (plus optional single-payload binder pairs) matched by an `else` arm.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_else/shared.rs::collect_else_arm_tags`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [arm]: Surface `ElseArm`.
+///
+/// ## Returns
+/// Ordered `[PendingElseTag]` entries (empty when wildcard `_`).
+collect_else_arm_tags(ast: AstArena, arm: ElseArm) -> [PendingElseTag] = match arm.pat {
+  #none -> [],
+  root_pat -> {
+    empty_s: [PatId] = [];
+    loop {
+      initial stack: [PatId] = [root_pat];
+      initial .out: [PendingElseTag] = [];
+      while stack.len > 0;
+      (rest, pid) = stack.pop() else #empty -> (empty_s, -1);
+      match arena_pat(ast, pid) {
+        #atom(pa) -> {
+          binders = extract_atom_payload_binders(ast, pa.ordered);
+          out' = out.push(PendingElseTag(tag: pa.name, payload_binders: binders, body: arm.body));
+          stack' = rest;
+        },
+        #or(subs) -> {
+          stack' = loop i {
+            initial .s = rest;
+            while i < subs.len;
+            s' = s.push(subs[subs.len - 1 - i] else #outOfBounds -> -1);
+          }.s;
+        },
+        _ -> {
+          stack' = rest;
+        },
+      };
+    }.out
+  },
+};
+
+/// Extracts `(PatId, SymId)` payload variable binders from `#atom` ordered payload patterns.
+local extract_atom_payload_binders(ast: AstArena, ordered: [PatId]) -> [(PatId, SymId)] = loop i {
+  initial .out: [(PatId, SymId)] = [];
+  while i < ordered.len;
+  pid = ordered[i] else #outOfBounds -> -1;
+  out' = match arena_pat(ast, pid) { #name(sym) -> out.push((pid, sym)), _ -> out };
+}.out;
+
+/// Returns `true` when [arm] has a wildcard or missing failure pattern.
+else_arm_is_default(ast: AstArena, arm: ElseArm) -> bool = match arm.pat {
+  #none -> true,
+  pid -> match arena_pat(ast, pid) { #wild -> true, _ -> false },
+};

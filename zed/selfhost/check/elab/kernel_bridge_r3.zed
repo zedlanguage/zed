@@ -1,0 +1,93 @@
+//! Kernel-bridge R3 entry and completion dispatch for `.sort`, `.orderedValues`, `.chunkBy`, `.slice`,
+//! `.scan`, and 3-region / N-way joins (`R3-02b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_r3.rs
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.{ArgSource};
+
+import check.elab.kernel_bridge_r3_ops.{emit_kjoin_op, emit_korder_op, emit_kscan_op};
+
+import check.elab.kernel_bridge_step.{KR3Step, KStep, KernelLowerer, drain_terms};
+
+import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
+
+import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
+
+/// Schedules kernel lowering for a checked `CheckedOrderPlan` call onto [work].
+enter_kr3_order(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  plan: CheckedOrderPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  span: Span,
+  work: [KStep],
+) -> (KernelLowerer, [KStep]) {
+  srcs = raw_karg_sources(call_id, receiver, args);
+  (ctx, push_ksrcs_rev(work.push(#r3(#order(call_id, plan, srcs.len, span))), srcs))
+}
+
+/// Schedules kernel lowering for a checked `CheckedScanPlan` call onto [work].
+enter_kr3_scan(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  plan: CheckedScanPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  span: Span,
+  work: [KStep],
+) -> (KernelLowerer, [KStep]) {
+  srcs = raw_karg_sources(call_id, receiver, args);
+  (ctx, push_ksrcs_rev(work.push(#r3(#scan(call_id, plan, srcs.len, span))), srcs))
+}
+
+/// Schedules kernel lowering for a checked `CheckedJoinPlan` call onto [work].
+enter_kr3_join(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  plan: CheckedJoinPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  span: Span,
+  work: [KStep],
+) -> (KernelLowerer, [KStep]) {
+  srcs = raw_karg_sources(call_id, receiver, args);
+  (ctx, push_ksrcs_rev(work.push(#r3(#join(call_id, plan, srcs.len, span))), srcs))
+}
+
+/// Finalizes one [KR3Step] after operand terms have been evaluated onto [vals].
+///
+/// Mirrors `run_kr3_step`.
+run_kr3_step(ctx: KernelLowerer, step: KR3Step, vals: [TermId]) -> (KernelLowerer, [TermId]) = match step {
+  #order(_, plan, cnt, sp) -> {
+    (v_rest, args) = drain_terms(vals, cnt);
+    (c1, out_t) = emit_korder_op(ctx, plan, args, sp);
+    (c1, v_rest.push(out_t))
+  },
+  #scan(_, plan, cnt, sp) -> {
+    (v_rest, args) = drain_terms(vals, cnt);
+    (c1, out_t) = emit_kscan_op(ctx, plan, args, sp);
+    (c1, v_rest.push(out_t))
+  },
+  #join(_, plan, cnt, sp) -> {
+    (v_rest, args) = drain_terms(vals, cnt);
+    (c1, out_t) = emit_kjoin_op(ctx, plan, args, sp);
+    (c1, v_rest.push(out_t))
+  },
+};
+
+/// Pushes `[ArgSource]` in reverse order onto [work].
+local push_ksrcs_rev(work: [KStep], srcs: [ArgSource]) -> [KStep] = loop i {
+  initial .w = work;
+  while i < srcs.len;
+  s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(-1);
+  w' = w.push(#evalArg(s));
+}.w;

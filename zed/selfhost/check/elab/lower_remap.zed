@@ -1,0 +1,270 @@
+//! Iterative RVSDG ZIR lowering for remap, grouping, filtering, inversion, image, and connected-component
+//! operations carrying verified `ZirInjectivityCert` metadata (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_remap.rs
+
+import domains.injective.types.{
+  CatalogEntry,
+  EdgeInvertibility,
+  FacetProofGrade,
+  InjectivityWitness,
+  WitnessDetail,
+};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId};
+
+import num.int.{int_from_zed};
+
+import num.rat.{Rat};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder.{builder_push_remap_unchecked};
+
+import zir.builder_emit.{builder_emit_prim};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.remap.{
+  BitSwizzleDetail,
+  NodeRemapInfo,
+  OptInjectivityCert,
+  OptOuterAffine,
+  UniqueFieldDetail,
+  ZirCatalogEntry,
+  ZirEdgeInvertibility,
+  ZirInjectivityCert,
+  ZirProofGrade,
+  ZirReindexMeta,
+  ZirRemapOp,
+  ZirWitnessDetail,
+};
+
+import check.elab.{ElabError};
+
+import check.elab.lower_as_into.{ElaboratedAsInto, lower_as_into_with_cert};
+
+import check.elab.lower_call_args.{raw_arg_sources};
+
+import check.elab.lower_expr_step.{LowerStep, ZirLowerer, drain_vals};
+
+import check.s4_core.plan_types.{
+  CheckedAsInto,
+  InjectivityCertificate,
+  RemapPlan,
+  hash_witness_with_tables,
+  synthesize_identity_cert,
+};
+
+import check.s4_core.zir_step_types.{RemapStep};
+
+/// Worklist frame for iterative `InjectivityWitness -> ZirInjectivityCert` conversion.
+local type CertFrame = #enter(InjectivityWitness, Digest | #none)
+  | #build(InjectivityWitness, Digest | #none, int);
+
+/// Iteratively converts a checked [cert] into a self-contained `ZirInjectivityCert`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_remap.rs::lower_cert_to_zir`.
+///
+/// ## Params
+/// - [cert]: Checked `InjectivityCertificate`.
+///
+/// ## Returns
+/// Self-contained `ZirInjectivityCert`.
+lower_cert_to_zir(cert: InjectivityCertificate) -> ZirInjectivityCert = lower_witness_iter(
+  cert.witness,
+  cert.digest,
+  cert.canonical_syms,
+  cert.canonical_targets,
+);
+
+/// End-to-end `as ... into ...` ZIR + kernel elaboration entry re-exported from `lower_remap`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_remap.rs::lower_as_into_to_zir_and_kernel`.
+lower_as_into_to_zir_and_kernel(checked: CheckedAsInto, interner: StringInterner) -> #ok(
+  (ElaboratedAsInto, StringInterner),
+)
+  | #err(ElabError) {
+  zcert = lower_cert_to_zir(checked.cert);
+  lower_as_into_with_cert(checked, zcert, interner)
+}
+
+/// Iterative post-order translation of [root] witness tree into `ZirInjectivityCert`.
+local lower_witness_iter(
+  root: InjectivityWitness,
+  root_digest: Digest | #none,
+  syms: [(int, Utf8String)],
+  targets: [(int, Utf8String)],
+) -> ZirInjectivityCert {
+  empty_s: [CertFrame] = [];
+  st = loop {
+    initial stack: [CertFrame] = [#enter(root, root_digest)];
+    initial .done: [ZirInjectivityCert] = [];
+    while stack.len > 0;
+    (rest, frame) = stack.pop() else #empty -> (empty_s, #build(root, #none, 0));
+    match frame {
+      #enter(w, d_opt) -> {
+        w1 = loop i {
+          initial .s: [CertFrame] = rest.push(#build(w, d_opt, w.sub_witnesses.len));
+          while i < w.sub_witnesses.len;
+          sub = w.sub_witnesses[w.sub_witnesses.len - 1 - i] else #outOfBounds -> w;
+          s' = s.push(#enter(sub, #none));
+        }.s;
+        stack' = w1;
+      },
+      #build(w, d_opt, sub_n) -> {
+        start = if sub_n >= done.len then 0 else done.len - sub_n;
+        subs = done.slice(start, done.len);
+        dig = match d_opt { #none -> hash_witness_with_tables(w, syms, targets), d -> d };
+        built = ZirInjectivityCert(
+          catalog_version: w.catalog_version,
+          entry: lower_catalog_entry(w.entry),
+          invertibility: lower_invertibility(w.invertibility),
+          requires_collision_atom: w.requires_collision_atom,
+          digest: dig,
+          detail: lower_witness_detail(w.detail, w.invertibility),
+          sub_witnesses: subs,
+        );
+        stack' = rest;
+        done' = done.slice(0, start).push(built);
+      },
+    };
+  };
+  match st.done[st.done.len - 1] { #outOfBounds -> lower_cert_to_zir(synthesize_identity_cert()), c -> c }
+}
+
+/// Maps `CatalogEntry` to `ZirCatalogEntry`.
+local lower_catalog_entry(e: CatalogEntry) -> ZirCatalogEntry = match e {
+  #identity -> #identity,
+  #tuplePermute -> #tuplePermute,
+  #componentProduct -> #componentProduct,
+  #wideningResidue -> #wideningResidue,
+  #strictMonotone -> #strictMonotone,
+  #contiguousMod -> #contiguousMod,
+  #euclideanPackUnpack -> #euclideanPackUnpack,
+  #fullColumnRankAffine -> #fullColumnRankAffine,
+  #verifiedFacet -> #verifiedFacet,
+  #bitSwizzleAffine -> #bitSwizzleAffine,
+};
+
+/// Maps `EdgeInvertibility` to `ZirEdgeInvertibility`.
+local lower_invertibility(inv: EdgeInvertibility) -> ZirEdgeInvertibility = match inv {
+  #bijective -> #bijective,
+  #injective -> #injective,
+  #finitelyInvertible -> #finitelyInvertible,
+  #backlinked -> #backlinked,
+};
+
+/// Maps `FacetProofGrade` to `ZirProofGrade`.
+local lower_grade(g: FacetProofGrade) -> ZirProofGrade = match g {
+  #axiom -> #axiom,
+  #checkedExhaustive -> #checkedExhaustive,
+  #proved -> #proved,
+  #bounded -> #bounded,
+  #obligated -> #obligated,
+  #assumed -> #assumed,
+  #unknown -> #unknown,
+};
+
+/// Maps domain `WitnessDetail` to canonical `ZirWitnessDetail`.
+local lower_witness_detail(detail: WitnessDetail, inv: EdgeInvertibility) -> ZirWitnessDetail = match detail {
+  #dIdentity -> #identity,
+  #dTagged(tag_id) -> #tagged(SymId(raw: tag_id)),
+  #dPermutation(order) -> #permutation(order),
+  #dComponentProduct(groups) -> #componentProduct(groups),
+  #dResidue(output_arity) -> #residue(output_arity),
+  #dMonotoneIntAffine(slope, offset) -> #monotoneIntAffine(slope, offset),
+  #dMonotoneRatAffine(slope, offset) -> #monotoneRatAffine(
+    Rat(num: int_from_zed(slope.num), den: int_from_zed(slope.den)),
+    Rat(num: int_from_zed(offset.num), den: int_from_zed(offset.den)),
+  ),
+  #dMonotonePower(exp) -> #monotonePower(exp),
+  #dPiecewiseMonotone(branch_count) -> #piecewiseMonotone(branch_count),
+  #dContiguousMod(modulus) -> #contiguousMod(modulus),
+  #dEuclideanStride(stride) -> #euclideanStride(stride),
+  #dEuclideanUnpack(divisor) -> #euclideanUnpack(divisor),
+  #dAffineRank(rank, rows) -> #affineRank(rank, rows),
+  #dVerifiedCall(target_id, grade) -> if grade == #checkedExhaustive && inv == #bijective {
+    #exhaustiveLiteral(target_id)
+  } else { #verifiedCall(target_id, lower_grade(grade)) },
+  #dUniqueField(field_id, grade, transactional) -> #uniqueField(
+    UniqueFieldDetail(field: SymId(raw: field_id), grade: lower_grade(grade), transactional:),
+  ),
+  #dBitSwizzle(width_bits, basis_masks, inverse_masks, outer_affine) -> {
+    oa: OptOuterAffine = if outer_affine.has { #some(outer_affine.stride, outer_affine.offset) } else {
+      #none
+    };
+    #bitSwizzle(BitSwizzleDetail(width_bits:, basis_masks:, inverse_masks:, outer_affine: oa))
+  },
+};
+
+/// Schedules ZIR lowering for a checked `RemapPlan` call/method onto [work].
+///
+/// Mirrors `enter_remap_op`.
+enter_remap_op(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  plan: RemapPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  srcs = raw_arg_sources(call_id, receiver, args);
+  w0 = work.push(#remap(RemapStep(plan:, count: srcs.len, fact:, span:)));
+  w1 = loop i {
+    initial .w = w0;
+    while i < srcs.len;
+    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(-1);
+    w' = w.push(#evalArg(s));
+  }.w;
+  (ctx, w1)
+}
+
+/// Finalizes one [RemapStep], emitting the layout-abstract ZIR remap node and attaching its `NodeRemapInfo`.
+///
+/// Mirrors `run_remap_step`.
+run_remap_step(ctx: ZirLowerer, step: RemapStep, vals: [ValueId]) -> (ZirLowerer, [ValueId]) {
+  (v_rest, args) = drain_vals(vals, step.count);
+  (prim_op, zop): (PrimOp, ZirRemapOp) = match step.plan.op {
+    #rekey(rk) -> (#reindex, #reindex(ZirReindexMeta(move_kind: rk.move_kind, has_val_fn: rk.has_val_fn))),
+    #group(_, _) -> (#group, #group),
+    #discard(td, _, _) -> (#discard, #discard(td)),
+    #inverse -> (#mapInverse, #inverse),
+    #image -> (#mapImage, #image),
+    #classes(mode) -> (#classes, #classes(mode)),
+  };
+  match builder_emit_prim(ctx.builder, ctx.cur_region, prim_op, args, step.fact, step.span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, v_rest.push(0)),
+    (b1, nid, vid) -> {
+      cert_opt: OptInjectivityCert = match step.plan.cert {
+        #none -> #none,
+        c -> #some(lower_cert_to_zir(c)),
+      };
+      info = NodeRemapInfo(
+        node: nid,
+        op: zop,
+        cert: cert_opt,
+        lineage: step.plan.lineage,
+        empty_level_policy: step.plan.empty_level_policy,
+        may_collide: step.plan.may_collide,
+      );
+      c_out = match builder_push_remap_unchecked(b1, info) {
+        #err(ze) -> ctx with { builder = b1, err = #zir(ze) },
+        b2 -> ctx with { builder = b2 },
+      };
+      (c_out, v_rest.push(vid))
+    },
+  }
+}

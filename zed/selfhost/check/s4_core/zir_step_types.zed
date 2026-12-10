@@ -1,0 +1,147 @@
+//! Worklist payload records shared by `lower_expr_step`, `lower_expr_ctrl`, `lower_expr_else`,
+//! `lower_par_bool`, `lower_reduce`, and `lower_call_args`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_step.rs (state records).
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{ElseArm, MatchArm, ParBoolOp, Param};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import types.arena_node.{TypeId};
+
+import zir.facts.{EdgeFact};
+
+import zir.intrinsics.{IntrinsicId};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops as zops;
+
+import zir.ir_ops.{OptRegionId};
+
+import check.elab.{ArgSource};
+
+import check.elab.lower_cast.{PreludeCastKind};
+
+import check.s4_core.check_types.{CollectionOp, StructFieldInfo};
+
+import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan, RemapPlan};
+
+/// Metadata recorded for each top-level callable lowered into `ZirModule`.
+struct FuncMeta {
+  func_id: FuncId,
+  body_rid: RegionId,
+  param_vids: [ValueId],
+  param_facts: [EdgeFact],
+  ret_fact: EdgeFact,
+  ast_params: [Param],
+  is_method: bool,
+  body_expr: ExprId,
+}
+
+/// Top-level binding metadata recorded prior to lazy/ordered evaluation.
+struct TopBindInfo { value_expr: ExprId, tuple_slot: int | #none, fact: EdgeFact, span: Span }
+
+/// Undo-log watermark capturing lexical scope depth on region/block entry.
+struct ScopeMark { def_undo_len: int, sym_undo_len: int }
+
+/// Saved outer lexical environment pushed while lowering a `#lambda` body.
+struct SavedLambdaEnv {
+  region: RegionId,
+  def_values: Map(int, ValueId),
+  scope_syms: Map(int, DefId),
+  def_undo: [(int, ValueId | #none)],
+  sym_undo: [(int, DefId | #none)],
+  this_val: ValueId | #none,
+  non_tail_depth: int,
+}
+
+/// Call completion strategy after arguments have been evaluated onto the value stack.
+type CallFinishKind = #direct(FuncId)
+  | #localClosure(ValueId, bool)
+  | #indirect
+  | #atomWrap(SymId)
+  | #targetHasIntrinsic(IntrinsicId)
+  | #prelude(SymId, bool, PreludeCastKind | #none);
+
+/// Deferred `else` handler tag binder work entry.
+struct PendingElseTag { tag: SymId, payload_binders: [(PatId, SymId)], body: ExprId }
+
+/// Active state for lowering an `Expr::Else` failure-handling chain.
+struct ElseBuildState {
+  parent: RegionId,
+  body_rid: RegionId,
+  body_mark: ScopeMark,
+  base_ty: TypeId,
+  base_done: bool,
+  arms: [ElseArm],
+  pending_tags: [PendingElseTag],
+  arm_idx: int,
+  seen_atoms: Set(int),
+  zir_arms: [zops.ElseArm],
+  default_arm: OptRegionId,
+  active_handler: (RegionId, SymId | #none, ScopeMark) | #none,
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Active state for lowering a `match` expression into nested `Gamma` nodes.
+struct MatchBuildState {
+  parent: RegionId,
+  scrutinee: ValueId,
+  scrutinee_ty: TypeId,
+  arms: [MatchArm],
+  idx: int,
+  pending_gammas: [(RegionId, ValueId, RegionId, RegionId)],
+  active_then: (RegionId, ScopeMark) | #none,
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Record/field/struct-constructor lowering completion step.
+type RecordStep = #finishRecord([SymId], EdgeFact, Span)
+  | #finishField(SymId, bool, EdgeFact, Span)
+  | #finishStructCtor(ExprId, [StructFieldInfo], EdgeFact, Span);
+
+/// Collection operation lowering completion step.
+struct CollStep { call_id: ExprId, op: CollectionOp, count: int, fact: EdgeFact, span: Span }
+
+/// Remap lowering completion step.
+struct RemapStep { plan: RemapPlan, count: int, fact: EdgeFact, span: Span }
+
+/// R3 order/scan/join lowering completion step.
+type R3Step = #order(ExprId, CheckedOrderPlan, int, EdgeFact, Span)
+  | #scan(ExprId, CheckedScanPlan, int, EdgeFact, Span)
+  | #join(ExprId, CheckedJoinPlan, int, EdgeFact, Span);
+
+/// Parallel boolean lowering step (`&&&` / `|||`).
+struct ZirParBoolStep {
+  eid: ExprId,
+  op: ParBoolOp,
+  operands: [ExprId],
+  idx: int,
+  parent: RegionId,
+  branches: [RegionId],
+  active_mark: ScopeMark | #none,
+  fact: EdgeFact,
+  span: Span,
+}
+
+/// Reduction lowering step (`xs >< op`).
+struct ZirReduceStep { eid: ExprId, rhs: ExprId, has_lhs: bool, lhs_val: ValueId, fact: EdgeFact, span: Span }
+
+/// Two-phase call argument evaluation state (written order -> formal slots).
+struct ZirCallArgsState {
+  call_id: ExprId,
+  kind: CallFinishKind,
+  sources: [ArgSource],
+  perm: [int] | #none,
+  ret_fact: EdgeFact,
+  span: Span,
+}

@@ -1,0 +1,55 @@
+//! Kernel-term builder for calculus-register `as ... into ...` clauses (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_as_into_kernel.rs
+
+import intern.interner.{StringInterner, interner_intern};
+
+import kernel.term.{FoldOp, ReindexWitness, TermArena, term_alloc_spanned};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId};
+
+import check.s4_core.plan_types.{CheckedAsInto};
+
+/// Translates a checked `as ... into ...` clause [checked] into a runnable kernel `TermId` inside [ta].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into_kernel.rs::build_as_into_kernel_term`.
+///
+/// ## Params
+/// - [ta]: Active kernel `TermArena`.
+/// - [interner]: Symbol interner.
+/// - [checked]: Checked `CheckedAsInto` clause.
+///
+/// ## Returns
+/// Triple `(updated_ta, updated_interner, root_term_id)`.
+build_as_into_kernel_term(ta: TermArena, interner: StringInterner, checked: CheckedAsInto) -> (
+  TermArena,
+  StringInterner,
+  TermId,
+) {
+  (it1, src_sym) = interner_intern(interner, checked.source_var);
+  kname = if checked.key_binders.len > 0 { checked.key_binders[0] else #outOfBounds -> "k" } else { "k" };
+  (it2, k_sym) = interner_intern(it1, kname);
+  (it3, v_sym) = interner_intern(it2, checked.val_binder);
+  sp = checked.span;
+  (ta1, src_t) = term_alloc_spanned(ta, #var(src_sym), sp);
+  (ta2, k_t) = term_alloc_spanned(ta1, #var(k_sym), sp);
+  (ta3, v_t) = term_alloc_spanned(ta2, #var(v_sym), sp);
+  wit: ReindexWitness = match checked.move_kind { #widen -> #residue, _ -> #identity };
+  (ta4, reindexed) = term_alloc_spanned(ta3, #reindex(src_t, k_sym, v_sym, k_t, v_t, wit), sp);
+  if checked.has_reduction {
+    fop: FoldOp = #prim(reduce_op_to_kprim(checked.reduce_op));
+    (ta5, folded) = term_alloc_spanned(ta4, #fold(reindexed, fop, #none, 0, #default), sp);
+    (ta5, it3, folded)
+  } else { (ta4, it3, reindexed) }
+}
+
+/// Maps an `as`/`into` reducer spelling to its kernel `Prim`.
+local reduce_op_to_kprim(op: Utf8String) -> Prim = match op {
+  "+" -> #add,
+  "*" -> #mul,
+  "-" -> #sub,
+  "++" -> #concat,
+  _ -> #add,
+};

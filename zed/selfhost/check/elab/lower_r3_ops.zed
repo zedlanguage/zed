@@ -1,0 +1,87 @@
+//! Iterative ZIR entry helpers for R3 ordered sequences (`.sort`, `.orderedValues`, `.chunkBy`, `.slice`),
+//! prefix scans (`.scan`), and 3-region / N-way joins (`R3-02b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_r3_ops.rs
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact};
+
+import check.elab.{ArgSource};
+
+import check.elab.lower_call_args.{raw_arg_sources};
+
+import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
+
+import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
+
+/// Slice mode distinguishing rank-indexed vs key-range sequence slicing.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r3_ops.rs::SeqSliceMode`.
+type SeqSliceMode = #byRank | #byKey;
+
+/// Schedules ZIR lowering for a checked `CheckedOrderPlan` call onto [work].
+///
+/// Mirrors `enter_r3_order`.
+enter_r3_order(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  plan: CheckedOrderPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  srcs = raw_arg_sources(call_id, receiver, args);
+  w0 = work.push(#r3(#order(call_id, plan, srcs.len, fact, span)));
+  (ctx, push_r3_srcs_rev(w0, srcs))
+}
+
+/// Schedules ZIR lowering for a checked `CheckedScanPlan` call onto [work].
+///
+/// Mirrors `enter_r3_scan`.
+enter_r3_scan(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  plan: CheckedScanPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  srcs = raw_arg_sources(call_id, receiver, args);
+  w0 = work.push(#r3(#scan(call_id, plan, srcs.len, fact, span)));
+  (ctx, push_r3_srcs_rev(w0, srcs))
+}
+
+/// Schedules ZIR lowering for a checked `CheckedJoinPlan` call onto [work].
+///
+/// Mirrors `enter_r3_join`.
+enter_r3_join(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  plan: CheckedJoinPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  srcs = raw_arg_sources(call_id, receiver, args);
+  w0 = work.push(#r3(#join(call_id, plan, srcs.len, fact, span)));
+  (ctx, push_r3_srcs_rev(w0, srcs))
+}
+
+/// Pushes `[ArgSource]` onto [work] in reverse order.
+local push_r3_srcs_rev(work: [LowerStep], srcs: [ArgSource]) -> [LowerStep] = loop i {
+  initial .w = work;
+  while i < srcs.len;
+  s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(-1);
+  w' = w.push(#evalArg(s));
+}.w;

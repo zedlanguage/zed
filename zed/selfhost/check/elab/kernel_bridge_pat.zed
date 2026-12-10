@@ -1,0 +1,122 @@
+//! Direct surface-pattern to kernel `PatNode` translator and `else` / `match` term builders for
+//! `KernelLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_pat.rs
+
+import intern.interner.{SymId, interner_resolve};
+
+import kernel.term.{MatchArm, PatNode, pat_alloc};
+
+import kernel.value_types as kvt;
+
+import kernel.value_types.{TermId, val_bool, val_f64, val_int, val_rat, val_str};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_pat};
+
+import syntax.ast.ids.{PatId};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kbind_scope, kbinder_or_fresh};
+
+import check.s4_core.util.{parse_float_lexeme, parse_int_lexeme, parse_rat_lit, unescape_string_lit};
+
+/// Lowers a direct surface pattern [pid] into a kernel `PatId` inside `ctx.arena`, binding any introduced
+/// variable symbols into `ctx.scope_syms`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_pat.rs::lower_kpat`.
+lower_kpat(ctx: KernelLowerer, pid: PatId) -> (KernelLowerer, kvt.PatId) {
+  sp = ctx.ast.pat_spans[pid] else #outOfBounds -> span_synthetic();
+  match arena_pat(ctx.ast, pid) {
+    #wild -> alloc_kpat(ctx, #wildcard),
+    #name(sym) -> {
+      (c1, synth) = kbinder_or_fresh(ctx, sym, sp);
+      c2 = kbind_scope(c1, sym, synth);
+      alloc_kpat(c2, #bind(synth))
+    },
+    #bool(b) -> {
+      (va1, vid) = val_bool(ctx.va, b);
+      alloc_kpat(ctx with { va = va1 }, #lit(vid))
+    },
+    #int(pi) -> {
+      txt = match interner_resolve(ctx.interner, pi.text) { #none -> "0", s -> s };
+      n = match parse_int_lexeme(txt, pi.neg) { #none -> 0, v -> v };
+      (va1, vid) = val_int(ctx.va, int_from_zed(n));
+      alloc_kpat(ctx with { va = va1 }, #lit(vid))
+    },
+    #rat(pr) -> {
+      txt = match interner_resolve(ctx.interner, pr.text) { #none -> "0r", s -> s };
+      full = if pr.neg then "-" ++ txt else txt;
+      match parse_rat_lit(full) {
+        #none -> alloc_kpat(ctx, #wildcard),
+        r -> {
+          (va1, vid) = val_rat(ctx.va, r);
+          alloc_kpat(ctx with { va = va1 }, #lit(vid))
+        },
+      }
+    },
+    #float(pf) -> {
+      txt = match interner_resolve(ctx.interner, pf.text) { #none -> "0.0", s -> s };
+      match parse_float_lexeme(txt, pf.neg) {
+        #none -> alloc_kpat(ctx, #wildcard),
+        (fv, _) -> {
+          (va1, vid) = val_f64(ctx.va, fv);
+          alloc_kpat(ctx with { va = va1 }, #lit(vid))
+        },
+      }
+    },
+    #string(sym) -> {
+      raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+      s = match unescape_string_lit(raw) { #none -> raw, u -> u };
+      (va1, vid) = val_str(ctx.va, s);
+      alloc_kpat(ctx with { va = va1 }, #lit(vid))
+    },
+    #atom(pa) -> {
+      st = loop i {
+        initial .c = ctx;
+        initial .subs: [kvt.PatId] = [];
+        while i < pa.ordered.len;
+        (c1, kp) = lower_kpat(c, pa.ordered[i] else #outOfBounds -> -1);
+        c' = c1;
+        subs' = subs.push(kp);
+      };
+      alloc_kpat(st.c, #atom(pa.name, st.subs))
+    },
+    #tuple(subs) -> {
+      st = loop i {
+        initial .c = ctx;
+        initial .kpats: [kvt.PatId] = [];
+        while i < subs.len;
+        (c1, kp) = lower_kpat(c, subs[i] else #outOfBounds -> -1);
+        c' = c1;
+        kpats' = kpats.push(kp);
+      };
+      alloc_kpat(st.c, #tuple(st.kpats))
+    },
+    _ -> alloc_kpat(ctx, #wildcard),
+  }
+}
+
+/// Allocates one kernel `PatNode` into `ctx.arena.pats`.
+local alloc_kpat(ctx: KernelLowerer, node: PatNode) -> (KernelLowerer, kvt.PatId) {
+  (ta1, pid) = pat_alloc(ctx.arena, node);
+  (ctx with { arena = ta1 }, pid)
+}
+
+/// Builds a kernel `Term::Else` handling [tags] with fallback [fallback_t].
+emit_kelse_term(
+  ctx: KernelLowerer,
+  base_t: TermId,
+  tags: [SymId],
+  payload_bind: SymId | #none,
+  fallback_t: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) = kalloc(ctx, #elseExpr(base_t, tags, payload_bind, fallback_t), span);
+
+/// Builds a kernel `Term::Match` term from [scrut_t] and lowered [arms].
+emit_kmatch_term(ctx: KernelLowerer, scrut_t: TermId, arms: [MatchArm], span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kalloc(ctx, #matchExpr(scrut_t, arms), span);

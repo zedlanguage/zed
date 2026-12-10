@@ -1,0 +1,55 @@
+//! Enter-opcode dispatch branch builders (array, map, union) for constant-stack recursive `.fold`/`.map`
+//! kernel lowering (`R4-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel_enter.rs
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_flow.gen_loop.{kprim};
+
+import check.elab.kernel_bridge_flow.rec_kernel_ops.{kpush_frame, tail_step};
+
+import check.elab.kernel_bridge_step.{KernelLowerer};
+
+/// Emits kernel enter-step transition for an array container slot in a recursive shape graph.
+///
+/// Mirrors `emit_kenter_array`.
+emit_kenter_array(
+  ctx: KernelLowerer,
+  node_idx: int,
+  cur_val_t: TermId,
+  work_t: TermId,
+  val_t: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, w1) = kpush_frame(ctx, work_t, 2, node_idx, cur_val_t, span);
+  tail_step(c1, w1, val_t, span)
+}
+
+/// Emits kernel enter-step transition for a map value slot in a recursive shape graph.
+///
+/// Mirrors `emit_kenter_map`.
+emit_kenter_map(
+  ctx: KernelLowerer,
+  node_idx: int,
+  cur_val_t: TermId,
+  work_t: TermId,
+  val_t: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, w1) = kpush_frame(ctx, work_t, 3, node_idx, cur_val_t, span);
+  tail_step(c1, w1, val_t, span)
+}
+
+/// Emits kernel enter-step transition for a tagged union node in a recursive shape graph.
+///
+/// Mirrors `emit_kenter_union`.
+emit_kenter_union(ctx: KernelLowerer, cur_val_t: TermId, work_t: TermId, val_t: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, v1) = kprim(ctx, #arrayPush, [val_t, cur_val_t], span);
+  tail_step(c1, work_t, v1, span)
+}

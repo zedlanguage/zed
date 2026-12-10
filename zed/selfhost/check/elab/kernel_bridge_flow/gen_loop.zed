@@ -1,0 +1,79 @@
+//! Core kernel generation-loop builders (`kint`, `kvar`, `klet`, `kprim`, `ktuple_get`, `KGenFrame`,
+//! `KGenState`) shared across `kernel_bridge_flow`.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop.rs
+
+import intern.interner.{SymId};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.block_elab.kfor_ops.{KForState};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+
+/// Active named kernel generation loop context (`walk = loop t { ... }`).
+///
+/// Mirrors `KActiveLoop`.
+struct KActiveLoop { loop_name: SymId, state_sym: SymId, step_sym: SymId }
+
+/// Suspended kernel generation/comprehension frame kind.
+///
+/// Mirrors `KGenFrameKind`.
+type KGenFrameKind = #forFrame(KForState) | #loopFrame(KActiveLoop);
+
+/// Suspended kernel generation frame pushed on `KGenState`.
+///
+/// Mirrors `KGenFrame`.
+struct KGenFrame { kind: KGenFrameKind }
+
+/// Per-lowerer kernel generation stack state.
+///
+/// Mirrors `KGenState`.
+struct KGenState { frames: [KGenFrame], active_loops: [KActiveLoop] }
+
+/// Creates an empty [KGenState].
+kgen_state_new() -> KGenState = KGenState(frames: [], active_loops: []);
+
+/// Allocates a kernel integer literal term for [n].
+///
+/// Mirrors `kint`.
+kint(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
+  (va1, iv) = val_int(ctx.va, int_from_zed(n));
+  kalloc(ctx with { va = va1 }, #lit(iv), span)
+}
+
+/// Allocates a kernel variable reference `#var(sym)`.
+///
+/// Mirrors `kvar`.
+kvar(ctx: KernelLowerer, sym: SymId, span: Span) -> (KernelLowerer, TermId) = kalloc(ctx, #var(sym), span);
+
+/// Allocates a kernel `#letBind(name, value, body)`.
+///
+/// Mirrors `klet`.
+klet(ctx: KernelLowerer, name: SymId, value: TermId, body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kalloc(ctx, #letBind(name, value, body), span);
+
+/// Allocates a kernel `#prim(prim, args)`.
+///
+/// Mirrors `kprim`.
+kprim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) = kalloc(
+  ctx,
+  #prim(prim, args),
+  span,
+);
+
+/// Allocates a kernel tuple projection `#prim(#tupleGet, [tup_t, kint(idx)])`.
+///
+/// Mirrors `ktuple_get`.
+ktuple_get(ctx: KernelLowerer, tup_t: TermId, idx: int, span: Span) -> (KernelLowerer, TermId) {
+  (c1, it) = kint(ctx, idx, span);
+  kprim(c1, #tupleGet, [tup_t, it], span)
+}

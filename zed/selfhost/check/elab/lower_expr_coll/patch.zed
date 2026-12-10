@@ -1,0 +1,98 @@
+//! Shared ZIR `patch` atom constants and counted `Theta` wave-edit loop builders for map/array/fn updates.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch.rs
+
+import intern.interner.{StringInterner, SymId, interner_get};
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import check.s4_core.util.{get_int_or};
+
+/// Interned atom symbols used by `.patch` and `.splice` ZIR lowering (`set`, `insert`, `delete`, `exists`,
+/// `missing`, `outOfBounds`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch.rs::PatchAtoms`.
+struct PatchAtoms {
+  set_sym: SymId,
+  insert_sym: SymId,
+  delete_sym: SymId,
+  exists_sym: SymId,
+  missing_sym: SymId,
+  oob_sym: SymId,
+}
+
+/// Resolves [PatchAtoms] from [interner] (falling back to synthetic negative raw IDs if absent).
+resolve_patch_atoms(interner: StringInterner) -> PatchAtoms = PatchAtoms(
+  set_sym: match interner_get(interner, "set") { #none -> SymId(raw: 1), s -> s },
+  insert_sym: match interner_get(interner, "insert") { #none -> SymId(raw: 2), s -> s },
+  delete_sym: match interner_get(interner, "delete") { #none -> SymId(raw: 3), s -> s },
+  exists_sym: match interner_get(interner, "exists") { #none -> SymId(raw: 4), s -> s },
+  missing_sym: match interner_get(interner, "missing") { #none -> SymId(raw: 5), s -> s },
+  oob_sym: match interner_get(interner, "outOfBounds") { #none -> SymId(raw: 6), s -> s },
+);
+
+/// Returns canonical integer `EdgeFact`.
+int_f() -> EdgeFact = edge_fact_typed(#int);
+
+/// Returns canonical boolean `EdgeFact`.
+bool_f() -> EdgeFact = edge_fact_typed(#bool);
+
+/// Emits integer constant [n] in [reg].
+emit_int(ctx: ZirLowerer, reg: RegionId, n: int, span: Span) -> (ZirLowerer, ValueId) = zir_emit_const(
+  ctx,
+  reg,
+  #int(n),
+  int_f(),
+  span,
+);
+
+/// Emits bare atom constant `#tag` in [reg].
+emit_atom(ctx: ZirLowerer, reg: RegionId, tag: SymId, span: Span) -> (ZirLowerer, ValueId) = zir_emit_const(
+  ctx,
+  reg,
+  #atom(tag),
+  edge_fact_typed(#atomSym(tag)),
+  span,
+);
+
+/// Emits a `map.patch(delta)` ZIR lowering loop folding edit keys over [base_map].
+///
+/// Mirrors `lower_map_patch` in `patch.rs`.
+emit_zir_map_patch(ctx: ZirLowerer, base_map: ValueId, delta_map: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  parent = ctx.cur_region;
+  (c1, keys_v) = zir_emit_prim(ctx, parent, #mapKeys, [delta_map], edge_fact_unknown(), span);
+  (c2, len_v) = zir_emit_prim(c1, parent, #arrayLen, [keys_v], int_f(), span);
+  (c3, zero_v) = emit_int(c2, parent, 0, span);
+  (c4, one_v) = emit_int(c3, parent, 1, span);
+  specs = [param_spec_new(int_f()), param_spec_new(fact)];
+  (c5, body_rid, pvals) = zir_create_region(c4, #thetaBody, specs);
+  idx_p = get_int_or(pvals, 0, 0);
+  cur_m = get_int_or(pvals, 1, 0);
+  (c6, k_v) = zir_emit_prim(c5, body_rid, #arrayGet, [keys_v, idx_p], edge_fact_unknown(), span);
+  (c7, edit_v) = zir_emit_prim(c6, body_rid, #mapGet, [delta_map, k_v], edge_fact_unknown(), span);
+  (c8, pay_v) = zir_emit_prim(c7, body_rid, #atomPayload, [edit_v], edge_fact_unknown(), span);
+  (c9, next_m) = zir_emit_prim(c8, body_rid, #mapSet, [cur_m, k_v, pay_v], fact, span);
+  (c10, next_i) = zir_emit_prim(c9, body_rid, #add, [idx_p, one_v], int_f(), span);
+  (c11, cond_v) = zir_emit_prim(c10, body_rid, #lt, [next_i, len_v], bool_f(), span);
+  c12 = zir_set_region_results(c11, body_rid, [cond_v, next_i, next_m]);
+  (c13, outs) = zir_emit_theta(c12, parent, body_rid, [zero_v, base_map], [int_f(), fact], span);
+  (c13, get_int_or(outs, 1, base_map))
+}

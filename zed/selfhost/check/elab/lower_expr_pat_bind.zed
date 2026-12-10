@@ -1,0 +1,215 @@
+//! Iterative ZIR pattern variable binder projecting scrutinee values into lexical `DefId -> ValueId` scope
+//! bindings after a match arm predicate succeeds.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_pat_bind.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_pat};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena_node.{TypeId};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_bind_def, zir_emit_const, zir_emit_prim};
+
+import check.elab.pat_ty.{pat_list_elem_ty, pat_record_field_ty, pat_tuple_elem_ty};
+
+import check.s4_core.util.{sym_span_key};
+
+/// Work item pairing one pattern node with its projected scrutinee `ValueId` and semantic `TypeId`.
+local struct BindPatItem { pid: PatId, val: ValueId, ty: TypeId }
+
+/// Iteratively binds every pattern variable introduced by [root_pat] against scrutinee [root_val] into [ctx].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_pat_bind.rs::bind_pat_value`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [root_pat]: Root pattern handle.
+/// - [root_val]: Evaluated scrutinee `ValueId`.
+/// - [root_ty]: Scrutinee semantic `TypeId`.
+/// - [span]: Arm source span.
+///
+/// ## Returns
+/// Updated `ZirLowerer` with pattern variables bound in current scope.
+bind_pat_value(
+  ctx: ZirLowerer,
+  root_pat: PatId,
+  root_val: ValueId,
+  root_ty: TypeId,
+  span: Span,
+) -> ZirLowerer {
+  loop {
+    initial .c = ctx;
+    initial work: [BindPatItem] = [BindPatItem(pid: root_pat, val: root_val, ty: root_ty)];
+    while work.len > 0;
+    (rest, item) = work.pop() else #empty -> ([], BindPatItem(pid: -1, val: 0, ty: ctx.typed.arena.any));
+    sp = c.ast.pat_spans[item.pid] else #outOfBounds -> span;
+    match arena_pat(c.ast, item.pid) {
+      #name(sym) -> {
+        c' = bind_pat_sym(c, sym, sp, item.val);
+        work' = rest;
+      },
+      #is(pi) -> {
+        c' = match pi.binder { #none -> c, b -> bind_pat_sym(c, b, sp, item.val) };
+        work' = rest;
+      },
+      #tuple(subs) -> {
+        (c1, w1) = bind_tuple_subs(c, subs, item.val, item.ty, span, rest);
+        c' = c1;
+        work' = w1;
+      },
+      #atom(pa) -> {
+        (c1, w1) = bind_atom_payload(c, pa.ordered, item.val, span, rest);
+        c' = c1;
+        work' = w1;
+      },
+      #record(fs) -> {
+        (c1, w1) = bind_record_fields(c, fs, item.val, item.ty, span, rest);
+        c' = c1;
+        work' = w1;
+      },
+      #ctor(pc) -> {
+        (c1, w1) = bind_record_fields(c, pc.fields, item.val, item.ty, span, rest);
+        c' = c1;
+        work' = w1;
+      },
+      #list(pl) -> {
+        (c1, w1) = bind_list_items(c, pl.items, pl.rest, item.val, item.ty, sp, span, rest);
+        c' = c1;
+        work' = w1;
+      },
+      _ -> {
+        work' = rest;
+      },
+    };
+  }.c
+}
+
+/// Binds one pattern variable `(sym, sp) -> val` using `ctx.binder_defs`.
+local bind_pat_sym(ctx: ZirLowerer, sym: SymId, sp: Span, val: ValueId) -> ZirLowerer {
+  match ctx.binder_defs.get(sym_span_key(sym, sp)) {
+    #notFound -> ctx,
+    def_id -> zir_bind_def(ctx, def_id, sym, val),
+  }
+}
+
+/// Projects and queues tuple sub-patterns.
+local bind_tuple_subs(
+  ctx: ZirLowerer,
+  subs: [PatId],
+  tup_val: ValueId,
+  tup_ty: TypeId,
+  span: Span,
+  work: [BindPatItem],
+) -> (ZirLowerer, [BindPatItem]) {
+  st = loop i {
+    initial .c = ctx;
+    initial .w = work;
+    while i < subs.len;
+    sub_pid = subs[i] else #outOfBounds -> -1;
+    sub_ty = pat_tuple_elem_ty(c.typed.arena, tup_ty, i);
+    (c1, pv) = zir_emit_prim(c, c.cur_region, #tupleGet(i), [tup_val], edge_fact_unknown(), span);
+    c' = c1;
+    w' = w.push(BindPatItem(pid: sub_pid, val: pv, ty: sub_ty));
+  };
+  (st.c, st.w)
+}
+
+/// Projects and queues `#atom` payload sub-patterns.
+local bind_atom_payload(
+  ctx: ZirLowerer,
+  ordered: [PatId],
+  atom_val: ValueId,
+  span: Span,
+  work: [BindPatItem],
+) -> (ZirLowerer, [BindPatItem]) {
+  if ordered.len == 0 { (ctx, work) } else {
+    (c1, pay_v) = zir_emit_prim(ctx, ctx.cur_region, #atomPayload, [atom_val], edge_fact_unknown(), span);
+    if ordered.len == 1 {
+      p0 = ordered[0] else #outOfBounds -> -1;
+      (c1, work.push(BindPatItem(pid: p0, val: pay_v, ty: c1.typed.arena.any)))
+    } else { bind_tuple_subs(c1, ordered, pay_v, c1.typed.arena.any, span, work) }
+  }
+}
+
+/// Projects and queues record/constructor field sub-patterns.
+local bind_record_fields(
+  ctx: ZirLowerer,
+  fs: [PatField],
+  rec_val: ValueId,
+  rec_ty: TypeId,
+  span: Span,
+  work: [BindPatItem],
+) -> (ZirLowerer, [BindPatItem]) {
+  def_f = PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+  st = loop i {
+    initial .c = ctx;
+    initial .w = work;
+    while i < fs.len;
+    f = fs[i] else #outOfBounds -> def_f;
+    fty = pat_record_field_ty(c.typed.arena, rec_ty, f.name);
+    (c1, fv) = zir_emit_prim(c, c.cur_region, #recordGet(f.name), [rec_val], edge_fact_unknown(), span);
+    match f.pat {
+      #none -> {
+        c' = bind_pat_sym(c1, f.name, f.span, fv);
+      },
+      sub_p -> {
+        c' = c1;
+        w' = w.push(BindPatItem(pid: sub_p, val: fv, ty: fty));
+      },
+    };
+  };
+  (st.c, st.w)
+}
+
+/// Projects fixed prefix elements and optional `..rest` slice for `#list` patterns.
+local bind_list_items(
+  ctx: ZirLowerer,
+  items: [PatId],
+  rest_sym: SymId | #none,
+  arr_val: ValueId,
+  arr_ty: TypeId,
+  pat_sp: Span,
+  span: Span,
+  work: [BindPatItem],
+) -> (ZirLowerer, [BindPatItem]) {
+  int_f = edge_fact_typed(#int);
+  elem_ty = pat_list_elem_ty(ctx.typed.arena, arr_ty);
+  st = loop i {
+    initial .c = ctx;
+    initial .w = work;
+    while i < items.len;
+    sub_p = items[i] else #outOfBounds -> -1;
+    (c1, ic) = zir_emit_const(c, c.cur_region, #int(i), int_f, span);
+    (c2, ev) = zir_emit_prim(c1, c1.cur_region, #arrayGet, [arr_val, ic], edge_fact_unknown(), span);
+    c' = c2;
+    w' = w.push(BindPatItem(pid: sub_p, val: ev, ty: elem_ty));
+  };
+  c_out = match rest_sym {
+    #none -> st.c,
+    rs -> {
+      (c1, lo_v) = zir_emit_const(st.c, st.c.cur_region, #int(items.len), int_f, span);
+      (c2, hi_v) = zir_emit_prim(c1, c1.cur_region, #arrayLen, [arr_val], int_f, span);
+      (c3, sl_v) = zir_emit_prim(
+        c2,
+        c2.cur_region,
+        #arraySlice,
+        [arr_val, lo_v, hi_v],
+        edge_fact_unknown(),
+        span,
+      );
+      bind_pat_sym(c3, rs, pat_sp, sl_v)
+    },
+  };
+  (c_out, st.w)
+}

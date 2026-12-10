@@ -1,0 +1,405 @@
+//! State structures, worklist frames, `O(edits)` undo-log scoping, and core builder wrappers for
+//! `ZirLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_step.rs
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{BinOp, FieldUpdate, ParBoolOp, Param, UnaryOp};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import zir.builder.{ModuleBuilder, ParamSpec, builder_create_region, builder_new, builder_set_region_results};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_par_bool,
+  builder_emit_prim,
+  builder_emit_theta,
+};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{RegionKind};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops as zops;
+
+import zir.ir_ops.{ApplyTarget, ConstVal, OptRegionId, PrimOp};
+
+import check.elab.{ArgSource, ElabError, build_binder_index};
+
+import check.elab.block_elab.ty_cache.{
+  TypeFactCache,
+  cache_lower_opt,
+  cache_lower_opt_readonly,
+  type_fact_cache_new,
+};
+
+import check.elab.block_plan.{BlockStmtSlice, BranchSpec};
+
+import check.elab.lower_unit_rw.{UnitRwStep};
+
+import check.s4_core.check_types.{IsTestKind};
+
+import check.s4_core.closure_types.{CaptureScratch, capture_scratch_with_defs};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_def_type, typed_expr_type};
+
+import check.s4_core.util.{get_int_or};
+
+import check.s4_core.zir_step_types.{
+  CallFinishKind,
+  CollStep,
+  ElseBuildState,
+  FuncMeta,
+  MatchBuildState,
+  R3Step,
+  RecordStep,
+  RemapStep,
+  SavedLambdaEnv,
+  ScopeMark,
+  TopBindInfo,
+  ZirCallArgsState,
+  ZirParBoolStep,
+  ZirReduceStep,
+};
+
+/// Explicit iterative worklist command processed by `ZirLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_step.rs::LowerStep`.
+type LowerStep = #enterExpr(ExprId)
+  | #unitRw(UnitRwStep)
+  | #evalArg(ArgSource)
+  | #popNonTail
+  | #finishUnary(UnaryOp, EdgeFact, Span)
+  | #finishBinary(BinOp, EdgeFact, Span)
+  | #finishTuple(int, EdgeFact, Span)
+  | #finishArray(int, EdgeFact, Span)
+  | #finishIs(bool, IsTestKind, EdgeFact, Span)
+  | #finishCall(ExprId, CallFinishKind, int, EdgeFact, Span)
+  | #callArgs(ZirCallArgsState)
+  | #enterBlock(BlockStmtSlice, ExprId | #none, ExprId | #none, EdgeFact, Span)
+  | #execStmt(StmtId)
+  | #finishBindStmt([BindTarget], Span)
+  | #finishReturnStmt(int, EdgeFact, Span)
+  | #popDiscard
+  | #finishBlock(ExprId, bool, EdgeFact, ScopeMark, Span)
+  | #afterShortCircuitLhs(bool, ExprId, EdgeFact, Span)
+  | #finishShortCircuitBranch(RegionId, RegionId, ScopeMark, bool, ValueId, EdgeFact, Span)
+  | #parBool(ZirParBoolStep)
+  | #reduce(ZirReduceStep)
+  | #afterIfCond(BranchSpec, BranchSpec, EdgeFact, Span)
+  | #afterIfThen(RegionId, ValueId, RegionId, ScopeMark, BranchSpec, EdgeFact, Span)
+  | #finishIfElse(RegionId, ValueId, RegionId, RegionId, ScopeMark, EdgeFact, Span)
+  | #enterLambda([Param], ExprId, EdgeFact, Span)
+  | #finishLambda(SavedLambdaEnv, RegionId, int, [ValueId], EdgeFact, Span)
+  | #stepElse(ElseBuildState)
+  | #stepMatch(MatchBuildState)
+  | #finishWith(ExprId, [FieldUpdate], EdgeFact, Span)
+  | #record(RecordStep)
+  | #coll(CollStep)
+  | #remap(RemapStep)
+  | #r3(R3Step)
+  | #finishInterp(ExprId, int, EdgeFact, Span)
+  | #finishMustConsume(SymId, Span);
+
+/// Value-threaded iterative ZIR lowering context mirroring `ZirLowerer`.
+struct ZirLowerer {
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  builder: ModuleBuilder,
+  ty_cache: TypeFactCache,
+  binder_defs: Map((int, int, int, int), DefId),
+  func_metas: Map(int, FuncMeta),
+  func_ids: Map(int, FuncId),
+  func_order: [DefId],
+  top_binds: Map(int, TopBindInfo),
+  cur_region: RegionId,
+  def_values: Map(int, ValueId),
+  scope_syms: Map(int, DefId),
+  def_undo: [(int, ValueId | #none)],
+  sym_undo: [(int, DefId | #none)],
+  this_val: ValueId | #none,
+  non_tail_depth: int,
+  capture_scratch: CaptureScratch,
+  port_states: Map((RegionId, int), ValueId),
+  mc_seeds: [(ValueId, SymId)],
+  exit0_main_def: DefId | #none,
+  saved_block_vals: [(ExprId, ValueId)],
+  err: ElabError | #none,
+}
+
+/// Constructs a fresh [ZirLowerer] ready to elaborate `(ast, resolved, typed)`.
+zir_lowerer_new(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+) -> ZirLowerer = ZirLowerer(
+  ast:,
+  resolved:,
+  typed:,
+  interner:,
+  builder: builder_new(),
+  ty_cache: type_fact_cache_new(),
+  binder_defs: build_binder_index(resolved),
+  func_metas: Map(),
+  func_ids: Map(),
+  func_order: [],
+  top_binds: Map(),
+  cur_region: 0,
+  def_values: Map(),
+  scope_syms: Map(),
+  def_undo: [],
+  sym_undo: [],
+  this_val: #none,
+  non_tail_depth: 0,
+  capture_scratch: capture_scratch_with_defs(resolved.defs.len),
+  port_states: Map(),
+  mc_seeds: [],
+  exit0_main_def: #none,
+  saved_block_vals: [],
+  err: #none,
+);
+
+/// Pops the top `ValueId` from [vals], returning `(remaining, popped_or_0)`.
+pop_val(vals: [ValueId]) -> ([ValueId], ValueId) = vals.pop() else #empty -> ([], 0);
+
+/// Drains the top [count] `ValueId`s from [vals] in push order.
+drain_vals(vals: [ValueId], count: int) -> ([ValueId], [ValueId]) {
+  n = vals.len;
+  start = if count >= n then 0 else n - count;
+  (vals.slice(0, start), vals.slice(start, n))
+}
+
+/// Captures a [ScopeMark] for the current undo-log depths of [ctx].
+zir_scope_mark(ctx: ZirLowerer) -> ScopeMark = ScopeMark(
+  def_undo_len: ctx.def_undo.len,
+  sym_undo_len: ctx.sym_undo.len,
+);
+
+/// Binds `(def_id -> vid)` and optionally `(sym -> def_id)` in [ctx] with undo-log recording.
+zir_bind_def(ctx: ZirLowerer, def_id: DefId, sym: SymId | #none, vid: ValueId) -> ZirLowerer {
+  prev_v: ValueId | #none = ctx.def_values.get(def_id.raw) else #notFound -> #none;
+  dv1 = ctx.def_values.set(def_id.raw, vid);
+  du1 = ctx.def_undo.push((def_id.raw, prev_v));
+  match sym {
+    #none -> ctx with { def_values = dv1, def_undo = du1 },
+    s -> {
+      prev_s: DefId | #none = ctx.scope_syms.get(s.raw) else #notFound -> #none;
+      ss1 = ctx.scope_syms.set(s.raw, def_id);
+      su1 = ctx.sym_undo.push((s.raw, prev_s));
+      ctx with { def_values = dv1, def_undo = du1, scope_syms = ss1, sym_undo = su1 }
+    },
+  }
+}
+
+/// Rolls [ctx]'s lexical maps back to [mark] in `O(edits)` time.
+zir_rollback_scope(ctx: ZirLowerer, mark: ScopeMark) -> ZirLowerer {
+  st_d = loop {
+    initial .dv = ctx.def_values;
+    initial .du = ctx.def_undo;
+    while du.len > mark.def_undo_len;
+    (rest, pair) = du.pop() else #empty -> ([], (-1, #none));
+    (k, prev) = pair;
+    du' = rest;
+    dv' = match prev { #none -> dv.remove(k), old -> dv.set(k, old) };
+  };
+  st_s = loop {
+    initial .ss = ctx.scope_syms;
+    initial .su = ctx.sym_undo;
+    while su.len > mark.sym_undo_len;
+    (rest, pair) = su.pop() else #empty -> ([], (-1, #none));
+    (k, prev) = pair;
+    su' = rest;
+    ss' = match prev { #none -> ss.remove(k), old -> ss.set(k, old) };
+  };
+  ctx with { def_values = st_d.dv, def_undo = st_d.du, scope_syms = st_s.ss, sym_undo = st_s.su }
+}
+
+/// Looks up the active `EdgeFact` for expression [eid] using [ctx]'s DAG cache.
+zir_expr_fact(ctx: ZirLowerer, eid: ExprId) -> (ZirLowerer, EdgeFact) {
+  (tc1, ef) = cache_lower_opt(ctx.ty_cache, ctx.typed.arena, typed_expr_type(ctx.typed, eid));
+  (ctx with { ty_cache = tc1 }, ef)
+}
+
+/// Read-only `EdgeFact` lookup for definition [def_id].
+zir_def_fact_ro(ctx: ZirLowerer, def_id: DefId) -> EdgeFact = cache_lower_opt_readonly(
+  ctx.ty_cache,
+  ctx.typed.arena,
+  typed_def_type(ctx.typed, def_id),
+);
+
+/// Creates a new ZIR region of [kind] with [params] on [ctx].
+zir_create_region(ctx: ZirLowerer, kind: RegionKind, params: [ParamSpec]) -> (
+  ZirLowerer,
+  RegionId,
+  [ValueId],
+) = match builder_create_region(ctx.builder, kind, params) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, 0, []),
+  (b1, rid, pids) -> (ctx with { builder = b1 }, rid, pids),
+};
+
+/// Sets the result values yielded by [rid] on [ctx].
+zir_set_region_results(ctx: ZirLowerer, rid: RegionId, results: [ValueId]) -> ZirLowerer {
+  match builder_set_region_results(ctx.builder, rid, results) {
+    #err(ze) -> ctx with { err = #zir(ze) },
+    b1 -> ctx with { builder = b1 },
+  }
+}
+
+/// Emits a `Const` node into [rid] on [ctx].
+zir_emit_const(ctx: ZirLowerer, rid: RegionId, val: ConstVal, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  match builder_emit_const(ctx.builder, rid, val, fact, span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+    (b1, _, vid) -> (ctx with { builder = b1 }, vid),
+  }
+}
+
+/// Emits a `Prim` node into [rid] on [ctx].
+zir_emit_prim(ctx: ZirLowerer, rid: RegionId, op: PrimOp, inputs: [ValueId], fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  match builder_emit_prim(ctx.builder, rid, op, inputs, fact, span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+    (b1, _, vid) -> (ctx with { builder = b1 }, vid),
+  }
+}
+
+/// Emits an `Apply` node into [rid] on [ctx].
+zir_emit_apply(
+  ctx: ZirLowerer,
+  rid: RegionId,
+  target: ApplyTarget,
+  inputs: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  match builder_emit_apply(ctx.builder, rid, target, inputs, [fact], span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+    (b1, _, outs) -> (ctx with { builder = b1 }, get_int_or(outs, 0, 0)),
+  }
+}
+
+/// Emits a `Gamma` node into [rid] on [ctx].
+zir_emit_gamma(
+  ctx: ZirLowerer,
+  rid: RegionId,
+  pred: ValueId,
+  fwd: [ValueId],
+  branches: [RegionId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  match builder_emit_gamma(ctx.builder, rid, pred, fwd, branches, [fact], span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+    (b1, _, outs) -> (ctx with { builder = b1 }, get_int_or(outs, 0, 0)),
+  }
+}
+
+/// Emits a `Lambda` node into [rid] on [ctx].
+zir_emit_lambda(
+  ctx: ZirLowerer,
+  rid: RegionId,
+  body: RegionId,
+  param_count: int,
+  captures: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  match builder_emit_lambda(ctx.builder, rid, body, param_count, 1, captures, fact, span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+    (b1, _, vid) -> (ctx with { builder = b1 }, vid),
+  }
+}
+
+/// Emits a `Theta` node into [rid] on [ctx].
+zir_emit_theta(
+  ctx: ZirLowerer,
+  rid: RegionId,
+  body: RegionId,
+  carried: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  match builder_emit_theta(ctx.builder, rid, body, carried, out_facts, span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, []),
+    (b1, _, outs) -> (ctx with { builder = b1 }, outs),
+  }
+}
+
+/// Emits an `ElseHandle` node into [rid] on [ctx].
+zir_emit_else(
+  ctx: ZirLowerer,
+  rid: RegionId,
+  body: RegionId,
+  arms: [zops.ElseArm],
+  default_arm: OptRegionId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  match builder_emit_else_handle(ctx.builder, rid, body, arms, default_arm, [], [fact], span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+    (b1, _, outs) -> (ctx with { builder = b1 }, get_int_or(outs, 0, 0)),
+  }
+}
+
+/// Emits a `#parBool` node into [rid] on [ctx].
+zir_emit_par_bool(
+  ctx: ZirLowerer,
+  rid: RegionId,
+  op: ParBoolOp,
+  full_scan: bool,
+  branches: [RegionId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  zop: zops.ParBoolOp = match op { #and -> #and, #or -> #or };
+  match builder_emit_par_bool(ctx.builder, rid, zop, full_scan, [], branches, fact, span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+    (b1, _, vid) -> (ctx with { builder = b1 }, vid),
+  }
+}
+
+/// Maps a surface `BinOp` to its direct ZIR `PrimOp`, or `#none` for control/special operators.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr.rs::binop_to_prim`.
+binop_to_prim(op: BinOp) -> PrimOp | #none = match op {
+  #add -> #add,
+  #sub -> #sub,
+  #mul -> #mul,
+  #div -> #div,
+  #intDiv -> #div,
+  #mod -> #mod,
+  #pow -> #pow,
+  #concat -> #arrayConcat,
+  #eq -> #eq,
+  #ne -> #ne,
+  #lt -> #lt,
+  #le -> #le,
+  #gt -> #gt,
+  #ge -> #ge,
+  _ -> #none,
+};

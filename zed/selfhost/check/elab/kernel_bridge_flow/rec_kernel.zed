@@ -1,0 +1,58 @@
+//! Constant-stack `Term::Gen` driver lowering for recursive `.fold` and `.map` calls in `zed-kernel`.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel.rs
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_flow.gen_loop.{kint, kprim, ktuple_get, kvar};
+
+import check.elab.kernel_bridge_flow.rec_kernel_enter.{emit_kenter_array, emit_kenter_map, emit_kenter_union};
+
+import check.elab.kernel_bridge_flow.rec_kernel_ops.{kpush_frame};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+import check.s4_core.plan_types.{RecShapeGraph, ShapeNode};
+
+/// Synthetic variable symbols threaded through one step of the kernel recursive worklist `Term::Gen`.
+///
+/// Mirrors `StepSyms`.
+struct StepSyms { state_sym: SymId, work_sym: SymId, val_sym: SymId }
+
+/// Emits a constant-stack kernel `Term::Gen` driver for recursive `.fold` or `.map` over [recv_t].
+///
+/// Mirrors `finish_krec_fold_or_map` / `try_enter_krec_fold_or_map`.
+finish_krec_fold_or_map(ctx: KernelLowerer, shape: RecShapeGraph, recv_t: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, st_sym) = kfresh_sym(ctx);
+  (c2, empty_w) = kalloc(c1, #tuple([]), span);
+  (c3, empty_v) = kalloc(c2, #tuple([]), span);
+  root_nd = match shape.members[shape.root_member] { #outOfBounds -> 0, m -> m.root_node };
+  (c4, init_w) = kpush_frame(c3, empty_w, 0, root_nd, recv_t, span);
+  (c5, init_t) = kalloc(c4, #tuple([init_w, empty_v]), span);
+  (c6, st_v) = kvar(c5, st_sym, span);
+  (c7, ws_t) = ktuple_get(c6, st_v, 0, span);
+  (c8, vs_t) = ktuple_get(c7, st_v, 1, span);
+  (c9, len_t) = kprim(c8, #arrayLen, [ws_t], span);
+  (c10, z_t) = kint(c9, 0, span);
+  (c11, guard_t) = kprim(c10, #gt, [len_t, z_t], span);
+  (c12, pop_t) = kprim(c11, #arrayPop, [ws_t], span);
+  (c13, ws_rest) = ktuple_get(c12, pop_t, 0, span);
+  (c14, top_fr) = ktuple_get(c13, pop_t, 1, span);
+  (c15, pay_t) = ktuple_get(c14, top_fr, 2, span);
+  nd: ShapeNode = shape.nodes[root_nd] else #outOfBounds -> #passThrough;
+  (c16, step_t) = match nd {
+    #array(_) -> emit_kenter_array(c15, root_nd, pay_t, ws_rest, vs_t, span),
+    #mapVal(_) -> emit_kenter_map(c15, root_nd, pay_t, ws_rest, vs_t, span),
+    _ -> emit_kenter_union(c15, pay_t, ws_rest, vs_t, span),
+  };
+  (c17, gen_t) = kalloc(c16, #gen(st_sym, #none, init_t, step_t, guard_t, #before), span);
+  (c18, out_vs) = ktuple_get(c17, gen_t, 1, span);
+  ktuple_get(c18, out_vs, 0, span)
+}

@@ -1,0 +1,95 @@
+//! Kernel-oracle emission of the unit pass's runtime conversion rewrites (`UnitRewrite`), mirroring
+//! `lower_unit_rw` for the `zed-kernel` path (`f32` widens to `f64` identically to kernel float literals).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_unit_rw.rs
+
+import kernel.term.{TermArena, term_alloc_spanned};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, ValArena, ValId, val_atom, val_bool, val_f64, val_int, val_rat, val_str};
+
+import num.float.{canon_f64_from_bits, canon_f64_new};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_f64};
+
+import span.types.{Span};
+
+import check.s4_core.check_facets.{RwConst, RwOp, UnitRewrite};
+
+/// Maps a unit-rewrite operator [op] to its kernel `Prim`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_unit_rw.rs::kernel_prim`.
+unit_rw_kernel_prim(op: RwOp) -> Prim = match op {
+  #add -> #add,
+  #mul -> #mul,
+  #div -> #div,
+  #neg -> #neg,
+  #lt -> #lt,
+  #le -> #le,
+  #eq -> #eq,
+  #ne -> #ne,
+};
+
+/// Allocates a unit-rewrite constant [c] into [va] as a kernel value (`f32` widened to `f64`).
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_unit_rw.rs::kernel_const`.
+unit_rw_kernel_const(va: ValArena, c: RwConst) -> (ValArena, ValId) = match c {
+  #int(n) -> val_int(va, n),
+  #rat(r) -> val_rat(va, r),
+  #f64Bits(b) -> val_f64(va, canon_f64_from_bits(b)),
+  #f32Bits(b) -> val_f64(va, canon_f64_new(canon_f32_to_f64(canon_f32_from_bits(b)))),
+  #bool(b) -> val_bool(va, b),
+  #str(s) -> val_str(va, s),
+  #atom(sym) -> val_atom(va, sym),
+};
+
+/// Emits a straight-line unit rewrite program [rw] into kernel `(va, ta)` over evaluated [inputs].
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_unit_rw.rs::finish`.
+///
+/// ## Params
+/// - [va]: Active kernel `ValArena`.
+/// - [ta]: Active kernel `TermArena`.
+/// - [rw]: Checked `UnitRewrite` program.
+/// - [inputs]: Evaluated operand `TermId`s.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Triple `(updated_va, updated_ta, result_term_id)`.
+emit_kernel_unit_rewrite(va: ValArena, ta: TermArena, rw: UnitRewrite, inputs: [TermId], span: Span) -> (
+  ValArena,
+  TermArena,
+  TermId,
+) {
+  def_t = TermId(raw: 0);
+  st = loop i {
+    initial .cur_va = va;
+    initial .cur_ta = ta;
+    initial .out: [TermId] = [];
+    while i < rw.nodes.len;
+    nd = rw.nodes[i] else #outOfBounds -> #input(0);
+    match nd {
+      #input(idx) -> {
+        t = inputs[idx] else #outOfBounds -> def_t;
+        out' = out.push(t);
+      },
+      #constVal(c) -> {
+        (va1, vid) = unit_rw_kernel_const(cur_va, c);
+        (ta1, tid) = term_alloc_spanned(cur_ta, #lit(vid), span);
+        cur_va' = va1;
+        cur_ta' = ta1;
+        out' = out.push(tid);
+      },
+      #prim(op, a, b) -> {
+        ta_a = out[a] else #outOfBounds -> def_t;
+        args = match op { #neg -> [ta_a], _ -> [ta_a, out[b] else #outOfBounds -> def_t] };
+        (ta1, tid) = term_alloc_spanned(cur_ta, #prim(unit_rw_kernel_prim(op), args), span);
+        cur_ta' = ta1;
+        out' = out.push(tid);
+      },
+    };
+  };
+  res = st.out[st.out.len - 1] else #outOfBounds -> def_t;
+  (st.cur_va, st.cur_ta, res)
+}

@@ -1,0 +1,168 @@
+//! Non-identity numeric and string type-application cast lowering (`A1`) and ambient stdio rejection (`C4`)
+//! shared between ZIR and `zed-kernel` elaboration (`R9-04c`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_cast.rs
+
+import kernel.term_prim.{Prim};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
+
+import zir.ir_ops.{PrimOp};
+
+import check.elab.{ArgSource, ElabError};
+
+import check.s4_core.ast_walk.{resolved_call_arg_pun};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_def_type, typed_expr_type, typed_selected_pun_entry};
+
+/// Lowering classification for a prelude type-application cast (`int(x)`, `f64(x)`, `f32(x)`,
+/// `Utf8String(x)`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_cast.rs::PreludeCastKind`.
+///
+/// ## Variants
+/// - [#identity]: Source carrier already matches target carrier (zero-cost identity).
+/// - [#castToInt]: Runtime conversion to `int | #notFinite`.
+/// - [#castToF64]: Runtime conversion to `f64`.
+/// - [#castToF32]: Runtime conversion to `f32`.
+/// - [#castToStr]: Runtime conversion to `Utf8String`.
+/// - [#castF32ToStr]: Runtime conversion from `f32` to `Utf8String`.
+type PreludeCastKind = #identity | #castToInt | #castToF64 | #castToF32 | #castToStr | #castF32ToStr;
+
+/// Resolves the static semantic `TypeId` of an [ArgSource], including label-punned call arguments.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_cast.rs::resolve_arg_source_type`.
+///
+/// ## Params
+/// - [typed]: Checked `TypedUnit`.
+/// - [resolved]: Resolved `ResolvedUnit`.
+/// - [src]: Call argument source.
+///
+/// ## Returns
+/// Static `TypeId`, or `#none`.
+resolve_arg_source_type(typed: TypedUnit, resolved: ResolvedUnit, src: ArgSource) -> TypeId
+  | #none = match src {
+  #expr(eid) -> typed_expr_type(typed, eid),
+  #default(eid) -> typed_expr_type(typed, eid),
+  #pun(p) -> {
+    def_opt: DefId | #none = match p.site {
+      #none -> #none,
+      st -> match typed_selected_pun_entry(typed, st) {
+        #some(d_opt) -> d_opt,
+        #absent -> match st {
+          #callArg(cid, idx) -> match resolved_call_arg_pun(resolved, cid, idx) {
+            #resSingle(d) -> d,
+            _ -> #none,
+          },
+          #recordField(_, _) -> #none,
+        },
+      },
+    };
+    match def_opt { #none -> #none, d -> typed_def_type(typed, d) }
+  },
+};
+
+/// Classifies a prelude cast call after stripping failure-atom carriers from [arg_ty].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_cast.rs::classify_prelude_cast`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [name]: Prelude type-cast spelling (`"int"`, `"f64"`, `"f32"`, `"Utf8String"`).
+/// - [arg_ty]: Optional semantic argument type.
+///
+/// ## Returns
+/// Classified [PreludeCastKind], or `#none` for non-cast prelude names.
+classify_prelude_cast(arena: TypeArena, name: Utf8String, arg_ty: TypeId | #none) -> PreludeCastKind | #none {
+  match name {
+    "int" -> match arg_ty {
+      #none -> #castToInt,
+      ty -> {
+        na = carrier_mask_diff(arena_carriers(arena, ty), carrier_mask(#atom));
+        if carrier_mask_is_empty(carrier_mask_diff(na, carrier_mask(#int))) then #identity else #castToInt
+      },
+    },
+    "f64" -> match arg_ty {
+      #none -> #castToF64,
+      ty -> {
+        na = carrier_mask_diff(arena_carriers(arena, ty), carrier_mask(#atom));
+        if carrier_mask_is_empty(carrier_mask_diff(na, carrier_mask(#f64))) then #identity else #castToF64
+      },
+    },
+    "f32" -> match arg_ty {
+      #none -> #castToF32,
+      ty -> {
+        na = carrier_mask_diff(arena_carriers(arena, ty), carrier_mask(#atom));
+        if carrier_mask_is_empty(carrier_mask_diff(na, carrier_mask(#f32))) then #identity else #castToF32
+      },
+    },
+    "Utf8String" -> match arg_ty {
+      #none -> #castToStr,
+      ty -> {
+        na = carrier_mask_diff(arena_carriers(arena, ty), carrier_mask(#atom));
+        if carrier_mask_is_empty(carrier_mask_diff(na, carrier_mask(#utf8String))) {
+          #identity
+        } else if !carrier_mask_is_empty(na)
+          && carrier_mask_is_empty(carrier_mask_diff(na, carrier_mask(#f32))) { #castF32ToStr } else {
+          #castToStr
+        }
+      },
+    },
+    _ -> #none,
+  }
+}
+
+/// Maps a non-identity [PreludeCastKind] to its ZIR `PrimOp` (`#none` for `#identity`).
+///
+/// ## Params
+/// - [kind]: Cast classification.
+///
+/// ## Returns
+/// Target `PrimOp`, or `#none` when identity.
+prelude_cast_zir_prim(kind: PreludeCastKind) -> PrimOp | #none = match kind {
+  #identity -> #none,
+  #castToInt -> #castToInt,
+  #castToF64 -> #castToF64,
+  #castToF32 -> #castToF32,
+  #castToStr -> #castToStr,
+  #castF32ToStr -> #castF32ToStr,
+};
+
+/// Maps a non-identity [PreludeCastKind] to its kernel `Prim` (`#none` for `#identity`).
+///
+/// ## Params
+/// - [kind]: Cast classification.
+///
+/// ## Returns
+/// Target kernel `Prim`, or `#none` when identity.
+prelude_cast_kernel_prim(kind: PreludeCastKind) -> Prim | #none = match kind {
+  #identity -> #none,
+  #castToInt -> #castToInt,
+  #castToF64 -> #castToF64,
+  #castToF32 -> #castToF32,
+  #castToStr -> #castToStr,
+  #castF32ToStr -> #castF32ToStr,
+};
+
+/// Rejects ambient stdio calls (`print`, `println`, `eprint`, `eprintln`) with `#ambientStdioCapability`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_cast.rs::reject_if_ambient_stdio`.
+///
+/// ## Params
+/// - [name]: Called builtin spelling.
+/// - [span]: Source span of the call.
+///
+/// ## Returns
+/// `#ok` or `#err(#ambientStdioCapability(name, span))`.
+reject_if_ambient_stdio(name: Utf8String, span: Span) -> #ok | #err(ElabError) = if name == "print"
+  || name == "println"
+  || name == "eprint"
+  || name == "eprintln" { #err(#ambientStdioCapability(name, span)) } else { #ok };

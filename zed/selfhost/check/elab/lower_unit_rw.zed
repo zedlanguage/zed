@@ -1,0 +1,182 @@
+//! ZIR emission of the unit pass's runtime conversion rewrites (`UnitRewrite`), plus unplanned `.to` refusal.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_unit_rw.rs
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import num.float.{canon_f64_from_bits};
+
+import num.float32.{canon_f32_from_bits};
+
+import num.int.{int_to_zed};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+import check.elab.{ElabError};
+
+import check.s4_core.check_facets.{RwConst, RwOp, UnitRewrite, rw_op_yields_bool};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_selected_call, typed_unit_rewrite};
+
+import check.s4_core.util.{get_int_or};
+
+/// Unit-rewrite worklist steps.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_unit_rw.rs::UnitRwStep`.
+///
+/// ## Variants
+/// - [#enterRaw]: Enter `ExprId` without consulting the unit rewrite table.
+/// - [#finish]: Pop operands of `ExprId`'s rewrite and emit its ZIR program.
+type UnitRwStep = #enterRaw(ExprId) | #finish(ExprId);
+
+/// Returns `true` for a `.to` method call that resolved to no user callee.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_unit_rw.rs::is_builtin_to`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [typed]: Checked `TypedUnit`.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `true` iff [eid] is an unrewritten built-in `.to(...)` call.
+is_builtin_to(ast: AstArena, interner: StringInterner, typed: TypedUnit, eid: ExprId) -> bool {
+  is_to = match arena_expr(ast, eid) {
+    #methodCall(mc) -> match interner_resolve(interner, mc.method) { #none -> "", s -> s } == "to",
+    _ -> false,
+  };
+  is_to && match typed_selected_call(typed, eid) { #none -> true, _ -> false }
+}
+
+/// Refuses a built-in `x.to("unit")` call that the unit pass did not plan.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_unit_rw.rs::reject_unplanned_to`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [typed]: Checked `TypedUnit`.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `#ok` or `#err(#unsupportedExpr(..))`.
+reject_unplanned_to(ast: AstArena, interner: StringInterner, typed: TypedUnit, eid: ExprId) -> #ok
+  | #err(ElabError) {
+  if is_builtin_to(ast, interner, typed, eid) {
+    sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+    #err(#unsupportedExpr("unit conversion `.to` without a checked unit plan", sp))
+  } else { #ok }
+}
+
+/// Converts a unit-rewrite constant [c] into a ZIR `ConstVal`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_unit_rw.rs::zir_const`.
+unit_rw_zir_const(c: RwConst) -> ConstVal = match c {
+  #int(n) -> #int(int_to_zed(n)),
+  #rat(r) -> #rat(r),
+  #f64Bits(b) -> #f64(canon_f64_from_bits(b)),
+  #f32Bits(b) -> #f32(canon_f32_from_bits(b)),
+  #bool(b) -> #bool(b),
+  #str(s) -> #str(s),
+  #atom(s) -> #atom(s),
+};
+
+/// Maps a unit-rewrite operator [op] to its ZIR `PrimOp`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_unit_rw.rs::zir_prim`.
+unit_rw_zir_prim(op: RwOp) -> PrimOp = match op {
+  #add -> #add,
+  #mul -> #mul,
+  #div -> #div,
+  #neg -> #neg,
+  #lt -> #lt,
+  #le -> #le,
+  #eq -> #eq,
+  #ne -> #ne,
+};
+
+/// Emits the straight-line ZIR rewrite program [rw] into [region] over evaluated [inputs].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_unit_rw.rs::finish`.
+///
+/// ## Params
+/// - [builder]: Active `ModuleBuilder`.
+/// - [region]: Destination `RegionId`.
+/// - [rw]: Checked `UnitRewrite` program.
+/// - [inputs]: Evaluated operand `ValueId`s.
+/// - [num_fact]: Carrier `EdgeFact`.
+/// - [bool_fact]: Boolean `EdgeFact`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(updated_builder, result_value_id)` or `#err(ElabError)`.
+emit_zir_unit_rewrite(
+  builder: ModuleBuilder,
+  region: RegionId,
+  rw: UnitRewrite,
+  inputs: [ValueId],
+  num_fact: EdgeFact,
+  bool_fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, ValueId) | #err(ElabError) {
+  st = loop i {
+    initial .b = builder;
+    initial .out: [ValueId] = [];
+    initial .err: ElabError | #none = #none;
+    while i < rw.nodes.len && match err { #none -> true, _ -> false };
+    nd = rw.nodes[i] else #outOfBounds -> #input(0);
+    match nd {
+      #input(idx) -> {
+        out' = out.push(get_int_or(inputs, idx, 0));
+      },
+      #constVal(c) -> {
+        fact = match c { #bool(_) -> bool_fact, #atom(sym) -> edge_fact_typed(#atomSym(sym)), _ -> num_fact };
+        match builder_emit_const(b, region, unit_rw_zir_const(c), fact, span) {
+          #err(ze) -> {
+            err' = #zir(ze);
+          },
+          (b1, _, vid) -> {
+            b' = b1;
+            out' = out.push(vid);
+          },
+        };
+      },
+      #prim(op, a, b_idx) -> {
+        va = get_int_or(out, a, 0);
+        args = match op { #neg -> [va], _ -> [va, get_int_or(out, b_idx, 0)] };
+        fact = if rw_op_yields_bool(op) then bool_fact else num_fact;
+        match builder_emit_prim(b, region, unit_rw_zir_prim(op), args, fact, span) {
+          #err(ze) -> {
+            err' = #zir(ze);
+          },
+          (b1, _, vid) -> {
+            b' = b1;
+            out' = out.push(vid);
+          },
+        };
+      },
+    };
+  };
+  match st.err { #none -> (st.b, get_int_or(st.out, st.out.len - 1, 0)), e -> #err(e) }
+}
+
+/// Checks whether [eid] has a recorded unit rewrite in [typed].
+has_unit_rewrite(typed: TypedUnit, eid: ExprId) -> bool = match typed_unit_rewrite(typed, eid) {
+  #none -> false,
+  _ -> true,
+};

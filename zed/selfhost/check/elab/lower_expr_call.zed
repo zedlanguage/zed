@@ -1,0 +1,361 @@
+//! Iterative ZIR call lowering: direct functions, methods/UFCS, closures, atom constructors, prelude
+//! builtins, non-identity casts, and `target::has_intrinsic` queries.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_call.rs
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.elab.{ArgSource, match_call_args_at};
+
+import check.elab.call_reorder.{reorder_zir_vals};
+
+import check.elab.lower_call_args.{raw_arg_sources};
+
+import check.elab.lower_cast.{
+  PreludeCastKind,
+  classify_prelude_cast,
+  prelude_cast_zir_prim,
+  reject_if_ambient_stdio,
+  resolve_arg_source_type,
+};
+
+import check.elab.lower_expr_record.{enter_struct_ctor};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  drain_vals,
+  zir_bind_def,
+  zir_emit_apply,
+  zir_emit_const,
+  zir_emit_prim,
+};
+
+import check.elab.lower_intrinsic.{classify_target_has_intrinsic_call};
+
+import check.s4_core.ast_walk.{prelude_arg_flags, resolved_call_arg_pun, resolved_expr_res};
+
+import check.s4_core.typed_unit.{
+  typed_expr_type,
+  typed_indirect_call_arg_order,
+  typed_selected_call,
+  typed_selected_pun_entry,
+  typed_struct_info,
+};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+import check.s4_core.zir_step_types.{CallFinishKind};
+
+/// Schedules ZIR lowering for a call expression `callee(args...)` or method call `recv.m(args...)`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_call.rs::enter_call`.
+enter_call(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  callee: ExprId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  ret_fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  // Check `target::has_intrinsic("<id>")` first.
+  match classify_target_has_intrinsic_call(ctx.ast, ctx.interner, callee, args, span) {
+    #ok(iid) -> (ctx, work.push(#finishCall(call_id, #targetHasIntrinsic(iid), 0, ret_fact, span))),
+    #err(e) -> (ctx with { err = e }, work),
+    #notQuery -> match arena_expr(ctx.ast, callee) {
+      #atom(tag) -> {
+        srcs = raw_arg_sources(call_id, receiver, args);
+        w0 = work.push(#finishCall(call_id, #atomWrap(tag), srcs.len, ret_fact, span));
+        (ctx, push_arg_sources_rev(w0, srcs))
+      },
+      _ -> match typed_selected_call(ctx.typed, call_id) {
+        #none -> enter_unselected_call(ctx, call_id, callee, receiver, args, ret_fact, span, work),
+        def_id -> enter_selected_call(ctx, call_id, def_id, receiver, args, ret_fact, span, work),
+      },
+    },
+  }
+}
+
+/// Schedules ZIR lowering when `typed_selected_call` identified target [def_id].
+///
+/// Mirrors `enter_selected_call`.
+enter_selected_call(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  def_id: DefId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  ret_fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  match typed_struct_info(ctx.typed, def_id) {
+    #none -> match ctx.func_metas.get(def_id.raw) {
+      #notFound -> match ctx.def_values.get(def_id.raw) {
+        #notFound -> enter_prelude_selected(ctx, call_id, def_id, receiver, args, ret_fact, span, work),
+        closure_v -> {
+          srcs = raw_arg_sources(call_id, receiver, args);
+          w0 = work.push(#finishCall(call_id, #localClosure(closure_v, false), srcs.len, ret_fact, span));
+          (ctx, push_arg_sources_rev(w0, srcs))
+        },
+      },
+      meta -> {
+        srcs = match_call_args_at(call_id, 0, meta.ast_params, meta.is_method, receiver, args);
+        w0 = work.push(#finishCall(call_id, #direct(meta.func_id), srcs.len, ret_fact, span));
+        (ctx, push_arg_sources_rev(w0, srcs))
+      },
+    },
+    sinfo -> enter_struct_ctor(ctx, call_id, sinfo, args, ret_fact, span, work),
+  }
+}
+
+/// Handles a prelude builtin selected call (including ambient stdio check and cast classification).
+local enter_prelude_selected(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  def_id: DefId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  ret_fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  name_sym = match ctx.resolved.defs[def_id.raw] { #outOfBounds -> SymId(raw: 0), info -> info.name };
+  name_str = match interner_resolve(ctx.interner, name_sym) { #none -> "", s -> s };
+  match reject_if_ambient_stdio(name_str, span) {
+    #err(e) -> (ctx with { err = e }, work),
+    #ok -> {
+      srcs = raw_arg_sources(call_id, receiver, args);
+      first_ty = if srcs.len > 0 {
+        resolve_arg_source_type(ctx.typed, ctx.resolved, srcs[0] else #outOfBounds -> #expr(-1))
+      } else { #none };
+      (arg_is_str, _) = prelude_arg_flags(ctx.typed.arena, name_str, first_ty);
+      cast_k = classify_prelude_cast(ctx.typed.arena, name_str, first_ty);
+      w0 = work.push(#finishCall(call_id, #prelude(name_sym, arg_is_str, cast_k), srcs.len, ret_fact, span));
+      (ctx, push_arg_sources_rev(w0, srcs))
+    },
+  }
+}
+
+/// Handles an indirect closure call or unresolved builtin call.
+local enter_unselected_call(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  callee: ExprId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  ret_fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  match resolved_expr_res(ctx.resolved, callee) {
+    #resSingle(def_id) -> enter_selected_call(ctx, call_id, def_id, receiver, args, ret_fact, span, work),
+    _ -> {
+      srcs = raw_arg_sources(call_id, receiver, args);
+      w0 = work.push(#finishCall(call_id, #indirect, srcs.len, ret_fact, span));
+      w1 = push_arg_sources_rev(w0, srcs).push(#enterExpr(callee));
+      (ctx, w1)
+    },
+  }
+}
+
+/// Pushes `#evalArg(src)` in reverse order so arguments evaluate left-to-right.
+local push_arg_sources_rev(work: [LowerStep], srcs: [ArgSource]) -> [LowerStep] = loop i {
+  initial .w = work;
+  while i < srcs.len;
+  s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(-1);
+  w' = w.push(#evalArg(s));
+}.w;
+
+/// Evaluates one [ArgSource] onto [work] or directly onto [vals] for punned bindings.
+///
+/// Mirrors `eval_arg_source`.
+eval_arg_source(ctx: ZirLowerer, src: ArgSource, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) = match src {
+  #expr(eid) -> (ctx, work.push(#enterExpr(eid)), vals),
+  #default(eid) -> (ctx, work.push(#enterExpr(eid)), vals),
+  #pun(p) -> {
+    def_opt: DefId | #none = match p.site {
+      #none -> ctx.scope_syms.get(p.sym.raw) else #notFound -> #none,
+      st -> match typed_selected_pun_entry(ctx.typed, st) {
+        #some(d_opt) -> d_opt,
+        #absent -> match st {
+          #callArg(cid, idx) -> match resolved_call_arg_pun(ctx.resolved, cid, idx) {
+            #resSingle(d) -> d,
+            _ -> ctx.scope_syms.get(p.sym.raw) else #notFound -> #none,
+          },
+          #recordField(_, _) -> ctx.scope_syms.get(p.sym.raw) else #notFound -> #none,
+        },
+      },
+    };
+    vid = match def_opt { #none -> 0, d -> ctx.def_values.get(d.raw) else #notFound -> 0 };
+    (ctx, work, vals.push(vid))
+  },
+};
+
+/// Finalizes a ZIR call after arguments have been evaluated onto [vals].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_call.rs::finish_call`.
+finish_call(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  kind: CallFinishKind,
+  arg_count: int,
+  ret_fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  perm = typed_indirect_call_arg_order(ctx.typed, call_id);
+  match kind {
+    #direct(fid) -> {
+      (v_rest, raw_args) = drain_vals(vals, arg_count);
+      args = reorder_zir_vals(perm, raw_args);
+      (c1, out_v) = zir_emit_apply(ctx, ctx.cur_region, #direct(fid), args, ret_fact, span);
+      (c1, v_rest.push(out_v))
+    },
+    #localClosure(cv, _) -> {
+      (v_rest, raw_args) = drain_vals(vals, arg_count);
+      args = reorder_zir_vals(perm, raw_args);
+      full = prepend_val(cv, args);
+      (c1, out_v) = zir_emit_apply(ctx, ctx.cur_region, #indirect, full, ret_fact, span);
+      (c1, v_rest.push(out_v))
+    },
+    #indirect -> {
+      empty_v: [ValueId] = [];
+      (v_rest, raw_args) = drain_vals(vals, arg_count);
+      (v_rest2, callee_v) = v_rest.pop() else #empty -> (empty_v, 0);
+      args = reorder_zir_vals(perm, raw_args);
+      full = prepend_val(callee_v, args);
+      (c1, out_v) = zir_emit_apply(ctx, ctx.cur_region, #indirect, full, ret_fact, span);
+      (c1, v_rest2.push(out_v))
+    },
+    #atomWrap(tag) -> {
+      (v_rest, raw_args) = drain_vals(vals, arg_count);
+      if raw_args.len == 0 {
+        (c1, av) = zir_emit_const(ctx, ctx.cur_region, #atom(tag), edge_fact_typed(#atomSym(tag)), span);
+        (c1, v_rest.push(av))
+      } else {
+        (c1, av) = zir_emit_prim(ctx, ctx.cur_region, #atomWrap(tag), raw_args, ret_fact, span);
+        (c1, v_rest.push(av))
+      }
+    },
+    #targetHasIntrinsic(iid) -> {
+      (c1, bv) = zir_emit_prim(
+        ctx,
+        ctx.cur_region,
+        #targetHasIntrinsic(iid),
+        [],
+        edge_fact_typed(#bool),
+        span,
+      );
+      (c1, vals.push(bv))
+    },
+    #prelude(name_sym, _arg_is_str, cast_k) -> {
+      (v_rest, raw_args) = drain_vals(vals, arg_count);
+      (c1, out_v) = emit_zir_prelude_call(ctx, name_sym, cast_k, raw_args, ret_fact, span);
+      (c1, v_rest.push(out_v))
+    },
+  }
+}
+
+/// Emits ZIR primitive or cast for a prelude builtin call.
+local emit_zir_prelude_call(
+  ctx: ZirLowerer,
+  name_sym: SymId,
+  cast_k: PreludeCastKind | #none,
+  args: [ValueId],
+  ret_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  match cast_k {
+    #none -> {
+      nm = match interner_resolve(ctx.interner, name_sym) { #none -> "", s -> s };
+      op_opt: PrimOp | #none = match nm {
+        "abs" -> #abs,
+        "bitAnd" -> #bitAnd,
+        "bitOr" -> #bitOr,
+        "bitXor" -> #bitXor,
+        "bitNot" -> #bitNot,
+        "shl" -> #shl,
+        "shr" -> #shr,
+        "from_codepoint" -> #strFromCodepoint,
+        "str_from_bytes" -> #strFromBytes,
+        _ -> #none,
+      };
+      match op_opt {
+        #none -> (ctx with { err = #unsupportedExpr("prelude builtin", span) }, 0),
+        op -> zir_emit_prim(ctx, ctx.cur_region, op, args, ret_fact, span),
+      }
+    },
+    ck -> match prelude_cast_zir_prim(ck) {
+      #none -> (ctx, get_int_or(args, 0, 0)),
+      op -> zir_emit_prim(ctx, ctx.cur_region, op, args, ret_fact, span),
+    },
+  }
+}
+
+/// Prepends [head] before [tail].
+local prepend_val(head: ValueId, tail: [ValueId]) -> [ValueId] = loop i {
+  initial .out: [ValueId] = [head];
+  while i < tail.len;
+  out' = out.push(get_int_or(tail, i, 0));
+}.out;
+
+/// Binds single or multi-target [targets] against RHS [val] in [ctx].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_call.rs::bind_targets`.
+bind_targets(ctx: ZirLowerer, targets: [BindTarget], val: ValueId, span: Span) -> ZirLowerer {
+  if targets.len == 1 {
+    match targets[0] else #outOfBounds -> #wild {
+      #wild -> ctx,
+      #name(sym) -> match ctx.binder_defs.get(sym_span_key(sym, span)) {
+        #notFound -> ctx,
+        def_id -> zir_bind_def(ctx, def_id, sym, val),
+      },
+    }
+  } else {
+    loop i {
+      initial .c = ctx;
+      while i < targets.len;
+      c' = match targets[i] else #outOfBounds -> #wild {
+        #wild -> c,
+        #name(sym) -> {
+          (c1, pv) = zir_emit_prim(c, c.cur_region, #tupleGet(i), [val], edge_fact_unknown(), span);
+          match c1.binder_defs.get(sym_span_key(sym, span)) {
+            #notFound -> c1,
+            def_id -> zir_bind_def(c1, def_id, sym, pv),
+          }
+        },
+      };
+    }.c
+  }
+}
+
+/// Returns `true` when [eid] has a recorded semantic type in [ctx.typed].
+call_expr_has_type(ctx: ZirLowerer, eid: ExprId) -> bool = match typed_expr_type(ctx.typed, eid) {
+  #none -> false,
+  _ -> true,
+};

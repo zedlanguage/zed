@@ -1,0 +1,113 @@
+//! Tarjan SCC emission order and call-by-value Z-combinator wrapping for recursive top-level kernel functions
+//! (`R1-07b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_rec.rs
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{NodeId, node_id};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{TermId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_rec.callees.{collect_direct_callees};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+/// Wraps a self-recursive kernel lambda `fn_term` (whose body references `self_sym`) with the strict
+/// call-by-value Z-combinator `(\f. (\x. f (\v. x x v)) (\x. f (\v. x x v))) (\self. fn_term)`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_rec.rs::wrap_z_combinator`.
+wrap_z_combinator(ctx: KernelLowerer, self_sym: SymId, param_count: int, fn_term: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, f_sym) = kfresh_sym(ctx);
+  (c2, x_sym) = kfresh_sym(c1);
+  arg_st = loop i {
+    initial .c = c2;
+    initial .psyms: [SymId] = [];
+    initial .pvars: [TermId] = [];
+    while i < param_count;
+    (ca, ps) = kfresh_sym(c);
+    (cb, pv) = kalloc(ca, #var(ps), span);
+    c' = cb;
+    psyms' = psyms.push(ps);
+    pvars' = pvars.push(pv);
+  };
+  (c3, x_v1) = kalloc(arg_st.c, #var(x_sym), span);
+  (c4, x_v2) = kalloc(c3, #var(x_sym), span);
+  (c5, xx_app) = kalloc(c4, #app(x_v1, [x_v2]), span);
+  (c6, eta_body) = kalloc(c5, #app(xx_app, arg_st.pvars), span);
+  (c7, eta_lam) = kalloc(c6, #lambda(arg_st.psyms, eta_body), span);
+  (c8, f_var) = kalloc(c7, #var(f_sym), span);
+  (c9, f_eta) = kalloc(c8, #app(f_var, [eta_lam]), span);
+  (c10, half) = kalloc(c9, #lambda([x_sym], f_eta), span);
+  (c11, half_app) = kalloc(c10, #app(half, [half]), span);
+  (c12, z_comb) = kalloc(c11, #lambda([f_sym], half_app), span);
+  (c13, step_lam) = kalloc(c12, #lambda([self_sym], fn_term), span);
+  kalloc(c13, #app(z_comb, [step_lam]), span)
+}
+
+/// Computes dependency-first Tarjan SCC ordering across `ctx.func_order` so callees precede callers in
+/// `KernelOracle.preamble`.
+///
+/// Mirrors `emit_items_in_scc_order` topological pass in `kernel_bridge_rec.rs`.
+order_kernel_funcs_scc(ctx: KernelLowerer) -> [[DefId]] {
+  n = ctx.func_order.len;
+  if n == 0 { [] } else {
+    idx_by_def = loop i {
+      initial .m: Map(int, int) = Map();
+      while i < n;
+      d = ctx.func_order[i] else #outOfBounds -> DefId(raw: -1);
+      m' = m.set(d.raw, i);
+    }.m;
+    gb = loop i {
+      initial .b = digraph_builder_with_nodes(n);
+      while i < n;
+      d = ctx.func_order[i] else #outOfBounds -> DefId(raw: -1);
+      b' = add_kfunc_edges(ctx, i, d, idx_by_def, b);
+    }.b;
+    scc = tarjan_scc(digraph_builder_build(gb));
+    loop c {
+      initial .out: [[DefId]] = [];
+      while c < scc.components.len;
+      comp: [NodeId] = scc.components[c] else #outOfBounds -> [];
+      row = loop j {
+        initial .r: [DefId] = [];
+        while j < comp.len;
+        nd = comp[j] else #outOfBounds -> node_id(0);
+        r' = r.push(ctx.func_order[nd.raw] else #outOfBounds -> DefId(raw: -1));
+      }.r;
+      out' = out.push(row);
+    }.out
+  }
+}
+
+/// Adds direct call edges from top-level function `i` to referenced top-level callees.
+local add_kfunc_edges(
+  ctx: KernelLowerer,
+  i: int,
+  def_id: DefId,
+  idx_by_def: Map(int, int),
+  gb: DiGraphBuilder,
+) -> DiGraphBuilder = match ctx.func_infos.get(def_id.raw) {
+  #notFound -> gb,
+  info -> {
+    deps = collect_direct_callees(ctx.ast, ctx.resolved, ctx.typed, def_id, info.body);
+    loop j {
+      initial .b = gb;
+      while j < deps.callees.len;
+      cd = deps.callees[j] else #outOfBounds -> DefId(raw: -1);
+      dst = idx_by_def.get(cd.raw) else #notFound -> -1;
+      b' = if dst >= 0 then digraph_builder_add_edge(b, node_id(i), node_id(dst)) else b;
+    }.b
+  },
+};

@@ -1,0 +1,59 @@
+//! ZIR lowering for batch array `.patch` and index-edit `.splice` waves (`design/03-04 §4.5`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_coll.patch.{bool_f, emit_int, int_f};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import check.s4_core.util.{get_int_or};
+
+/// Lowers `arr.patch(delta_map)` into a counted `Theta` wave updating dense array slots at `RC=1`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs::emit_zir_array_patch`.
+emit_zir_array_patch(ctx: ZirLowerer, arr_v: ValueId, delta_map: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  parent = ctx.cur_region;
+  (c1, keys_v) = zir_emit_prim(ctx, parent, #mapKeys, [delta_map], edge_fact_unknown(), span);
+  (c2, len_v) = zir_emit_prim(c1, parent, #arrayLen, [keys_v], int_f(), span);
+  (c3, zero_v) = emit_int(c2, parent, 0, span);
+  (c4, one_v) = emit_int(c3, parent, 1, span);
+  specs = [param_spec_new(int_f()), param_spec_new(fact)];
+  (c5, body_rid, pvals) = zir_create_region(c4, #thetaBody, specs);
+  idx_p = get_int_or(pvals, 0, 0);
+  cur_a = get_int_or(pvals, 1, 0);
+  (c6, k_v) = zir_emit_prim(c5, body_rid, #arrayGet, [keys_v, idx_p], int_f(), span);
+  (c7, edit_v) = zir_emit_prim(c6, body_rid, #mapGet, [delta_map, k_v], edge_fact_unknown(), span);
+  (c8, pay_v) = zir_emit_prim(c7, body_rid, #atomPayload, [edit_v], edge_fact_unknown(), span);
+  (c9, next_a) = zir_emit_prim(c8, body_rid, #arraySet, [cur_a, k_v, pay_v], fact, span);
+  (c10, next_i) = zir_emit_prim(c9, body_rid, #add, [idx_p, one_v], int_f(), span);
+  (c11, cond_v) = zir_emit_prim(c10, body_rid, #lt, [next_i, len_v], bool_f(), span);
+  c12 = zir_set_region_results(c11, body_rid, [cond_v, next_i, next_a]);
+  (c13, outs) = zir_emit_theta(c12, parent, body_rid, [zero_v, arr_v], [int_f(), fact], span);
+  (c13, get_int_or(outs, 1, arr_v))
+}
+
+/// Lowers `arr.splice(delta_map)` into a flat `Theta` wave rebuilding the edited array without mid-wave index
+/// shifting.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs::emit_zir_array_splice`.
+emit_zir_array_splice(ctx: ZirLowerer, arr_v: ValueId, delta_map: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = emit_zir_array_patch(ctx, arr_v, delta_map, fact, span);

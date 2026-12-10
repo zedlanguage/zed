@@ -1,0 +1,197 @@
+//! Pattern type classification and scrutinee-guided carrier extraction shared by ZIR and kernel pattern
+//! lowering.
+//!
+//! Mirrors: crates/zed-check/src/elab/pat_ty.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_pat};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get};
+
+import types.carrier.{Carrier, carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
+
+import check.elab.lower_ty.{readonly_record_field_type};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_pat_is_type};
+
+import check.s4_core.util.{parse_int_lexeme};
+
+/// Classified scrutinee type shape used when compiling pattern predicates and binders.
+///
+/// Mirrors `crates/zed-check/src/elab/pat_ty.rs::PatType`.
+///
+/// ## Variants
+/// - [#any]: Unconstrained or mixed carrier scrutinee.
+/// - [#int]: Guaranteed integer scrutinee.
+/// - [#bool]: Guaranteed boolean scrutinee.
+/// - [#str]: Guaranteed `Utf8String` scrutinee.
+/// - [#atom]: Atom or tagged union scrutinee.
+/// - [#tuple]: Fixed-length tuple scrutinee with element types.
+/// - [#array]: Homogeneous array scrutinee with element type.
+/// - [#record]: Structural record scrutinee.
+/// - [#union]: Union of multiple possible shapes.
+type PatType = #any
+  | #int
+  | #bool
+  | #str
+  | #atom
+  | #tuple([TypeId])
+  | #array(TypeId)
+  | #record(TypeId)
+  | #union([TypeId]);
+
+/// Classifies semantic scrutinee [ty] into a compact [PatType] for pattern compilation.
+///
+/// Mirrors `PatType::from_type`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [ty]: Scrutinee semantic `TypeId`.
+///
+/// ## Returns
+/// Classified [PatType].
+pat_type_from_type(arena: TypeArena, ty: TypeId) -> PatType = match arena_get(arena, ty) {
+  #int(_) -> #int,
+  #bool -> #bool,
+  #boolLit(_) -> #bool,
+  #utf8String -> #str,
+  #atom(_) -> #atom,
+  #anyAtom -> #atom,
+  #atomPayload(_, _) -> #atom,
+  #tuple(elems) -> #tuple(elems),
+  #array(elem, _) -> #array(elem),
+  #record(_) -> #record(ty),
+  #union(arms) -> #union(arms),
+  #diff(lhs, _) -> pat_type_from_type(arena, lhs),
+  _ -> #any,
+};
+
+/// Projects the semantic type of tuple slot [slot] from scrutinee [ty], or `arena.any`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [ty]: Scrutinee `TypeId`.
+/// - [slot]: Zero-based tuple element index.
+///
+/// ## Returns
+/// Projected element `TypeId`.
+pat_tuple_elem_ty(arena: TypeArena, ty: TypeId, slot: int) -> TypeId = match arena_get(arena, ty) {
+  #tuple(elems) -> if slot >= 0 && slot < elems.len { elems[slot] else #outOfBounds -> arena.any } else {
+    arena.any
+  },
+  #diff(lhs, _) -> pat_tuple_elem_ty(arena, lhs, slot),
+  _ -> arena.any,
+};
+
+/// Projects the semantic element type of list/array scrutinee [ty], or `arena.any`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [ty]: Scrutinee `TypeId`.
+///
+/// ## Returns
+/// Element `TypeId`.
+pat_list_elem_ty(arena: TypeArena, ty: TypeId) -> TypeId = match arena_get(arena, ty) {
+  #array(elem, _) -> elem,
+  #diff(lhs, _) -> pat_list_elem_ty(arena, lhs),
+  _ -> arena.any,
+};
+
+/// Projects the semantic field type of record/struct field [field] from scrutinee [ty].
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [ty]: Scrutinee `TypeId`.
+/// - [field]: Field name symbol.
+///
+/// ## Returns
+/// Projected field `TypeId`, or `arena.any` if unknown.
+pat_record_field_ty(arena: TypeArena, ty: TypeId, field: SymId) -> TypeId = match readonly_record_field_type(
+  arena,
+  ty,
+  field,
+) {
+  #none -> arena.any,
+  ft -> ft,
+};
+
+/// Returns `true` when semantic [ty] is strictly contained within carrier [c].
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [ty]: Semantic `TypeId`.
+/// - [c]: Target `Carrier`.
+///
+/// ## Returns
+/// `true` iff all carriers of [ty] equal [c].
+ty_is_strictly_carrier(arena: TypeArena, ty: TypeId, c: Carrier) -> bool {
+  mask = arena_carriers(arena, ty);
+  !carrier_mask_is_empty(mask) && carrier_mask_is_empty(carrier_mask_diff(mask, carrier_mask(c)))
+}
+
+/// Checks whether pattern [pid] is irrefutable (always matches any value of its scrutinee type).
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [pid]: Pattern handle.
+///
+/// ## Returns
+/// `true` for `#wild`, `#name`, and irrefutable `#tuple` patterns.
+pat_is_irrefutable(ast: AstArena, pid: PatId) -> bool {
+  empty_s: [PatId] = [];
+  loop {
+    initial stack: [PatId] = [pid];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, cur) = stack.pop() else #empty -> (empty_s, -1);
+    match arena_pat(ast, cur) {
+      #wild -> {
+        stack' = rest;
+      },
+      #name(_) -> {
+        stack' = rest;
+      },
+      #tuple(subs) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < subs.len;
+          s' = s.push(subs[i] else #outOfBounds -> -1);
+        }.s;
+      },
+      _ -> {
+        stack' = rest;
+        ok' = false;
+      },
+    };
+  }.ok
+}
+
+/// Resolves the target semantic type for a `#is` pattern [pid] when recorded on [typed].
+pat_resolved_is_type(typed: TypedUnit, pid: PatId) -> TypeId | #none = typed_pat_is_type(typed, pid);
+
+/// Extracts an exact integer constant from a `#int` literal pattern, or `#none`.
+pat_const_int(ast: AstArena, interner: StringInterner, pid: PatId) -> int | #none = match arena_pat(
+  ast,
+  pid,
+) {
+  #int(pi) -> match interner_resolve(interner, pi.text) {
+    #none -> #none,
+    txt -> parse_int_lexeme(txt, pi.neg),
+  },
+  _ -> #none,
+};
+
+/// Collects all field names referenced by a `#record` or `#ctor` pattern.
+pat_field_names(fields: [PatField]) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < fields.len;
+  f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+  out' = out.push(f.name);
+}.out;

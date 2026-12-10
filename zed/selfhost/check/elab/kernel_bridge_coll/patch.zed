@@ -1,0 +1,37 @@
+//! Kernel-bridge lowering for map `.patch(delta)` updates (`design/03-04 §4.5`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_coll/patch.rs
+
+import kernel.value_types.{TermId, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+/// Emits a kernel `Term::Gen` fold applying `delta_t` map patch entries onto `base_t`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_coll/patch.rs::emit_kmap_patch`.
+emit_kmap_patch(ctx: KernelLowerer, base_t: TermId, delta_t: TermId, span: Span) -> (KernelLowerer, TermId) {
+  (c1, st_sym) = kfresh_sym(ctx);
+  (c2, idx_sym) = kfresh_sym(c1);
+  (c3, keys_t) = kalloc(c2, #prim(#mapKeys, [delta_t]), span);
+  (c4, len_t) = kalloc(c3, #prim(#arrayLen, [keys_t]), span);
+  (va1, z0) = val_int(c4.va, int_from_zed(0));
+  (c5, z_t) = kalloc(c4 with { va = va1 }, #lit(z0), span);
+  (c6, init_t) = kalloc(c5, #tuple([z_t, base_t]), span);
+  (c7, idx_v) = kalloc(c6, #var(idx_sym), span);
+  (c8, guard_t) = kalloc(c7, #prim(#lt, [idx_v, len_t]), span);
+  (c9, st_v) = kalloc(c8, #var(st_sym), span);
+  (va2, one_v) = val_int(c9.va, int_from_zed(1));
+  (c10, one_t) = kalloc(c9 with { va = va2 }, #lit(one_v), span);
+  (c11, cur_m) = kalloc(c10, #prim(#tupleGet, [st_v, one_t]), span);
+  (c12, k_t) = kalloc(c11, #prim(#at, [keys_t, idx_v]), span);
+  (c13, ed_t) = kalloc(c12, #prim(#mapGet, [delta_t, k_t]), span);
+  (c14, next_m) = kalloc(c13, #prim(#mapSet, [cur_m, k_t, ed_t]), span);
+  (c15, next_i) = kalloc(c14, #prim(#add, [idx_v, one_t]), span);
+  (c16, step_t) = kalloc(c15, #tuple([next_i, next_m]), span);
+  (c17, gen_t) = kalloc(c16, #gen(st_sym, idx_sym, init_t, step_t, guard_t, #before), span);
+  kalloc(c17, #prim(#tupleGet, [gen_t, one_t]), span)
+}

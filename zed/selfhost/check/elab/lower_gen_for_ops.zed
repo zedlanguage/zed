@@ -1,0 +1,81 @@
+//! `for`-comprehension iterator classification, body-item decomposition, and guard `Gamma` helpers.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_for_ops.rs
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_create_region, zir_emit_gamma, zir_set_region_results};
+
+/// Source iterable representation classified from the generator `EdgeFact`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_for_ops.rs::ForIterKind`.
+type ForIterKind = #intRange | #array | #map | #set;
+
+/// Classified body item inside a `for` loop body.
+///
+/// Mirrors `ForBodyItem`.
+type ForBodyItem = #stmt(StmtId) | #guard(ExprId) | #breakStmt(StmtId) | #yieldExpr(ExprId);
+
+/// Classifies the iterable carrier of a `for` generator from its `EdgeFact`.
+///
+/// Mirrors `classify_for_iter_fact`.
+classify_for_iter_fact(fact: EdgeFact) -> ForIterKind = match fact.ty {
+  #range(_) -> #intRange,
+  #map(_, _) -> #map,
+  #set(_) -> #set,
+  _ -> #array,
+};
+
+/// Decomposes a `for` comprehension body expression [body_expr] into ordered [ForBodyItem]s.
+decompose_for_body(ast: AstArena, body_expr: ExprId) -> [ForBodyItem] = match arena_expr(ast, body_expr) {
+  #block(b) -> {
+    items0 = loop i {
+      initial .acc: [ForBodyItem] = [];
+      while i < b.stmts.len;
+      sid = b.stmts[i] else #outOfBounds -> -1;
+      item: ForBodyItem = match arena_stmt(ast, sid) {
+        #while(c) -> #guard(c),
+        #until(c) -> #guard(c),
+        #break -> #breakStmt(sid),
+        _ -> #stmt(sid),
+      };
+      acc' = acc.push(item);
+    }.acc;
+    match b.tail { #none -> items0, t -> items0.push(#yieldExpr(t)) }
+  },
+  _ -> [#yieldExpr(body_expr)],
+};
+
+/// Opens a guarded `Gamma` branch pair for a `for ... where guard` filter pushing element [elem_v] only when
+/// [guard_v] is `true`.
+///
+/// Mirrors `open_for_gamma`.
+emit_for_filter_push_gamma(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  guard_v: ValueId,
+  acc_arr: ValueId,
+  pushed_arr: ValueId,
+  arr_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, skip_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  c2 = zir_set_region_results(c1, skip_rid, [acc_arr]);
+  (c3, keep_rid, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = zir_set_region_results(c3, keep_rid, [pushed_arr]);
+  zir_emit_gamma(c4, parent, guard_v, [], [skip_rid, keep_rid], arr_fact, span)
+}
+
+/// Returns `true` when [kind] iterates via `#rangeLen` / `#rangeGet`.
+for_iter_is_range(kind: ForIterKind) -> bool = match kind { #intRange -> true, _ -> false };
+
+/// Returns the canonical `int` `EdgeFact` for loop rank indices.
+for_rank_fact() -> EdgeFact = edge_fact_typed(#int);

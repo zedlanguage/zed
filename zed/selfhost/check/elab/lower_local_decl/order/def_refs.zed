@@ -1,0 +1,89 @@
+//! Iterative definition-reference collection for dependency-ordered block statements and nested declarations.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
+
+import resolve.model.{DefId, OverloadSetId};
+
+import resolve.overload_slice.{candidate_view_to_raw_vec};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import check.s4_core.ast_walk.{push_expr_children, resolved_call_arg_pun, resolved_expr_res};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_selected_call};
+
+import check.s4_core.util.{sort_dedup_ints};
+
+/// Iteratively collects all `DefId.raw` references occurring inside expression [root] in deduplicated order
+/// (`O(|root| log |refs|)`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::visit_expr_def_refs`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [resolved]: Resolved unit tables.
+/// - [typed]: Checked `TypedUnit`.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// Sorted deduplicated referenced `DefId` list.
+visit_expr_def_refs(ast: AstArena, resolved: ResolvedUnit, typed: TypedUnit, root: ExprId) -> [DefId] {
+  raws = loop {
+    initial stack: [ExprId] = [root];
+    initial .acc: [int] = [];
+    while stack.len > 0;
+    (rest, eid) = stack.pop() else #empty -> ([], -1);
+    acc1 = collect_node_defs(ast, resolved, typed, eid, acc);
+    acc' = acc1;
+    stack' = push_expr_children(ast, eid, rest);
+  }.acc;
+  dedup = sort_dedup_ints(raws);
+  loop i {
+    initial .out: [DefId] = [];
+    while i < dedup.len;
+    out' = out.push(DefId(raw: dedup[i] else #outOfBounds -> -1));
+  }.out
+}
+
+/// Collects direct `DefId.raw` references at expression [eid] onto [acc].
+local collect_node_defs(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  eid: ExprId,
+  acc: [int],
+) -> [int] {
+  a0 = match typed_selected_call(typed, eid) { #none -> acc, d -> acc.push(d.raw) };
+  a1 = match resolved_expr_res(resolved, eid) {
+    #resSingle(d) -> a0.push(d.raw),
+    #resOverload(os_id) -> append_cands(resolved, os_id, a0),
+    #resUfcs(u) -> append_cands(resolved, u.candidates, a0),
+    _ -> a0,
+  };
+  match arena_expr(ast, eid) {
+    #call(c) -> collect_pun_defs(resolved, eid, c.args.len, a1),
+    #methodCall(mc) -> collect_pun_defs(resolved, eid, mc.args.len, a1),
+    _ -> a1,
+  }
+}
+
+/// Appends candidate raw `DefId`s from overload set [os_id].
+local append_cands(resolved: ResolvedUnit, os_id: OverloadSetId, acc: [int]) -> [int] {
+  raws = candidate_view_to_raw_vec(resolved_unit_overload_candidates(resolved, os_id));
+  loop i {
+    initial .out = acc;
+    while i < raws.len;
+    out' = out.push(raws[i] else #outOfBounds -> -1);
+  }.out
+}
+
+/// Collects resolved punned call-argument targets for call [call_id].
+local collect_pun_defs(resolved: ResolvedUnit, call_id: ExprId, argc: int, acc: [int]) -> [int] = loop idx {
+  initial .out = acc;
+  while idx < argc;
+  out' = match resolved_call_arg_pun(resolved, call_id, idx) { #resSingle(d) -> out.push(d.raw), _ -> out };
+}.out;

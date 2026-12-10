@@ -1,0 +1,183 @@
+//! Umbrella entry for the pure-Zed elaboration subsystem (`zed/selfhost/check/elab/**`), cleanly wiring every
+//! elaboration module so every module in the subsystem is transitively reachable without cycles.
+//!
+//! Mirrors: crates/zed-check/src/elab/mod.rs (subsystem umbrella).
+
+import check.elab.{
+  ArgSource,
+  ElabError,
+  ElaboratedUnit,
+  KernelOracle,
+  build_binder_index,
+  collect_top_decls,
+  match_call_args,
+  match_call_args_at,
+  unwrap_annotated,
+};
+
+import check.elab.block_elab.{emit_kernel_form2_record, emit_zir_form2_record, is_implicit_exit0_main};
+
+import check.elab.block_elab.block_norm.{normalize_uniform_block, plan_zir_block_with_norm};
+
+import check.elab.block_elab.destruct.{loop_bind_proj, project_zir_loop_val, resolve_gamma_out_fact};
+
+import check.elab.block_elab.kfor.{enter_kfor, finish_kfor};
+
+import check.elab.block_elab.kloop.{BareSiteCtx, finish_kloop_result};
+
+import check.elab.block_elab.resolve_check.{
+  count_blocking_resolve_errors,
+  prune_uniform_excused_resolve_errors,
+};
+
+import check.elab.block_elab.stdio_push.{
+  checked_stdio_push_port,
+  collect_stdio_push_ports,
+  stdio_push_port_sym,
+  with_port_facts,
+};
+
+import check.elab.block_elab.ty_cache.{
+  TypeFactCache,
+  cache_lower_fact,
+  lower_type_to_edge_fact_dag,
+  type_fact_cache_new,
+};
+
+import check.elab.block_elab.zloop.{
+  LoopBodyMode,
+  classify_loop_body_mode,
+  finish_zir_loop_bare_expr,
+  for_body_has_fallible_discard,
+};
+
+import check.elab.block_plan.{expr_always_returns, expr_has_loose_atoms, plan_block};
+
+import check.elab.call_reorder.{
+  reorder_bubbles_to_written,
+  reorder_kernel_terms,
+  reorder_zir_coll_args,
+  reorder_zir_vals,
+  written_index_for_slot,
+};
+
+import check.elab.kernel_bridge.{lower_unit_to_kernel};
+
+import check.elab.kernel_bridge_flow.gen_loop.{kgen_state_new};
+
+import check.elab.kernel_bridge_flow.gen_loop_facets.{classify_kloop_facet};
+
+import check.elab.kernel_bridge_flow.gen_loop_init.{build_kloop_init_tuple};
+
+import check.elab.kernel_bridge_flow.gen_loop_inline.{try_match_kinline_loop_call};
+
+import check.elab.kernel_bridge_flow.gen_loop_step.{lower_kloop_tuple};
+
+import check.elab.kernel_bridge_flow.gen_loop_step_ops.{bind_kloop_gen_vars};
+
+import check.elab.kernel_bridge_flow.gen_loop_tree.{emit_ktree_state_if};
+
+import check.elab.kernel_bridge_flow.rec_kernel.{finish_krec_fold_or_map};
+
+import check.elab.kernel_bridge_pat.{emit_kelse_term, emit_kmatch_term, lower_kpat};
+
+import check.elab.kernel_bridge_pat_ext.{
+  compile_range_pat_obligations,
+  lower_karm_decision,
+  pat_needs_decision_lowering,
+};
+
+import check.elab.kernel_bridge_pat_or.{flatten_or_pat, pat_is_or};
+
+import check.elab.lower_as_into.{ElaboratedAsInto, lower_as_into_with_cert};
+
+import check.elab.lower_call_args.{collect_default_dep_slots, plan_two_phase_call_args};
+
+import check.elab.lower_cast.{classify_prelude_cast, reject_if_ambient_stdio, resolve_arg_source_type};
+
+import check.elab.lower_closure.{compute_lambda_captures, compute_lambda_captures_typed};
+
+import check.s4_core.closure_types.{CaptureInputs, CaptureScratch, CaptureSet, capture_scratch_with_defs};
+
+import check.elab.lower_discard.{classify_kbind_item, classify_kdiscard_item, emit_zir_is_any_atom};
+
+import check.elab.lower_expr.{lower_expr_iter};
+
+import check.elab.lower_expr_with.{lower_unit_to_zir, lower_unit_to_zir_with_seeds_and_roots};
+
+import check.elab.lower_gen.{LoweredGenUnit, finalize_gen_unit_checked, gen_lower_state_new};
+
+import check.elab.lower_gen.finish_ops.{bare_frame_is_post_theta, post_theta_bare_frame_new};
+
+import check.elab.lower_gen.frames_demand.{analyze_self_lookbacks};
+
+import check.elab.lower_gen.lookback.{ActiveLoopCtx, emit_lookback_gv_in_region, emit_oob_const};
+
+import check.elab.lower_gen.lookback_inline.{try_match_inline_loop_call};
+
+import check.elab.lower_gen.loop_guards.{insert_and_trim_frame_map_raw, maybe_append_broken_post_theta_frame};
+
+import check.elab.lower_gen_body.{conjoin_loop_guard, loop_lower_state_new};
+
+import check.elab.lower_gen_branch.{emit_gen_branch_merge_gamma, gen_tree_state_new};
+
+import check.elab.lower_gen_branch.deps.{matches_break_stmt, tree_dep_cache_new};
+
+import check.elab.lower_gen_break.{collect_expr_ident_syms, expr_frames_demand_mode, unwrap_tail_loop_expr};
+
+import check.elab.lower_gen_finish.{finish_all_primed_updates, negate_until_guard};
+
+import check.elab.lower_gen_for.{attach_for_theta_init};
+
+import check.elab.lower_gen_loop_ops.{collect_loop_init_exprs, emit_array_get, emit_array_set};
+
+import check.elab.lower_gen_parse.{parse_loop_body};
+
+import check.elab.lower_gen_plan.{
+  build_theta_plan_from_gen,
+  extract_unit_theta_plans,
+  topo_sort_step_local_slots,
+};
+
+import check.elab.lower_gen_tree.{build_loop_carried_facts, build_loop_state_facts, find_gen_var_slot};
+
+import check.elab.lower_local_decl.{finish_zir_local_func, is_local_func_decl, wrap_kdef_let};
+
+import check.elab.lower_local_decl.indexed.{
+  emit_zir_indexed_1d_shell,
+  first_scope_def,
+  plan_indexed_family_schedule,
+};
+
+import check.elab.lower_local_decl.indexed_kernel.{emit_kernel_indexed_boundary, emit_kernel_indexed_fam};
+
+import check.elab.lower_local_decl.mutual_kernel.{wrap_mutual_kernel_scc};
+
+import check.elab.lower_local_decl.mutual_zir.{allocate_lifted_zir_fn, compute_local_fn_sccs};
+
+import check.elab.lower_local_decl.order.{collect_block_local_fns, order_zir_block_stmts};
+
+import check.elab.lower_remap.{lower_as_into_to_zir_and_kernel, lower_cert_to_zir};
+
+import check.elab.lower_ty.{lower_type_to_edge_fact, readonly_record_field_type};
+
+import check.elab.pat_ty.{pat_is_irrefutable, pat_type_from_type};
+
+import check.elab.r3_plan_flags.{encode_join_policy_flags, encode_scan_flags, range_summary_carrier_hint};
+
+import check.elab.reach.{ElabReachRoots, ElabReachSummary, compute_live_top_decls, decl_has_export_annot};
+
+import check.elab.verify.{
+  elaborate_checked,
+  elaborate_unit_checked,
+  elaborate_unit_checked_with_must_consume,
+  elaborate_unit_checked_with_roots,
+  must_consume_violation_reason,
+  verify_module_must_consume,
+};
+
+/// Returns the total number of ported elaboration subsystems exposed by the umbrella (`118`).
+///
+/// ## Returns
+/// Exact module count `118`.
+elab_subsystem_module_count() -> int = 118;

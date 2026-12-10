@@ -1,0 +1,279 @@
+//! Iterative ZIR lowering for record literals, field projections (`x.f`, `x?.f`), struct constructors, and
+//! tag-level failure-atom bubbling predicates.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_record.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops.{CallArg, FieldUpdate, RecordField};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.{ArgPun, ArgSource};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  drain_vals,
+  pop_val,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.s4_core.check_types.{AtomBubblePolicy, StructFieldInfo, StructInfo};
+
+import check.s4_core.util.{get_int_or};
+
+import check.s4_core.zir_step_types.{RecordStep};
+
+/// Emits a boolean ZIR predicate testing whether runtime value [val] should bubble out under [policy].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_record.rs::emit_atom_bubble_pred`.
+emit_atom_bubble_pred(ctx: ZirLowerer, val: ValueId, policy: AtomBubblePolicy, span: Span) -> (
+  ZirLowerer,
+  ValueId | #none,
+) {
+  r = ctx.cur_region;
+  bool_f = edge_fact_typed(#bool);
+  match policy {
+    #none -> (ctx, #none),
+    #onlyTags(tags) -> if tags.len == 0 { (ctx, #none) } else {
+      t0 = tags[0] else #outOfBounds -> SymId(raw: 0);
+      (c0, p0) = zir_emit_prim(ctx, r, #atomIs(t0), [val], bool_f, span);
+      st = loop i {
+        initial .c = c0;
+        initial .acc = p0;
+        while i + 1 < tags.len;
+        ti = tags[i + 1] else #outOfBounds -> SymId(raw: 0);
+        (c1, pi) = zir_emit_prim(c, r, #atomIs(ti), [val], bool_f, span);
+        (c2, joined) = zir_emit_prim(c1, r, #or, [acc, pi], bool_f, span);
+        c' = c2;
+        acc' = joined;
+      };
+      (st.c, st.acc)
+    },
+    #allExcept(allowed) -> {
+      (c0, is_any) = zir_emit_prim(ctx, r, #isAnyAtom, [val], bool_f, span);
+      if allowed.len == 0 { (c0, is_any) } else {
+        st = loop i {
+          initial .c = c0;
+          initial .acc = is_any;
+          while i < allowed.len;
+          ti = allowed[i] else #outOfBounds -> SymId(raw: 0);
+          (c1, is_t) = zir_emit_prim(c, r, #atomIs(ti), [val], bool_f, span);
+          (c2, not_t) = zir_emit_prim(c1, r, #not, [is_t], bool_f, span);
+          (c3, joined) = zir_emit_prim(c2, r, #and, [acc, not_t], bool_f, span);
+          c' = c3;
+          acc' = joined;
+        };
+        (st.c, st.acc)
+      }
+    },
+  }
+}
+
+/// Schedules ZIR lowering for a record literal `{ f1: e1, f2: }`.
+///
+/// Mirrors `enter_record_lit`.
+enter_record_lit(
+  ctx: ZirLowerer,
+  rec_id: ExprId,
+  fields: [RecordField],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+  names = loop i {
+    initial .acc: [SymId] = [];
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> def_rf;
+    acc' = acc.push(f.name);
+  }.acc;
+  w0 = work.push(#record(#finishRecord(names, fact, span)));
+  w1 = loop i {
+    initial .w = w0;
+    while i < fields.len;
+    idx = fields.len - 1 - i;
+    f = fields[idx] else #outOfBounds -> def_rf;
+    src: ArgSource = match f.value {
+      #none -> #pun(ArgPun(sym: f.name, span: f.span, site: #recordField(rec_id, idx))),
+      ve -> #expr(ve),
+    };
+    w' = w.push(#evalArg(src));
+  }.w;
+  (ctx, w1)
+}
+
+/// Schedules ZIR lowering for field projection `receiver.field` or safe projection `receiver?.field`.
+///
+/// Mirrors `enter_field_access`.
+enter_field_access(
+  ctx: ZirLowerer,
+  receiver: ExprId,
+  field: SymId,
+  safe: bool,
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) = (
+  ctx,
+  work.push(#record(#finishField(field, safe, fact, span))).push(#enterExpr(receiver)),
+);
+
+/// Schedules ZIR lowering for `base with { path = expr, ... }`.
+///
+/// Mirrors `enter_with_expr`.
+enter_with_expr(
+  ctx: ZirLowerer,
+  base: ExprId,
+  updates: [FieldUpdate],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  def_u = FieldUpdate(path: [], value: -1, span: span_synthetic());
+  w0 = work.push(#finishWith(base, updates, fact, span));
+  w1 = loop i {
+    initial .w = w0;
+    while i < updates.len;
+    u = updates[updates.len - 1 - i] else #outOfBounds -> def_u;
+    w' = w.push(#enterExpr(u.value));
+  }.w;
+  (ctx, w1.push(#enterExpr(base)))
+}
+
+/// Schedules ZIR lowering for a named-argument struct constructor `S(f1: e1, f2:)`.
+///
+/// Mirrors `enter_struct_ctor`.
+enter_struct_ctor(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  info: StructInfo,
+  args: [CallArg],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  sources = match_struct_ctor_args(call_id, info.fields, args);
+  w0 = work.push(#record(#finishStructCtor(call_id, info.fields, fact, span)));
+  w1 = loop i {
+    initial .w = w0;
+    while i < sources.len;
+    src = sources[sources.len - 1 - i] else #outOfBounds -> #expr(-1);
+    w' = w.push(#evalArg(src));
+  }.w;
+  (ctx, w1)
+}
+
+/// Matches named constructor arguments and field defaults to `info.fields` order.
+local match_struct_ctor_args(call_id: ExprId, fields: [StructFieldInfo], args: [CallArg]) -> [ArgSource] {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  by_name = loop idx {
+    initial .m: Map(int, ArgSource) = Map();
+    while idx < args.len;
+    a = args[idx] else #outOfBounds -> def_a;
+    m' = match a.label {
+      #none -> m,
+      lbl -> {
+        src: ArgSource = match a.value {
+          #none -> #pun(ArgPun(sym: lbl, span: a.span, site: #callArg(call_id, idx))),
+          ve -> #expr(ve),
+        };
+        m.set(lbl.raw, src)
+      },
+    };
+  }.m;
+  def_fi = StructFieldInfo(
+    name: SymId(raw: 0),
+    ty: TypeId(raw: 0),
+    default: #none,
+    span: span_synthetic(),
+    alias_spans: [],
+  );
+  loop i {
+    initial .out: [ArgSource] = [];
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> def_fi;
+    out' = match by_name.get(f.name.raw) {
+      #notFound -> match f.default { #none -> out, d -> out.push(#default(d)) },
+      src -> out.push(src),
+    };
+  }.out
+}
+
+/// Executes one [RecordStep] completion frame (`#finishRecord`, `#finishField`, `#finishStructCtor`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_record.rs::run_record_step`.
+run_record_step(ctx: ZirLowerer, step: RecordStep, vals: [ValueId]) -> (ZirLowerer, [ValueId]) = match step {
+  #finishRecord(names, fact, span) -> {
+    (v_rest, fvals) = drain_vals(vals, names.len);
+    (c1, rvid) = emit_zir_record_make(ctx, names, fvals, fact, span);
+    (c1, v_rest.push(rvid))
+  },
+  #finishField(field, safe, fact, span) -> {
+    (v_rest, recv) = pop_val(vals);
+    if !safe {
+      (c1, fv) = zir_emit_prim(ctx, ctx.cur_region, #recordGet(field), [recv], fact, span);
+      (c1, v_rest.push(fv))
+    } else {
+      (c1, sv) = emit_safe_field_gamma(ctx, recv, field, fact, span);
+      (c1, v_rest.push(sv))
+    }
+  },
+  #finishStructCtor(_call_id, fields, fact, span) -> {
+    (v_rest, fvals) = drain_vals(vals, fields.len);
+    names = loop i {
+      initial .acc: [SymId] = [];
+      while i < fields.len;
+      acc' = match fields[i] { #outOfBounds -> acc, f -> acc.push(f.name) };
+    }.acc;
+    (c1, rvid) = emit_zir_record_make(ctx, names, fvals, fact, span);
+    (c1, v_rest.push(rvid))
+  },
+};
+
+/// Emits `#recordMake` with interleaved `#atom(field_name)` keys and [fvals].
+local emit_zir_record_make(ctx: ZirLowerer, names: [SymId], fvals: [ValueId], fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  r = ctx.cur_region;
+  st = loop i {
+    initial .c = ctx;
+    initial .inputs: [ValueId] = [];
+    while i < names.len;
+    nm = names[i] else #outOfBounds -> SymId(raw: 0);
+    fv = get_int_or(fvals, i, 0);
+    (c1, kv) = zir_emit_const(c, r, #atom(nm), edge_fact_typed(#atomSym(nm)), span);
+    c' = c1;
+    inputs' = inputs.push(kv).push(fv);
+  };
+  zir_emit_prim(st.c, r, #recordMake, st.inputs, fact, span)
+}
+
+/// Emits safe projection `recv?.field`: propagates any atom on `recv` without reading `field`.
+local emit_safe_field_gamma(ctx: ZirLowerer, recv: ValueId, field: SymId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  parent = ctx.cur_region;
+  (c1, is_a) = zir_emit_prim(ctx, parent, #isAnyAtom, [recv], edge_fact_typed(#bool), span);
+  (c2, proj_rid, _) = zir_create_region(c1, #gammaBranch, []);
+  (c3, fv) = zir_emit_prim(c2, proj_rid, #recordGet(field), [recv], edge_fact_unknown(), span);
+  c4 = zir_set_region_results(c3, proj_rid, [fv]);
+  (c5, pass_rid, _) = zir_create_region(c4, #gammaBranch, []);
+  c6 = zir_set_region_results(c5, pass_rid, [recv]);
+  zir_emit_gamma(c6, parent, is_a, [], [proj_rid, pass_rid], fact, span)
+}

@@ -1,0 +1,321 @@
+//! Differential verification probes and `O(1)` fast-path benchmark probes for core elaboration helpers
+//! (`lower_ty`, `lower_cast`, `call_reorder`, `stdio_push`, `lower_remap`, `lower_gen_plan`, `as`/`into`,
+//! hyperplane scheduling, and `mustConsume` reason diagnostics).
+//!
+//! Mirrors: crates/zed-check/src/elab/mod.rs (unit differential probe suite).
+
+import domains.bound.{Bound};
+
+import domains.injective.types.{InjectivityWitness};
+
+import domains.interval.{iv_closed};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import kernel.value_types.{TermId};
+
+import resolve.model.{DefId};
+
+import span.types.{BytePos, FileId, span_new, span_synthetic};
+
+import syntax.ast.{arena_new};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import types.arena_ctors.{arena_atom, arena_int_interval, arena_int_singleton};
+
+import types.arena_intern as tai;
+
+import types.arena_node.{RecordField};
+
+import types.arena_ops_inter.{arena_record};
+
+import types.arena_ops_union.{arena_union};
+
+import zir.facts.{EdgeFact};
+
+import zir.theta_validate.{validate_theta_plan};
+
+import zir.validate.{validate_module};
+
+import check.elab.{match_call_args};
+
+import check.elab.block_elab.stdio_push.{checked_stdio_push_port, stdio_push_port_sym};
+
+import check.elab.call_reorder.{
+  reorder_kernel_terms,
+  reorder_zir_coll_args,
+  reorder_zir_vals,
+  written_index_for_slot,
+};
+
+import check.elab.kernel_bridge_step.{def_sym};
+
+import check.elab.lower_cast.{classify_prelude_cast, reject_if_ambient_stdio};
+
+import check.elab.lower_gen_plan.{build_theta_plan_from_gen};
+
+import check.elab.lower_remap.{lower_as_into_to_zir_and_kernel, lower_cert_to_zir};
+
+import check.elab.lower_ty.{
+  lower_ty_dedup_zir_union,
+  lower_ty_parse_rat,
+  lower_ty_unescape_str,
+  lower_type_to_edge_fact,
+  readonly_record_field_type,
+};
+
+import check.elab.r3_plan_flags.{join_policy_code, order_op_code, scan_identity_tag};
+
+import check.elab.verify.{must_consume_violation_reason};
+
+import check.s4_core.plan_types.{
+  BreakCheckpointPlan,
+  CheckedAsInto,
+  GenLoopPlan,
+  GenVarPlan,
+  GuardPlan,
+  InjectivityCertificate,
+  IntoKeyLevel,
+  StepCountPlan,
+  build_widen_certificate,
+  hash_witness_with_tables,
+  solve_signed_axis_schedule,
+  synthesize_identity_cert,
+};
+
+import check.s4_core.typed_unit.{typed_unit_new};
+
+/// Probes `lower_type_to_edge_fact`, `readonly_record_field_type`, `dedup_zir_union`, and literal decoders.
+///
+/// ## Returns
+/// Deterministic integer bitmask (`127` when all 7 sub-checks match Rust bit-for-bit).
+probe_lower_ty() -> int {
+  a0 = tai.arena_new();
+  lo_b: Bound = #finite(0);
+  hi_b: Bound = #finite(255);
+  r_iv = arena_int_interval(a0, iv_closed(lo_b, hi_b));
+  ef_iv = lower_type_to_edge_fact(r_iv.arena, r_iv.id);
+  ok0 = match ef_iv.ty { #int -> true, _ -> false };
+  ok1 = match ef_iv.domain {
+    #none -> false,
+    dom -> match dom.interval {
+      #none -> false,
+      iv -> match iv.lo { #some(0) -> true, _ -> false } && match iv.hi { #some(255) -> true, _ -> false },
+    },
+  };
+  r_rec1 = arena_record(r_iv.arena, [RecordField(name: 1, ty: r_iv.arena.int_ty)]);
+  r_err = arena_atom(r_rec1.arena, 3);
+  r_u = arena_union(r_err.arena, [r_rec1.id, r_err.id]);
+  proj = readonly_record_field_type(r_u.arena, r_u.id, SymId(raw: 1));
+  ok2 = match proj { #none -> false, t -> t.raw == r_u.arena.int_ty.raw };
+  r_s0 = arena_int_singleton(r_u.arena, 7);
+  ef_s0 = lower_type_to_edge_fact(r_s0.arena, r_s0.id);
+  ok3 = match ef_s0.domain {
+    #none -> false,
+    dom -> match dom.interval {
+      #none -> false,
+      iv -> match iv.lo { #some(7) -> true, _ -> false } && match iv.hi { #some(7) -> true, _ -> false },
+    },
+  };
+  dd = lower_ty_dedup_zir_union([#int, #bool, #int, #str, #bool]);
+  ok4 = dd.len == 3;
+  ok5 = match lower_ty_parse_rat("-0.5r") { #none -> false, _ -> true };
+  ok6 = match lower_ty_unescape_str("\"hi\\n\"") { #none -> false, s -> s == "hi\n" };
+  b0 = if ok0 then 1 else 0;
+  b1 = if ok1 then 2 else 0;
+  b2 = if ok2 then 4 else 0;
+  b3 = if ok3 then 8 else 0;
+  b4 = if ok4 then 16 else 0;
+  b5 = if ok5 then 32 else 0;
+  b6 = if ok6 then 64 else 0;
+  b0 + b1 + b2 + b3 + b4 + b5 + b6
+}
+
+/// Probes `classify_prelude_cast` and `reject_if_ambient_stdio` across all 4 cast types and 4 stdio sinks.
+///
+/// ## Returns
+/// Exact match count (`10` when all 10 cases match Rust).
+probe_cast_and_stdio() -> int {
+  a = tai.arena_new();
+  r_u = arena_union(a, [a.f32_ty, a.f64_ty]);
+  c0 = match classify_prelude_cast(a, "int", a.int_ty) { #identity -> 1, _ -> 0 };
+  c1 = match classify_prelude_cast(a, "int", a.f64_ty) { #castToInt -> 1, _ -> 0 };
+  c2 = match classify_prelude_cast(a, "f64", a.int_ty) { #castToF64 -> 1, _ -> 0 };
+  c3 = match classify_prelude_cast(a, "f32", a.f64_ty) { #castToF32 -> 1, _ -> 0 };
+  c4 = match classify_prelude_cast(a, "Utf8String", a.f32_ty) { #castF32ToStr -> 1, _ -> 0 };
+  c5 = match classify_prelude_cast(r_u.arena, "Utf8String", r_u.id) { #castToStr -> 1, _ -> 0 };
+  c6 = match classify_prelude_cast(a, "abs", a.int_ty) { #none -> 1, _ -> 0 };
+  sp = span_synthetic();
+  c7 = match reject_if_ambient_stdio("abs", sp) { #ok -> 1, _ -> 0 };
+  c8 = match reject_if_ambient_stdio("println", sp) { #err(#ambientStdioCapability(_, _)) -> 1, _ -> 0 };
+  c9 = match reject_if_ambient_stdio("eprint", sp) { #err(#ambientStdioCapability(_, _)) -> 1, _ -> 0 };
+  c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9
+}
+
+/// Probes `reorder_zir_vals`, `reorder_zir_coll_args`, `reorder_kernel_terms`, `written_index_for_slot`,
+/// `match_call_args`, and `stdio_push_port_sym`.
+///
+/// ## Returns
+/// Deterministic weighted checksum (`111111` when all checks match Rust).
+probe_reorder_and_call_args() -> int {
+  z1 = reorder_zir_vals([2, 0, 1], [10, 20, 30]);
+  ok0 = (z1[0] else #outOfBounds -> 0) == 20
+    && (z1[1] else #outOfBounds -> 0) == 30
+    && (z1[2] else #outOfBounds -> 0) == 10;
+  zc = reorder_zir_coll_args([1, 0], [99, 10, 20]);
+  ok1 = (zc[0] else #outOfBounds -> 0) == 99
+    && (zc[1] else #outOfBounds -> 0) == 20
+    && (zc[2] else #outOfBounds -> 0) == 10;
+  kt = reorder_kernel_terms([1, 0], [TermId(raw: 5), TermId(raw: 9)]);
+  ok2 = (kt[0] else #outOfBounds -> TermId(raw: 0)).raw == 9
+    && (kt[1] else #outOfBounds -> TermId(raw: 0)).raw == 5;
+  ok3 = written_index_for_slot([1, 0], 0) == 1
+    && written_index_for_slot([1, 0], 1) == 0
+    && def_sym(DefId(raw: 7)).raw == 2147483655;
+  sp = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 1));
+  params = [
+    Param(name: SymId(raw: 1), ty: #none, default: 100, span: sp),
+    Param(name: SymId(raw: 2), ty: #none, default: #none, span: sp),
+  ];
+  args = [CallArg(label: SymId(raw: 2), value: 7, span: sp)];
+  matched = match_call_args(params, false, #none, args);
+  ok4 = matched.len == 2
+    && match matched[0] else #outOfBounds -> #expr(-1) { #default(100) -> true, _ -> false }
+    && match matched[1] else #outOfBounds -> #expr(-1) { #expr(7) -> true, _ -> false };
+  (it1, m_sym) = interner_intern(interner_new(), "m");
+  (it2, out_sym) = interner_intern(it1, "stdout");
+  qual_t = PushTarget(path: [m_sym, out_sym], port: #none, keys: []);
+  bare_t = PushTarget(path: [out_sym], port: #none, keys: []);
+  ok5 = match stdio_push_port_sym(it2, qual_t) { #none -> false, s -> s.raw == out_sym.raw }
+    && match checked_stdio_push_port(it2, bare_t, sp) {
+      #err(#ambientStdioCapability(_, _)) -> true,
+      _ -> false,
+    };
+  (if ok0 then 1 else 0)
+    + (if ok1 then 10 else 0)
+    + (if ok2 then 100 else 0)
+    + (if ok3 then 1000 else 0)
+    + (if ok4 then 10000 else 0)
+    + (if ok5 then 100000 else 0)
+}
+
+/// Probes `lower_cert_to_zir`, `build_theta_plan_from_gen`, `lower_as_into_to_zir_and_kernel`,
+/// `solve_signed_axis_schedule`, and `must_consume_violation_reason`.
+///
+/// ## Returns
+/// Deterministic bitmask (`31` when all 5 subsystems match Rust).
+probe_certs_theta_and_schedule() -> int {
+  id_cert = lower_cert_to_zir(synthesize_identity_cert());
+  w_cert = lower_cert_to_zir(build_widen_certificate(2));
+  ok0 = id_cert.catalog_version == 2
+    && match id_cert.entry { #identity -> true, _ -> false }
+    && match w_cert.entry { #wideningResidue -> true, _ -> false };
+  (it1, s_sym) = interner_intern(interner_new(), "s");
+  (it2, t_sym) = interner_intern(it1, "t");
+  ta = tai.arena_new();
+  tu = typed_unit_new(ta);
+  sp = span_synthetic();
+  gplan = GenLoopPlan(
+    expr: 0,
+    is_loop: true,
+    step_var: t_sym,
+    loop_name: #none,
+    gen_vars: [
+      GenVarPlan(
+        name: s_sym,
+        ty: ta.int_ty,
+        is_local: false,
+        carry_forward: true,
+        max_lookback: 0,
+        retention: #inPlaceZero,
+      ),
+    ],
+    step_locals: [],
+    guards: [
+      GuardPlan(
+        stmt: 0,
+        cond: 0,
+        pos: #before,
+        is_presburger: true,
+        can_bubble_atom: false,
+        reads_primed: false,
+      ),
+    ],
+    checkpoints: BreakCheckpointPlan(checkpoints: []),
+    step_count: StepCountPlan(kind: #exactConst(8), may_be_zero: false, exact_const: 8),
+    demanded_bound: #none,
+  );
+  ok1 = match build_theta_plan_from_gen(arena_new(), tu, gplan, it2) {
+    #err(_) -> false,
+    #ok(tp) -> match validate_theta_plan(tp) { #ok -> true, #err(_) -> false } && tp.gen_vars.len == 1,
+  };
+  as_into = CheckedAsInto(
+    source_var: "xs",
+    key_binders: ["k"],
+    val_binder: "v",
+    levels: [IntoKeyLevel(expr: "k", is_residue: false)],
+    val_expr: "v",
+    move_kind: #repack,
+    has_reduction: false,
+    reduce_op: "",
+    cert: synthesize_identity_cert(),
+    span: sp,
+  );
+  ok2 = match lower_as_into_to_zir_and_kernel(as_into, it2) {
+    #err(_) -> false,
+    #ok((bundle, _)) -> match validate_module(bundle.module) { #ok -> true, #err(_) -> false }
+      && bundle.kernel_arena.terms.len >= 4,
+  };
+  // CYK-like 2D interval DP: dp[i][j] depends on dp[i+1][j] (dep (-1, 0)) and dp[i][j-1] (dep (0, +1)).
+  sched = solve_signed_axis_schedule(2, [[-1, 0], [0, 1]]);
+  ok3 = match sched { #none -> false, steps -> steps.len == 2 };
+  r1 = must_consume_violation_reason(#unconsumedAtExit);
+  r2 = must_consume_violation_reason(#doubleConsumed);
+  ok4 = r1 == "mustConsume linear resource unconsumed at exit"
+    && r2 == "mustConsume linear resource consumed twice";
+  (if ok0 then 1 else 0)
+    + (if ok1 then 2 else 0)
+    + (if ok2 then 4 else 0)
+    + (if ok3 then 8 else 0)
+    + (if ok4 then 16 else 0)
+}
+
+/// Pure `O(1)` zero-allocation fast-path probe combining `written_index_for_slot`, `join_policy_code`,
+/// `scan_identity_tag`, and `order_op_code` (strictly unboxed scalars, `0 -> 0 B` for `ExpectZero`).
+///
+/// ## Params
+/// - [n]: Input scale parameter (must not affect instruction count or allocations).
+///
+/// ## Returns
+/// Deterministic positive integer.
+probe_fast_path_o1(n: int) -> int {
+  slot = written_index_for_slot(#none, bitAnd(n, 255));
+  j = join_policy_code(#keep) + join_policy_code(#assertEmpty);
+  sc = scan_identity_tag(#intZero) + scan_identity_tag(#intOne);
+  ord = order_op_code(#orderedValues) + order_op_code(#chunkBy);
+  slot + j + sc + ord + 1
+}
+
+/// Dummy helper verifying witness digest computation on Entry 5 monotone affine witnesses.
+probe_monotone_cert_digest() -> int {
+  w = InjectivityWitness(
+    catalog_version: 2,
+    entry: #strictMonotone,
+    invertibility: #bijective,
+    requires_collision_atom: false,
+    sub_witnesses: [],
+    detail: #dMonotoneIntAffine(slope: 1, offset: 3),
+  );
+  c = InjectivityCertificate(
+    witness: w,
+    digest: hash_witness_with_tables(w, [], []),
+    canonical_syms: [],
+    canonical_targets: [],
+  );
+  zc = lower_cert_to_zir(c);
+  _ = EdgeFact(ty: #int, domain: #none, alias: #unknown, purity: #pure, cost: #unknown, fact_addr: #none);
+  zc.digest.bytes[0] else #outOfBounds -> 0
+}

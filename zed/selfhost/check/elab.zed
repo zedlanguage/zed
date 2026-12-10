@@ -1,0 +1,400 @@
+//! Checked typed-AST to canonical RVSDG ZIR elaboration, minimal free-variable closure conversion, and
+//! `zed-kernel` differential oracle translation (`R1-07b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/mod.rs
+//!
+//! Defines [ElabError], [KernelOracle], [ElaboratedUnit], [ArgSource], declaration unwrapping, binder
+//! indexing, top-level declaration collection, and call-argument slot matching.
+
+import intern.interner.{SymId};
+
+import kernel.term.{TermArena};
+
+import kernel.value_types.{TermId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_stmt};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError};
+
+import zir.theta_validate.{ThetaError};
+
+import check.s4_core.check_types.{PunSite};
+
+import check.s4_core.util.{set_bool_at, sym_span_key};
+
+/// Errors emitted when elaborating a typed unit into ZIR and kernel terms.
+///
+/// Mirrors `crates/zed-check/src/elab/mod.rs::ElabError`.
+///
+/// ## Variants
+/// - [#untypecheckedInput]: Elaboration refused due to `error_count` resolution/type errors.
+/// - [#missingAstNode]: Missing AST `(kind, id)` handle.
+/// - [#unsupportedExpr]: Unsupported expression `(kind, span)`.
+/// - [#invalidLiteral]: Malformed `(kind, span)` literal token.
+/// - [#unresolvedBinding]: Unmatched binding `(name, span)`.
+/// - [#ambientStdioCapability]: Rejected ambient stdio call `(name, span)`.
+/// - [#zir]: Structural ZIR validation error.
+/// - [#rcPlan]: Static Perceus RC planning or verification error.
+/// - [#theta]: Generation `Theta` loop plan validation error.
+type ElabError = #untypecheckedInput(int)
+  | #missingAstNode(Utf8String, int)
+  | #unsupportedExpr(Utf8String, Span)
+  | #invalidLiteral(Utf8String, Span)
+  | #unresolvedBinding(SymId, Span)
+  | #ambientStdioCapability(Utf8String, Span)
+  | #zir(ZirError)
+  | #rcPlan(RcPlanError)
+  | #theta(ThetaError);
+
+/// Ordered top-level function descriptor inside [KernelOracle].
+///
+/// ## Fields
+/// - [surface_name]: Surface function name symbol.
+/// - [def_id]: Resolved definition handle.
+/// - [synth_sym]: Unique synthetic kernel variable symbol.
+struct KernelFuncEntry { surface_name: SymId, def_id: DefId, synth_sym: SymId }
+
+/// Top-level `Let` preamble entry `(synth_sym, value_term)` inside [KernelOracle].
+///
+/// ## Fields
+/// - [sym]: Synthetic binding symbol.
+/// - [value]: Translated value `TermId`.
+struct KernelPreambleEntry { sym: SymId, value: TermId }
+
+/// Translated `zed-kernel` reference oracle for differential verification (`JIT == AOT == kernel`).
+///
+/// Mirrors `crates/zed-check/src/elab/mod.rs::KernelOracle`.
+///
+/// ## Fields
+/// - [arena]: Flat arena holding translated kernel terms and spans.
+/// - [entry]: Optional entry term (`main()` or top-level expression).
+/// - [functions]: Ordered top-level callable descriptors.
+/// - [preamble]: Top-level `Let` preamble bindings in evaluation order.
+/// - [def_terms]: Map from raw `DefId` to translated `TermId`.
+struct KernelOracle {
+  arena: TermArena,
+  entry: TermId | #none,
+  functions: [KernelFuncEntry],
+  preamble: [KernelPreambleEntry],
+  def_terms: Map(int, TermId),
+}
+
+/// Verified end-to-end elaboration output produced by `elaborate_checked`.
+///
+/// Mirrors `crates/zed-check/src/elab/mod.rs::ElaboratedUnit`.
+///
+/// ## Fields
+/// - [module]: Structurally validated, RC-verified canonical RVSDG `ZirModule`.
+/// - [rc_plan]: Verified static Perceus `ModuleRcPlan`.
+/// - [kernel]: Ground-truth `zed-kernel` oracle translated from the same typed AST.
+/// - [func_ids]: Map from raw callable `DefId` to emitted `FuncId`.
+struct ElaboratedUnit {
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  kernel: KernelOracle,
+  func_ids: Map(int, FuncId),
+}
+
+/// Payload for punned `name:` call argument inside [ArgSource].
+///
+/// ## Fields
+/// - [sym]: Lexical variable symbol.
+/// - [span]: Source span of the punned argument.
+/// - [site]: Optional recorded `PunSite`.
+struct ArgPun { sym: SymId, span: Span, site: PunSite | #none }
+
+/// Resolved source for one formal parameter slot at a call site.
+///
+/// Mirrors `crates/zed-check/src/elab/mod.rs::ArgSource`.
+///
+/// ## Variants
+/// - [#expr]: Explicit expression argument.
+/// - [#pun]: Label-punned shorthand `name:`.
+/// - [#default]: Omitted parameter supplied by declaration default expression.
+type ArgSource = #expr(ExprId) | #pun(ArgPun) | #default(ExprId);
+
+/// Unwraps outer `#annotated` wrappers to reach the underlying declaration handle.
+///
+/// Mirrors `crates/zed-check/src/elab/mod.rs::unwrap_annotated`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [decl_id]: Starting declaration handle.
+///
+/// ## Returns
+/// Innermost non-annotated `DeclId`.
+unwrap_annotated(ast: AstArena, decl_id: DeclId) -> DeclId = loop {
+  initial .cur = decl_id;
+  initial .done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(a) -> {
+      cur' = a.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Indexes `(SymId, Span) -> DefId` for all parameter, local, and top-level value binders.
+///
+/// Mirrors `crates/zed-check/src/elab/mod.rs::build_binder_index`.
+///
+/// ## Params
+/// - [resolved]: Resolved compilation unit.
+///
+/// ## Returns
+/// Map keyed by `sym_span_key(name, span)`.
+build_binder_index(resolved: ResolvedUnit) -> Map((int, int, int, int), DefId) = loop i {
+  initial .out: Map((int, int, int, int), DefId) = Map();
+  while i < resolved.defs.len;
+  out' = match resolved.defs[i] {
+    #outOfBounds -> out,
+    info -> match info.kind {
+      #dkParam -> out.set(sym_span_key(info.name, info.span), DefId(raw: i)),
+      #dkLocal -> out.set(sym_span_key(info.name, info.span), DefId(raw: i)),
+      #dkValue -> out.set(sym_span_key(info.name, info.span), DefId(raw: i)),
+      _ -> out,
+    },
+  };
+}.out;
+
+/// Reconstructs top-level declaration handles from [ast] in ascending source span order.
+///
+/// Mirrors `crates/zed-check/src/elab/mod.rs::collect_top_decls`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+///
+/// ## Returns
+/// Top-level `DeclId` handles sorted by `(start, end)`.
+collect_top_decls(ast: AstArena) -> [DeclId] {
+  total = ast.decls.len;
+  nested0 = for _i in 0..<total { false };
+  nested1 = loop raw {
+    initial .ns = nested0;
+    while raw < total;
+    ns' = match arena_decl(ast, raw) { #annotated(a) -> set_bool_at(ns, a.decl, true), _ -> ns };
+  }.ns;
+  nested2 = loop raw {
+    initial .ns = nested1;
+    while raw < ast.stmts.len;
+    ns' = match arena_stmt(ast, raw) { #decl(d) -> set_bool_at(ns, d, true), _ -> ns };
+  }.ns;
+  top = loop raw {
+    initial .acc: [DeclId] = [];
+    while raw < total;
+    is_n = nested2[raw] else #outOfBounds -> false;
+    if !is_n {
+      acc' = acc.push(raw);
+    };
+  }.acc;
+  sort_decls_by_span(ast, top)
+}
+
+/// Bottom-up merge sort ordering declaration handles by ascending `(start, end)` byte span.
+local sort_decls_by_span(ast: AstArena, xs: [DeclId]) -> [DeclId] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      cur' = merge_decl_pass(ast, cur, width, n);
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Compares two declaration handles by source span `(start, end)`.
+local decl_span_le(ast: AstArena, a: DeclId, b: DeclId) -> bool {
+  (as0, ae0) = match arena_decl_span(ast, a) { #none -> (0, 0), s -> (s.start.raw, s.end.raw) };
+  (bs0, be0) = match arena_decl_span(ast, b) { #none -> (0, 0), s -> (s.start.raw, s.end.raw) };
+  as0 < bs0 || as0 == bs0 && ae0 <= be0
+}
+
+/// Executes one merge pass over declaration runs of width [width].
+local merge_decl_pass(ast: AstArena, xs: [DeclId], width: int, n: int) -> [DeclId] = loop {
+  initial pos = 0;
+  initial .out: [DeclId] = [];
+  while pos < n;
+  mid = if pos + width < n then pos + width else n;
+  hi = if pos + width * 2 < n then pos + width * 2 else n;
+  out' = merge_decl_runs(ast, xs, pos, mid, hi, out);
+  pos' = hi;
+}.out;
+
+/// Merges sorted runs `xs[lo..mid]` and `xs[mid..hi]` onto [dst].
+local merge_decl_runs(
+  ast: AstArena,
+  xs: [DeclId],
+  lo: int,
+  mid: int,
+  hi: int,
+  dst: [DeclId],
+) -> [DeclId] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .acc = dst;
+  while i < mid || j < hi;
+  ai = xs[i] else #outOfBounds -> 0;
+  bj = xs[j] else #outOfBounds -> 0;
+  if i < mid && (j >= hi || decl_span_le(ast, ai, bj)) {
+    acc' = acc.push(ai);
+    i' = i + 1;
+  } else {
+    acc' = acc.push(bj);
+    j' = j + 1;
+  };
+}.acc;
+
+/// Matches call arguments (unlabeled, labeled, punned, UFCS receiver, defaults) into formal parameter slot
+/// order for a known callable signature.
+///
+/// Mirrors `crates/zed-check/src/elab/mod.rs::match_call_args`.
+///
+/// ## Params
+/// - [params]: Formal parameters from declaration.
+/// - [is_method]: `true` when slot `0` is `this` receiver.
+/// - [receiver]: Optional UFCS receiver expression.
+/// - [args]: Surface call arguments.
+///
+/// ## Returns
+/// Ordered `[ArgSource]` matching formal parameter slots.
+match_call_args(
+  params: [Param],
+  is_method: bool,
+  receiver: ExprId | #none,
+  args: [CallArg],
+) -> [ArgSource] = match_call_args_at(#none, 0, params, is_method, receiver, args);
+
+/// Matches call arguments into formal slot order, tagging punned arguments with `#callArg(cid, idx)` when
+/// [call_id] is supplied.
+///
+/// Mirrors `crates/zed-check/src/elab/mod.rs::match_call_args_at`.
+///
+/// ## Params
+/// - [call_id]: Optional enclosing call `ExprId`.
+/// - [arg_offset]: Base offset added to argument index for `PunSite`.
+/// - [params]: Formal parameters.
+/// - [is_method]: `true` when slot `0` is receiver.
+/// - [receiver]: Optional UFCS receiver expression.
+/// - [args]: Surface call arguments.
+///
+/// ## Returns
+/// Ordered `[ArgSource]` matching formal parameter slots.
+match_call_args_at(
+  call_id: ExprId | #none,
+  arg_offset: int,
+  params: [Param],
+  is_method: bool,
+  receiver: ExprId | #none,
+  args: [CallArg],
+) -> [ArgSource] {
+  param_offset = if is_method then 1 else 0;
+  total_slots = params.len + param_offset;
+  slots0: [ArgSource | #none] = for _i in 0..<total_slots { #none };
+  (slots1, next0) = match receiver {
+    #none -> (slots0, 0),
+    recv -> if total_slots > 0 { (set_opt_arg(slots0, 0, #expr(recv)), 1) } else { (slots0, 0) },
+  };
+  filled = loop idx {
+    initial .slots = slots1;
+    initial next_pos = next0;
+    while idx < args.len;
+    arg = args[idx] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    src_opt = arg_source_from_call_arg(call_id, arg_offset + idx, arg);
+    (s_next, np_next) = match src_opt {
+      #none -> (slots, next_pos),
+      src -> {
+        (slot_opt, np1) = resolve_arg_slot(params, param_offset, slots, next_pos, arg.label);
+        s1 = match slot_opt { #none -> slots, s -> set_opt_arg(slots, s, src) };
+        (s1, np1)
+      },
+    };
+    slots' = s_next;
+    next_pos' = np_next;
+  }.slots;
+  finalize_arg_slots(filled, params, param_offset)
+}
+
+/// Replaces slot [idx] of `[ArgSource | #none]` at `RC=1`.
+local set_opt_arg(xs: [ArgSource | #none], idx: int, val: ArgSource | #none) -> [ArgSource | #none] = if idx
+  >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Converts one [CallArg] into an optional [ArgSource].
+local arg_source_from_call_arg(call_id: ExprId | #none, full_idx: int, arg: CallArg) -> ArgSource
+  | #none = match arg.value {
+  #none -> match arg.label {
+    #none -> #none,
+    sym -> {
+      site: PunSite | #none = match call_id { #none -> #none, cid -> #callArg(cid, full_idx) };
+      #pun(ArgPun(sym:, span: arg.span, site:))
+    },
+  },
+  val -> #expr(val),
+};
+
+/// Resolves the target parameter slot for a labeled or unlabeled argument.
+local resolve_arg_slot(
+  params: [Param],
+  param_offset: int,
+  slots: [ArgSource | #none],
+  next_pos: int,
+  label: SymId | #none,
+) -> (int | #none, int) = match label {
+  #none -> {
+    p = loop {
+      initial .cur = next_pos;
+      while cur < slots.len && match slots[cur] else #outOfBounds -> #none { #none -> false, _ -> true };
+      cur' = cur + 1;
+    }.cur;
+    if p < slots.len then (p, p + 1) else (#none, p)
+  },
+  lbl -> {
+    def_p = Param(name: SymId(raw: -1), ty: #none, default: #none, span: span_synthetic());
+    pos = loop i {
+      initial .found = -1;
+      while i < params.len && found < 0;
+      p = params[i] else #outOfBounds -> def_p;
+      if p.name.raw == lbl.raw {
+        found' = i + param_offset;
+      };
+    }.found;
+    (if pos >= 0 then pos else #none, next_pos)
+  },
+};
+
+/// Materializes filled slots and fills omitted slots with parameter defaults.
+local finalize_arg_slots(slots: [ArgSource | #none], params: [Param], param_offset: int) -> [ArgSource] {
+  def_p = Param(name: SymId(raw: -1), ty: #none, default: #none, span: span_synthetic());
+  loop idx {
+    initial .out: [ArgSource] = [];
+    while idx < slots.len;
+    out' = match slots[idx] else #outOfBounds -> #none {
+      #none -> if idx >= param_offset {
+        p = params[idx - param_offset] else #outOfBounds -> def_p;
+        match p.default { #none -> out, def_e -> out.push(#default(def_e)) }
+      } else { out },
+      src -> out.push(src),
+    };
+  }.out
+}

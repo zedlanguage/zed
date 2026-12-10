@@ -1,0 +1,39 @@
+//! Kernel-bridge lowering for deterministic parallel reductions (`xs >< op`) into `Term::Fold`.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_reduce.rs
+
+import kernel.term.{FoldOp};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, binop_to_kprim, drain_terms, kalloc};
+
+import check.elab.lower_reduce.{unwrap_op_func};
+
+/// Lowers `lhs >< rhs` into a kernel `Term::Fold` with `#default` canonical balanced tree policy.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_reduce.rs::finish_kreduce`.
+finish_kreduce(ctx: KernelLowerer, rhs_expr: ExprId, span: Span, vals: [TermId]) -> (
+  KernelLowerer,
+  [TermId],
+) = match unwrap_op_func(ctx.ast, rhs_expr) {
+  #none -> {
+    (v_rest, pair) = drain_terms(vals, 2);
+    lhs_t = pair[0] else #outOfBounds -> TermId(raw: 0);
+    fn_t = pair[1] else #outOfBounds -> TermId(raw: 0);
+    fop: FoldOp = #func(fn_t, false);
+    (c1, ft) = kalloc(ctx, #fold(lhs_t, fop, #none, 0, #default), span);
+    (c1, v_rest.push(ft))
+  },
+  bop -> {
+    (v_rest, pair) = drain_terms(vals, 1);
+    lhs_t = pair[0] else #outOfBounds -> TermId(raw: 0);
+    kp = match binop_to_kprim(bop) { #none -> #add, p -> p };
+    (c1, ft) = kalloc(ctx, #fold(lhs_t, #prim(kp), #none, 0, #default), span);
+    (c1, v_rest.push(ft))
+  },
+};

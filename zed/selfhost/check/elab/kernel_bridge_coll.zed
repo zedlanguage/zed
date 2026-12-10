@@ -1,0 +1,159 @@
+//! Kernel-bridge lowering for built-in collection primitives (arrays, maps, sets, bytes, strings, ranges,
+//! sequences, `.patch`, `.splice`, and `IntervalSet`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_coll.rs
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.call_reorder.{reorder_kernel_terms};
+
+import check.elab.kernel_bridge_coll.patch.{emit_kmap_patch};
+
+import check.elab.kernel_bridge_coll.patch_fn.{emit_kfn_patch};
+
+import check.elab.kernel_bridge_coll.patch_splice.{emit_karray_patch, emit_karray_splice};
+
+import check.elab.kernel_bridge_step.{KCollStep, KStep, KernelLowerer, drain_terms, kalloc};
+
+import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
+
+import check.s4_core.check_types.{CollectionOp};
+
+import check.s4_core.typed_unit.{typed_indirect_call_arg_order};
+
+/// Schedules kernel lowering for a resolved `CollectionOp` call or method call onto [work].
+///
+/// Mirrors `enter_kcoll_op`.
+enter_kcoll_op(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  op: CollectionOp,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  span: Span,
+  work: [KStep],
+) -> (KernelLowerer, [KStep]) {
+  srcs = raw_karg_sources(call_id, receiver, args);
+  w0 = work.push(#coll(KCollStep(call_id:, op:, count: srcs.len, span:)));
+  w1 = loop i {
+    initial .w = w0;
+    while i < srcs.len;
+    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(-1);
+    w' = w.push(#evalArg(s));
+  }.w;
+  (ctx, w1)
+}
+
+/// Finalizes one [KCollStep] into a kernel primitive or composite `.patch` / `.splice` term.
+///
+/// Mirrors `run_kcoll_step`.
+run_kcoll_step(ctx: KernelLowerer, step: KCollStep, vals: [TermId]) -> (KernelLowerer, [TermId]) {
+  (v_rest, raw) = drain_terms(vals, step.count);
+  args = match typed_indirect_call_arg_order(ctx.typed, step.call_id) {
+    #none -> raw,
+    perm -> if raw.len > 1 && perm.len + 1 == raw.len {
+      head = raw[0] else #outOfBounds -> TermId(raw: 0);
+      tail = reorder_kernel_terms(perm, raw.slice(1, raw.len));
+      loop i {
+        initial .out: [TermId] = [head];
+        while i < tail.len;
+        out' = out.push(tail[i] else #outOfBounds -> TermId(raw: 0));
+      }.out
+    } else { raw },
+  };
+  (c1, out_t) = emit_kcoll_prim(ctx, step.op, args, step.span);
+  (c1, v_rest.push(out_t))
+}
+
+/// Dispatches [op] to its kernel `Prim` or `.patch`/`.splice` helper.
+local emit_kcoll_prim(ctx: KernelLowerer, op: CollectionOp, args: [TermId], span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  a0 = args[0] else #outOfBounds -> TermId(raw: 0);
+  a1 = args[1] else #outOfBounds -> TermId(raw: 0);
+  match op {
+    #mapPatch(_) -> emit_kmap_patch(ctx, a0, a1, span),
+    #arrayPatch(_, _) -> emit_karray_patch(ctx, a0, a1, span),
+    #arraySplice(_, _, _) -> emit_karray_splice(ctx, a0, a1, span),
+    #fnPatch(_) -> emit_kfn_patch(ctx, a0, a1, span),
+    #mapNotContains -> emit_kneg_prim(ctx, #containsKey, args, span),
+    #setNotContains -> emit_kneg_prim(ctx, #containsKey, args, span),
+    #rangeNotContains -> emit_kneg_prim(ctx, #rangeContains, args, span),
+    #intervalSetNotContains -> emit_kneg_prim(ctx, #containsKey, args, span),
+    other -> kalloc(ctx, #prim(kcoll_op_to_prim(other), args), span),
+  }
+}
+
+/// Emits `#not(prim(args))` for negated membership checks.
+local emit_kneg_prim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) {
+  (c1, hit) = kalloc(ctx, #prim(prim, args), span);
+  kalloc(c1, #prim(#not, [hit]), span)
+}
+
+/// Maps `CollectionOp` directly to kernel `Prim`.
+local kcoll_op_to_prim(op: CollectionOp) -> Prim = match op {
+  #arrayGet -> #at,
+  #arrayLen -> #arrayLen,
+  #arrayPush -> #arrayPush,
+  #arrayPop -> #arrayPop,
+  #arraySet -> #arraySet,
+  #arraySlice -> #arraySlice,
+  #arrayConcat -> #arrayConcat,
+  #mapMake -> #mapMake,
+  #mapGet -> #mapGet,
+  #mapSet -> #mapSet,
+  #mapRemove -> #mapRemove,
+  #mapLen -> #count,
+  #mapContains -> #containsKey,
+  #mapKeys -> #mapKeys,
+  #mapValues -> #mapValues,
+  #setMake -> #setMake,
+  #setGet -> #containsKey,
+  #setInsert -> #setInsert,
+  #setRemove -> #setRemove,
+  #setLen -> #count,
+  #setContains -> #containsKey,
+  #setUnion -> #setUnion,
+  #setInter -> #setInter,
+  #setDiff -> #setDiff,
+  #bytesMake -> #bytesMake,
+  #bytesGet -> #bytesGet,
+  #bytesLen -> #bytesLen,
+  #bytesSlice -> #bytesSlice,
+  #bytesConcat -> #bytesConcat,
+  #strLen -> #strLen,
+  #strByteLen -> #strByteLen,
+  #strCharAt -> #strCharAt,
+  #strSlice -> #strSlice,
+  #strByteAt -> #strByteAt,
+  #strBytes -> #strBytes,
+  #strCodepoints -> #strCodepoints,
+  #strSplit -> #strSplit,
+  #strLower -> #strLower,
+  #strUpper -> #strUpper,
+  #strTrim -> #strTrim,
+  #rangeGet -> #rangeGet,
+  #rangeLen -> #count,
+  #rangeContains -> #rangeContains,
+  #rangeSlice -> #rangeSlice,
+  #seqMake -> #seqMake,
+  #seqConcat -> #seqConcat,
+  #seqRangeSummary -> #seqRangeSummary,
+  #intervalSetEmpty -> #intervalSetMake,
+  #intervalSetMake -> #intervalSetMake,
+  #intervalSetFromRange -> #intervalSetMake,
+  #intervalSetContains -> #containsKey,
+  #intervalSetUnion -> #setUnion,
+  #intervalSetIntersect -> #setInter,
+  #intervalSetDiff -> #setDiff,
+  _ -> #at,
+};

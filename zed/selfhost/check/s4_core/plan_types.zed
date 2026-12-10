@@ -1,0 +1,458 @@
+//! Boundary plan descriptors consumed by elaboration from checked remap, order, scan, join, generation,
+//! hyperplane schedule, and recursive-fold analyses.
+//!
+//! Mirrors: crates/zed-check/src/gen.rs, crates/zed-check/src/remap.rs, crates/zed-check/src/witness.rs
+
+import domains.injective.types.{InjectivityWitness};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_node.{TypeId};
+
+import zir.facts.{ZirType};
+
+import zir.keypath.{LineageTransform};
+
+import zir.rec.types.{ZirRecFoldOp, ZirRecMapOp};
+
+import zir.remap.{EmptyLevelPolicy, RemapMoveKind, ZirClassesMode};
+
+import zir.scan_plan.{ScanIdentity};
+
+/// Checked injectivity certificate pairing an `InjectivityWitness` with its BLAKE3 digest and symbol tables.
+///
+/// Mirrors `crate::witness::InjectivityCertificate`.
+///
+/// ## Fields
+/// - [witness]: Proven injectivity witness tree.
+/// - [digest]: 32-byte BLAKE3 witness digest.
+/// - [canonical_syms]: Canonical `(id, name)` symbol table.
+/// - [canonical_targets]: Canonical `(id, name)` target table.
+struct InjectivityCertificate {
+  witness: InjectivityWitness,
+  digest: Digest,
+  canonical_syms: [(int, Utf8String)],
+  canonical_targets: [(int, Utf8String)],
+}
+
+/// Computes a deterministic domain-separated BLAKE3 digest for witness [w] using [syms] and [targets].
+///
+/// Mirrors `crate::witness::hash_witness_with_tables`.
+///
+/// ## Params
+/// - [w]: Proven witness node.
+/// - [syms]: Canonical symbol table.
+/// - [targets]: Canonical target table.
+///
+/// ## Returns
+/// 32-byte BLAKE3 `Digest`.
+hash_witness_with_tables(
+  w: InjectivityWitness,
+  syms: [(int, Utf8String)],
+  targets: [(int, Utf8String)],
+) -> Digest {
+  h0 = hasher_new(#cert).write_str("zed.witness.v2").write_u32(w.catalog_version);
+  h1 = h0.write_u8(if w.requires_collision_atom then 1 else 0).write_u64(w.sub_witnesses.len);
+  h2 = h1.write_u64(syms.len).write_u64(targets.len);
+  h2.finish
+}
+
+/// Synthesizes a trivial Entry 1 identity [InjectivityCertificate].
+///
+/// Mirrors `crate::remap_lit::synthesize_identity_cert`.
+///
+/// ## Returns
+/// Bijective identity [InjectivityCertificate].
+synthesize_identity_cert() -> InjectivityCertificate {
+  w = InjectivityWitness(
+    catalog_version: 2,
+    entry: #identity,
+    invertibility: #bijective,
+    requires_collision_atom: false,
+    sub_witnesses: [],
+    detail: #dIdentity,
+  );
+  InjectivityCertificate(
+    witness: w,
+    digest: hash_witness_with_tables(w, [], []),
+    canonical_syms: [],
+    canonical_targets: [],
+  )
+}
+
+/// Synthesizes an Entry 4 widening residue [InjectivityCertificate] for `.group`.
+///
+/// Mirrors `crate::remap::build_widen_certificate`.
+///
+/// ## Params
+/// - [output_arity]: Widened output key arity (`>= 2`).
+///
+/// ## Returns
+/// Backlinked widening [InjectivityCertificate].
+build_widen_certificate(output_arity: int) -> InjectivityCertificate {
+  w = InjectivityWitness(
+    catalog_version: 2,
+    entry: #wideningResidue,
+    invertibility: #backlinked,
+    requires_collision_atom: false,
+    sub_witnesses: [],
+    detail: #dResidue(output_arity:),
+  );
+  InjectivityCertificate(
+    witness: w,
+    digest: hash_witness_with_tables(w, [], []),
+    canonical_syms: [],
+    canonical_targets: [],
+  )
+}
+
+/// Payload for `#rekey` inside [RemapOpKind].
+struct RemapRekeyMeta {
+  move_kind: RemapMoveKind,
+  has_val_fn: bool,
+  key_two_arg: bool,
+  val_two_arg: bool,
+  value_only: bool,
+  is_array_src: bool,
+}
+
+/// Resolved remap operation kind recorded on a checked expression.
+///
+/// Mirrors `crate::remap::RemapOpKind`.
+type RemapOpKind = #rekey(RemapRekeyMeta)
+  | #group(bool, bool)
+  | #discard(bool, bool, bool)
+  | #inverse
+  | #image
+  | #classes(ZirClassesMode);
+
+/// Checked remap, witness certificate, and lineage plan attached to an expression.
+///
+/// Mirrors `crate::remap::RemapPlan`.
+struct RemapPlan {
+  op: RemapOpKind,
+  cert: InjectivityCertificate | #none,
+  lineage: LineageTransform,
+  empty_level_policy: EmptyLevelPolicy,
+  may_collide: bool,
+  source_key_ty: TypeId,
+  target_key_ty: TypeId,
+  val_ty: TypeId,
+}
+
+/// Single output key level inside a checked `as ... into ...` clause.
+///
+/// Mirrors `crate::group_as_into::IntoKeyLevel`.
+///
+/// ## Fields
+/// - [expr]: Output key expression text.
+/// - [is_residue]: `true` when this level carries a widening residue key.
+struct IntoKeyLevel { expr: Utf8String, is_residue: bool }
+
+/// Checked `as ... into ...` remapping descriptor.
+///
+/// Mirrors `crate::group_as_into::CheckedAsInto`.
+struct CheckedAsInto {
+  source_var: Utf8String,
+  key_binders: [Utf8String],
+  val_binder: Utf8String,
+  levels: [IntoKeyLevel],
+  val_expr: Utf8String,
+  move_kind: RemapMoveKind,
+  has_reduction: bool,
+  reduce_op: Utf8String,
+  cert: InjectivityCertificate,
+  span: Span,
+}
+
+/// Checked ordered-sequence plan recorded on `.sort`, `.orderedValues`, `.chunkBy`, `.slice`, `.first`, and
+/// `.last`.
+///
+/// Mirrors `crate::order::OrderPlan`.
+type OrderOpKind = #orderedValues
+  | #sort(bool)
+  | #chunkBy
+  | #seqSlice
+  | #seqSliceByKey
+  | #first
+  | #last
+  | #minBy
+  | #maxBy;
+
+/// Order metadata fact attached to a sequence expression.
+///
+/// Mirrors `crate::order::SeqOrderFact`.
+type SeqOrderFact = #unordered | #ascending | #descending | #rank;
+
+/// Checked order plan entry for one expression.
+struct CheckedOrderPlan { op: OrderOpKind, order_fact: SeqOrderFact, is_array_src: bool, carrier_hint: int }
+
+/// Per-unit checked order plan table.
+struct OrderTable { plans: Map(ExprId, CheckedOrderPlan) }
+
+/// Creates an empty [OrderTable].
+order_table_new() -> OrderTable = OrderTable(plans: Map());
+
+/// Checked prefix-scan plan entry for `.scan(...)`.
+///
+/// Mirrors `crate::scan::CheckedScanPlan`.
+struct CheckedScanPlan {
+  identity: ScanIdentity,
+  is_inclusive: bool,
+  is_array_src: bool,
+  is_monoid: bool,
+  is_affine: bool,
+}
+
+/// Per-unit checked scan plan table.
+struct ScanTable { plans: Map(ExprId, CheckedScanPlan) }
+
+/// Creates an empty [ScanTable].
+scan_table_new() -> ScanTable = ScanTable(plans: Map());
+
+/// Venn region policy for 3-region joins (`#keep`, `#drop`, `#assertEmpty`).
+type JoinRegionPolicy = #keep | #drop | #assertEmpty;
+
+/// Checked 2-way or N-way join plan entry.
+///
+/// Mirrors `crate::join::CheckedJoinPlan`.
+struct CheckedJoinPlan {
+  left_only: JoinRegionPolicy,
+  both: JoinRegionPolicy,
+  right_only: JoinRegionPolicy,
+  is_nway: bool,
+  way_count: int,
+  assert_empty_atom: SymId | #none,
+}
+
+/// Per-unit checked join plan table.
+struct JoinTable { plans: Map(ExprId, CheckedJoinPlan) }
+
+/// Creates an empty [JoinTable].
+join_table_new() -> JoinTable = JoinTable(plans: Map());
+
+/// Guard placement for a generation loop (`while` before vs `until` after).
+///
+/// Mirrors `crate::gen_check::GuardPos`.
+type GenGuardPos = #before | #after;
+
+/// Closed-form Presburger loop step count.
+///
+/// Mirrors `crate::gen_check::ClosedFormLen`.
+type ClosedFormLen = #exact(int) | #symbolic(bool) | #unknown;
+
+/// Classification of a loop's step count analysis.
+///
+/// Mirrors `crate::gen_check::StepCountKind`.
+type StepCountKind = #exactConst(int) | #presburger(ClosedFormLen) | #domainLen | #runtimeTested;
+
+/// Step-count summary attached to a checked [GenLoopPlan].
+struct StepCountPlan { kind: StepCountKind, may_be_zero: bool, exact_const: int | #none }
+
+/// Retention window inferred for one generation variable.
+///
+/// Mirrors `crate::gen_check::retention::RetentionWindow`.
+type RetentionWindow = #inPlaceZero | #fixedRing(int) | #boundedHistory(int) | #fullHistory;
+
+/// Checked generation variable entry inside [GenLoopPlan].
+struct GenVarPlan {
+  name: SymId,
+  ty: TypeId,
+  is_local: bool,
+  carry_forward: bool,
+  max_lookback: int,
+  retention: RetentionWindow,
+}
+
+/// Checked step-local entry inside [GenLoopPlan].
+struct StepLocalPlan { name: SymId, ty: TypeId, is_local: bool, key_only: bool }
+
+/// Checked guard entry inside [GenLoopPlan].
+struct GuardPlan {
+  stmt: StmtId,
+  cond: ExprId,
+  pos: GenGuardPos,
+  is_presburger: bool,
+  can_bubble_atom: bool,
+  reads_primed: bool,
+}
+
+/// Checked break checkpoint level inside [GenLoopPlan].
+struct CheckpointLevelPlan {
+  level: int,
+  break_stmts: [StmtId],
+  new_step_locals: [int],
+  depends_on_levels: [int],
+  reads_primed: bool,
+}
+
+/// Checked break checkpoint plan attached to [GenLoopPlan].
+struct BreakCheckpointPlan { checkpoints: [CheckpointLevelPlan] }
+
+/// Checked generation `loop` or `for`-with-stops plan.
+///
+/// Mirrors `crate::gen_check::GenLoopPlan`.
+struct GenLoopPlan {
+  expr: ExprId,
+  is_loop: bool,
+  step_var: SymId | #none,
+  loop_name: SymId | #none,
+  gen_vars: [GenVarPlan],
+  step_locals: [StepLocalPlan],
+  guards: [GuardPlan],
+  checkpoints: BreakCheckpointPlan,
+  step_count: StepCountPlan,
+  demanded_bound: int | #none,
+}
+
+/// Per-unit table of checked generation loop plans.
+struct GenTable { loops: Map(ExprId, GenLoopPlan) }
+
+/// Creates an empty [GenTable].
+gen_table_new() -> GenTable = GenTable(loops: Map());
+
+/// Per-unit recursion summary consumed by elaboration.
+struct RecUnitSummary { recursive_defs: Set(int) }
+
+/// Creates an empty [RecUnitSummary].
+rec_unit_summary_new() -> RecUnitSummary = RecUnitSummary(recursive_defs: Set());
+
+/// Variant discriminator for general recursive shape trees.
+///
+/// Mirrors `crate::rec_fold::elab_shape::VariantDisc`.
+type VariantDisc = #atom(SymId) | #defaultNonAtom;
+
+/// Abort atom check policy on a recursive fold/map member.
+///
+/// Mirrors `crate::rec_fold::elab_shape::AbortAtomCheck`.
+type AbortAtomCheck = #anyAtom | #specificAtoms([SymId]);
+
+/// Single node inside a [RecShapeGraph].
+///
+/// Mirrors `crate::rec_fold::elab_shape::ShapeNode`.
+type ShapeNode = #passThrough
+  | #memberRef(int)
+  | #mappedParam(int)
+  | #atom(SymId, [int])
+  | #record([(SymId, int)])
+  | #tuple([int])
+  | #array(int)
+  | #mapVal(int)
+  | #union([(VariantDisc, int)]);
+
+/// One SCC member inside a [RecShapeGraph].
+struct RecMemberShape { root_node: int, result_ty: ZirType, abort_atoms: AbortAtomCheck | #none }
+
+/// Structural shape graph for recursive `.fold` and `.map` elaboration.
+///
+/// Mirrors `crate::rec_fold::elab_shape::RecShapeGraph`.
+struct RecShapeGraph {
+  is_fold: bool,
+  root_member: int,
+  members: [RecMemberShape],
+  nodes: [ShapeNode],
+  mapper_aborts: [AbortAtomCheck | #none],
+  recv_valid_atom_tags: [SymId],
+  recv_has_loose_atoms: bool,
+  pure_euler_fold: (ZirRecFoldOp, [[bool]]) | #none,
+  pure_euler_map: (ZirRecMapOp, [[bool]]) | #none,
+}
+
+/// Checked `.fold` or `.map` call descriptor stored in [RecFoldTable].
+struct RecCallPlan { is_fold: bool, member_names: [SymId | #none], shape: RecShapeGraph }
+
+/// Per-unit table of checked recursive `.fold` and `.map` plans.
+struct RecFoldTable { fold_plans: Map(ExprId, RecCallPlan), map_plans: Map(ExprId, RecCallPlan) }
+
+/// Creates an empty [RecFoldTable].
+rec_fold_table_new() -> RecFoldTable = RecFoldTable(fold_plans: Map(), map_plans: Map());
+
+/// Direction of one axis in a multi-dimensional indexed recurrence hyperplane schedule.
+///
+/// Mirrors `crate::gen_check::boundary::hyperplane::SignedAxisStep`.
+///
+/// ## Fields
+/// - [axis]: Zero-based axis index.
+/// - [ascending]: `true` to traverse low-to-high, `false` for high-to-low.
+struct SignedAxisStep { axis: int, ascending: bool }
+
+/// Computes a valid lexicographic signed axis traversal schedule for `d`-dimensional dependence vectors.
+///
+/// Mirrors `crate::gen_check::boundary::hyperplane::solve_signed_axis_schedule`.
+///
+/// ## Params
+/// - [dims]: Number of dimensions `d >= 1`.
+/// - [deps]: List of `d`-element integer dependence vectors `p - p_src`.
+///
+/// ## Returns
+/// Ordered `[SignedAxisStep]` of length [dims], or `#none` if cyclic.
+solve_signed_axis_schedule(dims: int, deps: [[int]]) -> [SignedAxisStep] | #none {
+  st = loop _round {
+    initial .chosen: [SignedAxisStep] = [];
+    initial used: [bool] = for _i in 0..<dims { false };
+    initial rem = deps;
+    initial .failed = false;
+    while chosen.len < dims && !failed;
+    found = find_valid_axis_step(dims, used, rem);
+    match found {
+      #none -> {
+        failed' = true;
+      },
+      step -> {
+        chosen' = chosen.push(step);
+        used' = if step.axis >= 0 && step.axis < used.len {
+          used.set(step.axis, true) else #outOfBounds -> []
+        } else { used };
+        rem' = filter_unsatisfied_deps(rem, step);
+      },
+    };
+  };
+  if st.failed then #none else st.chosen
+}
+
+/// Picks an unused axis and direction where every remaining dependence has non-negative signed dot product.
+local find_valid_axis_step(dims: int, used: [bool], rem: [[int]]) -> SignedAxisStep | #none = loop ax {
+  initial .pick: SignedAxisStep | #none = #none;
+  while ax < dims && match pick { #none -> true, _ -> false };
+  is_used = used[ax] else #outOfBounds -> true;
+  if !is_used {
+    if axis_dir_valid(rem, ax, 1) {
+      pick' = SignedAxisStep(axis: ax, ascending: true);
+    } else if axis_dir_valid(rem, ax, -1) {
+      pick' = SignedAxisStep(axis: ax, ascending: false);
+    };
+  };
+}.pick;
+
+/// Returns `true` iff every remaining dependence vector has `sign * d[ax] >= 0`.
+local axis_dir_valid(rem: [[int]], ax: int, sign: int) -> bool = loop i {
+  initial .ok = true;
+  while i < rem.len && ok;
+  vec: [int] = rem[i] else #outOfBounds -> [];
+  v = vec[ax] else #outOfBounds -> 0;
+  if sign * v < 0 {
+    ok' = false;
+  };
+}.ok;
+
+/// Removes dependence vectors strictly satisfied (`sign * d[ax] > 0`) by [step].
+local filter_unsatisfied_deps(rem: [[int]], step: SignedAxisStep) -> [[int]] {
+  sign = if step.ascending then 1 else -1;
+  loop i {
+    initial .out: [[int]] = [];
+    while i < rem.len;
+    vec: [int] = rem[i] else #outOfBounds -> [];
+    v = vec[step.axis] else #outOfBounds -> 0;
+    if sign * v <= 0 {
+      out' = out.push(vec);
+    };
+  }.out
+}

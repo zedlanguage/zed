@@ -1,0 +1,65 @@
+//! Kernel-bridge grouped functional `with` update lowering and failure-atom pass-through wrappers (`R2-01`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_with.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{MatchArm, TermField, pat_alloc};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{FieldUpdate};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, drain_terms, kalloc, kfresh_sym, pop_term};
+
+import check.s4_core.check_facets.{build_with_tree};
+
+/// Wraps kernel [inner_term] evaluated on variable [var_sym] with a `Match` pass-through so any runtime
+/// failure atom in [arg_term] bubbles out unchanged.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_with.rs::wrap_atom_passthrough`.
+wrap_atom_passthrough(
+  ctx: KernelLowerer,
+  arg_term: TermId,
+  var_sym: SymId,
+  inner_term: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, atom_sym) = kfresh_sym(ctx);
+  (ta1, p_atom) = pat_alloc(c1.arena, #anyAtom(atom_sym));
+  (ta2, p_bind) = pat_alloc(ta1, #bind(var_sym));
+  (c2, atom_var) = kalloc(c1 with { arena = ta2 }, #var(atom_sym), span);
+  arms = [MatchArm(pattern: p_atom, body: atom_var), MatchArm(pattern: p_bind, body: inner_term)];
+  kalloc(c2, #matchExpr(arg_term, arms), span)
+}
+
+/// Finalizes a kernel `base with { path = expr, ... }` update expression into `#recordWith`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_with.rs::finish_kwith`.
+finish_kwith(ctx: KernelLowerer, _base_expr: ExprId, updates: [FieldUpdate], span: Span, vals: [TermId]) -> (
+  KernelLowerer,
+  [TermId],
+) {
+  (v1, rhs_terms) = drain_terms(vals, updates.len);
+  (v_rest, base_t) = pop_term(v1);
+  tree = build_with_tree(updates);
+  fields = loop i {
+    initial .acc: [TermField] = [];
+    while i < tree.roots.len;
+    (fname, nid) = tree.roots[i] else #outOfBounds -> (SymId(raw: 0), 0);
+    acc' = match tree.nodes[nid] {
+      #outOfBounds -> acc,
+      #leaf(vidx, _) -> {
+        t = rhs_terms[vidx] else #outOfBounds -> TermId(raw: 0);
+        acc.push(TermField(name: fname, term: t))
+      },
+      #branch(_, _) -> acc,
+    };
+  }.acc;
+  (c1, out_t) = kalloc(ctx, #recordWith(base_t, fields), span);
+  (c1, v_rest.push(out_t))
+}

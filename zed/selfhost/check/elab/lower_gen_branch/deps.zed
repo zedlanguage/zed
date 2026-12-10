@@ -1,0 +1,51 @@
+//! Block dependency caching and break-statement matching for branch-aware generation loop lowering.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_branch/deps.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_stmt};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import check.elab.lower_gen_break.{collect_expr_ident_syms};
+
+/// Cached dependency plan for one nested conditional/match branch block inside a generation loop.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_branch/deps.rs::BlockDepPlan`.
+///
+/// ## Fields
+/// - [block_expr]: Owning block `ExprId`.
+/// - [read_syms]: Unique identifier symbols read inside the branch block.
+/// - [writes_primed]: `true` when the branch assigns any primed next-state variable.
+struct BlockDepPlan { block_expr: ExprId, read_syms: [SymId], writes_primed: bool }
+
+/// Reusable per-loop cache of [BlockDepPlan] records keyed by `ExprId`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_branch/deps.rs::TreeDepCache`.
+struct TreeDepCache { plans: Map(ExprId, BlockDepPlan) }
+
+/// Creates an empty [TreeDepCache].
+tree_dep_cache_new() -> TreeDepCache = TreeDepCache(plans: Map());
+
+/// Looks up or computes the [BlockDepPlan] for [block_expr], returning `(updated_cache, plan)`.
+///
+/// Mirrors `TreeDepCache::plan_for`.
+tree_dep_cache_plan_for(cache: TreeDepCache, ast: AstArena, block_expr: ExprId, writes_primed: bool) -> (
+  TreeDepCache,
+  BlockDepPlan,
+) = match cache.plans.get(block_expr) {
+  #notFound -> {
+    syms = collect_expr_ident_syms(ast, [block_expr]);
+    plan = BlockDepPlan(block_expr:, read_syms: syms, writes_primed:);
+    (cache with { plans = cache.plans.set(block_expr, plan) }, plan)
+  },
+  hit -> (cache, hit),
+};
+
+/// Returns `true` when [sid] is a `#break` statement matching target [target_stmt].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_branch/deps.rs::matches_break_stmt`.
+matches_break_stmt(ast: AstArena, sid: StmtId, target_stmt: StmtId) -> bool {
+  if sid == target_stmt { match arena_stmt(ast, sid) { #break -> true, _ -> false } } else { false }
+}

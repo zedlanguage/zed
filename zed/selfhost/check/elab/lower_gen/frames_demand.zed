@@ -1,0 +1,126 @@
+//! Self-lookback analysis (`walk::frames[t - k].x`) and retention-window sizing for generation loops.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/frames_demand.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import check.s4_core.ast_walk.{push_expr_children};
+
+import check.s4_core.util.{parse_int_lexeme};
+
+/// Summary of intra-loop self-lookbacks (`loop_name::frames[t - k].field`) discovered in a loop body.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/frames_demand.rs::SelfLookbackSummary`.
+///
+/// ## Fields
+/// - [max_lag]: Maximum static lookback lag `k >= 1` (`0` when no `::frames` self-reads occur).
+/// - [has_dynamic_lag]: `true` when any lookback uses a bounded non-constant offset `t - k`.
+/// - [referenced_fields]: Unique field symbols read via `loop_name::frames[...]`.
+struct SelfLookbackSummary { max_lag: int, has_dynamic_lag: bool, referenced_fields: [SymId] }
+
+/// Analyzes [body] for intra-loop `loop_name::frames[...]` lookbacks in `O(|body|)` iterative time.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/frames_demand.rs::analyze_self_lookbacks`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [body]: Loop body expression handle.
+/// - [loop_name]: Enclosing loop binding symbol (or `#none`).
+/// - [step_var]: Explicit step clock variable `t` (or `#none`).
+///
+/// ## Returns
+/// Computed [SelfLookbackSummary].
+analyze_self_lookbacks(
+  ast: AstArena,
+  interner: StringInterner,
+  body: ExprId,
+  loop_name: SymId | #none,
+  step_var: SymId | #none,
+) -> SelfLookbackSummary = match loop_name {
+  #none -> SelfLookbackSummary(max_lag: 0, has_dynamic_lag: false, referenced_fields: []),
+  lname -> {
+    st = loop {
+      initial stack: [ExprId] = [body];
+      initial .max_lag = 0;
+      initial .dyn = false;
+      initial seen: Set(int) = Set();
+      initial .fields: [SymId] = [];
+      while stack.len > 0;
+      (rest, eid) = stack.pop() else #empty -> ([], -1);
+      match arena_expr(ast, eid) {
+        #field(f) -> match extract_frames_index_expr(ast, interner, f.receiver, lname) {
+          #none -> {
+            stack' = push_expr_children(ast, eid, rest);
+          },
+          idx_e -> {
+            lag_opt = extract_const_step_lag(ast, interner, idx_e, step_var);
+            match lag_opt {
+              #none -> {
+                dyn' = true;
+              },
+              lag -> if lag > max_lag {
+                max_lag' = lag;
+              },
+            };
+            if !seen.contains(f.field.raw) {
+              seen' = seen.insert(f.field.raw);
+              fields' = fields.push(f.field);
+            };
+            stack' = rest;
+          },
+        },
+        _ -> {
+          stack' = push_expr_children(ast, eid, rest);
+        },
+      };
+    };
+    SelfLookbackSummary(max_lag: st.max_lag, has_dynamic_lag: st.dyn, referenced_fields: st.fields)
+  },
+};
+
+/// Returns the index expression when [eid] has the form `lname::frames[idx_e]`, else `#none`.
+local extract_frames_index_expr(ast: AstArena, interner: StringInterner, eid: ExprId, lname: SymId) -> ExprId
+  | #none = match arena_expr(ast, eid) {
+  #index(ix) -> match arena_expr(ast, ix.receiver) {
+    #readFacet(rf) -> {
+      fnm = match interner_resolve(interner, rf.facet) { #none -> "", s -> s };
+      is_loop = match arena_expr(ast, rf.receiver) { #name(s) -> s.raw == lname.raw, _ -> false };
+      if is_loop && fnm == "frames" then ix.index else #none
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Extracts constant positive lag `k` from `t - k`, or `#none` for dynamic expressions.
+local extract_const_step_lag(
+  ast: AstArena,
+  interner: StringInterner,
+  idx_e: ExprId,
+  step_var: SymId | #none,
+) -> int | #none = match step_var {
+  #none -> #none,
+  t_sym -> match arena_expr(ast, idx_e) {
+    #binary(b) -> match b.op {
+      #sub -> {
+        is_t = match arena_expr(ast, b.lhs) { #name(s) -> s.raw == t_sym.raw, _ -> false };
+        if is_t {
+          match arena_expr(ast, b.rhs) {
+            #int(s) -> match interner_resolve(interner, s) {
+              #none -> #none,
+              txt -> parse_int_lexeme(txt, false),
+            },
+            _ -> #none,
+          }
+        } else { #none }
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+};

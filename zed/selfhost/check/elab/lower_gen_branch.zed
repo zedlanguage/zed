@@ -1,0 +1,84 @@
+//! Branch-aware nested `if`/`match` tree lowering inside generation `Theta` bodies (threading primed state
+//! updates and break-flag channels across every branch arm).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_branch.rs
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder_emit.{builder_emit_gamma};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_create_region, zir_emit_gamma, zir_set_region_results};
+
+import check.elab.lower_gen_branch.deps.{TreeDepCache, tree_dep_cache_new};
+
+/// Traversal mode for a nested conditional/match tree inside a generation loop step.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_branch.rs::TreeMode`.
+///
+/// ## Variants
+/// - [#breakOnly]: Evaluates break reach conditions producing a boolean break flag.
+/// - [#primedUpdates]: Evaluates conditional primed state writes with automatic carry-forward.
+/// - [#fullStep]: Evaluates both break barriers and primed state updates.
+type TreeMode = #breakOnly | #primedUpdates | #fullStep;
+
+/// Active branch frame pushed while lowering a conditional inside a generation loop body.
+///
+/// Mirrors `TreeFrame`.
+struct TreeFrame { parent: RegionId, cond_val: ValueId, else_rid: RegionId, then_rid: RegionId, span: Span }
+
+/// State threaded through branch-aware generation tree lowering.
+///
+/// Mirrors `GenTreeState`.
+struct GenTreeState { mode: TreeMode, root_expr: ExprId, frames: [TreeFrame], dep_cache: TreeDepCache }
+
+/// Creates a fresh [GenTreeState] for [root_expr] in [mode].
+gen_tree_state_new(mode: TreeMode, root_expr: ExprId) -> GenTreeState = GenTreeState(
+  mode:,
+  root_expr:,
+  frames: [],
+  dep_cache: tree_dep_cache_new(),
+);
+
+/// Emits a multi-output `Gamma` merging carried primed state slots across `(else_vals, then_vals)`.
+///
+/// Mirrors multi-slot state-merge emission in `lower_gen_branch.rs`.
+emit_gen_branch_merge_gamma(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  cond_val: ValueId,
+  else_vals: [ValueId],
+  then_vals: [ValueId],
+  slot_facts: [EdgeFact],
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  (c1, else_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  c2 = zir_set_region_results(c1, else_rid, else_vals);
+  (c3, then_rid, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = zir_set_region_results(c3, then_rid, then_vals);
+  match builder_emit_gamma(c4.builder, parent, cond_val, [], [else_rid, then_rid], slot_facts, span) {
+    #err(ze) -> (c4 with { err = #zir(ze) }, else_vals),
+    (b1, _, outs) -> (c4 with { builder = b1 }, outs),
+  }
+}
+
+/// Emits a single-slot boolean merge `Gamma` combining break flags across branches.
+emit_gen_break_merge(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  cond_val: ValueId,
+  else_broke: ValueId,
+  then_broke: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, else_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  c2 = zir_set_region_results(c1, else_rid, [else_broke]);
+  (c3, then_rid, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = zir_set_region_results(c3, then_rid, [then_broke]);
+  zir_emit_gamma(c4, parent, cond_val, [], [else_rid, then_rid], edge_fact_typed(#bool), span)
+}

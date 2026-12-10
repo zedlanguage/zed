@@ -1,0 +1,158 @@
+//! Iterative ZIR lowering for built-in collection primitives (arrays, maps, sets, bytes, strings, ranges,
+//! sequences, `.patch`, `.splice`, and `IntervalSet`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_coll.rs
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.elab.call_reorder.{reorder_zir_coll_args};
+
+import check.elab.lower_call_args.{raw_arg_sources};
+
+import check.elab.lower_expr_coll.patch.{emit_zir_map_patch};
+
+import check.elab.lower_expr_coll.patch_fn.{emit_zir_fn_patch};
+
+import check.elab.lower_expr_coll.patch_splice.{emit_zir_array_patch, emit_zir_array_splice};
+
+import check.elab.lower_expr_step.{LowerStep, ZirLowerer, drain_vals, zir_emit_prim};
+
+import check.s4_core.check_types.{CollectionOp};
+
+import check.s4_core.typed_unit.{typed_indirect_call_arg_order};
+
+import check.s4_core.util.{get_int_or};
+
+import check.s4_core.zir_step_types.{CollStep};
+
+/// Schedules ZIR lowering for a resolved built-in `CollectionOp` call or method call onto [work].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll.rs::enter_coll_op`.
+enter_coll_op(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  op: CollectionOp,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  srcs = raw_arg_sources(call_id, receiver, args);
+  w0 = work.push(#coll(CollStep(call_id:, op:, count: srcs.len, fact:, span:)));
+  w1 = loop i {
+    initial .w = w0;
+    while i < srcs.len;
+    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(-1);
+    w' = w.push(#evalArg(s));
+  }.w;
+  (ctx, w1)
+}
+
+/// Finalizes one [CollStep] after its operand values have been evaluated onto [vals].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll.rs::run_coll_step`.
+run_coll_step(ctx: ZirLowerer, step: CollStep, vals: [ValueId]) -> (ZirLowerer, [ValueId]) {
+  (v_rest, raw) = drain_vals(vals, step.count);
+  perm = typed_indirect_call_arg_order(ctx.typed, step.call_id);
+  args = reorder_zir_coll_args(perm, raw);
+  (c1, out_v) = emit_coll_prim(ctx, step.op, args, step.fact, step.span);
+  (c1, v_rest.push(out_v))
+}
+
+/// Maps [op] directly to its ZIR `PrimOp` or composite `.patch` / `.splice` lowering.
+local emit_coll_prim(ctx: ZirLowerer, op: CollectionOp, args: [ValueId], fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  r = ctx.cur_region;
+  a0 = get_int_or(args, 0, 0);
+  a1 = get_int_or(args, 1, 0);
+  match op {
+    #mapPatch(_) -> emit_zir_map_patch(ctx, a0, a1, fact, span),
+    #arrayPatch(_, _) -> emit_zir_array_patch(ctx, a0, a1, fact, span),
+    #arraySplice(_, _, _) -> emit_zir_array_splice(ctx, a0, a1, fact, span),
+    #fnPatch(_) -> emit_zir_fn_patch(ctx, a0, a1, fact, span),
+    #mapNotContains -> emit_negated_prim(ctx, #mapContains, args, span),
+    #setNotContains -> emit_negated_prim(ctx, #setContains, args, span),
+    #rangeNotContains -> emit_negated_prim(ctx, #rangeContains, args, span),
+    #intervalSetNotContains -> emit_negated_prim(ctx, #setContains, args, span),
+    other -> zir_emit_prim(ctx, r, coll_op_to_prim(other), args, fact, span),
+  }
+}
+
+/// Emits `#not(prim(args))` for negated membership predicates (`not in`).
+local emit_negated_prim(ctx: ZirLowerer, op: PrimOp, args: [ValueId], span: Span) -> (ZirLowerer, ValueId) {
+  bf = edge_fact_typed(#bool);
+  (c1, hit) = zir_emit_prim(ctx, ctx.cur_region, op, args, bf, span);
+  zir_emit_prim(c1, c1.cur_region, #not, [hit], bf, span)
+}
+
+/// Maps direct `CollectionOp` variants to canonical ZIR `PrimOp`s.
+local coll_op_to_prim(op: CollectionOp) -> PrimOp = match op {
+  #arrayGet -> #arrayGet,
+  #arrayLen -> #arrayLen,
+  #arrayPush -> #arrayPush,
+  #arrayPop -> #arrayPop,
+  #arraySet -> #arraySet,
+  #arraySlice -> #arraySlice,
+  #arrayConcat -> #arrayConcat,
+  #mapMake -> #mapMake,
+  #mapGet -> #mapGet,
+  #mapSet -> #mapSet,
+  #mapRemove -> #mapRemove,
+  #mapLen -> #mapLen,
+  #mapContains -> #mapContains,
+  #mapKeys -> #mapKeys,
+  #mapValues -> #mapValues,
+  #setMake -> #setMake,
+  #setGet -> #setContains,
+  #setInsert -> #setInsert,
+  #setRemove -> #setRemove,
+  #setLen -> #setLen,
+  #setContains -> #setContains,
+  #setUnion -> #setUnion,
+  #setInter -> #setInter,
+  #setDiff -> #setDiff,
+  #bytesMake -> #bytesMake,
+  #bytesGet -> #bytesGet,
+  #bytesLen -> #bytesLen,
+  #bytesSlice -> #bytesSlice,
+  #bytesConcat -> #bytesConcat,
+  #strLen -> #strLen,
+  #strByteLen -> #strByteLen,
+  #strCharAt -> #strCharAt,
+  #strSlice -> #strSlice,
+  #strByteAt -> #strByteAt,
+  #strBytes -> #strBytes,
+  #strCodepoints -> #strCodepoints,
+  #strSplit -> #strSplit,
+  #strLower -> #strLower,
+  #strUpper -> #strUpper,
+  #strTrim -> #strTrim,
+  #rangeGet -> #rangeGet,
+  #rangeLen -> #rangeLen,
+  #rangeContains -> #rangeContains,
+  #rangeSlice -> #rangeSlice,
+  #seqMake -> #seqMake,
+  #seqConcat -> #seqConcat,
+  #seqRangeSummary -> #seqRangeSummary,
+  #intervalSetEmpty -> #setMake,
+  #intervalSetMake -> #setMake,
+  #intervalSetFromRange -> #setMake,
+  #intervalSetContains -> #setContains,
+  #intervalSetUnion -> #setUnion,
+  #intervalSetIntersect -> #setInter,
+  #intervalSetDiff -> #setDiff,
+  _ -> #arrayGet,
+};

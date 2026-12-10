@@ -1,0 +1,348 @@
+//! State structures, worklist frames, literal/prelude emitters, and core scope operations for
+//! `KernelLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_step.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import kernel.term.{Term, TermArena, term_alloc_spanned, term_arena_new};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{
+  TermId,
+  ValArena,
+  val_arena_new,
+  val_bool,
+  val_f64,
+  val_int,
+  val_rat,
+  val_str,
+  val_unit,
+};
+
+import num.int.{int_from_zed};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{BinOp, ElseArm, FieldUpdate, MatchArm, ParBoolOp, Param, UnaryOp};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import check.elab.{ArgSource, ElabError, KernelFuncEntry, KernelPreambleEntry, build_binder_index};
+
+import check.elab.block_plan.{BlockStmtSlice};
+
+import check.elab.lower_cast.{PreludeCastKind, prelude_cast_kernel_prim};
+
+import check.elab.lower_unit_rw.{UnitRwStep};
+
+import check.s4_core.check_types.{CollectionOp, IsTestKind, StructFieldInfo};
+
+import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan, RemapPlan};
+
+import check.s4_core.typed_unit.{TypedUnit};
+
+import check.s4_core.util.{
+  parse_float_lexeme,
+  parse_int_lexeme,
+  parse_rat_lit,
+  sym_span_key,
+  unescape_string_lit,
+};
+
+/// Synthetic kernel symbol representing method receiver `this` (`0x7FFF_FFFF`).
+kernel_this_sym() -> SymId = SymId(raw: 2147483647);
+
+/// Computes the deterministic unique synthetic kernel variable symbol for definition [def_id]
+/// (`0x8000_0000 | def_id.raw`).
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge.rs::def_sym`.
+def_sym(def_id: DefId) -> SymId = SymId(raw: bitOr(2147483648, def_id.raw));
+
+/// Metadata for one top-level function/method lowered by `KernelLowerer`.
+struct KFuncInfo { name: SymId, params: [Param], is_method: bool, body: ExprId, span: Span }
+
+/// Metadata for one top-level `Decl::Bind` lowered by `KernelLowerer`.
+struct KTopBind { decl_id: DeclId, targets: [BindTarget], value: ExprId, span: Span }
+
+/// Kernel call-completion target classification.
+///
+/// Mirrors `KCallKind`.
+type KCallKind = #direct(SymId)
+  | #indirect
+  | #atomWrap(SymId)
+  | #targetHasIntrinsic
+  | #prelude(SymId, PreludeCastKind | #none);
+
+/// Kernel block binding item recorded before wrapping the block tail in nested `Term::Let`.
+///
+/// Mirrors `KBlockItem`.
+type KBlockItem = #bind([BindTarget], TermId, Span) | #discard(TermId, Span);
+
+/// Kernel record/field/struct-constructor completion step.
+type KRecordStep = #finishRecord([SymId], Span)
+  | #finishField(SymId, bool, Span)
+  | #finishStructCtor(ExprId, [StructFieldInfo], Span);
+
+/// Kernel collection-operation completion step.
+struct KCollStep { call_id: ExprId, op: CollectionOp, count: int, span: Span }
+
+/// Kernel remap-operation completion step.
+struct KRemapStep { plan: RemapPlan, count: int, span: Span }
+
+/// Kernel R3 order/scan/join completion step.
+type KR3Step = #order(ExprId, CheckedOrderPlan, int, Span)
+  | #scan(ExprId, CheckedScanPlan, int, Span)
+  | #join(ExprId, CheckedJoinPlan, int, Span);
+
+/// Explicit iterative worklist step processed by `KernelLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_step.rs::KStep`.
+type KStep = #enterExpr(ExprId)
+  | #unitRw(UnitRwStep)
+  | #evalArg(ArgSource)
+  | #pushNonTail
+  | #popNonTail
+  | #finishUnary(UnaryOp, Span)
+  | #finishBinary(BinOp, Span)
+  | #finishTuple(int, Span)
+  | #finishArray(int, Span)
+  | #finishIs(bool, IsTestKind, Span)
+  | #finishCall(ExprId, KCallKind, int, Span)
+  | #finishIf(Span)
+  | #finishShortCircuit(bool, Span)
+  | #finishParBool(ParBoolOp, bool, int, Span)
+  | #finishLambda([SymId], int, Span)
+  | #finishElse(ExprId, [ElseArm], Span)
+  | #finishMatch(ExprId, [MatchArm], Span)
+  | #finishWith(ExprId, [FieldUpdate], Span)
+  | #enterBlock(BlockStmtSlice, ExprId | #none, Span)
+  | #finishBlock(ExprId, int, [KBlockItem], bool, Span)
+  | #record(KRecordStep)
+  | #coll(KCollStep)
+  | #remap(KRemapStep)
+  | #r3(KR3Step)
+  | #finishInterp(ExprId, int, Span)
+  | #finishReduce(ExprId, Span);
+
+/// Value-threaded iterative kernel-oracle translator mirroring `KernelLowerer`.
+struct KernelLowerer {
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  va: ValArena,
+  arena: TermArena,
+  binder_defs: Map((int, int, int, int), DefId),
+  func_infos: Map(int, KFuncInfo),
+  func_order: [DefId],
+  top_binds: [KTopBind],
+  functions: [KernelFuncEntry],
+  preamble: [KernelPreambleEntry],
+  def_terms: Map(int, TermId),
+  scope_syms: Map(int, SymId),
+  sym_undo: [(int, SymId | #none)],
+  non_tail_depth: int,
+  overload_alias_defs: Set(int),
+  exit0_main_def: DefId | #none,
+  next_fresh: int,
+  err: ElabError | #none,
+}
+
+/// Constructs a fresh [KernelLowerer].
+kernel_lowerer_new(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+) -> KernelLowerer = KernelLowerer(
+  ast:,
+  resolved:,
+  typed:,
+  interner:,
+  va: val_arena_new(),
+  arena: term_arena_new(),
+  binder_defs: build_binder_index(resolved),
+  func_infos: Map(),
+  func_order: [],
+  top_binds: [],
+  functions: [],
+  preamble: [],
+  def_terms: Map(),
+  scope_syms: Map(),
+  sym_undo: [],
+  non_tail_depth: 0,
+  overload_alias_defs: Set(),
+  exit0_main_def: #none,
+  next_fresh: 3221225472,
+  err: #none,
+);
+
+/// Allocates a fresh synthetic `SymId` starting at `0xC000_0000`.
+kfresh_sym(ctx: KernelLowerer) -> (KernelLowerer, SymId) {
+  s = SymId(raw: ctx.next_fresh);
+  (ctx with { next_fresh = ctx.next_fresh + 1 }, s)
+}
+
+/// Allocates [term] with [span] in `ctx.arena`.
+kalloc(ctx: KernelLowerer, term: Term, span: Span) -> (KernelLowerer, TermId) {
+  (ta1, tid) = term_alloc_spanned(ctx.arena, term, span);
+  (ctx with { arena = ta1 }, tid)
+}
+
+/// Looks up the deterministic `def_sym` for `(name, span)` or allocates a fresh symbol.
+kbinder_or_fresh(ctx: KernelLowerer, name: SymId, span: Span) -> (KernelLowerer, SymId) {
+  match ctx.binder_defs.get(sym_span_key(name, span)) { #notFound -> kfresh_sym(ctx), d -> (ctx, def_sym(d)) }
+}
+
+/// Records `(surface -> synth)` in `ctx.scope_syms` with undo log entry.
+kbind_scope(ctx: KernelLowerer, surface: SymId, synth: SymId) -> KernelLowerer {
+  prev: SymId | #none = ctx.scope_syms.get(surface.raw) else #notFound -> #none;
+  ctx with {
+    scope_syms = ctx.scope_syms.set(surface.raw, synth),
+    sym_undo = ctx.sym_undo.push((surface.raw, prev)),
+  }
+}
+
+/// Rolls `ctx.scope_syms` back to undo depth [mark].
+krollback_scope(ctx: KernelLowerer, mark: int) -> KernelLowerer {
+  st = loop {
+    initial .ss = ctx.scope_syms;
+    initial .su = ctx.sym_undo;
+    while su.len > mark;
+    (rest, pair) = su.pop() else #empty -> ([], (-1, #none));
+    (k, prev) = pair;
+    su' = rest;
+    ss' = match prev { #none -> ss.remove(k), old -> ss.set(k, old) };
+  };
+  ctx with { scope_syms = st.ss, sym_undo = st.su }
+}
+
+/// Pops top `TermId` from [vals].
+pop_term(vals: [TermId]) -> ([TermId], TermId) = vals.pop() else #empty -> ([], TermId(raw: 0));
+
+/// Drains top [count] `TermId`s from [vals] in push order.
+drain_terms(vals: [TermId], count: int) -> ([TermId], [TermId]) {
+  n = vals.len;
+  start = if count >= n then 0 else n - count;
+  (vals.slice(0, start), vals.slice(start, n))
+}
+
+/// Maps surface `BinOp` to its direct kernel `Prim`, or `#none`.
+binop_to_kprim(op: BinOp) -> Prim | #none = match op {
+  #add -> #add,
+  #sub -> #sub,
+  #mul -> #mul,
+  #div -> #fDiv,
+  #intDiv -> #div,
+  #mod -> #mod,
+  #pow -> #pow,
+  #concat -> #concat,
+  #eq -> #eq,
+  #ne -> #ne,
+  #lt -> #lt,
+  #le -> #le,
+  #gt -> #gt,
+  #ge -> #ge,
+  _ -> #none,
+};
+
+/// Emits a kernel integer literal term from lexeme symbol [sym].
+emit_kint(ctx: KernelLowerer, sym: SymId, sp: Span) -> (KernelLowerer, TermId) {
+  raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+  match parse_int_lexeme(raw, false) {
+    #none -> (ctx with { err = #invalidLiteral("int", sp) }, TermId(raw: 0)),
+    n -> {
+      (va1, vid) = val_int(ctx.va, int_from_zed(n));
+      kalloc(ctx with { va = va1 }, #lit(vid), sp)
+    },
+  }
+}
+
+/// Emits a kernel rational literal term from lexeme symbol [sym].
+emit_krat(ctx: KernelLowerer, sym: SymId, sp: Span) -> (KernelLowerer, TermId) {
+  raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+  match parse_rat_lit(raw) {
+    #none -> (ctx with { err = #invalidLiteral("rat", sp) }, TermId(raw: 0)),
+    r -> {
+      (va1, vid) = val_rat(ctx.va, r);
+      kalloc(ctx with { va = va1 }, #lit(vid), sp)
+    },
+  }
+}
+
+/// Emits a kernel `f64` literal term from lexeme symbol [sym].
+emit_kfloat(ctx: KernelLowerer, sym: SymId, sp: Span) -> (KernelLowerer, TermId) {
+  raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+  match parse_float_lexeme(raw, false) {
+    #none -> (ctx with { err = #invalidLiteral("float", sp) }, TermId(raw: 0)),
+    (fv, _) -> {
+      (va1, vid) = val_f64(ctx.va, fv);
+      kalloc(ctx with { va = va1 }, #lit(vid), sp)
+    },
+  }
+}
+
+/// Emits a kernel string literal term from raw lexeme symbol [sym].
+emit_kstr(ctx: KernelLowerer, sym: SymId, sp: Span) -> (KernelLowerer, TermId) {
+  raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+  match unescape_string_lit(raw) {
+    #none -> (ctx with { err = #invalidLiteral("string", sp) }, TermId(raw: 0)),
+    s -> {
+      (va1, vid) = val_str(ctx.va, s);
+      kalloc(ctx with { va = va1 }, #lit(vid), sp)
+    },
+  }
+}
+
+/// Emits a kernel boolean literal term.
+emit_kbool(ctx: KernelLowerer, b: bool, sp: Span) -> (KernelLowerer, TermId) {
+  (va1, vid) = val_bool(ctx.va, b);
+  kalloc(ctx with { va = va1 }, #lit(vid), sp)
+}
+
+/// Emits a kernel unit `()` literal term.
+emit_kunit(ctx: KernelLowerer, sp: Span) -> (KernelLowerer, TermId) {
+  (va1, vid) = val_unit(ctx.va);
+  kalloc(ctx with { va = va1 }, #lit(vid), sp)
+}
+
+/// Emits a kernel prelude builtin or non-identity cast term.
+emit_kprelude(
+  ctx: KernelLowerer,
+  name_sym: SymId,
+  cast_k: PreludeCastKind | #none,
+  args: [TermId],
+  sp: Span,
+) -> (KernelLowerer, TermId) = match cast_k {
+  #none -> {
+    nm = match interner_resolve(ctx.interner, name_sym) { #none -> "", s -> s };
+    p_opt: Prim | #none = match nm {
+      "abs" -> #abs,
+      "bitAnd" -> #bitAnd,
+      "bitOr" -> #bitOr,
+      "bitXor" -> #bitXor,
+      "bitNot" -> #bitNot,
+      "from_codepoint" -> #strFromCodepoint,
+      "str_from_bytes" -> #strFromBytes,
+      _ -> #none,
+    };
+    match p_opt {
+      #none -> (ctx with { err = #unsupportedExpr("prelude builtin", sp) }, TermId(raw: 0)),
+      p -> kalloc(ctx, #prim(p, args), sp),
+    }
+  },
+  ck -> match prelude_cast_kernel_prim(ck) {
+    #none -> (ctx, args[0] else #outOfBounds -> TermId(raw: 0)),
+    p -> kalloc(ctx, #prim(p, args), sp),
+  },
+};

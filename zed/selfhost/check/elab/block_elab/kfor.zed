@@ -1,0 +1,59 @@
+//! Kernel-bridge `for`-comprehension driver assembling `Term::Fam`, `Term::Discard`, and ordered `Term::Gen`
+//! loops (`design/03-01 §1.3`).
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/kfor.rs
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.block_elab.kfor_ops.{KForState, bind_kfor_name, kfor_state_new};
+
+import check.elab.block_elab.kfor_wrap.{wrap_kfor_fam, wrap_kfor_guard};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym, krollback_scope};
+
+/// Enters kernel lowering for a `for` comprehension, binding the first generator's binder symbol into scope.
+///
+/// Mirrors `enter_kfor` in `kfor.rs`.
+enter_kfor(
+  ctx: KernelLowerer,
+  for_expr: ExprId,
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  span: Span,
+) -> (KernelLowerer, KForState) {
+  st0 = kfor_state_new(ctx, for_expr, gens, guard, body, span);
+  match gens[0] {
+    #outOfBounds -> (ctx, st0),
+    g0 -> match g0.binders[0] {
+      #outOfBounds -> (ctx, st0),
+      #wild -> {
+        (c1, fs) = kfresh_sym(ctx);
+        (c1, st0 with { bound_syms = [fs] })
+      },
+      #name(sym) -> {
+        (c1, synth) = bind_kfor_name(ctx, sym, g0.span);
+        (c1, st0 with { bound_syms = [synth] })
+      },
+    },
+  }
+}
+
+/// Completes kernel `for` lowering once iterable [dom_t], optional [guard_t], and [body_t] have been built.
+///
+/// Mirrors `finish_kfor` in `kfor.rs`.
+finish_kfor(ctx: KernelLowerer, st: KForState, dom_t: TermId, guard_t: TermId | #none, body_t: TermId) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, key_sym) = match st.bound_syms[0] { #outOfBounds -> kfresh_sym(ctx), s -> (ctx, s) };
+  (c2, filtered_dom) = wrap_kfor_guard(c1, dom_t, key_sym, guard_t, st.span);
+  (c3, fam_t) = wrap_kfor_fam(c2, filtered_dom, key_sym, body_t, st.span);
+  (krollback_scope(c3, st.scope_mark), fam_t)
+}

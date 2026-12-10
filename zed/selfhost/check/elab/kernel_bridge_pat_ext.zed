@@ -1,0 +1,101 @@
+//! Extended pattern obligation compiler (`#record`, `#ctor`, `#list`, `#range`, `#is`, `where` guards) for
+//! `KernelLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_pat_ext.rs
+
+import intern.interner.{SymId, interner_resolve};
+
+import kernel.value_types.{TermId, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_pat};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ids.{PatId};
+
+import check.elab.kernel_bridge_pat_cond.{WrapFrame, apply_wrap_frames};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+
+import check.s4_core.util.{parse_int_lexeme};
+
+/// Single structural pattern check or binder obligation produced by `compile_pat_obligations`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_pat_ext.rs::PatObligation`.
+type PatObligation = #bindVar(SymId, TermId) | #checkCond(TermId);
+
+/// Returns `true` when pattern [pid] requires decision-tree lowering (`#record`, `#ctor`, `#list`, `#range`,
+/// `#is`, `#or`) rather than a direct kernel `PatNode`.
+///
+/// Mirrors `pat_needs_decision_lowering`.
+pat_needs_decision_lowering(ast: AstArena, pid: PatId) -> bool = match arena_pat(ast, pid) {
+  #record(_) -> true,
+  #ctor(_) -> true,
+  #list(_) -> true,
+  #range(_) -> true,
+  #is(_) -> true,
+  #or(_) -> true,
+  _ -> false,
+};
+
+/// Compiles structural obligations for range pattern `(low ..< high)` / `(low ..= high)` over [scrut_t].
+///
+/// Mirrors `compile_pat_obligations` range path in `kernel_bridge_pat_ext.rs`.
+compile_range_pat_obligations(
+  ctx: KernelLowerer,
+  scrut_t: TermId,
+  low_p: PatId,
+  kind: RangeKind,
+  high_p: PatId | #none,
+  span: Span,
+) -> (KernelLowerer, [PatObligation]) {
+  lo_n = decode_pat_int(ctx, low_p);
+  (va1, lo_v) = val_int(ctx.va, int_from_zed(lo_n));
+  (c1, lo_t) = kalloc(ctx with { va = va1 }, #lit(lo_v), span);
+  (c2, ge_t) = kalloc(c1, #prim(#ge, [scrut_t, lo_t]), span);
+  obs0: [PatObligation] = [#checkCond(ge_t)];
+  match high_p {
+    #none -> (c2, obs0),
+    hp -> {
+      hi_n = decode_pat_int(c2, hp);
+      (va2, hi_v) = val_int(c2.va, int_from_zed(hi_n));
+      (c3, hi_t) = kalloc(c2 with { va = va2 }, #lit(hi_v), span);
+      cmp = match kind { #below -> #lt, _ -> #le };
+      (c4, hi_ok) = kalloc(c3, #prim(cmp, [scrut_t, hi_t]), span);
+      (c4, obs0.push(#checkCond(hi_ok)))
+    },
+  }
+}
+
+/// Lowers [obligations] into [WrapFrame]s wrapping [arm_body] with [fallback].
+///
+/// Mirrors `lower_karm_decision`.
+lower_karm_decision(
+  ctx: KernelLowerer,
+  obligations: [PatObligation],
+  arm_body: TermId,
+  fallback: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  frames = loop i {
+    initial .out: [WrapFrame] = [];
+    while i < obligations.len;
+    ob = obligations[i] else #outOfBounds -> #checkCond(TermId(raw: 0));
+    fr: WrapFrame = match ob { #bindVar(s, t) -> #letBind(s, t), #checkCond(c) -> #guardIf(c) };
+    out' = out.push(fr);
+  }.out;
+  apply_wrap_frames(ctx, frames, arm_body, fallback, span)
+}
+
+/// Decodes integer literal pattern [pid] or returns `0`.
+local decode_pat_int(ctx: KernelLowerer, pid: PatId) -> int = match arena_pat(ctx.ast, pid) {
+  #int(pi) -> {
+    txt = match interner_resolve(ctx.interner, pi.text) { #none -> "0", s -> s };
+    match parse_int_lexeme(txt, pi.neg) { #none -> 0, v -> v }
+  },
+  _ -> 0,
+};

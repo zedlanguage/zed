@@ -1,0 +1,61 @@
+//! ZIR lowering for functional `.patch` overlays on first-class function morphisms (`fn.patch(delta)`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_fn.rs
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_apply,
+  zir_emit_gamma,
+  zir_emit_lambda,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.s4_core.util.{get_int_or};
+
+/// Lowers `base_fn.patch(delta_map)` into a closure checking `delta_map.contains(k)` before falling back to
+/// `base_fn(k)`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_fn.rs::emit_zir_fn_patch`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [base_fn]: Base function `ValueId`.
+/// - [delta_map]: Patch overlay map `ValueId`.
+/// - [fact]: Resulting closure `EdgeFact`.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, overlay_closure_value_id)`.
+emit_zir_fn_patch(ctx: ZirLowerer, base_fn: ValueId, delta_map: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  parent = ctx.cur_region;
+  unk = edge_fact_unknown();
+  specs = [param_spec_new(unk), param_spec_new(unk), param_spec_new(unk)];
+  (c1, lam_rid, pvals) = zir_create_region(ctx, #lambda, specs);
+  cap_fn = get_int_or(pvals, 0, 0);
+  cap_delta = get_int_or(pvals, 1, 0);
+  arg_k = get_int_or(pvals, 2, 0);
+  (c2, has_k) = zir_emit_prim(c1, lam_rid, #mapContains, [cap_delta, arg_k], edge_fact_typed(#bool), span);
+  (c3, miss_rid, _) = zir_create_region(c2, #gammaBranch, []);
+  (c4, miss_v) = zir_emit_apply(c3, miss_rid, #indirect, [cap_fn, arg_k], unk, span);
+  c5 = zir_set_region_results(c4, miss_rid, [miss_v]);
+  (c6, hit_rid, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, edit_v) = zir_emit_prim(c6, hit_rid, #mapGet, [cap_delta, arg_k], unk, span);
+  (c8, hit_v) = zir_emit_prim(c7, hit_rid, #atomPayload, [edit_v], unk, span);
+  c9 = zir_set_region_results(c8, hit_rid, [hit_v]);
+  (c10, res_v) = zir_emit_gamma(c9, lam_rid, has_k, [], [miss_rid, hit_rid], unk, span);
+  c11 = zir_set_region_results(c10, lam_rid, [res_v]);
+  zir_emit_lambda(c11, parent, lam_rid, 1, [base_fn, delta_map], fact, span)
+}

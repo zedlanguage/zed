@@ -1,0 +1,110 @@
+//! Iterative ZIR `for`-comprehension state machine (`Init -> Guard -> Body -> Push -> Theta`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_for.rs
+
+import span.types.{Span};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.for_theta.{ForThetaInit, init_for_lower_state};
+
+import check.elab.lower_gen_for_ops.{ForIterKind, for_rank_fact};
+
+import check.s4_core.util.{get_int_or};
+
+/// Active lowering stage for one `for` comprehension.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_for.rs::ForStage`.
+type ForStage = #evalIter | #evalGuard | #evalBody | #done;
+
+/// Guard `Gamma` frame opened around an optional `where` clause in a `for` loop.
+///
+/// Mirrors `ForGuardGamma`.
+struct ForGuardGamma { owner: RegionId, guard_val: ValueId, pass_rid: RegionId }
+
+/// Complete state threaded across iterative lowering of one `for` comprehension.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_for.rs::ForLowerState`.
+struct ForLowerState {
+  for_expr: ExprId,
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  stage: ForStage,
+  theta: ForThetaInit | #none,
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Initializes a [ForLowerState] ready to evaluate its first generator iterable.
+///
+/// Mirrors `enter_for_zir`.
+for_lower_state_new(
+  for_expr: ExprId,
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  out_fact: EdgeFact,
+  span: Span,
+) -> ForLowerState = ForLowerState(
+  for_expr:,
+  gens:,
+  guard:,
+  body:,
+  stage: #evalIter,
+  theta: #none,
+  out_fact:,
+  span:,
+);
+
+/// Initializes the `Theta` body region of [st] once the iterable [iter_val] has been lowered.
+attach_for_theta_init(ctx: ZirLowerer, st: ForLowerState, iter_val: ValueId, kind: ForIterKind) -> (
+  ZirLowerer,
+  ForLowerState,
+) {
+  (c1, init) = init_for_lower_state(ctx, st.for_expr, iter_val, kind, st.out_fact, st.span);
+  (c1 with { cur_region = init.body_rid }, st with { theta = init, stage = #evalBody })
+}
+
+/// Completes a `for` comprehension `Theta` loop after one element value [elem_out] has been produced.
+///
+/// Mirrors `advance_for_theta`.
+finish_for_theta_push(ctx: ZirLowerer, init: ForThetaInit, elem_out: ValueId) -> (ZirLowerer, ValueId) {
+  int_f = for_rank_fact();
+  bool_f = edge_fact_typed(#bool);
+  (c1, pushed) = zir_emit_prim(
+    ctx,
+    init.body_rid,
+    #arrayPush,
+    [init.acc_param, elem_out],
+    init.out_fact,
+    init.span,
+  );
+  (c2, one_v) = zir_emit_const(c1, init.body_rid, #int(1), int_f, init.span);
+  (c3, next_i) = zir_emit_prim(c2, init.body_rid, #add, [init.rank_param, one_v], int_f, init.span);
+  (c4, cond_v) = zir_emit_prim(c3, init.body_rid, #lt, [next_i, init.len_val], bool_f, init.span);
+  c5 = zir_set_region_results(c4, init.body_rid, [cond_v, next_i, pushed]);
+  (c6, outs) = zir_emit_theta(
+    c5 with { cur_region = init.parent },
+    init.parent,
+    init.body_rid,
+    [init.zero_val, init.init_out],
+    [int_f, init.out_fact],
+    init.span,
+  );
+  (c6, get_int_or(outs, 1, init.init_out))
+}

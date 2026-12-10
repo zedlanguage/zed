@@ -1,0 +1,149 @@
+//! End-to-end ZIR + kernel elaboration for calculus-register `as ... into ...` clauses (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_as_into.rs
+
+import intern.interner.{StringInterner, interner_intern};
+
+import kernel.term.{TermArena, term_arena_new};
+
+import kernel.value_types.{TermId};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_push_remap_unchecked,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_named,
+};
+
+import zir.builder_emit.{builder_emit_lambda, builder_emit_prim};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.remap.{NodeRemapInfo, ZirInjectivityCert, ZirReindexMeta};
+
+import check.elab.{ElabError};
+
+import check.elab.lower_as_into_fold.{emit_as_into_reducer_lambda};
+
+import check.elab.lower_as_into_kernel.{build_as_into_kernel_term};
+
+import check.s4_core.plan_types.{CheckedAsInto};
+
+import check.s4_core.util.{get_int_or};
+
+/// Dual ZIR + kernel elaboration bundle for a checked `as ... into ...` clause.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into.rs::ElaboratedAsInto`.
+///
+/// ## Fields
+/// - [module]: Validated RVSDG `ZirModule` carrying the certified `#reindex` node.
+/// - [remap_node]: `NodeId` of the emitted `#reindex` node.
+/// - [kernel_arena]: Kernel `TermArena` holding the reference semantics term.
+/// - [kernel_root]: Root `TermId` in [kernel_arena].
+struct ElaboratedAsInto {
+  module: ZirModule,
+  remap_node: NodeId,
+  kernel_arena: TermArena,
+  kernel_root: TermId,
+}
+
+/// Lowers [checked] with pre-lowered [zir_cert] into a validated `ZirModule` and matching `TermArena`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into.rs::lower_as_into_to_zir_and_kernel`.
+///
+/// ## Params
+/// - [checked]: Checked `CheckedAsInto` clause.
+/// - [zir_cert]: Lowered `ZirInjectivityCert`.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok((ElaboratedAsInto, updated_interner))` or `#err(ElabError)`.
+lower_as_into_with_cert(
+  checked: CheckedAsInto,
+  zir_cert: ZirInjectivityCert,
+  interner: StringInterner,
+) -> #ok((ElaboratedAsInto, StringInterner)) | #err(ElabError) {
+  sp = checked.span;
+  (it1, fn_sym) = interner_intern(interner, "as_into_entry");
+  (it2, src_sym) = interner_intern(it1, checked.source_var);
+  (it3, k_sym) = interner_intern(it2, "k");
+  unk = edge_fact_unknown();
+  b0 = builder_new();
+  match builder_begin_function(b0, fn_sym, [param_spec_named(src_sym, unk)], true, sp) {
+    #err(ze) -> #err(#zir(ze)),
+    (b1, fid, body_rid, pvals) -> {
+      src_v = get_int_or(pvals, 0, 0);
+      match builder_create_region(b1, #lambda, [param_spec_named(k_sym, unk)]) {
+        #err(ze) -> #err(#zir(ze)),
+        (b2, krid, kpvals) -> {
+          kv = get_int_or(kpvals, 0, 0);
+          match builder_set_region_results(b2, krid, [kv]) {
+            #err(ze) -> #err(#zir(ze)),
+            b3 -> {
+              fn_f = edge_fact_typed(#func([#unknown], [#unknown]));
+              match builder_emit_lambda(b3, body_rid, krid, 1, 1, [], fn_f, sp) {
+                #err(ze) -> #err(#zir(ze)),
+                (b4, _, kfn_v) -> match builder_emit_prim(b4, body_rid, #reindex, [src_v, kfn_v], unk, sp) {
+                  #err(ze) -> #err(#zir(ze)),
+                  (b5, rnode, rval) -> {
+                    rinfo = NodeRemapInfo(
+                      node: rnode,
+                      op: #reindex(ZirReindexMeta(move_kind: checked.move_kind, has_val_fn: false)),
+                      cert: #some(zir_cert),
+                      lineage: #preserve,
+                      empty_level_policy: #preserveEmpty,
+                      may_collide: false,
+                    );
+                    match builder_push_remap_unchecked(b5, rinfo) {
+                      #err(ze) -> #err(#zir(ze)),
+                      b6 -> finish_as_into_bundle(b6, it3, fid, body_rid, rnode, rval, checked),
+                    }
+                  },
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Attaches optional reduction fold, closes function results, and builds the kernel term.
+local finish_as_into_bundle(
+  b6: ModuleBuilder,
+  it3: StringInterner,
+  fid: FuncId,
+  body_rid: RegionId,
+  rnode: NodeId,
+  rval: ValueId,
+  checked: CheckedAsInto,
+) -> #ok((ElaboratedAsInto, StringInterner)) | #err(ElabError) {
+  (b7, it4, final_v, err_opt) = if checked.has_reduction {
+    match emit_as_into_reducer_lambda(b6, it3, body_rid, checked.reduce_op, checked.span) {
+      #err(e) -> (b6, it3, rval, e),
+      (ba, ita, _lam) -> (ba, ita, rval, #none),
+    }
+  } else { (b6, it3, rval, #none) };
+  match err_opt {
+    #none -> match builder_set_region_results(b7, body_rid, [final_v]) {
+      #err(ze) -> #err(#zir(ze)),
+      b8 -> {
+        mod_out = builder_finish(builder_set_entry(b8, fid));
+        (ka, it5, kroot) = build_as_into_kernel_term(term_arena_new(), it4, checked);
+        bundle = ElaboratedAsInto(module: mod_out, remap_node: rnode, kernel_arena: ka, kernel_root: kroot);
+        #ok((bundle, it5))
+      },
+    },
+    e -> #err(e),
+  }
+}

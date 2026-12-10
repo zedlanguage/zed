@@ -1,0 +1,37 @@
+//! Or-pattern flattening and interval-set pattern expansion for `KernelLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_pat_or.rs
+
+import syntax.ast.{AstArena, arena_pat};
+
+import syntax.ast.ids.{PatId};
+
+/// Flattens nested `#or(alts)` patterns iteratively into a deterministic left-to-right list of leaf
+/// alternatives.
+///
+/// Mirrors `flatten_or_pat` in `kernel_bridge_pat_or.rs`.
+flatten_or_pat(ast: AstArena, root: PatId) -> [PatId] {
+  empty_s: [PatId] = [];
+  loop {
+    initial stack: [PatId] = [root];
+    initial .out: [PatId] = [];
+    while stack.len > 0;
+    (rest, pid) = stack.pop() else #empty -> (empty_s, -1);
+    match arena_pat(ast, pid) {
+      #or(alts) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < alts.len;
+          s' = s.push(alts[alts.len - 1 - i] else #outOfBounds -> -1);
+        }.s;
+      },
+      _ -> {
+        out' = out.push(pid);
+        stack' = rest;
+      },
+    };
+  }.out
+}
+
+/// Returns `true` when pattern [pid] is a top-level `#or` pattern.
+pat_is_or(ast: AstArena, pid: PatId) -> bool = match arena_pat(ast, pid) { #or(_) -> true, _ -> false };

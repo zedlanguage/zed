@@ -1,0 +1,129 @@
+//! Generation `Theta` loop body state machine
+//! (`Init -> PreWhile -> Checkpoint -> StepLocal -> Primed -> Until -> Finish`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_body.rs
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+
+import check.elab.lower_gen_parse.{ParsedLoopBody};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+/// Active phase of iterative generation `Theta` body construction.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_body.rs::LoopStage`.
+type LoopStage = #initEval | #preWhile | #checkpoint(int) | #postLocal | #primedUpdate | #untilGuard | #done;
+
+/// Guard-conjunction accumulator for chained `while` / `until` guards.
+///
+/// Mirrors `GuardChainState`.
+struct GuardChainState { next_idx: int, acc_bool: ValueId | #none }
+
+/// Open break-checkpoint barrier `Gamma` frame (`U_k \ U_{k-1}`).
+///
+/// Mirrors `BarrierGammaFrame`.
+struct BarrierGammaFrame { level: int, owner: RegionId, broke_pred: ValueId, pass_rid: RegionId }
+
+/// Complete state threaded across iterative lowering of one generation `loop`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_body.rs::LoopLowerState`.
+struct LoopLowerState {
+  loop_expr: ExprId,
+  parent: RegionId,
+  body_rid: RegionId,
+  stage: LoopStage,
+  plan: GenLoopPlan,
+  parsed: ParsedLoopBody,
+  step_val: ValueId,
+  gv_vals: [ValueId],
+  primed_vals: [ValueId],
+  gv_facts: [EdgeFact],
+  guards: GuardChainState,
+  barriers: [BarrierGammaFrame],
+  continue_flag: ValueId,
+  span: Span,
+}
+
+/// Action returned by `advance_loop_theta` driving the enclosing worklist.
+///
+/// Mirrors `LoopAdvance`.
+type LoopAdvance = #evalExpr(ExprId) | #finished(ValueId);
+
+/// Initializes a [LoopLowerState] entering `#initEval`.
+loop_lower_state_new(
+  loop_expr: ExprId,
+  parent: RegionId,
+  body_rid: RegionId,
+  plan: GenLoopPlan,
+  parsed: ParsedLoopBody,
+  step_val: ValueId,
+  gv_vals: [ValueId],
+  gv_facts: [EdgeFact],
+  continue_flag: ValueId,
+  span: Span,
+) -> LoopLowerState = LoopLowerState(
+  loop_expr:,
+  parent:,
+  body_rid:,
+  stage: #initEval,
+  plan:,
+  parsed:,
+  step_val:,
+  gv_vals:,
+  primed_vals: gv_vals,
+  gv_facts:,
+  guards: GuardChainState(next_idx: 0, acc_bool: #none),
+  barriers: [],
+  continue_flag:,
+  span:,
+);
+
+/// Conjoins a newly evaluated `while` guard [guard_val] into `st.guards` inside `ctx.cur_region`.
+conjoin_loop_guard(ctx: ZirLowerer, st: LoopLowerState, guard_val: ValueId) -> (
+  ZirLowerer,
+  LoopLowerState,
+) = match st.guards.acc_bool {
+  #none -> (ctx, st with { guards = GuardChainState(next_idx: st.guards.next_idx + 1, acc_bool: guard_val) }),
+  prev -> {
+    (c1, joined) = zir_emit_prim(
+      ctx,
+      ctx.cur_region,
+      #and,
+      [prev, guard_val],
+      edge_fact_typed(#bool),
+      st.span,
+    );
+    (c1, st with { guards = GuardChainState(next_idx: st.guards.next_idx + 1, acc_bool: joined) })
+  },
+};
+
+/// Advances [st] to its next `LoopStage` and returns the next expression to lower or `#finished`.
+///
+/// Mirrors `advance_loop_theta`.
+advance_loop_theta(ctx: ZirLowerer, st: LoopLowerState) -> (ZirLowerer, LoopLowerState, LoopAdvance) {
+  match st.stage {
+    #initEval -> {
+      st1 = st with { stage = #preWhile };
+      if st.parsed.while_guards.len > 0 {
+        (_, g0) = st.parsed.while_guards[0] else #outOfBounds -> (-1, -1);
+        (ctx, st1, #evalExpr(g0))
+      } else { (ctx, st1 with { stage = #done }, #finished(st.step_val)) }
+    },
+    #preWhile -> if st.guards.next_idx < st.parsed.while_guards.len {
+      (_, gi) = st.parsed.while_guards[st.guards.next_idx] else #outOfBounds -> (-1, -1);
+      (ctx, st, #evalExpr(gi))
+    } else { (ctx, st with { stage = #done }, #finished(st.step_val)) },
+    _ -> {
+      (c1, uv) = zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), st.span);
+      (c1, st with { stage = #done }, #finished(uv))
+    },
+  }
+}

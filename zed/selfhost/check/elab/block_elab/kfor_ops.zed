@@ -1,0 +1,56 @@
+//! Kernel-bridge `for`-comprehension generator binder state and variable scoping helpers.
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/kfor_ops.rs
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kbind_scope, kbinder_or_fresh};
+
+/// Active state for lowering one `for` comprehension into kernel `Term::Fam` / `Term::Gen`.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_ops.rs::KForState`.
+struct KForState {
+  for_expr: ExprId,
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  iter_terms: [TermId],
+  bound_syms: [SymId],
+  scope_mark: int,
+  span: Span,
+}
+
+/// Creates a fresh [KForState] capturing `ctx.sym_undo.len`.
+kfor_state_new(
+  ctx: KernelLowerer,
+  for_expr: ExprId,
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  span: Span,
+) -> KForState = KForState(
+  for_expr:,
+  gens:,
+  guard:,
+  body:,
+  iter_terms: [],
+  bound_syms: [],
+  scope_mark: ctx.sym_undo.len,
+  span:,
+);
+
+/// Binds one `for` generator name `(sym, span)` into `ctx.scope_syms`, returning `(ctx, synth_sym)`.
+///
+/// Mirrors `bind_kfor_name`.
+bind_kfor_name(ctx: KernelLowerer, sym: SymId, span: Span) -> (KernelLowerer, SymId) {
+  (c1, synth) = kbinder_or_fresh(ctx, sym, span);
+  (kbind_scope(c1, sym, synth), synth)
+}

@@ -1,0 +1,90 @@
+//! Uniform four-form loop and `for`-body classification and bare-expression loop completion for ZIR.
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/zloop.rs
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.block_plan.{expr_has_loose_atoms};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_block_form};
+
+/// Uniform block value mode of a `loop` or `for` body (`design/03-04 §4.4`).
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::LoopBodyMode`.
+///
+/// ## Variants
+/// - [#emptyEffect]: Form 0 effect-only loop body (no exported fields, no bare return).
+/// - [#exposedRecord]: Form 2 exposed-fields loop body returning a structural record.
+/// - [#bareExpr]: Form 1 / Form 3 loop body yielding one bare expression value.
+type LoopBodyMode = #emptyEffect | #exposedRecord | #bareExpr(ExprId);
+
+/// Classifies a `loop` or `for` body expression [body_expr] into its [LoopBodyMode].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::classify_loop_body_mode`.
+classify_loop_body_mode(ast: AstArena, typed: TypedUnit, body_expr: ExprId) -> LoopBodyMode {
+  match typed_block_form(typed, body_expr) {
+    #empty -> #emptyEffect,
+    #exposedRecord -> #exposedRecord,
+    _ -> match arena_expr(ast, body_expr) {
+      #block(b) -> match b.tail { #none -> #exposedRecord, t -> #bareExpr(t) },
+      _ -> #bareExpr(body_expr),
+    },
+  }
+}
+
+/// Returns `true` when any statement inside `for` body [body_expr] discards a fallible expression.
+///
+/// Mirrors `for_body_has_fallible_discard`.
+for_body_has_fallible_discard(ast: AstArena, typed: TypedUnit, body_expr: ExprId) -> bool = match arena_expr(
+  ast,
+  body_expr,
+) {
+  #block(b) -> loop i {
+    initial .hit = false;
+    while i < b.stmts.len && !hit;
+    sid = b.stmts[i] else #outOfBounds -> -1;
+    hit' = match arena_stmt(ast, sid) {
+      #expr(e) -> expr_has_loose_atoms(typed, e),
+      #bind(bd) -> bd.targets.len == 1
+        && match bd.targets[0] else #outOfBounds -> #wild { #wild -> true, _ -> false }
+        && expr_has_loose_atoms(typed, bd.value),
+      _ -> false,
+    };
+  }.hit,
+  _ -> false,
+};
+
+/// Splits a `for` body block into `(prefix_stmts, optional_yield_expr)` under uniform four-form rules.
+///
+/// Mirrors `split_for_body_uniform`.
+split_for_body_uniform(ast: AstArena, body_expr: ExprId) -> ([StmtId], ExprId | #none) = match arena_expr(
+  ast,
+  body_expr,
+) {
+  #block(b) -> (b.stmts, b.tail),
+  _ -> ([], body_expr),
+};
+
+/// Emits the final value of a Form 1 / Form 3 bare-expression `loop` (or `()` for Form 0).
+///
+/// Mirrors `finish_zir_loop_bare_expr`.
+finish_zir_loop_bare_expr(ctx: ZirLowerer, mode: LoopBodyMode, bare_val: ValueId | #none, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = match mode {
+  #emptyEffect -> zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), span),
+  _ -> match bare_val {
+    #none -> zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), span),
+    v -> (ctx, v),
+  },
+};

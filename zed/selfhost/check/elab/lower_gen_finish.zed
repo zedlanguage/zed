@@ -1,0 +1,97 @@
+//! Generation `Theta` loop completion: primed-update commit, `until` guard conjunction, barrier unwinding,
+//! and Form 2 record / Form 3 bare-tail extraction.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_finish.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.block_elab.{emit_zir_form2_record};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen_body.{LoopLowerState};
+
+import check.elab.lower_gen_loop_ops.{emit_loop_step_inc};
+
+import check.s4_core.util.{get_int_or};
+
+/// Finalizes all primed updates inside `st.body_rid`, wires `Theta` back-edge results, emits the `Theta` node
+/// into `st.parent`, and synthesizes the Form 2 exposed record (or single bare value).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_finish.rs::finish_all_primed_updates`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [st]: Completed `LoopLowerState`.
+/// - [init_carried]: Initial carried values entering the `Theta` node (`[0, init_gvs...]`).
+/// - [carried_facts]: `EdgeFact` list matching `init_carried`.
+///
+/// ## Returns
+/// Pair `(updated_ctx, loop_result_value_id)`.
+finish_all_primed_updates(
+  ctx: ZirLowerer,
+  st: LoopLowerState,
+  init_carried: [ValueId],
+  carried_facts: [EdgeFact],
+) -> (ZirLowerer, ValueId) {
+  (c1, next_step) = emit_loop_step_inc(ctx, st.body_rid, st.step_val, st.span);
+  res_vals = loop i {
+    initial .out: [ValueId] = [st.continue_flag, next_step];
+    while i < st.primed_vals.len;
+    out' = out.push(get_int_or(st.primed_vals, i, 0));
+  }.out;
+  c2 = zir_set_region_results(c1, st.body_rid, res_vals);
+  (c3, outs) = zir_emit_theta(
+    c2 with { cur_region = st.parent },
+    st.parent,
+    st.body_rid,
+    init_carried,
+    carried_facts,
+    st.span,
+  );
+  emit_loop_output_record(c3, st, outs)
+}
+
+/// Builds the Form 2 exposed record of committed generation variables from `Theta` output values [outs].
+local emit_loop_output_record(ctx: ZirLowerer, st: LoopLowerState, outs: [ValueId]) -> (ZirLowerer, ValueId) {
+  fields = loop i {
+    initial .acc: [(SymId, ValueId, EdgeFact)] = [];
+    while i < st.plan.gen_vars.len;
+    acc' = match st.plan.gen_vars[i] {
+      #outOfBounds -> acc,
+      gv -> if gv.is_local { acc } else {
+        vid = get_int_or(outs, i + 1, 0);
+        ef = st.gv_facts[i] else #outOfBounds -> edge_fact_typed(#unknown);
+        acc.push((gv.name, vid, ef))
+      },
+    };
+  }.acc;
+  if fields.len == 0 { zir_emit_const(ctx, st.parent, #unit, edge_fact_typed(#unit), st.span) } else {
+    match emit_zir_form2_record(ctx.builder, st.parent, fields, st.span) {
+      #err(e) -> (ctx with { err = e }, 0),
+      (b1, rvid) -> (ctx with { builder = b1 }, rvid),
+    }
+  }
+}
+
+/// Emits negated `until` continuation predicate `!until_val`.
+negate_until_guard(ctx: ZirLowerer, until_val: ValueId, span: Span) -> (ZirLowerer, ValueId) = zir_emit_prim(
+  ctx,
+  ctx.cur_region,
+  #not,
+  [until_val],
+  edge_fact_typed(#bool),
+  span,
+);

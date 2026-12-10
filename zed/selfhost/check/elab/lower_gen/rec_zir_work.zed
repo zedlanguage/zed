@@ -1,0 +1,75 @@
+//! General constant-stack `Theta` worklist driver emitter for recursive `.fold` / `.map` over structs,
+//! container slots, and fallible algebras (`R4-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_work.rs
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.rec_zir_work_enter.{build_enter_op_branch};
+
+import check.elab.lower_gen.rec_zir_work_ops.{pop_frame, push_frame, rec_op_enter};
+
+import check.s4_core.plan_types.{RecShapeGraph, ShapeNode};
+
+import check.s4_core.util.{get_int_or};
+
+/// Emits a general constant-stack `Theta` worklist driver evaluating recursive `.fold` or `.map` over
+/// [recv_val] using [shape] inside `ctx.cur_region`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work.rs::emit_general_shape_driver_call`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [shape]: Checked `RecShapeGraph`.
+/// - [recv_val]: Root recursive receiver `ValueId`.
+/// - [out_fact]: Result `EdgeFact`.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, folded_or_mapped_value_id)`.
+emit_general_shape_driver_call(
+  ctx: ZirLowerer,
+  shape: RecShapeGraph,
+  recv_val: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  parent = ctx.cur_region;
+  unk = edge_fact_unknown();
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c1, empty_ws) = zir_emit_prim(ctx, parent, #arrayMake, [], unk, span);
+  (c2, empty_vs) = zir_emit_prim(c1, parent, #arrayMake, [], unk, span);
+  root_nd = match shape.members[shape.root_member] { #outOfBounds -> 0, m -> m.root_node };
+  (c3, init_ws) = push_frame(c2, parent, empty_ws, rec_op_enter(), root_nd, recv_val, span);
+  (c4, body_rid, pvals) = zir_create_region(c3, #thetaBody, [param_spec_new(unk), param_spec_new(unk)]);
+  ws_p = get_int_or(pvals, 0, 0);
+  vs_p = get_int_or(pvals, 1, 0);
+  (c5, ws_rest, frame_v) = pop_frame(c4, body_rid, ws_p, span);
+  (c6, pay_v) = zir_emit_prim(c5, body_rid, #tupleGet(2), [frame_v], unk, span);
+  nd_shape: ShapeNode = shape.nodes[root_nd] else #outOfBounds -> #passThrough;
+  (c7, ws_next, vs_next) = build_enter_op_branch(c6, body_rid, root_nd, nd_shape, pay_v, ws_rest, vs_p, span);
+  (c8, len_v) = zir_emit_prim(c7, body_rid, #arrayLen, [ws_next], int_f, span);
+  (c9, zero_v) = zir_emit_const(c8, body_rid, #int(0), int_f, span);
+  (c10, cont_v) = zir_emit_prim(c9, body_rid, #gt, [len_v, zero_v], bool_f, span);
+  c11 = zir_set_region_results(c10, body_rid, [cont_v, ws_next, vs_next]);
+  (c12, outs) = zir_emit_theta(c11, parent, body_rid, [init_ws, empty_vs], [unk, unk], span);
+  final_vs = get_int_or(outs, 1, empty_vs);
+  (c13, z_v) = zir_emit_const(c12, parent, #int(0), int_f, span);
+  zir_emit_prim(c13, parent, #arrayGet, [final_vs, z_v], out_fact, span)
+}

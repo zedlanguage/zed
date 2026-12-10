@@ -1,0 +1,277 @@
+//! Boundary data models consumed by elaboration for `with`-update trees, unit conversion rewrites, and linear
+//! `mustConsume` resource facets.
+//!
+//! Mirrors: crates/zed-check/src/record_ctor.rs, crates/zed-check/src/unit_rewrite.rs,
+//! crates/zed-check/src/ports_consume.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.int.{Int};
+
+import num.rat.{Rat};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg, FieldUpdate};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeId};
+
+import zir.validate_ports.consume_types.{MustConsumeSpec};
+
+/// Flat arena node representing a grouped prefix tree for `base with { path = expr, ... }`.
+///
+/// Mirrors `crate::record::WithNode` without recursive enum boxing.
+///
+/// ## Variants
+/// - [#leaf]: Terminal field replacement `(val_idx, span)`.
+/// - [#branch]: Grouped nested field updates `(children, span)`.
+type WithNode = #leaf(int, Span) | #branch([(SymId, int)], Span);
+
+/// Flat owning arena of [WithNode] entries plus root children `(field, node_idx)`.
+///
+/// ## Fields
+/// - [nodes]: Flat node arena.
+/// - [roots]: Top-level `(field_sym, node_idx)` children.
+struct WithTree { nodes: [WithNode], roots: [(SymId, int)] }
+
+/// Groups dotted field updates into a prefix tree [WithTree] so shared prefixes project once.
+///
+/// Mirrors `crate::record_ctor::build_with_tree`.
+build_with_tree(updates: [FieldUpdate]) -> WithTree {
+  st = loop idx {
+    initial .nodes: [WithNode] = [];
+    initial .roots: [(SymId, int)] = [];
+    while idx < updates.len;
+    upd = updates[idx] else #outOfBounds -> FieldUpdate(path: [], value: -1, span: span_synthetic());
+    if upd.path.len > 0 {
+      (n1, r1) = insert_with_path(nodes, roots, upd.path, idx, upd.span);
+      nodes' = n1;
+      roots' = r1;
+    };
+  };
+  WithTree(nodes: st.nodes, roots: st.roots)
+}
+
+/// Inserts one dotted update path into `(nodes, roots)` iteratively.
+local insert_with_path(nodes: [WithNode], roots: [(SymId, int)], path: [SymId], val_idx: int, sp: Span) -> (
+  [WithNode],
+  [(SymId, int)],
+) {
+  if path.len == 1 {
+    f0 = path[0] else #outOfBounds -> SymId(raw: 0);
+    nid = nodes.len;
+    (nodes.push(#leaf(val_idx, sp)), roots.push((f0, nid)))
+  } else {
+    leaf_id = nodes.len;
+    n0 = nodes.push(#leaf(val_idx, sp));
+    built = loop step {
+      initial .ns = n0;
+      initial .child_id = leaf_id;
+      while step < path.len - 1;
+      depth = path.len - 1 - step;
+      fname = path[depth] else #outOfBounds -> SymId(raw: 0);
+      bid = ns.len;
+      ns' = ns.push(#branch([(fname, child_id)], sp));
+      child_id' = bid;
+    };
+    f0 = path[0] else #outOfBounds -> SymId(raw: 0);
+    (built.ns, roots.push((f0, built.child_id)))
+  }
+}
+
+/// Constant operand inside a unit conversion rewrite program.
+///
+/// Mirrors `crate::unit_rewrite::RwConst`.
+type RwConst = #int(Int)
+  | #rat(Rat)
+  | #f64Bits(int)
+  | #f32Bits(int)
+  | #bool(bool)
+  | #str(Utf8String)
+  | #atom(SymId);
+
+/// Primitive operation inside a unit conversion rewrite program.
+///
+/// Mirrors `crate::unit_rewrite::RwOp`.
+type RwOp = #add | #mul | #div | #neg | #lt | #le | #eq | #ne;
+
+/// Returns `true` when [op] yields a boolean result.
+rw_op_yields_bool(op: RwOp) -> bool = match op {
+  #lt -> true,
+  #le -> true,
+  #eq -> true,
+  #ne -> true,
+  _ -> false,
+};
+
+/// Single SSA node inside a unit rewrite program.
+///
+/// Mirrors `crate::unit_rewrite::RwNode`.
+type RwNode = #input(int) | #constVal(RwConst) | #prim(RwOp, int, int);
+
+/// Straight-line unit conversion rewrite program attached to an expression.
+///
+/// Mirrors `crate::unit_rewrite::UnitRewrite`.
+struct UnitRewrite { nodes: [RwNode], operands: [ExprId], result_ty: TypeId }
+
+/// Surface declaration of a linear `mustConsume(by:, else:)` resource facet.
+///
+/// Mirrors `crate::ports_consume::MustConsumeDecl`.
+struct MustConsumeDecl {
+  resource_tag: SymId,
+  consumers: [SymId],
+  else_msg: Utf8String,
+  on_abort: #none | #some(SymId),
+  decl_span: Span,
+}
+
+/// Converts [decl] into a canonical ZIR `MustConsumeSpec`.
+must_consume_to_zir_spec(decl: MustConsumeDecl) -> MustConsumeSpec = MustConsumeSpec(
+  resource_tag: decl.resource_tag,
+  consumers: decl.consumers,
+  else_msg: decl.else_msg,
+  on_abort: decl.on_abort,
+);
+
+/// Synthesizes a deterministic per-site synthetic `SymId` tag for a `mustConsume` expression.
+///
+/// Mirrors `crate::ports_consume::must_consume_site_tag`.
+must_consume_site_tag(expr_id: ExprId) -> SymId = SymId(raw: 3758096384 + expr_id);
+
+/// Unwraps outer `#withFacet` wrappers to reach the underlying base expression.
+///
+/// Mirrors `crate::ports_consume::unwrap_facet_chain`.
+unwrap_facet_chain(ast: AstArena, root: ExprId) -> ExprId = loop {
+  initial .cur = root;
+  initial .done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #withFacet(wf) -> {
+      cur' = wf.base;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Extracts a `mustConsume(by:, else:)` facet from an `#withFacet` chain when present.
+///
+/// Mirrors `crate::ports_consume::parse_must_consume_facet`.
+parse_must_consume_facet(ast: AstArena, root: ExprId, tag: SymId, interner: StringInterner) -> MustConsumeDecl
+  | #none {
+  st = loop {
+    initial cur = root;
+    initial .found = false;
+    initial .consumers: [SymId] = [];
+    initial .else_msg = "";
+    initial .on_abort: #none | #some(SymId) = #none;
+    initial .fspan = span_synthetic();
+    initial .stop = false;
+    while !stop;
+    match arena_expr(ast, cur) {
+      #withFacet(wf) -> {
+        name = match interner_resolve(interner, wf.facet) { #none -> "", s -> s };
+        sp = match arena_expr_span(ast, cur) { #none -> span_synthetic(), s -> s };
+        if name == "mustConsume" {
+          found' = true;
+          fspan' = sp;
+          consumers' = extract_by_consumers(ast, wf.args, interner);
+          else_msg' = extract_else_msg(ast, wf.args, interner);
+        } else if name == "onAbort" {
+          on_abort' = extract_on_abort_sym(ast, wf.args);
+        };
+        cur' = wf.base;
+      },
+      _ -> {
+        stop' = true;
+      },
+    };
+  };
+  if st.found {
+    MustConsumeDecl(
+      resource_tag: tag,
+      consumers: st.consumers,
+      else_msg: st.else_msg,
+      on_abort: st.on_abort,
+      decl_span: st.fspan,
+    )
+  } else { #none }
+}
+
+/// Extracts `by: [f1, ...]` consumer symbols from `mustConsume` facet args.
+local extract_by_consumers(ast: AstArena, args: [CallArg], interner: StringInterner) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < args.len;
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  lbl = match a.label { #none -> "", s -> match interner_resolve(interner, s) { #none -> "", t -> t } };
+  if lbl == "by" || lbl == "" && i == 0 {
+    out' = match a.value {
+      #none -> out,
+      ve -> match arena_expr(ast, ve) {
+        #array(items) -> collect_name_syms(ast, items),
+        #name(sym) -> [sym],
+        _ -> out,
+      },
+    };
+  };
+}.out;
+
+/// Collects `#name(sym)` symbols from an array of expression IDs.
+local collect_name_syms(ast: AstArena, items: [ExprId]) -> [SymId] = loop i {
+  initial .acc: [SymId] = [];
+  while i < items.len;
+  eid = items[i] else #outOfBounds -> -1;
+  acc' = match arena_expr(ast, eid) { #name(sym) -> acc.push(sym), _ -> acc };
+}.acc;
+
+/// Extracts the `else: "..."` string message from `mustConsume` facet args.
+local extract_else_msg(ast: AstArena, args: [CallArg], interner: StringInterner) -> Utf8String = loop i {
+  initial .msg = "";
+  while i < args.len;
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  lbl = match a.label { #none -> "", s -> match interner_resolve(interner, s) { #none -> "", t -> t } };
+  if lbl == "else" {
+    msg' = match a.value {
+      #none -> msg,
+      ve -> match arena_expr(ast, ve) {
+        #string(s) -> match interner_resolve(interner, s) { #none -> msg, t -> t },
+        _ -> msg,
+      },
+    };
+  };
+}.msg;
+
+/// Extracts the `onAbort(fn_name)` symbol from facet arguments.
+local extract_on_abort_sym(ast: AstArena, args: [CallArg]) -> #none | #some(SymId) {
+  if args.len == 0 { #none } else {
+    a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    match a0.value {
+      #none -> #none,
+      ve -> match arena_expr(ast, ve) { #name(sym) -> #some(sym), _ -> #none },
+    }
+  }
+}
+
+/// Scans unit expressions for `with mustConsume(...)` declarations.
+///
+/// Mirrors `crate::ports_consume::collect_unit_must_consume_decls`.
+collect_unit_must_consume_decls(
+  ast: AstArena,
+  _top_decls: [DeclId],
+  interner: StringInterner,
+) -> [MustConsumeDecl] = loop eid {
+  initial .out: [MustConsumeDecl] = [];
+  while eid < ast.exprs.len;
+  out' = match arena_expr(ast, eid) {
+    #withFacet(_) -> match parse_must_consume_facet(ast, eid, must_consume_site_tag(eid), interner) {
+      #none -> out,
+      decl -> out.push(decl),
+    },
+    _ -> out,
+  };
+}.out;

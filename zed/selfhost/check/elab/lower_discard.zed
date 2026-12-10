@@ -1,0 +1,133 @@
+//! Fallible discarded-expression atom guarding (`_ = e;`, `a, _ = e;`, bare `e;`) and structured block entry
+//! shared by ZIR and `zed-kernel` lowering (`design/06-04` Invariant 18).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_discard.rs
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.block_plan.{
+  BlockStmtSlice,
+  block_stmt_slice_resolve,
+  expr_has_loose_atoms,
+  plan_block,
+  wild_tuple_atom_slots,
+};
+
+import check.elab.lower_expr_step.{LowerStep, ZirLowerer, zir_emit_prim, zir_scope_mark};
+
+import check.s4_core.typed_unit.{TypedUnit};
+
+/// Classification of a discarded statement for kernel-bridge guarding.
+///
+/// Mirrors `classify_kdiscard_item` / `classify_kbind_item`.
+///
+/// ## Variants
+/// - [#plain]: Ordinary statement with no fallible wildcard discard.
+/// - [#guardWhole]: Single discarded expression that may yield a loose failure atom.
+/// - [#guardTupleSlots]: Tuple binding whose listed wildcard slots may yield loose failure atoms.
+type DiscardKind = #plain | #guardWhole | #guardTupleSlots([int]);
+
+/// Classifies a bare expression statement [expr_id] for fallible discard guarding.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_discard.rs::classify_kdiscard_item`.
+classify_kdiscard_item(typed: TypedUnit, expr_id: ExprId) -> DiscardKind = if expr_has_loose_atoms(
+  typed,
+  expr_id,
+) then #guardWhole else #plain;
+
+/// Classifies a binding statement `(targets, value_expr)` for fallible wildcard discard guarding.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_discard.rs::classify_kbind_item`.
+classify_kbind_item(typed: TypedUnit, targets: [BindTarget], value_expr: ExprId) -> DiscardKind {
+  single_wild = targets.len == 1 && match targets[0] else #outOfBounds -> #wild { #wild -> true, _ -> false };
+  if single_wild && expr_has_loose_atoms(typed, value_expr) { #guardWhole } else {
+    match wild_tuple_atom_slots(typed, value_expr, targets) {
+      #none -> #plain,
+      slots -> #guardTupleSlots(slots),
+    }
+  }
+}
+
+/// Schedules ZIR lowering for a planned block `(stmts, tail, prefix_discard)` onto [work].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_discard.rs::enter_zir_block`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer`.
+/// - [stmts]: Statement slice of the block.
+/// - [tail]: Optional tail expression.
+/// - [prefix_discard]: Optional leading discarded expression.
+/// - [fact]: Block result `EdgeFact`.
+/// - [span]: Block source span.
+/// - [work]: Active `LowerStep` worklist stack.
+///
+/// ## Returns
+/// `(updated_ctx, updated_work)`.
+enter_zir_block(
+  ctx: ZirLowerer,
+  stmts: BlockStmtSlice,
+  tail: ExprId | #none,
+  prefix_discard: ExprId | #none,
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  mark = zir_scope_mark(ctx);
+  plan = plan_block(ctx.ast, ctx.typed, stmts, tail, prefix_discard, span);
+  prefix_ids = block_stmt_slice_resolve(ctx.ast, plan.prefix_stmts);
+  has_res = match plan.ending {
+    #tail(t) -> match t { #none -> false, _ -> true },
+    #directReturn(_) -> true,
+    #guardIf(_) -> true,
+    #guardDiscard(_) -> true,
+  };
+  w0: [LowerStep] = work.push(#finishBlock(stmts.block_expr, has_res, fact, mark, span));
+  w1: [LowerStep] = match plan.ending {
+    #tail(t) -> match t { #none -> w0, te -> w0.push(#enterExpr(te)) },
+    #directReturn(rsid) -> w0.push(#execStmt(rsid)),
+    #guardIf(gi) -> w0
+      .push(#afterIfCond(gi.then_spec, gi.else_spec, fact, gi.span))
+      .push(#enterExpr(gi.cond)),
+    #guardDiscard(gd) -> w0
+      .push(#enterBlock(gd.rest_stmts, gd.tail, #none, fact, span))
+      .push(#finishBindStmt(gd.targets, gd.stmt_span))
+      .push(#enterExpr(gd.value_expr)),
+  };
+  w2: [LowerStep] = loop i {
+    initial .w: [LowerStep] = w1;
+    while i < prefix_ids.len;
+    sid = prefix_ids[prefix_ids.len - 1 - i] else #outOfBounds -> -1;
+    w' = w.push(#execStmt(sid));
+  }.w;
+  w3 = match prefix_discard {
+    #none -> w2,
+    pd -> if expr_has_loose_atoms(ctx.typed, pd) then w2 else w2.push(#popDiscard).push(#enterExpr(pd)),
+  };
+  (ctx, w3)
+}
+
+/// Emits an `#isAnyAtom` guard predicate over ZIR value [val] inside `ctx.cur_region`.
+emit_zir_is_any_atom(ctx: ZirLowerer, val: ValueId, span: Span) -> (ZirLowerer, ValueId) = zir_emit_prim(
+  ctx,
+  ctx.cur_region,
+  #isAnyAtom,
+  [val],
+  edge_fact_typed(#bool),
+  span,
+);
+
+/// Returns the number of direct statements in [ast] block [block_expr].
+block_direct_stmt_count(ast: AstArena, block_expr: ExprId) -> int = match arena_expr(ast, block_expr) {
+  #block(b) -> b.stmts.len,
+  _ -> 0,
+};

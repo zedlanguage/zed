@@ -1,0 +1,33 @@
+//! Kernel-bridge `for`-comprehension `where` discard and `Term::Fam` wrapper builders.
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/kfor_wrap.rs
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+/// Wraps a kernel domain term [dom_t] with an optional `where` filter [guard_opt] using `Term::Discard`.
+///
+/// Mirrors `wrap_kfor_guard` in `kfor_wrap.rs`.
+wrap_kfor_guard(ctx: KernelLowerer, dom_t: TermId, val_sym: SymId, guard_opt: TermId | #none, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = match guard_opt {
+  #none -> (ctx, dom_t),
+  g_t -> {
+    (c1, k_sym) = kfresh_sym(ctx);
+    kalloc(c1, #discard(dom_t, k_sym, val_sym, g_t, #shallow), span)
+  },
+};
+
+/// Wraps [body_t] over domain [dom_t] binding [key_sym] in a kernel `Term::Fam`.
+///
+/// Mirrors `wrap_kfor_fam`.
+wrap_kfor_fam(ctx: KernelLowerer, dom_t: TermId, key_sym: SymId, body_t: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kalloc(ctx, #fam(dom_t, key_sym, body_t), span);

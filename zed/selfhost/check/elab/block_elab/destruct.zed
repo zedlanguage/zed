@@ -1,0 +1,140 @@
+//! Default-local / dot-exposed (`R9-04`) record destructuring projection helpers (`{ a, b: x } = r;`,
+//! `.{ a, b } = r;`, `{ .a, b } = r;`) and Gamma output-fact resolution shared by ZIR and kernel lowering.
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/destruct.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign.{DotBindMeta};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.builder_emit.{builder_emit_prim};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.{ElabError};
+
+/// Projection from a binding's RHS expression onto one target inside a block or loop.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/destruct.rs::LoopBindProj`.
+///
+/// ## Variants
+/// - [#whole]: Single plain binding (`x = rhs;` or `x' = rhs;`).
+/// - [#tupleIdx]: Indexed element of a multi-target / tuple destructuring binding.
+/// - [#recordField]: Named field of a record destructuring binding (`{ a, b: x } = rhs;`).
+type LoopBindProj = #whole | #tupleIdx(int) | #recordField(SymId);
+
+/// Computes the [LoopBindProj] for target [idx] of a binding with optional [meta].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/destruct.rs::loop_bind_proj`.
+///
+/// ## Params
+/// - [targets]: Binding targets in declaration order.
+/// - [meta]: Optional `DotBindMeta` carrying record destructuring fields.
+/// - [idx]: Zero-based target index.
+///
+/// ## Returns
+/// Computed [LoopBindProj].
+loop_bind_proj(targets: [BindTarget], meta: DotBindMeta | #none, idx: int) -> LoopBindProj {
+  rec_proj: LoopBindProj | #none = match meta {
+    #none -> #none,
+    m -> match m.destruct {
+      #record(r) -> match r.fields[idx] { #outOfBounds -> #none, f -> #recordField(f.field) },
+      _ -> #none,
+    },
+  };
+  match rec_proj { #none -> if targets.len == 1 then #whole else #tupleIdx(idx), p -> p }
+}
+
+/// Projects lowered ZIR RHS [val] in [reg] according to [proj].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/destruct.rs::project_zir_loop_val`.
+///
+/// ## Params
+/// - [builder]: Active `ModuleBuilder`.
+/// - [reg]: Owning `RegionId`.
+/// - [val]: Lowered RHS `ValueId`.
+/// - [proj]: Target [LoopBindProj].
+/// - [fact]: Projected target `EdgeFact`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(updated_builder, projected_value_id)` or `#err(ElabError)`.
+project_zir_loop_val(
+  builder: ModuleBuilder,
+  reg: RegionId,
+  val: ValueId,
+  proj: LoopBindProj,
+  fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, ValueId) | #err(ElabError) = match proj {
+  #whole -> (builder, val),
+  #tupleIdx(idx) -> match builder_emit_prim(builder, reg, #tupleGet(idx), [val], fact, span) {
+    #err(ze) -> #err(#zir(ze)),
+    (b1, _, v) -> (b1, v),
+  },
+  #recordField(field) -> match builder_emit_prim(builder, reg, #recordGet(field), [val], fact, span) {
+    #err(ze) -> #err(#zir(ze)),
+    (b1, _, v) -> (b1, v),
+  },
+};
+
+/// Extracts `(targets, value_expr)` when [sid] is a `#bind` statement, else `#none`.
+///
+/// Mirrors `stmt_bind_parts`.
+stmt_bind_parts(ast: AstArena, sid: StmtId) -> ([BindTarget], ExprId) | #none = match arena_stmt(ast, sid) {
+  #bind(b) -> (b.targets, b.value),
+  _ -> #none,
+};
+
+/// Extracts the expression handle when [sid] is `#expr(e)`, else `#none`.
+///
+/// Mirrors `stmt_expr_part`.
+stmt_expr_part(ast: AstArena, sid: StmtId) -> ExprId | #none = match arena_stmt(ast, sid) {
+  #expr(e) -> e,
+  _ -> #none,
+};
+
+/// Widens a `Gamma` output [fact] to `#unknown` (`#mixed` representation) whenever branch region result
+/// representations disagree with [fact]'s representation (`R9-04` mixed branch safety).
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/destruct.rs::resolve_gamma_out_fact`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [branches]: Branch `RegionId`s feeding slot `0` of the `Gamma`.
+/// - [fact]: Declared output `EdgeFact`.
+///
+/// ## Returns
+/// Widened `EdgeFact`, or `#none` when [fact] already matches every branch.
+resolve_gamma_out_fact(m: ZirModule, branches: [RegionId], fact: EdgeFact) -> EdgeFact | #none {
+  want = edge_fact_value_repr(fact);
+  mismatch = loop i {
+    initial .bad = false;
+    while i < branches.len && !bad;
+    rid = branches[i] else #outOfBounds -> -1;
+    bad' = match m.regions[rid] {
+      #outOfBounds -> bad,
+      reg -> match reg.results[0] {
+        #outOfBounds -> bad,
+        vid -> match zir_edge_fact(m, vid) { #none -> bad, #some(bf) -> edge_fact_value_repr(bf) != want },
+      },
+    };
+  }.bad;
+  if mismatch then edge_fact_typed(#unknown) else #none
+}

@@ -1,0 +1,488 @@
+//! AST expression entry and statement dispatch for iterative ZIR lowering (`ZirLowerer`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_enter.rs
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, StringPart};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{ConstVal};
+
+import check.elab.block_plan.{BranchSpec, block_stmt_slice_full};
+
+import check.elab.lower_expr_call.{enter_call};
+
+import check.elab.lower_expr_coll.{enter_coll_op};
+
+import check.elab.lower_expr_record.{enter_field_access, enter_record_lit, enter_with_expr};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  pop_val,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_expr_fact,
+  zir_scope_mark,
+};
+
+import check.elab.lower_r3_ops.{enter_r3_join, enter_r3_order, enter_r3_scan};
+
+import check.elab.lower_remap.{enter_remap_op};
+
+import check.elab.reach_walk.{is_pruned_short_circuit_rhs, pruned_literal_if_live_branch};
+
+import check.s4_core.ast_walk.{resolved_expr_res};
+
+import check.s4_core.check_facets.{must_consume_site_tag, parse_must_consume_facet, unwrap_facet_chain};
+
+import check.s4_core.check_types.{IsTestKind};
+
+import check.s4_core.typed_unit.{
+  typed_coll_op,
+  typed_expr_type,
+  typed_join_plan,
+  typed_order_plan,
+  typed_remap_plan,
+  typed_scan_plan,
+};
+
+import check.s4_core.util.{
+  parse_f32_lexeme,
+  parse_float_lexeme,
+  parse_int_lexeme,
+  parse_rat_lit,
+  unescape_string_lit,
+};
+
+import check.s4_core.zir_step_types.{
+  CollStep,
+  ElseBuildState,
+  MatchBuildState,
+  ZirParBoolStep,
+  ZirReduceStep,
+};
+
+/// Enters one surface expression [eid] on [ctx], pushing constants directly onto [vals] or scheduling
+/// compound work items onto [work].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_enter.rs::enter_expr`.
+enter_expr(ctx: ZirLowerer, eid: ExprId, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) {
+  sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
+  (c0, fact) = zir_expr_fact(ctx, eid);
+  match arena_expr(c0.ast, eid) {
+    #none -> (c0 with { err = #missingAstNode("expr", eid) }, work, vals),
+    expr -> enter_expr_kind(c0, eid, expr, fact, sp, work, vals),
+  }
+}
+
+/// Dispatches decoded [expr] into literal, reference, operator, call, or control-flow lowering.
+local enter_expr_kind(
+  ctx: ZirLowerer,
+  eid: ExprId,
+  expr: Expr,
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) = match expr {
+  #int(sym) -> emit_lit_expr(ctx, #intLit(sym), fact, sp, work, vals),
+  #rat(sym) -> emit_lit_expr(ctx, #ratLit(sym), fact, sp, work, vals),
+  #float(sym) -> emit_lit_expr(ctx, #floatLit(sym), fact, sp, work, vals),
+  #string(sym) -> emit_lit_expr(ctx, #strLit(sym), fact, sp, work, vals),
+  #bool(b) -> {
+    (c1, vid) = zir_emit_const(ctx, ctx.cur_region, #bool(b), fact, sp);
+    (c1, work, vals.push(vid))
+  },
+  #atom(tag) -> {
+    (c1, vid) = zir_emit_const(ctx, ctx.cur_region, #atom(tag), fact, sp);
+    (c1, work, vals.push(vid))
+  },
+  #this -> match ctx.this_val {
+    #none -> (ctx with { err = #unsupportedExpr("this outside method", sp) }, work, vals),
+    tv -> (ctx, work, vals.push(tv)),
+  },
+  #name(sym) -> enter_name_expr(ctx, eid, sym, sp, work, vals),
+  #unary(u) -> (ctx, work.push(#finishUnary(u.op, fact, sp)).push(#enterExpr(u.operand)), vals),
+  #binary(b) -> enter_binary_expr(ctx, eid, b.op, b.lhs, b.rhs, fact, sp, work, vals),
+  #tuple(xs) -> (ctx, push_exprs_rev(work.push(#finishTuple(xs.len, fact, sp)), xs), vals),
+  #array(xs) -> (ctx, push_exprs_rev(work.push(#finishArray(xs.len, fact, sp)), xs), vals),
+  #record(fs) -> {
+    (c1, w1) = enter_record_lit(ctx, eid, fs, fact, sp, work);
+    (c1, w1, vals)
+  },
+  #field(f) -> {
+    (c1, w1) = enter_field_access(ctx, f.receiver, f.field, false, fact, sp, work);
+    (c1, w1, vals)
+  },
+  #safeField(f) -> {
+    (c1, w1) = enter_field_access(ctx, f.receiver, f.field, true, fact, sp, work);
+    (c1, w1, vals)
+  },
+  #with(w) -> {
+    (c1, w1) = enter_with_expr(ctx, w.base, w.updates, fact, sp, work);
+    (c1, w1, vals)
+  },
+  other -> enter_expr_compound(ctx, eid, other, fact, sp, work, vals),
+};
+
+/// Dispatches compound control-flow, facet, call, index, and interpolation expressions.
+local enter_expr_compound(
+  ctx: ZirLowerer,
+  eid: ExprId,
+  expr: Expr,
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) = match expr {
+  #withFacet(_) -> {
+    tag = must_consume_site_tag(eid);
+    base = unwrap_facet_chain(ctx.ast, eid);
+    w1 = match parse_must_consume_facet(ctx.ast, eid, tag, ctx.interner) {
+      #none -> work.push(#enterExpr(base)),
+      _ -> work.push(#finishMustConsume(tag, sp)).push(#enterExpr(base)),
+    };
+    (ctx, w1, vals)
+  },
+  #block(b) -> {
+    sl = block_stmt_slice_full(ctx.ast, eid);
+    (ctx, work.push(#enterBlock(sl, b.tail, #none, fact, sp)), vals)
+  },
+  #lambda(l) -> (ctx, work.push(#enterLambda(l.params, l.body, fact, sp)), vals),
+  #if(ix) -> enter_if_expr(ctx, ix.cond, ix.then_branch, ix.else_branch, fact, sp, work, vals),
+  #else(el) -> enter_else_expr(ctx, el.expr, el.arms, fact, sp, work, vals),
+  #match(m) -> {
+    sty = match typed_expr_type(ctx.typed, m.scrutinee) { #none -> ctx.typed.arena.any, t -> t };
+    mst = MatchBuildState(
+      parent: ctx.cur_region,
+      scrutinee: 0,
+      scrutinee_ty: sty,
+      arms: m.arms,
+      idx: 0,
+      pending_gammas: [],
+      active_then: #none,
+      out_fact: fact,
+      span: sp,
+    );
+    (ctx, work.push(#stepMatch(mst)).push(#enterExpr(m.scrutinee)), vals)
+  },
+  #call(c) -> enter_call_or_special(ctx, eid, c.callee, #none, c.args, fact, sp, work, vals),
+  #methodCall(mc) -> enter_call_or_special(ctx, eid, eid, mc.receiver, mc.args, fact, sp, work, vals),
+  #index(ix) -> enter_index_expr(ctx, eid, ix.receiver, ix.index, fact, sp, work, vals),
+  #parBool(pb) -> {
+    pst = ZirParBoolStep(
+      eid:,
+      op: pb.op,
+      operands: pb.operands,
+      idx: 0,
+      parent: ctx.cur_region,
+      branches: [],
+      active_mark: #none,
+      fact:,
+      span: sp,
+    );
+    (ctx, work.push(#parBool(pst)), vals)
+  },
+  #stringInterp(si) -> {
+    holes = collect_interp_holes(si.parts);
+    (ctx, push_exprs_rev(work.push(#finishInterp(eid, holes.len, fact, sp)), holes), vals)
+  },
+  #annotated(an) -> (ctx, work.push(#enterExpr(an.expr)), vals),
+  _ -> (ctx with { err = #unsupportedExpr("expression", sp) }, work, vals),
+};
+
+/// Enters an `#else` chain opening its `#elseBody` region.
+local enter_else_expr(
+  ctx: ZirLowerer,
+  base: ExprId,
+  arms: [ElseArm],
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  (c1, body_rid, _) = zir_create_region(ctx, #elseBody, []);
+  mk = zir_scope_mark(c1);
+  bty = match typed_expr_type(c1.typed, base) { #none -> c1.typed.arena.any, t -> t };
+  est = ElseBuildState(
+    parent: ctx.cur_region,
+    body_rid:,
+    body_mark: mk,
+    base_ty: bty,
+    base_done: false,
+    arms:,
+    pending_tags: [],
+    arm_idx: 0,
+    seen_atoms: Set(),
+    zir_arms: [],
+    default_arm: #none,
+    active_handler: #none,
+    out_fact: fact,
+    span: sp,
+  );
+  (c1 with { cur_region = body_rid }, work.push(#stepElse(est)).push(#enterExpr(base)), vals)
+}
+
+/// Enters `#index(receiver, index)` using its checked `CollectionOp` or `#arrayGet`.
+local enter_index_expr(
+  ctx: ZirLowerer,
+  eid: ExprId,
+  receiver: ExprId,
+  index: ExprId,
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) = match typed_coll_op(ctx.typed, eid) {
+  #none -> {
+    step = CollStep(call_id: eid, op: #arrayGet, count: 2, fact:, span: sp);
+    (ctx, work.push(#coll(step)).push(#enterExpr(index)).push(#enterExpr(receiver)), vals)
+  },
+  cop -> {
+    (c1, w1) = enter_coll_op(ctx, eid, cop, receiver, [], fact, sp, work);
+    (c1, w1.push(#enterExpr(index)), vals)
+  },
+};
+
+/// Dispatches calls through remap / R3 / collection-op specializations before falling back to `enter_call`.
+local enter_call_or_special(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  callee: ExprId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  match typed_remap_plan(ctx.typed, call_id) {
+    #none -> match typed_order_plan(ctx.typed, call_id) {
+      #none -> match typed_scan_plan(ctx.typed, call_id) {
+        #none -> match typed_join_plan(ctx.typed, call_id) {
+          #none -> match typed_coll_op(ctx.typed, call_id) {
+            #none -> {
+              (c1, w1) = enter_call(ctx, call_id, callee, receiver, args, fact, sp, work);
+              (c1, w1, vals)
+            },
+            cop -> {
+              (c1, w1) = enter_coll_op(ctx, call_id, cop, receiver, args, fact, sp, work);
+              (c1, w1, vals)
+            },
+          },
+          jp -> {
+            (c1, w1) = enter_r3_join(ctx, call_id, jp, receiver, args, fact, sp, work);
+            (c1, w1, vals)
+          },
+        },
+        sp_p -> {
+          (c1, w1) = enter_r3_scan(ctx, call_id, sp_p, receiver, args, fact, sp, work);
+          (c1, w1, vals)
+        },
+      },
+      op_p -> {
+        (c1, w1) = enter_r3_order(ctx, call_id, op_p, receiver, args, fact, sp, work);
+        (c1, w1, vals)
+      },
+    },
+    rp -> {
+      (c1, w1) = enter_remap_op(ctx, call_id, rp, receiver, args, fact, sp, work);
+      (c1, w1, vals)
+    },
+  }
+}
+
+/// Enters `#if` with dead-branch literal pruning.
+local enter_if_expr(
+  ctx: ZirLowerer,
+  cond: ExprId,
+  then_b: ExprId,
+  else_b: ExprId | #none,
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) = match pruned_literal_if_live_branch(
+  ctx.ast,
+  ctx.typed,
+  cond,
+  then_b,
+  else_b,
+) {
+  #some(live_opt) -> match live_opt {
+    #none -> {
+      (c1, uv) = zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), sp);
+      (c1, work, vals.push(uv))
+    },
+    live -> (ctx, work.push(#enterExpr(live)), vals),
+  },
+  #none -> {
+    es: BranchSpec = match else_b { #none -> #unit, eb -> #expr(eb) };
+    (ctx, work.push(#afterIfCond(#expr(then_b), es, fact, sp)).push(#enterExpr(cond)), vals)
+  },
+};
+
+/// Enters binary operator (`&&`, `||`, `><`, or direct primitive).
+local enter_binary_expr(
+  ctx: ZirLowerer,
+  eid: ExprId,
+  op: BinOp,
+  lhs: ExprId,
+  rhs: ExprId,
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) = match op {
+  #and -> if is_pruned_short_circuit_rhs(ctx.ast, ctx.typed, op, lhs, rhs) {
+    (ctx, work.push(#enterExpr(lhs)), vals)
+  } else { (ctx, work.push(#afterShortCircuitLhs(true, rhs, fact, sp)).push(#enterExpr(lhs)), vals) },
+  #or -> if is_pruned_short_circuit_rhs(ctx.ast, ctx.typed, op, lhs, rhs) {
+    (ctx, work.push(#enterExpr(lhs)), vals)
+  } else { (ctx, work.push(#afterShortCircuitLhs(false, rhs, fact, sp)).push(#enterExpr(lhs)), vals) },
+  #reduce -> {
+    rst = ZirReduceStep(eid:, rhs:, has_lhs: false, lhs_val: 0, fact:, span: sp);
+    (ctx, work.push(#reduce(rst)).push(#enterExpr(lhs)), vals)
+  },
+  _ -> (ctx, work.push(#finishBinary(op, fact, sp)).push(#enterExpr(rhs)).push(#enterExpr(lhs)), vals),
+};
+
+/// Resolves `#name(sym)` against local `def_values` or lexical `scope_syms`.
+local enter_name_expr(
+  ctx: ZirLowerer,
+  eid: ExprId,
+  sym: SymId,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  def_opt = match resolved_expr_res(ctx.resolved, eid) {
+    #resSingle(d) -> d,
+    _ -> ctx.scope_syms.get(sym.raw) else #notFound -> #none,
+  };
+  match def_opt {
+    #none -> (ctx with { err = #unresolvedBinding(sym, sp) }, work, vals),
+    d -> match ctx.def_values.get(d.raw) {
+      #notFound -> (ctx with { err = #unresolvedBinding(sym, sp) }, work, vals),
+      vid -> (ctx, work, vals.push(vid)),
+    },
+  }
+}
+
+/// Emits an integer, rational, float, or string literal constant node.
+local emit_lit_expr(
+  ctx: ZirLowerer,
+  kind: #intLit(SymId) | #ratLit(SymId) | #floatLit(SymId) | #strLit(SymId),
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  sym = match kind { #intLit(s) -> s, #ratLit(s) -> s, #floatLit(s) -> s, #strLit(s) -> s };
+  raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+  match kind {
+    #intLit(_) -> match parse_int_lexeme(raw, false) {
+      #none -> (ctx with { err = #invalidLiteral("int", sp) }, work, vals),
+      n -> emit_const_push(ctx, #int(n), fact, sp, work, vals),
+    },
+    #ratLit(_) -> match parse_rat_lit(raw) {
+      #none -> (ctx with { err = #invalidLiteral("rat", sp) }, work, vals),
+      rv -> emit_const_push(ctx, #rat(rv), fact, sp, work, vals),
+    },
+    #floatLit(_) -> match fact.ty {
+      #f32 -> match parse_f32_lexeme(raw, false) {
+        #none -> (ctx with { err = #invalidLiteral("float", sp) }, work, vals),
+        fv -> emit_const_push(ctx, #f32(fv), fact, sp, work, vals),
+      },
+      _ -> match parse_float_lexeme(raw, false) {
+        #none -> (ctx with { err = #invalidLiteral("float", sp) }, work, vals),
+        (fv, _) -> emit_const_push(ctx, #f64(fv), fact, sp, work, vals),
+      },
+    },
+    #strLit(_) -> match unescape_string_lit(raw) {
+      #none -> (ctx with { err = #invalidLiteral("string", sp) }, work, vals),
+      s -> emit_const_push(ctx, #str(s), fact, sp, work, vals),
+    },
+  }
+}
+
+/// Emits one ZIR `ConstVal` and pushes its SSA `ValueId` onto [vals].
+local emit_const_push(
+  ctx: ZirLowerer,
+  cv: ConstVal,
+  fact: EdgeFact,
+  sp: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  (c1, vid) = zir_emit_const(ctx, ctx.cur_region, cv, fact, sp);
+  (c1, work, vals.push(vid))
+}
+
+/// Schedules one block statement [sid] onto [work].
+///
+/// Mirrors `exec_stmt`.
+exec_stmt(ctx: ZirLowerer, sid: StmtId, work: [LowerStep]) -> (ZirLowerer, [LowerStep]) {
+  sp = match arena_stmt_span(ctx.ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_stmt(ctx.ast, sid) {
+    #bind(b) -> (ctx, work.push(#finishBindStmt(b.targets, sp)).push(#enterExpr(b.value))),
+    #expr(e) -> (ctx, work.push(#popDiscard).push(#enterExpr(e))),
+    #return(vs) -> {
+      w0 = work.push(#finishReturnStmt(vs.len, edge_fact_typed(#unknown), sp));
+      (ctx, push_exprs_rev(w0, vs))
+    },
+    _ -> (ctx, work),
+  }
+}
+
+/// Finalizes an `expr is [not] T` check after evaluating the tested expression onto [vals].
+///
+/// Mirrors `finish_is`.
+finish_is(ctx: ZirLowerer, negated: bool, kind: IsTestKind, fact: EdgeFact, sp: Span, vals: [ValueId]) -> (
+  ZirLowerer,
+  [ValueId],
+) {
+  (v_rest, val) = pop_val(vals);
+  bf = edge_fact_typed(#bool);
+  (c1, res_v) = match kind {
+    #constBool(b) -> zir_emit_const(ctx, ctx.cur_region, #bool(b), bf, sp),
+    #atom(tag) -> {
+      (ca, hit) = zir_emit_prim(ctx, ctx.cur_region, #atomIs(tag), [val], bf, sp);
+      if negated then zir_emit_prim(ca, ca.cur_region, #not, [hit], fact, sp) else (ca, hit)
+    },
+    #intervalSet(_) -> zir_emit_const(ctx, ctx.cur_region, #bool(!negated), fact, sp),
+  };
+  (c1, v_rest.push(res_v))
+}
+
+/// Pushes `#enterExpr(e)` in reverse order.
+local push_exprs_rev(work: [LowerStep], xs: [ExprId]) -> [LowerStep] = loop i {
+  initial .w = work;
+  while i < xs.len;
+  w' = w.push(#enterExpr(xs[xs.len - 1 - i] else #outOfBounds -> -1));
+}.w;
+
+/// Collects hole `ExprId`s from `#stringInterp` parts.
+local collect_interp_holes(parts: [StringPart]) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [];
+  while i < parts.len;
+  out' = match parts[i] else #outOfBounds -> #literal(SymId(raw: 0)) { #hole(e) -> out.push(e), _ -> out };
+}.out;

@@ -1,0 +1,55 @@
+//! Kernel-oracle lowering for `IndexedDef` (`a[i in 0..<n] = expr [with ...]`) into `Term::Fam` / `Term::Gen`
+//! terms matching `indexed_sched` hyperplane order.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{TermArena, term_alloc_spanned};
+
+import kernel.value_types.{TermId, ValArena, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.lower_local_decl.indexed_sched.{AxisBound};
+
+/// Emits a kernel `Term::Fam` over constant integer interval `[ab.lo ..< ab.hi_excl)` binding [ab.var].
+///
+/// Mirrors `lower_kindexed_1d` in `indexed_kernel.rs`.
+///
+/// ## Params
+/// - [va]: Active kernel `ValArena`.
+/// - [ta]: Active kernel `TermArena`.
+/// - [ab]: Constant `AxisBound`.
+/// - [body_term]: Element kernel `TermId`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Triple `(updated_va, updated_ta, fam_term_id)`.
+emit_kernel_indexed_fam(va: ValArena, ta: TermArena, ab: AxisBound, body_term: TermId, span: Span) -> (
+  ValArena,
+  TermArena,
+  TermId,
+) {
+  (va1, lo_v) = val_int(va, int_from_zed(ab.lo));
+  (va2, hi_v) = val_int(va1, int_from_zed(ab.hi_excl));
+  (ta1, lo_t) = term_alloc_spanned(ta, #lit(lo_v), span);
+  (ta2, hi_t) = term_alloc_spanned(ta1, #lit(hi_v), span);
+  (ta3, dom_t) = term_alloc_spanned(ta2, #range(lo_t, hi_t, false), span);
+  (ta4, fam_t) = term_alloc_spanned(ta3, #fam(dom_t, ab.var, body_term), span);
+  (va2, ta4, fam_t)
+}
+
+/// Wraps a kernel family term [fam_term] with one constant boundary override `k -> v` via `#mapSet`.
+emit_kernel_indexed_boundary(
+  ta: TermArena,
+  fam_term: TermId,
+  key_term: TermId,
+  val_term: TermId,
+  span: Span,
+) -> (TermArena, TermId) = term_alloc_spanned(ta, #prim(#mapSet, [fam_term, key_term, val_term]), span);
+
+/// Returns a synthetic loop variable symbol for multi-axis kernel lowering.
+indexed_kernel_axis_sym(base: SymId, axis: int) -> SymId = SymId(raw: base.raw + axis);

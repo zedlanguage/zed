@@ -1,0 +1,33 @@
+//! Two-phase kernel call-argument evaluation preserving strict written evaluation order before scattering
+//! into formal parameter slots (`R9-04c`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_call_args.rs
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.{ArgSource};
+
+import check.elab.kernel_bridge_step.{KCallKind, KStep, KernelLowerer};
+
+/// Schedules two-phase kernel argument evaluation for call [call_id] onto [work].
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_call_args.rs::enter_kernel_two_phase_call`.
+enter_kernel_two_phase_call(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  kind: KCallKind,
+  sources: [ArgSource],
+  span: Span,
+  work: [KStep],
+) -> (KernelLowerer, [KStep]) {
+  w0 = work.push(#finishCall(call_id, kind, sources.len, span));
+  w1 = loop i {
+    initial .w = w0;
+    while i < sources.len;
+    src = sources[sources.len - 1 - i] else #outOfBounds -> #expr(-1);
+    w' = w.push(#evalArg(src));
+  }.w;
+  (ctx, w1)
+}
