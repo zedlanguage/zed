@@ -1,0 +1,341 @@
+//! Call-graph edge wiring, per-node summary computation, exact cyclic-SCC worklist solver, and monotone
+//! closure-capture / lambda-parameter fixed-point convergence (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/closure.rs
+
+import check.shared_s1.effects.{effect_table_is_branch_dead, push_non_block_children, push_stmt_body_exprs};
+
+import check.shared_s1.typed_ctx.{resolved_call_arg_pun, resolved_expr_lookup};
+
+import check.taint.closure_a.{compute_node_summary, seed_closure_worklist};
+
+import check.taint.defaults.{wire_omitted_param_default_edges};
+
+import check.taint.field_flow.{collect_def_fn_targets, resolve_call_nodes, resolve_method_nodes};
+
+import check.taint.flow_worklist.{join_summary, summary_changed};
+
+import check.taint.param_mask.{outer_captures_empty, outer_captures_eq, param_mask_empty, param_mask_eq};
+
+import check.taint.path_map_a.{PathIntEntry};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{TaintSummary, taint_node_key_str, taint_summary_clean};
+
+import check.taint.sink_nested.{collect_expr_all_fn_nids, collect_expr_fn_targets};
+
+import check.taint.struct_defaults_a.{wire_omitted_struct_default_edges};
+
+import check.taint.transfer_a.{TaintVal};
+
+import ds.graph.{DiGraph, DiGraphBuilder, digraph_builder_add_edge};
+
+import ds.id.{NodeId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Enqueues unqueued node IDs from [items] into `(iq, queue)`.
+///
+/// ## Params
+/// - [items]: Candidate node IDs.
+/// - [n]: Node count bound.
+/// - [iq]: Current in-queue flags.
+/// - [queue]: Current queue.
+///
+/// ## Returns
+/// `(next_iq, next_queue)` pair.
+local enqueue_node_list(items: [int], n: int, iq: [bool], queue: [int]) -> ([bool], [int]) {
+  w = loop k {
+    initial .f = iq;
+    initial .q = queue;
+    while k < items.len;
+    id = items[k] else #outOfBounds -> -1;
+    if id >= 0 && id < n && !(f[id] else #outOfBounds -> true) {
+      f' = f.set(id, true) else #outOfBounds -> [];
+      q' = q.push(id);
+    };
+  };
+  (w.f, w.q)
+}
+
+/// Monotone closure-capture and lambda-parameter flow worklist (`O(1)` skip when no lambdas/nesting).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [graph]: Call graph.
+/// - [summaries]: Post-SCC summaries.
+///
+/// ## Returns
+/// `(next_b, converged_summaries)` pair.
+converge_closure_and_var_flows(b: TaintBuilder, graph: DiGraph, summaries: [TaintSummary]) -> (
+  TaintBuilder,
+  [TaintSummary],
+) {
+  n = b.nodes.len;
+  nested = loop i {
+    initial .ns: [int] = [];
+    while i < n;
+    is_lam = match taint_builder_node(b, i).key { #lambdaKey(_) -> true, _ -> false };
+    has_par = match b.node_parent[i] else #outOfBounds -> #none { #none -> false, _ -> true };
+    if is_lam || has_par {
+      ns' = ns.push(i);
+    };
+  }.ns;
+  if nested.len == 0 && b.dirty_nodes.len == 0 { (b, summaries) } else {
+    (rev, iq_init, q_init) = seed_closure_worklist(b, graph, nested);
+    run = loop {
+      initial .cur = b with { dirty_nodes = [] };
+      initial .sums = summaries;
+      initial ev: Map(int, TaintVal) = Map();
+      initial ek: [ExprId] = [];
+      initial in_q = iq_init;
+      initial queue = q_init;
+      initial head = 0;
+      while head < queue.len;
+      nid = queue[head] else #outOfBounds -> 0;
+      iq_a = if nid < in_q.len then (in_q.set(nid, false) else #outOfBounds -> []) else in_q;
+      prev_cap = cur.node_captured_pmask[nid] else #outOfBounds -> outer_captures_empty();
+      prev_ret = cur.node_ret_pmask[nid] else #outOfBounds -> param_mask_empty();
+      prev_sink = cur.node_sink_pmask[nid] else #outOfBounds -> param_mask_empty();
+      prev_pfc = (cur.node_param_fn_calls[nid] else #outOfBounds -> []).len;
+      prev_opfc = (cur.node_outer_param_fn_calls[nid] else #outOfBounds -> []).len;
+      (c1, raw, ev1, ek1) = compute_node_summary(cur with { ret_env_changed = false }, nid, sums, ev, ek);
+      old_sum = sums[nid] else #outOfBounds -> taint_summary_clean();
+      joined = join_summary(old_sum, raw);
+      cap_chg = !outer_captures_eq(
+        c1.node_captured_pmask[nid] else #outOfBounds -> outer_captures_empty(),
+        prev_cap,
+      )
+        || !param_mask_eq(c1.node_ret_pmask[nid] else #outOfBounds -> param_mask_empty(), prev_ret)
+        || !param_mask_eq(c1.node_sink_pmask[nid] else #outOfBounds -> param_mask_empty(), prev_sink)
+        || (c1.node_param_fn_calls[nid] else #outOfBounds -> []).len != prev_pfc
+        || (c1.node_outer_param_fn_calls[nid] else #outOfBounds -> []).len != prev_opfc
+        || c1.ret_env_changed;
+      (sums2, iq_b, q_b) = if summary_changed(old_sum, joined) || cap_chg {
+        sx = if nid < sums.len then (sums.set(nid, joined) else #outOfBounds -> []) else sums;
+        (iq1, q1) = enqueue_node_list(rev[nid] else #outOfBounds -> [], n, iq_a, queue);
+        (iq_p, q_p) = match c1.node_parent[nid] else #outOfBounds -> #none {
+          #none -> (iq1, q1),
+          par -> enqueue_node_list([par], n, iq1, q1),
+        };
+        (sx, iq_p, q_p)
+      } else { (sums, iq_a, queue) };
+      (iq_c, q_c) = enqueue_node_list(c1.dirty_nodes, n, iq_b, q_b);
+      cur' = c1 with { dirty_nodes = [] };
+      sums' = sums2;
+      ev' = ev1;
+      ek' = ek1;
+      in_q' = iq_c;
+      queue' = q_c;
+      head' = head + 1;
+    };
+    (run.cur, run.sums)
+  }
+}
+
+/// Adds directed edges `caller -> t` for all node indices in [targets].
+///
+/// ## Params
+/// - [gb]: Call graph builder.
+/// - [caller]: Source node index.
+/// - [targets]: Target node indices.
+///
+/// ## Returns
+/// Updated [DiGraphBuilder].
+local add_edge_list(gb: DiGraphBuilder, caller: int, targets: [int]) -> DiGraphBuilder = loop i {
+  initial .g = gb;
+  while i < targets.len;
+  g' = digraph_builder_add_edge(g, NodeId(raw: caller), NodeId(raw: targets[i] else #outOfBounds -> -1));
+}.g;
+
+/// Adds edges to each callee and its omitted parameter defaults.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [callees]: Callee node IDs.
+/// - [args]: Call AST arguments.
+/// - [param_offset]: Receiver offset.
+/// - [caller]: Caller node index.
+/// - [gb]: Call graph builder.
+///
+/// ## Returns
+/// Updated [DiGraphBuilder].
+local wire_callee_list_edges(
+  b: TaintBuilder,
+  callees: [int],
+  args: [CallArg],
+  param_offset: int,
+  caller: int,
+  gb: DiGraphBuilder,
+) -> DiGraphBuilder = loop i {
+  initial .g = gb;
+  while i < callees.len;
+  c = callees[i] else #outOfBounds -> -1;
+  g1 = digraph_builder_add_edge(g, NodeId(raw: caller), NodeId(raw: c));
+  g' = wire_omitted_param_default_edges(b, c, args, param_offset, caller, g1);
+}.g;
+
+/// Adds edges to callable nodes passed inside explicit or punned call arguments.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Call expression handle.
+/// - [args]: Call AST arguments.
+/// - [caller]: Caller node index.
+/// - [gb]: Call graph builder.
+///
+/// ## Returns
+/// Updated [DiGraphBuilder].
+local wire_call_arg_edges(
+  b: TaintBuilder,
+  eid: ExprId,
+  args: [CallArg],
+  caller: int,
+  gb: DiGraphBuilder,
+) -> DiGraphBuilder = loop idx {
+  initial .g = gb;
+  while idx < args.len;
+  a = args[idx] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  fns = match a.value {
+    #none -> match resolved_call_arg_pun(b.resolved, eid, idx) {
+      #resSingle(d) -> {
+        f0 = collect_def_fn_targets(b, d, []);
+        match b.flows.local_field_fns.get(d.raw) {
+          #notFound -> f0,
+          ff -> {
+            def_ie: PathIntEntry = PathIntEntry(path: [], vals: []);
+            loop j {
+              initial .acc = f0;
+              while j < ff.entries.len;
+              acc' = acc.concat((ff.entries[j] else #outOfBounds -> def_ie).vals);
+            }.acc
+          },
+        }
+      },
+      _ -> [],
+    },
+    v -> collect_expr_all_fn_nids(b, v, resolve_call_nodes(b, v, v, [])),
+  };
+  g' = add_edge_list(g, caller, fns);
+}.g;
+
+/// Wires direct call, method, infix, omitted-default, and argument edges for one expression [eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Expression handle.
+/// - [expr]: AST expression node.
+/// - [caller]: Caller node index.
+/// - [gb]: Call graph builder.
+///
+/// ## Returns
+/// Updated [DiGraphBuilder].
+local wire_expr_call_edges(
+  b: TaintBuilder,
+  eid: ExprId,
+  expr: Expr,
+  caller: int,
+  gb: DiGraphBuilder,
+) -> DiGraphBuilder = match expr {
+  #call(c) -> {
+    c0 = resolve_call_nodes(b, eid, c.callee, []);
+    callees = if c0.len == 0 then collect_expr_fn_targets(b, c.callee, []) else c0;
+    g0 = if callees.len == 0 then wire_omitted_struct_default_edges(b, c.callee, c.args, caller, gb) else gb;
+    g1 = wire_callee_list_edges(b, callees, c.args, 0, caller, g0);
+    wire_call_arg_edges(b, eid, c.args, caller, g1)
+  },
+  #methodCall(mc) -> {
+    callees = resolve_method_nodes(b, eid, mc.method, []);
+    g1 = wire_callee_list_edges(b, callees, mc.args, 1, caller, gb);
+    rv_fns = collect_expr_all_fn_nids(b, mc.receiver, []);
+    g2 = add_edge_list(g1, caller, rv_fns);
+    wire_call_arg_edges(b, eid, mc.args, caller, g2)
+  },
+  #mutMethodCall(mc) -> {
+    callees = resolve_method_nodes(b, eid, mc.method, []);
+    g1 = wire_callee_list_edges(b, callees, mc.args, 1, caller, gb);
+    rv_fns = collect_expr_all_fn_nids(b, mc.receiver, []);
+    g2 = add_edge_list(g1, caller, rv_fns);
+    wire_call_arg_edges(b, eid, mc.args, caller, g2)
+  },
+  #infixCall(ic) -> {
+    callees = resolve_call_nodes(b, eid, #none, []);
+    g1 = add_edge_list(gb, caller, callees);
+    lfns = collect_expr_all_fn_nids(b, ic.lhs, resolve_call_nodes(b, ic.lhs, ic.lhs, []));
+    rfns = collect_expr_all_fn_nids(b, ic.rhs, resolve_call_nodes(b, ic.rhs, ic.rhs, []));
+    add_edge_list(add_edge_list(g1, caller, lfns), caller, rfns)
+  },
+  #name(_) -> match resolved_expr_lookup(b.resolved, eid) {
+    #resSingle(d) -> match b.value_bind_nodes.get(d.raw) {
+      #notFound -> match b.node_idx.get(taint_node_key_str(#defKey(d))) {
+        #notFound -> gb,
+        fnid -> if fnid != caller then digraph_builder_add_edge(
+          gb,
+          NodeId(raw: caller),
+          NodeId(raw: fnid),
+        ) else gb,
+      },
+      vnid -> digraph_builder_add_edge(gb, NodeId(raw: caller), NodeId(raw: vnid)),
+    },
+    _ -> gb,
+  },
+  _ -> gb,
+};
+
+/// Wires live call-graph edges from [caller] across expression tree [body] into [gb].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [body]: Root expression handle.
+/// - [caller]: Caller node index.
+/// - [gb]: Call graph builder.
+///
+/// ## Returns
+/// Updated [DiGraphBuilder].
+add_live_call_edges(b: TaintBuilder, body: ExprId, caller: int, gb: DiGraphBuilder) -> DiGraphBuilder = loop {
+  initial stack: [ExprId] = [body];
+  initial .g = gb;
+  while stack.len > 0;
+  eid = stack[stack.len - 1] else #outOfBounds -> 0;
+  rest = stack.slice(0, stack.len - 1);
+  if effect_table_is_branch_dead(b.effects, eid) {
+    stack' = rest;
+  } else {
+    (g2, s2) = match arena_expr(b.ast, eid) {
+      #none -> (g, rest),
+      #lambda(_) -> {
+        gx = match b.node_idx.get(taint_node_key_str(#lambdaKey(eid))) {
+          #notFound -> g,
+          lnid -> digraph_builder_add_edge(g, NodeId(raw: caller), NodeId(raw: lnid)),
+        };
+        (gx, rest)
+      },
+      expr -> {
+        g1 = wire_expr_call_edges(b, eid, expr, caller, g);
+        st1 = match expr {
+          #block(blk) -> {
+            s0 = match blk.tail { #none -> rest, t -> rest.push(t) };
+            loop i {
+              initial .acc = s0;
+              while i < blk.stmts.len;
+              acc' = push_stmt_body_exprs(b.ast, blk.stmts[i] else #outOfBounds -> 0, acc);
+            }.acc
+          },
+          _ -> push_non_block_children(expr, rest),
+        };
+        (g1, st1)
+      },
+    };
+    g' = g2;
+    stack' = s2;
+  };
+}.g;

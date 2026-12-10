@@ -1,0 +1,127 @@
+//! Small formatting and comparison adapters for `domains.core_rat.Rat`, `domains.units.ext_rat.Rat`, and
+//! synthetic `span.types.Span` predicates shared across facet/domain checker modules.
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import domains.core_rat as crat;
+
+import domains.units.ext_rat as erat;
+
+import num.error.{NumError};
+
+import num.rat as nrat;
+
+import span.types.{Span, file_id_synthetic};
+
+/// Local alias for `domains.core_rat.Rat`.
+local type CoreRat = crat.Rat;
+
+/// Local alias for `domains.units.ext_rat.Rat`.
+local type ExtRat = erat.Rat;
+
+/// Returns `true` iff [sp] belongs to `file_id_synthetic()`.
+///
+/// ## Params
+/// - [sp]: Source span.
+///
+/// ## Returns
+/// `true` when synthetic.
+s1_span_is_synthetic(sp: Span) -> bool = sp.file.raw == file_id_synthetic().raw;
+
+/// Absolute value of a `domains.core_rat.Rat`.
+///
+/// ## Params
+/// - [r]: Rational value.
+///
+/// ## Returns
+/// Non-negative `CoreRat`.
+crat_abs(r: CoreRat) -> CoreRat = if r.num < 0 then crat.rat_neg(r) else r;
+
+/// Returns `true` iff `r > 0`.
+///
+/// ## Params
+/// - [r]: Rational value.
+///
+/// ## Returns
+/// `r.num > 0`.
+crat_is_positive(r: CoreRat) -> bool = r.num > 0;
+
+/// Returns `true` iff `a <= b`.
+///
+/// ## Params
+/// - [a]: Left rational.
+/// - [b]: Right rational.
+///
+/// ## Returns
+/// `true` when `a <= b`.
+crat_le(a: CoreRat, b: CoreRat) -> bool = match crat.rat_cmp(a, b) { #gt -> false, _ -> true };
+
+/// Returns `true` iff `a < b`.
+///
+/// ## Params
+/// - [a]: Left rational.
+/// - [b]: Right rational.
+///
+/// ## Returns
+/// `true` when `a < b`.
+crat_lt(a: CoreRat, b: CoreRat) -> bool = match crat.rat_cmp(a, b) { #lt -> true, _ -> false };
+
+/// Renders a `domains.core_rat.Rat` as canonical `"num"` or `"num/den"`.
+///
+/// ## Params
+/// - [r]: Rational value.
+///
+/// ## Returns
+/// Canonical string representation.
+crat_to_string(r: CoreRat) -> Utf8String = if r.den == 1 { s1_int_to_str(r.num) } else {
+  s1_int_to_str(r.num) ++ "/" ++ s1_int_to_str(r.den)
+};
+
+/// Renders a `domains.units.ext_rat.Rat` as canonical `"num"` or `"num/den"`.
+///
+/// ## Params
+/// - [r]: Rational value.
+///
+/// ## Returns
+/// Canonical string representation.
+s1_ext_rat_to_string(r: ExtRat) -> Utf8String = if r.den == 1 { s1_int_to_str(r.num) } else {
+  s1_int_to_str(r.num) ++ "/" ++ s1_int_to_str(r.den)
+};
+
+/// Unwraps a `num.rat.Rat | NumError` into `num.rat.Rat`, falling back to `0` on any [NumError].
+///
+/// ## Params
+/// - [res]: Rational result or [NumError].
+///
+/// ## Returns
+/// Exact `num.rat.Rat` or zero.
+nrat_or_zero(res: nrat.Rat | NumError) -> nrat.Rat = match res {
+  #divByZero -> nrat.rat_zero(),
+  #nonPositiveModulus -> nrat.rat_zero(),
+  #negativeExponent -> nrat.rat_zero(),
+  #negativeRoot -> nrat.rat_zero(),
+  #nonPositiveDegree -> nrat.rat_zero(),
+  #exponentOverflow(_) -> nrat.rat_zero(),
+  #modulusOverflow(_) -> nrat.rat_zero(),
+  #invalidFloat -> nrat.rat_zero(),
+  r -> r,
+};
+
+/// Converts a `num.rat.Rat | NumError` into `num.rat.Rat | #none`, collapsing every [NumError] to `#none`.
+///
+/// ## Params
+/// - [res]: Rational result or [NumError].
+///
+/// ## Returns
+/// Exact `num.rat.Rat` or `#none`.
+nrat_as_opt(res: nrat.Rat | NumError) -> nrat.Rat | #none = match res {
+  #divByZero -> #none,
+  #nonPositiveModulus -> #none,
+  #negativeExponent -> #none,
+  #negativeRoot -> #none,
+  #nonPositiveDegree -> #none,
+  #exponentOverflow(_) -> #none,
+  #modulusOverflow(_) -> #none,
+  #invalidFloat -> #none,
+  r -> r,
+};

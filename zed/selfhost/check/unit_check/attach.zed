@@ -1,0 +1,309 @@
+//! Unit attachment (`with units(u)` / `with assumedUnits(u)`), removal (`without units(u)`), and declaration
+//! conflict & 3-position validation (`§2.3`, `§4.1`, `§4.6`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/attach.rs
+
+import check.shared_s1.facet_ops_a.{apply_without_checked};
+
+import check.unit_check.model.{unit_env_resolve_text};
+
+import check.unit_check.model_a.{
+  AssumedUnitPosition,
+  QuantityType,
+  UnitCheckEnv,
+  assumed_pos_is_legal,
+  assumed_pos_label,
+  e_unit_assumed_position,
+  e_unit_duplicate_conflict,
+  e_unit_invalid_without,
+  qty_drop_assumed,
+  unit_env_format_base,
+  unit_env_format_diag,
+};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{GradedUnit, graded_unit_assumed, graded_unit_strict, unit_eq};
+
+import span.types.{Span};
+
+import types.facet.facet_set.{facet_set_attach, facet_set_new};
+
+import types.facet.facet_set_types.{FacetAttachment};
+
+import types.facet.registry.{facet_registry_id_by_name};
+
+/// Declaration-level unit annotation pair (`units` and/or `assumedUnits`).
+///
+/// ## Fields
+/// - [units_text]: Optional explicit `units(...)` text.
+/// - [assumed_units_text]: Optional explicit `assumedUnits(...)` text.
+/// - [position]: Syntactic position of the declaration or type.
+/// - [span]: Source span for diagnostics.
+struct UnitDeclAnnotation {
+  units_text: Utf8String | #none,
+  assumed_units_text: Utf8String | #none,
+  position: AssumedUnitPosition,
+  span: Span,
+}
+
+/// Validates a declaration's `units(u)` / `assumedUnits(u)` clauses (`§4.6`).
+///
+/// Rejects writing BOTH `units(u)` and `assumedUnits(v)`, enforces the exact 3 legal positions for
+/// `assumedUnits(u)`, and resolves `UnitText` in `env.registry`.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [decl]: Declaration unit annotation pair.
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, GradedUnit | #none))` or `#err(DiagDoc)`.
+check_decl_unit_spec(env: UnitCheckEnv, decl: UnitDeclAnnotation, interner: StringInterner) -> #ok(
+  (UnitCheckEnv, StringInterner, GradedUnit | #none),
+)
+  | #err(DiagDoc) = match decl.units_text {
+  #none -> match decl.assumed_units_text {
+    #none -> #ok((env, interner, #none)),
+    a_txt -> match unit_env_resolve_text(env, a_txt, interner, decl.span) {
+      #err(d) -> #err(d),
+      #ok(res) -> {
+        (env1, it1, unit) = res;
+        if !assumed_pos_is_legal(decl.position) {
+          base_s = unit_env_format_base(env1, unit, it1);
+          d0 = diag_with_note(
+            diag_error(
+              e_unit_assumed_position(),
+              decl.span,
+              "`assumedUnits(\""
+                ++ a_txt
+                ++ "\")` is not permitted in "
+                ++ assumed_pos_label(decl.position)
+                ++ " position",
+            ),
+            "`assumedUnits(u)` is legal only on (1) a parameter or struct field, (2) a parenthesized"
+              ++ " morphism key type, or (3) a result type",
+          );
+          #err(
+            diag_with_repair(
+              d0,
+              RepairOption(
+                description: "use strict `with units(\"" ++ base_s ++ "\")`",
+                edits: [TextEdit(span: decl.span, replacement: "with units(\"" ++ base_s ++ "\")")],
+                safety: #behaviorPreserving,
+              ),
+            ),
+          )
+        } else { #ok((env1, it1, graded_unit_assumed(unit))) }
+      },
+    },
+  },
+  u_s -> match decl.assumed_units_text {
+    #none -> match unit_env_resolve_text(env, u_s, interner, decl.span) {
+      #err(d) -> #err(d),
+      #ok(res) -> #ok((res[0], res[1], graded_unit_strict(res[2]))),
+    },
+    a_s -> {
+      d0 = diag_with_note(
+        diag_error(
+          e_unit_duplicate_conflict(),
+          decl.span,
+          "cannot write both `units(\""
+            ++ u_s
+            ++ "\")` and `assumedUnits(\""
+            ++ a_s
+            ++ "\")` on one declaration",
+        ),
+        "`assumedUnits(u)` is already a spelling of `units(u)` with the 1-bit assumption flag",
+      );
+      d1 = diag_with_repair(
+        d0,
+        RepairOption(
+          description: "keep strict `units(\"" ++ u_s ++ "\")`",
+          edits: [TextEdit(span: decl.span, replacement: "with units(\"" ++ u_s ++ "\")")],
+          safety: #apiChanging,
+        ),
+      );
+      #err(
+        diag_with_repair(
+          d1,
+          RepairOption(
+            description: "keep `assumedUnits(\"" ++ a_s ++ "\")`",
+            edits: [TextEdit(span: decl.span, replacement: "with assumedUnits(\"" ++ a_s ++ "\")")],
+            safety: #apiChanging,
+          ),
+        ),
+      )
+    },
+  },
+};
+
+/// Checks `base with units(unit_text)` on a value expression (`§2.3.3`, `§4.1`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [base]: Base operand quantity type.
+/// - [unit_text]: Compile-time `UnitText`.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, QuantityType))` or `#err(DiagDoc)`.
+check_with_units(
+  env: UnitCheckEnv,
+  base: QuantityType,
+  unit_text: Utf8String,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((UnitCheckEnv, StringInterner, QuantityType)) | #err(DiagDoc) = match unit_env_resolve_text(
+  env,
+  unit_text,
+  interner,
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok(res) -> {
+    (env1, it1, target) = res;
+    match base.unit {
+      #none -> #ok(
+        (
+          env1,
+          it1,
+          QuantityType(
+            numeric: base.numeric,
+            unit: graded_unit_strict(target),
+            origin: #written,
+            written: unit_text,
+            const_val: base.const_val,
+            int_bounds: base.int_bounds,
+          ),
+        ),
+      ),
+      existing -> if unit_eq(existing.unit, target) {
+        out0 = qty_drop_assumed(base);
+        out1 = match out0.written { #none -> out0 with { written = unit_text }, _ -> out0 };
+        #ok((env1, it1, out1))
+      } else {
+        ex_diag = unit_env_format_diag(env1, existing.unit, it1);
+        tgt_diag = unit_env_format_diag(env1, target, it1);
+        tgt_base = unit_env_format_base(env1, target, it1);
+        d0 = diag_error(
+          e_unit_duplicate_conflict(),
+          span,
+          "conflicting `units` fact: value already carries `"
+            ++ ex_diag
+            ++ "`, cannot overwrite with `"
+            ++ tgt_diag
+            ++ "`",
+        );
+        d1 = if base.origin == #derived {
+          diag_with_note(
+            d0,
+            "a derived unit fact (including `1` from cancellation) is checked for equality by `with"
+              ++ " units(...)` and never overwritten",
+          )
+        } else { d0 };
+        #err(
+          diag_with_repair(
+            d1,
+            RepairOption(
+              description: "convert explicitly via `.to(\"" ++ tgt_base ++ "\")`",
+              edits: [TextEdit(span:, replacement: ".to(\"" ++ tgt_base ++ "\")")],
+              safety: #behaviorPreserving,
+            ),
+          ),
+        )
+      },
+    }
+  },
+};
+
+/// Checks `base without units(unit_text)` (`§2.3.5`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [base]: Base operand quantity type.
+/// - [unit_text]: Exact unit to strip.
+/// - [on_type]: `true` when written on a type rather than a value expression.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, QuantityType))` or `#err(DiagDoc)`.
+check_without_units(
+  env: UnitCheckEnv,
+  base: QuantityType,
+  unit_text: Utf8String,
+  on_type: bool,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((UnitCheckEnv, StringInterner, QuantityType)) | #err(DiagDoc) = match unit_env_resolve_text(
+  env,
+  unit_text,
+  interner,
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok(res) -> {
+    (env1, it1, target) = res;
+    target_base = unit_env_format_base(env1, target, it1);
+    match facet_registry_id_by_name(env1.facets, "units") {
+      #none -> #err(
+        diag_error(e_unit_invalid_without(), span, "prelude `units` facet is missing from registry"),
+      ),
+      units_fid -> {
+        fset0 = facet_set_new();
+        fset1 = match base.unit {
+          #none -> fset0,
+          existing -> {
+            cur_base = unit_env_format_base(env1, existing.unit, it1);
+            orig = if base.origin == #derived then #derived else #written;
+            att = FacetAttachment(facet_id: units_fid, arg: #str(cur_base), origin: orig, site: #none);
+            match facet_set_attach(fset0, env1.facets, att, #none) { #ok(o) -> o.set, #err(_) -> fset0 }
+          },
+        };
+        match apply_without_checked(env1.facets, fset1, units_fid, #str(target_base), on_type, span) {
+          #err(err_doc) -> {
+            d0 = diag_error(e_unit_invalid_without(), span, err_doc.headline);
+            d1 = if !on_type {
+              match base.unit {
+                #none -> d0,
+                existing -> {
+                  cur_base = unit_env_format_base(env1, existing.unit, it1);
+                  cur_diag = unit_env_format_diag(env1, existing.unit, it1);
+                  diag_with_repair(
+                    diag_with_note(d0, "value statically carries `" ++ cur_diag ++ "`"),
+                    RepairOption(
+                      description: "remove the actual unit `without units(\"" ++ cur_base ++ "\")`",
+                      edits: [TextEdit(span:, replacement: "without units(\"" ++ cur_base ++ "\")")],
+                      safety: #behaviorPreserving,
+                    ),
+                  )
+                },
+              }
+            } else { d0 };
+            #err(d1)
+          },
+          #ok(_) -> #ok(
+            (
+              env1,
+              it1,
+              QuantityType(
+                numeric: base.numeric,
+                unit: #none,
+                origin: #unitless,
+                written: #none,
+                const_val: base.const_val,
+                int_bounds: base.int_bounds,
+              ),
+            ),
+          ),
+        }
+      },
+    }
+  },
+};

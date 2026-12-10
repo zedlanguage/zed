@@ -1,0 +1,128 @@
+//! Higher-order collection operand carry rules, exact parameter-call argument gathering, and multi-owner
+//! closure-capture helpers (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/hof_carry.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join, taint_set_le};
+
+import check.taint.param_mask.{
+  outer_captures_empty,
+  outer_captures_join,
+  outer_captures_split_for_caller,
+  param_mask_union,
+};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sinks_a.{
+  TaintViolation,
+  make_sink_violation,
+  taint_config_find_sink,
+  taint_sink_rule_demands_clean_slot,
+};
+
+import check.taint.transfer_a.{TaintVal, taint_val_effective};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Splits `b.node_captured_pmask[callee_nid]` relative to `b.cur_eval_nid` and joins into [dst].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [callee_nid]: Callee node index.
+/// - [dst]: Target taint value.
+///
+/// ## Returns
+/// Updated [TaintVal].
+apply_captured_outer(b: TaintBuilder, callee_nid: int, dst: TaintVal) -> TaintVal {
+  cap = b.node_captured_pmask[callee_nid] else #outOfBounds -> outer_captures_empty();
+  if cap.entries.len == 0 { dst } else {
+    (matched, rem) = outer_captures_split_for_caller(cap, b.cur_eval_nid);
+    dst with {
+      param_mask = param_mask_union(dst.param_mask, matched),
+      outer = outer_captures_join(dst.outer, rem),
+    }
+  }
+}
+
+/// Evaluates a clean-only sink passed as a collection HOF callback.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [name]: Sink name.
+/// - [span]: Callback argument span.
+/// - [recv_val]: Receiver taint value.
+/// - [extra_val]: Extra argument taint value.
+/// - [cb_arg_taints]: Callback argument taint vector.
+/// - [carried_secret]: Carried secret subset.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, result_tv, next_violations)` triple.
+eval_hof_sink_cb(
+  b: TaintBuilder,
+  name: Utf8String,
+  span: Span,
+  recv_val: TaintVal,
+  extra_val: TaintVal,
+  cb_arg_taints: [TaintSet],
+  carried_secret: TaintSet,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  (b1, v1) = match taint_config_find_sink(b.config, name, false) {
+    #none -> (b, violations),
+    sink -> {
+      any_clean = loop s {
+        initial .hit = false;
+        while s < cb_arg_taints.len && !hit;
+        if taint_sink_rule_demands_clean_slot(sink, s) {
+          hit' = true;
+        };
+      }.hit;
+      bx = if any_clean {
+        b with {
+          cur_sink_pmask = param_mask_union(
+            param_mask_union(b.cur_sink_pmask, recv_val.param_mask),
+            extra_val.param_mask,
+          ),
+        }
+      } else { b };
+      vx: [TaintViolation] | #none = match violations {
+        #none -> #none,
+        vs -> loop slot {
+          initial .out = vs;
+          while slot < cb_arg_taints.len;
+          actual = cb_arg_taints[slot] else #outOfBounds -> taint_set_clean();
+          if taint_sink_rule_demands_clean_slot(sink, slot) && !taint_set_le(actual, taint_set_clean()) {
+            out' = out.push(make_sink_violation(sink, slot, actual, span, bx.lattice));
+          };
+        }.out,
+      };
+      (bx, vx)
+    },
+  };
+  res = TaintVal(
+    val: taint_set_join(recv_val.val, taint_val_effective(extra_val)),
+    domain: taint_set_join(recv_val.domain, extra_val.domain),
+    secret: carried_secret,
+    param_mask: param_mask_union(recv_val.param_mask, extra_val.param_mask),
+    outer: outer_captures_join(recv_val.outer, extra_val.outer),
+  );
+  (b1, res, v1)
+}
+
+/// Formats `(lam_eid, slot)` key for `lambda_param_taint` lookup.
+///
+/// ## Params
+/// - [lam_eid]: Lambda expression id.
+/// - [slot]: Parameter slot index.
+///
+/// ## Returns
+/// Injective string key.
+lambda_param_key(lam_eid: ExprId, slot: int) -> Utf8String = s1_int_to_str(lam_eid)
+  ++ ":"
+  ++ s1_int_to_str(slot);

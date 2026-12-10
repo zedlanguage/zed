@@ -1,0 +1,462 @@
+//! Interprocedural HOF parameter-call dispatch, struct-constructor omitted-default evaluation,
+//! call/method/infix sink prechecks, and sink demand propagation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/hof_dispatch.rs
+
+import check.shared_s1.effects.{is_builtin_or_unresolved_callee};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import check.taint.flow_worklist.{is_user_run_method, record_prelude_sanitizer_use};
+
+import check.taint.lattice_a.{taint_set_clean};
+
+import check.taint.sink_demand_a.{
+  is_method_meta,
+  is_ufcs_free_method_sink,
+  map_call_arg_param_indices_mode,
+  map_sink_or_meta_slots,
+  record_and_report_sink,
+  sink_slot_demands_clean,
+  sink_slot_val,
+};
+
+import check.taint.sink_flow.{
+  TaintBuilder,
+  find_sink_decl_nid,
+  find_sink_decl_nid_by_name,
+  taint_builder_node,
+};
+
+import check.taint.sink_flow_a.{CallableMeta, TaintSummary, taint_node_key_str};
+
+import check.taint.sink_nested.{collect_expr_sinks};
+
+import check.taint.sink_unresolved_a.{check_omitted_sink_defaults};
+
+import check.taint.sinks_a.{
+  TaintSinkRule,
+  TaintViolation,
+  taint_config_find_sink,
+  taint_config_is_prelude_sanitizer,
+  taint_sink_rule_demands_clean_slot,
+};
+
+import check.taint.transfer_a.{
+  TaintVal,
+  taint_val_clean,
+  taint_val_effective,
+  taint_val_from_set,
+  taint_val_join,
+};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Checks a free-function sink invocation against [rule], including omitted parameter defaults.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [rule]: Sink rule.
+/// - [decl_nid]: Optional declared sink node index.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [positional]: Indirect positional mode flag.
+/// - [call_span]: Call site span.
+/// - [summaries]: Converged callable summaries.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+check_sink_call(
+  b: TaintBuilder,
+  rule: TaintSinkRule,
+  decl_nid: int | #none,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  positional: bool,
+  call_span: Span,
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  labels = loop i {
+    initial .ls: [SymId | #none] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: call_span);
+    ls' = ls.push(if positional then #none else a.label);
+  }.ls;
+  decl_meta: CallableMeta | #none = match decl_nid { #none -> #none, i -> taint_builder_node(b, i) };
+  skip = match decl_meta { #none -> 0, m -> if is_method_meta(m) then 1 else 0 };
+  plen = match decl_meta { #none -> 0, m -> m.params.len };
+  sup0 = loop i {
+    initial .s: [TaintVal | #none] = [];
+    while i < plen;
+    s' = s.push(#none);
+  }.s;
+  slots = map_sink_or_meta_slots(decl_meta, rule, b.interner, labels, 0);
+  run = loop pos {
+    initial .cur = b;
+    initial .vs = violations;
+    initial .sup = sup0;
+    while pos < args.len;
+    arg = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: call_span);
+    slot = slots[pos] else #outOfBounds -> pos;
+    av = arg_vals[pos] else #outOfBounds -> taint_val_clean();
+    sidx = slot + skip;
+    sup1 = if sidx >= 0 && sidx < sup.len then (sup.set(sidx, av) else #outOfBounds -> []) else sup;
+    eff_lbl: SymId | #none = if positional then #none else arg.label;
+    (c2, v2) = if sink_slot_demands_clean(rule, decl_meta, cur.interner, slot, eff_lbl, 0) {
+      (tv, sp) = sink_slot_val(cur, rule, arg.value, av, arg.span, expr_vals);
+      record_and_report_sink(cur, rule, slot, tv, sp, vs)
+    } else { (cur, vs) };
+    cur' = c2;
+    vs' = v2;
+    sup' = sup1;
+  };
+  check_omitted_sink_defaults(run.cur, rule, decl_nid, run.sup, skip, 0, call_span, summaries, run.vs)
+}
+
+/// Checks a method-syntax sink invocation (handling handle receivers vs UFCS free functions).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [rule]: Sink rule.
+/// - [decl_nid]: Optional declared sink node index.
+/// - [receiver]: Receiver expression handle.
+/// - [recv_val]: Receiver taint value.
+/// - [args]: Method call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [call_span]: Call site span.
+/// - [summaries]: Converged summaries.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+check_method_sink_call(
+  b: TaintBuilder,
+  rule: TaintSinkRule,
+  decl_nid: int | #none,
+  receiver: ExprId,
+  recv_val: TaintVal,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  call_span: Span,
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  decl_meta: CallableMeta | #none = match decl_nid { #none -> #none, i -> taint_builder_node(b, i) };
+  is_decl_m = match decl_meta { #none -> false, m -> is_method_meta(m) };
+  ufcs_free = is_ufcs_free_method_sink(b, rule, is_decl_m, args);
+  (b0, v0) = if ufcs_free && taint_sink_rule_demands_clean_slot(rule, 0) {
+    rsp = match arena_expr_span(b.ast, receiver) { #none -> span_synthetic(), s -> s };
+    (tv, sp) = sink_slot_val(b, rule, receiver, recv_val, rsp, expr_vals);
+    record_and_report_sink(b, rule, 0, tv, sp, violations)
+  } else { (b, violations) };
+  slot_offset = if ufcs_free then 1 else 0;
+  skip = if slot_offset != 0 || is_decl_m then 1 else 0;
+  plen = match decl_meta { #none -> 0, m -> m.params.len };
+  sup0 = loop i {
+    initial .s: [TaintVal | #none] = [];
+    while i < plen;
+    s' = s.push(if i == 0 && (is_decl_m || ufcs_free) then recv_val else #none);
+  }.s;
+  labels = loop i {
+    initial .ls: [SymId | #none] = [];
+    while i < args.len;
+    ls' = ls.push((args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: call_span)).label);
+  }.ls;
+  slots = map_sink_or_meta_slots(decl_meta, rule, b0.interner, labels, slot_offset);
+  run = loop pos {
+    initial .cur = b0;
+    initial .vs = v0;
+    initial .sup = sup0;
+    while pos < args.len;
+    arg = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: call_span);
+    slot = slots[pos] else #outOfBounds -> pos + slot_offset;
+    av = arg_vals[pos] else #outOfBounds -> taint_val_clean();
+    pidx = slot + (if slot_offset == 0 && is_decl_m then 1 else 0);
+    sup1 = if pidx >= 0 && pidx < sup.len then (sup.set(pidx, av) else #outOfBounds -> []) else sup;
+    (c2, v2) = if sink_slot_demands_clean(rule, decl_meta, cur.interner, slot, arg.label, slot_offset) {
+      (tv, sp) = sink_slot_val(cur, rule, arg.value, av, arg.span, expr_vals);
+      record_and_report_sink(cur, rule, slot, tv, sp, vs)
+    } else { (cur, vs) };
+    cur' = c2;
+    vs' = v2;
+    sup' = sup1;
+  };
+  check_omitted_sink_defaults(
+    run.cur,
+    rule,
+    decl_nid,
+    run.sup,
+    skip,
+    slot_offset,
+    call_span,
+    summaries,
+    run.vs,
+  )
+}
+
+/// Checks call-site sinks reachable through [callee].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [callee]: Callee expression handle.
+/// - [targets]: Resolved target node IDs.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [positional]: Indirect positional mode flag.
+/// - [call_span]: Call site span.
+/// - [summaries]: Converged summaries.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+check_call_sinks(
+  b: TaintBuilder,
+  callee: ExprId,
+  targets: [int],
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  positional: bool,
+  call_span: Span,
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  sink_names = collect_expr_sinks(b, callee, []);
+  run = loop i {
+    initial .cur = b;
+    initial .vs = violations;
+    while i < sink_names.len;
+    sn = sink_names[i] else #outOfBounds -> "";
+    (c2, v2) = match taint_config_find_sink(cur.config, sn, false) {
+      #none -> (cur, vs),
+      sink -> {
+        dnid = find_sink_decl_nid(cur, targets, sn);
+        check_sink_call(cur, sink, dnid, args, arg_vals, positional, call_span, summaries, expr_vals, vs)
+      },
+    };
+    cur' = c2;
+    vs' = v2;
+  };
+  (run.cur, run.vs)
+}
+
+/// Checks method-site sink rule if [mname] matches a configured sink (and isn't user `.run()`).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Method call expression handle.
+/// - [mname]: Method name.
+/// - [targets]: Resolved method target node IDs.
+/// - [receiver]: Receiver expression handle.
+/// - [recv_val]: Receiver taint value.
+/// - [args]: Method call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [summaries]: Converged summaries.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+check_method_sink_if_needed(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  mname: Utf8String,
+  targets: [int],
+  receiver: ExprId,
+  recv_val: TaintVal,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) = if is_user_run_method(b, mname, call_eid) {
+  (b, violations)
+} else {
+  match taint_config_find_sink(b.config, mname, true) {
+    #none -> (b, violations),
+    sink -> {
+      call_span = match arena_expr_span(b.ast, call_eid) { #none -> span_synthetic(), s -> s };
+      dnid: int | #none = match b.selected_calls {
+        #none -> find_sink_decl_nid(b, targets, mname),
+        sel -> match sel.get(call_eid) {
+          #notFound -> match find_sink_decl_nid_by_name(b, mname) {
+            #none -> #none,
+            i -> if !is_method_meta(taint_builder_node(b, i)) then i else #none,
+          },
+          did -> match b.node_idx.get(taint_node_key_str(#defKey(did))) {
+            #notFound -> #none,
+            nid -> {
+              m = taint_builder_node(b, nid);
+              if !m.is_value_bind && m.name == mname then nid else #none
+            },
+          },
+        },
+      };
+      check_method_sink_call(
+        b,
+        sink,
+        dnid,
+        receiver,
+        recv_val,
+        args,
+        arg_vals,
+        call_span,
+        summaries,
+        expr_vals,
+        violations,
+      )
+    },
+  }
+};
+
+/// Checks infix call [op] for sink rules or prelude sanitizers.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Infix call expression handle.
+/// - [op]: Operator symbol.
+/// - [synth_args]: Two synthesized call arguments `[lhs, rhs]`.
+/// - [arg_vals]: Evaluated `[lhs_val, rhs_val]`.
+/// - [call_sp]: Call span.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged summaries.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, TaintVal | #none, next_violations)` triple.
+check_infix_sink_or_sanitizer(
+  b: TaintBuilder,
+  eid: ExprId,
+  op: SymId,
+  synth_args: [CallArg],
+  arg_vals: [TaintVal],
+  call_sp: Span,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal | #none, [TaintViolation] | #none) = match interner_resolve(b.interner, op) {
+  #none -> (b, #none, violations),
+  nm -> match taint_config_find_sink(b.config, nm, false) {
+    #none -> if is_builtin_or_unresolved_callee(resolved_expr_lookup(b.resolved, eid), b.resolved.def_kinds)
+      && taint_config_is_prelude_sanitizer(b.config, nm) {
+      lv = arg_vals[0] else #outOfBounds -> taint_val_clean();
+      rv = arg_vals[1] else #outOfBounds -> taint_val_clean();
+      joined = taint_val_join(lv, rv);
+      b1 = match violations {
+        #none -> b,
+        _ -> record_prelude_sanitizer_use(b, nm, call_sp, taint_val_effective(joined)),
+      };
+      sec = if in_cs && b1.config.strict_cryptosafe_secrets then joined.secret else taint_set_clean();
+      (b1, taint_val_from_set(taint_set_clean(), sec), violations)
+    } else { (b, #none, violations) },
+    sink -> {
+      dnid = find_sink_decl_nid_by_name(b, nm);
+      (b1, v1) = check_sink_call(
+        b,
+        sink,
+        dnid,
+        synth_args,
+        arg_vals,
+        false,
+        call_sp,
+        summaries,
+        expr_vals,
+        violations,
+      );
+      (b1, #none, v1)
+    },
+  },
+};
+
+/// Maps call arguments and spans onto parameter slots for callee sink-demand checking.
+///
+/// ## Params
+/// - [meta]: Callee node metadata.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: Indirect by-index mode flag.
+/// - [recv_span]: Receiver span.
+/// - [call_span]: Call span.
+///
+/// ## Returns
+/// Form-2 record `{ sup, sv, sp, extra }`.
+map_sink_demand_slots(
+  meta: CallableMeta,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  call_span: Span,
+) {
+  pcount = meta.params.len;
+  init = loop _i {
+    initial .sup: [bool] = [];
+    initial .sv: [TaintVal] = [];
+    initial .sp: [Span] = [];
+    while _i < pcount;
+    sup' = sup.push(false);
+    sv' = sv.push(taint_val_clean());
+    sp' = sp.push(call_span);
+  };
+  s1 = loop idx {
+    initial .sup = init.sup;
+    initial .sv = init.sv;
+    initial .sp = init.sp;
+    initial .extra: [(int, TaintVal, Span)] = [];
+    while idx < min(param_offset, arg_vals.len);
+    tv = arg_vals[idx] else #outOfBounds -> taint_val_clean();
+    if idx < pcount {
+      cur = sv[idx] else #outOfBounds -> taint_val_clean();
+      sup' = sup.set(idx, true) else #outOfBounds -> [];
+      sv' = sv.set(idx, taint_val_join(cur, tv)) else #outOfBounds -> [];
+      sp' = sp.set(idx, recv_span) else #outOfBounds -> [];
+    } else {
+      extra' = extra.push((idx, tv, recv_span));
+    };
+  };
+  pidxs = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+  def_ca = CallArg(label: #none, value: #none, span: call_span);
+  s2 = loop pos {
+    initial .sup = s1.sup;
+    initial .sv = s1.sv;
+    initial .sp = s1.sp;
+    initial .extra = s1.extra;
+    while pos < args.len;
+    arg = args[pos] else #outOfBounds -> def_ca;
+    pidx = pidxs[pos] else #outOfBounds -> pos + param_offset;
+    if pos + param_offset < arg_vals.len {
+      tv = arg_vals[pos + param_offset] else #outOfBounds -> taint_val_clean();
+      if pidx >= 0 && pidx < pcount {
+        cur = sv[pidx] else #outOfBounds -> taint_val_clean();
+        sup' = sup.set(pidx, true) else #outOfBounds -> [];
+        sv' = sv.set(pidx, taint_val_join(cur, tv)) else #outOfBounds -> [];
+        sp' = sp.set(pidx, arg.span) else #outOfBounds -> [];
+      } else {
+        extra' = extra.push((pidx, tv, arg.span));
+      };
+    };
+  };
+  .sup = s2.sup;
+  .sv = s2.sv;
+  .sp = s2.sp;
+  .extra = s2.extra;
+}

@@ -1,0 +1,210 @@
+//! Shared AST algebra binding types, evaluation steps, type lowering, and iterative container traversal
+//! backing `algebras.ast_check*` (`design/04-05 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras/ast_check_walk.rs
+
+import check.algebras.ast_check_walk_a.{
+  AstAlgebraCheckReport,
+  AstBindingType,
+  extract_ast_interval,
+  extract_type_unit_facet,
+  lower_named_algebra_type,
+  validate_div_alg_unit,
+};
+
+import check.algebras.model.{AlgebraType, DivisionAlgebraKind, alg_type_with_unit};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import domains.units.ext_intern as unit_it_m;
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_ty};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{FieldUpdate, MatchArm, RecordField};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.ty_pat.{TypeArg};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Lowers a surface AST type handle [tid] into an optional [AstBindingType].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [tid]: Surface type handle.
+/// - [ast_it]: AST interner.
+/// - [report]: Current check report.
+///
+/// ## Returns
+/// 4-tuple `(env, unit_it, AstBindingType | #none, report)`. Lowers a bare named scalar or concrete algebra
+/// type (`f64`, `ComplexF64`, `QuatInt`, ...).
+lower_ast_algebra_type(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  tid: AstTypeId,
+  ast_it: AstInterner,
+  report: AstAlgebraCheckReport,
+) -> (UnitCheckEnv, UnitInterner, AstBindingType | #none, AstAlgebraCheckReport) {
+  (env1, ui1, unit, unit_sp, rep1) = extract_type_unit_facet(env, unit_it, ast, tid, ast_it, report);
+  match arena_ty(ast, tid) {
+    #none -> (env1, ui1, #none, rep1),
+    #name(path) -> {
+      sym = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
+      nm = match interner_resolve(ast_it, sym) { #none -> "", s -> s };
+      lower_named_algebra_type(env1, ui1, nm, unit, unit_sp, rep1)
+    },
+    #apply(ap) -> {
+      sym = ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: 0);
+      nm = match interner_resolve(ast_it, sym) { #none -> "", s -> s };
+      kind_opt: DivisionAlgebraKind | #none = match nm {
+        "complex" -> #complex,
+        "Complex" -> #complex,
+        "quat" -> #quat,
+        "Quat" -> #quat,
+        "oct" -> #oct,
+        "Oct" -> #oct,
+        _ -> #none,
+      };
+      match kind_opt {
+        #none -> (env1, ui1, #none, rep1),
+        kind -> if ap.args.len == 0 { (env1, ui1, #none, rep1) } else {
+          a0_ty = (ap.args[0] else #outOfBounds -> TypeArg(name: #none, ty: 0)).ty;
+          (env2, ui2, in_opt, rep2) = lower_ast_algebra_type(env1, ui1, ast, a0_ty, ast_it, rep1);
+          match in_opt {
+            #algebra(in_alg, _) -> {
+              raw_u = match unit { #none -> in_alg.unit, u -> u };
+              (eff_u, rep3) = validate_div_alg_unit(kind, raw_u, unit_sp, env2, ui2, rep2);
+              (
+                env2,
+                ui2,
+                #algebra(
+                  alg_type_with_unit(AlgebraType(kind:, carrier: in_alg.carrier, unit: #none), eff_u),
+                  #none,
+                ),
+                rep3,
+              )
+            },
+            _ -> (env2, ui2, #none, rep2),
+          }
+        },
+      }
+    },
+    #range(r) -> {
+      (env2, ui2, b_opt, rep2) = lower_ast_algebra_type(env1, ui1, ast, r.base, ast_it, rep1);
+      match b_opt {
+        #algebra(ba, _) -> {
+          iv = extract_ast_interval(ast, ast_it, r.low, r.kind, r.high);
+          raw_u = match unit { #none -> ba.unit, u -> u };
+          (env2, ui2, #algebra(alg_type_with_unit(ba, raw_u), iv), rep2)
+        },
+        _ -> (env2, ui2, #none, rep2),
+      }
+    },
+    #array(elem_tid) -> {
+      (env2, ui2, e_opt, rep2) = lower_ast_algebra_type(env1, ui1, ast, elem_tid, ast_it, rep1);
+      match e_opt {
+        #algebra(ea, _) -> {
+          raw_u = match unit { #none -> ea.unit, u -> u };
+          (eff_u, rep3) = validate_div_alg_unit(ea.kind, raw_u, unit_sp, env2, ui2, rep2);
+          (env2, ui2, #array(alg_type_with_unit(ea, eff_u), #none), rep3)
+        },
+        _ -> (env2, ui2, #none, rep2),
+      }
+    },
+    _ -> (env1, ui1, #none, rep1),
+  }
+}
+
+/// Collects child expression handles for container/control expressions in `algebras.ast_check_expr`.
+///
+/// ## Params
+/// - [expr]: Surface AST expression.
+///
+/// ## Returns
+/// Ordered child `[ExprId]` array.
+collect_container_children(expr: Expr) -> [ExprId] = match expr {
+  #tuple(xs) -> xs,
+  #display(d) -> match d {
+    #empty -> [],
+    #set(xs) -> xs,
+    #map(ps) -> loop i {
+      initial .out: [ExprId] = [];
+      while i < ps.len;
+      p = ps[i] else #outOfBounds -> (0, 0);
+      out' = out.push(p[0]).push(p[1]);
+    }.out,
+  },
+  #record(fs) -> {
+    def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    loop i {
+      initial .out: [ExprId] = [];
+      while i < fs.len;
+      f = fs[i] else #outOfBounds -> def_rf;
+      out' = match f.value { #none -> out, v -> out.push(v) };
+    }.out
+  },
+  #match(mx) -> {
+    def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    loop i {
+      initial .out: [ExprId] = [mx.scrutinee];
+      while i < mx.arms.len;
+      a = mx.arms[i] else #outOfBounds -> def_ma;
+      o1 = match a.guard { #none -> out, g -> out.push(g) };
+      out' = o1.push(a.body);
+    }.out
+  },
+  #for(fx) -> {
+    def_fg = ForGen(binders: [], iter: 0, span: span_synthetic());
+    o1 = loop i {
+      initial .out: [ExprId] = [];
+      while i < fx.gens.len;
+      g = fx.gens[i] else #outOfBounds -> def_fg;
+      out' = out.push(g.iter);
+    }.out;
+    o2 = match fx.guard { #none -> o1, g -> o1.push(g) };
+    o2.push(fx.body)
+  },
+  #loop(l) -> [l.body],
+  #field(f) -> [f.receiver],
+  #safeField(f) -> [f.receiver],
+  #readFacet(f) -> [f.receiver],
+  #index(ix) -> [ix.receiver, ix.index],
+  #with(wx) -> {
+    def_fu = FieldUpdate(path: [], value: 0, span: span_synthetic());
+    loop i {
+      initial .out: [ExprId] = [wx.base];
+      while i < wx.updates.len;
+      u = wx.updates[i] else #outOfBounds -> def_fu;
+      out' = out.push(u.value);
+    }.out
+  },
+  #range(r) -> match r.end { #none -> [r.start], e -> [r.start, e] },
+  #stringInterp(si) -> loop i {
+    initial .out: [ExprId] = [];
+    while i < si.parts.len;
+    p = si.parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+    out' = match p { #hole(h) -> out.push(h), #literal(_) -> out };
+  }.out,
+  _ -> [],
+};

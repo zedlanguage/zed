@@ -1,0 +1,118 @@
+//! Surface method and field checking for `sort`, `sortBy`, `sortByDesc`, `chunkBy`, `reverse`, `filter`, and
+//! `.orderedValues` (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/check.rs
+
+import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs};
+
+import check.order.check_a.{
+  check_chunk_by_method,
+  check_filter_method,
+  check_reverse_method,
+  check_sort_by_method,
+  check_sort_method,
+  extract_call_arg_exprs,
+};
+
+import check.order.check_helpers.{extract_order_coll_shape};
+
+import check.order.check_slice.{check_range_arg_slice, check_slice_by_key_method, check_take_drop_method};
+
+import check.order.check_slice_a.{OrderCallCtx, wrap_order_atoms};
+
+import check.order.field_alg.{bytes_shape};
+
+import check.shared_s1.typed_ctx.{ResolvedCallArg};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Checks built-in static-order sequence methods (`sort`, `sortBy`, `sortByDesc`, `chunkBy`, `sliceByKey`,
+/// 1-arg `slice`, `reverse`, `take`, `drop`, `filter`).
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [call_id]: Method call expression handle.
+/// - [method]: Method name symbol.
+/// - [args]: Resolved arguments (`args[0]` is receiver).
+/// - [span]: Call span.
+///
+/// ## Returns
+/// `(next_env, TypeId | #none)` pair.
+try_check_order_method(
+  env: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  call_id: ExprId,
+  method: SymId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (OrderCheckEnv, TypeId | #none) = match interner_resolve(inputs.interner, method) {
+  #none -> (env, #none),
+  mname -> {
+    known = mname == "sort"
+      || mname == "sortBy"
+      || mname == "sortByDesc"
+      || mname == "chunkBy"
+      || mname == "sliceByKey"
+      || mname == "slice"
+      || mname == "reverse"
+      || mname == "take"
+      || mname == "drop"
+      || mname == "filter";
+    if !known || args.len == 0 { (env, #none) } else {
+      recv_arg = args[0]
+        else #outOfBounds -> ResolvedCallArg(label: #none, expr: #none, ty: env.arena.never, span:);
+      rest = args.slice(1, args.len);
+      if mname == "slice" && rest.len != 1 { (env, #none) } else {
+        ra = extract_atoms(env.arena, recv_arg.ty);
+        rp = without_atoms(ra.arena, recv_arg.ty);
+        is_bytes = match arena_get(rp.arena, rp.id) { #bytes -> true, _ -> false };
+        is_set = match arena_get(rp.arena, rp.id) { #set(_) -> true, _ -> false };
+        (ar1, sh_opt) = if is_bytes {
+          (ax, sh) = bytes_shape(rp.arena);
+          (ax, sh)
+        } else { extract_order_coll_shape(rp.arena, rp.id) };
+        match sh_opt {
+          #none -> (env with { arena = ar1 }, #none),
+          shape -> {
+            (recv_expr, arg_exprs) = extract_call_arg_exprs(inputs.ast, call_id);
+            ctx = OrderCallCtx(
+              call_id:,
+              recv_expr:,
+              recv_span: recv_arg.span,
+              pure_r: rp.id,
+              shape:,
+              is_set:,
+              is_bytes:,
+              span:,
+            );
+            e0 = env with { arena = ar1 };
+            (e1, core) = match mname {
+              "sort" -> check_sort_method(e0, inputs, ctx, rest),
+              "sortBy" -> check_sort_by_method(e0, inputs, ctx, rest, arg_exprs, #none),
+              "sortByDesc" -> check_sort_by_method(e0, inputs, ctx, rest, arg_exprs, #desc),
+              "chunkBy" -> check_chunk_by_method(e0, inputs, ctx, rest, arg_exprs),
+              "sliceByKey" -> check_slice_by_key_method(e0, inputs, ctx, rest, arg_exprs),
+              "slice" -> check_range_arg_slice(e0, ctx, rest),
+              "reverse" -> check_reverse_method(e0, ctx, rest),
+              "take" -> check_take_drop_method(e0, ctx, "take", rest),
+              "drop" -> check_take_drop_method(e0, ctx, "drop", rest),
+              "filter" -> check_filter_method(e0, ctx, rest),
+              _ -> (e0, e0.arena.never),
+            };
+            (ar_fin, fin_ty) = wrap_order_atoms(e1.arena, core, ra.id);
+            (e1 with { arena = ar_fin }, fin_ty)
+          },
+        }
+      }
+    }
+  },
+};

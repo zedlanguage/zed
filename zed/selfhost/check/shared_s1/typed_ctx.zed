@@ -1,0 +1,275 @@
+//! Shared checker-context views (`TypedUnitCtx`, `TypeEnvCtx`, `UnitStructTable`, `PunSite`, `CollShape`,
+//! `ResolvedCallArg`, `CollectionOp`, `RemapOpKind`) for facet/domain checker passes.
+//!
+//! Keeps facet/domain checker completely self-contained and conflict-free while directly importing
+//! `syntax.ast`, `types.arena_node`, `resolve.model`, `diag.bag`, `span.types`, and `intern.interner`.
+
+import check.shared_s1.effects.{EffectTable, effect_table_empty};
+
+import diag.bag.{DiagBag, diag_bag_new};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId, DefKind, Resolution};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena.{ty_arena_new};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Site of a punned identifier (struct constructor field, record literal field, or call argument).
+///
+/// ## Fields
+/// - [owner_expr]: Enclosing expression handle.
+/// - [field_sym]: Punned field/argument `SymId.raw`.
+struct PunSite { owner_expr: ExprId, field_sym: int }
+
+/// Struct field default metadata stored in [UnitStructTable].
+///
+/// ## Fields
+/// - [name]: Field symbol id.
+/// - [default_expr]: Optional default expression handle.
+struct StructFieldDefault { name: SymId, default_expr: ExprId | #none }
+
+/// Unit-wide struct field default lookup table used by taint field-flow propagation.
+///
+/// ## Fields
+/// - [fields_by_struct]: Map from struct `SymId.raw` to ordered `[StructFieldDefault]`.
+struct UnitStructTable { fields_by_struct: Map(int, [StructFieldDefault]) }
+
+/// Creates an empty [UnitStructTable].
+///
+/// ## Returns
+/// Empty struct table.
+unit_struct_table_empty() -> UnitStructTable = UnitStructTable(fields_by_struct: Map());
+
+/// Returns declared fields for struct symbol [sym] in [tbl].
+///
+/// ## Params
+/// - [tbl]: Unit struct table.
+/// - [sym]: Struct name symbol id.
+///
+/// ## Returns
+/// Field defaults array (empty when absent).
+unit_struct_fields(tbl: UnitStructTable, sym: SymId) -> [StructFieldDefault] = tbl.fields_by_struct.get(
+  sym.raw,
+)
+  else #notFound -> [];
+
+/// Minimal resolved unit view exposing expression/definition resolutions and definition kinds.
+///
+/// ## Fields
+/// - [expr_resolutions]: Map from `ExprId` to `Resolution`.
+/// - [decl_defs]: Map from `DeclId` to `DefId`.
+/// - [decl_all_defs]: Map from `DeclId` to all bound `[DefId]`s.
+/// - [overload_sets]: Map from overload-set id to candidate `[DefId]`s.
+/// - [call_arg_puns]: Map from `eid * 1024 + arg_idx` to pun `Resolution`.
+/// - [record_field_puns]: Map from `eid * 1024 + field_idx` to pun `Resolution`.
+/// - [def_ids]: Ordered list of all `DefId`s in the unit.
+/// - [def_names]: Map from `DefId.raw` to `SymId`.
+/// - [def_kinds]: Map from `DefId.raw` to `DefKind`.
+/// - [def_spans]: Map from `DefId.raw` to `Span`.
+struct ResolvedUnitCtx {
+  expr_resolutions: Map(int, Resolution),
+  decl_defs: Map(int, DefId),
+  decl_all_defs: Map(int, [DefId]),
+  overload_sets: Map(int, [DefId]),
+  call_arg_puns: Map(int, Resolution),
+  record_field_puns: Map(int, Resolution),
+  def_ids: [DefId],
+  def_names: Map(int, SymId),
+  def_kinds: Map(int, DefKind),
+  def_spans: Map(int, Span),
+}
+
+/// Creates an empty [ResolvedUnitCtx].
+///
+/// ## Returns
+/// Empty resolved context.
+resolved_unit_ctx_empty() -> ResolvedUnitCtx = ResolvedUnitCtx(
+  expr_resolutions: Map(),
+  decl_defs: Map(),
+  decl_all_defs: Map(),
+  overload_sets: Map(),
+  call_arg_puns: Map(),
+  record_field_puns: Map(),
+  def_ids: [],
+  def_names: Map(),
+  def_kinds: Map(),
+  def_spans: Map(),
+);
+
+/// Packs `(expr_id, slot_idx)` into a single deterministic map key.
+///
+/// ## Params
+/// - [eid]: Expression handle.
+/// - [idx]: Positional argument or record field index.
+///
+/// ## Returns
+/// Packed non-negative integer key.
+resolved_pun_key(eid: ExprId, idx: int) -> int = eid * 1024 + idx;
+
+/// Looks up the recorded resolution for expression [eid].
+///
+/// ## Params
+/// - [res]: Resolved unit context.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `Resolution` or `#none`.
+resolved_expr_lookup(res: ResolvedUnitCtx, eid: ExprId) -> Resolution | #none = res.expr_resolutions.get(eid)
+  else #notFound -> #none;
+
+/// Looks up the `DefId` attached to declaration [did].
+///
+/// ## Params
+/// - [res]: Resolved unit context.
+/// - [did]: Declaration handle.
+///
+/// ## Returns
+/// `DefId` or `#none`.
+resolved_decl_def(res: ResolvedUnitCtx, did: int) -> DefId | #none = res.decl_defs.get(did)
+  else #notFound -> #none;
+
+/// Looks up all definitions bound by declaration [did].
+///
+/// ## Params
+/// - [res]: Resolved unit context.
+/// - [did]: Declaration handle.
+///
+/// ## Returns
+/// Bound `[DefId]` array (falls back to `[decl_def]` when present).
+resolved_decl_all_defs(res: ResolvedUnitCtx, did: int) -> [DefId] = match res.decl_all_defs.get(did) {
+  #notFound -> match resolved_decl_def(res, did) { #none -> [], d -> [d] },
+  ds -> ds,
+};
+
+/// Looks up overload candidate definitions for overload-set id [set_id].
+///
+/// ## Params
+/// - [res]: Resolved unit context.
+/// - [set_id]: Overload set identifier.
+///
+/// ## Returns
+/// Candidate `[DefId]` array.
+resolved_overload_candidates(res: ResolvedUnitCtx, set_id: int) -> [DefId] = res.overload_sets.get(set_id)
+  else #notFound -> [];
+
+/// Looks up a punned call-argument resolution at `(call_eid, idx)`.
+///
+/// ## Params
+/// - [res]: Resolved unit context.
+/// - [call_eid]: Enclosing call expression handle.
+/// - [idx]: Argument index.
+///
+/// ## Returns
+/// `Resolution` or `#none`.
+resolved_call_arg_pun(res: ResolvedUnitCtx, call_eid: ExprId, idx: int) -> Resolution
+  | #none = res.call_arg_puns.get(resolved_pun_key(call_eid, idx)) else #notFound -> #none;
+
+/// Looks up a punned record-field resolution at `(rec_eid, idx)`.
+///
+/// ## Params
+/// - [res]: Resolved unit context.
+/// - [rec_eid]: Enclosing record literal expression handle.
+/// - [idx]: Record field index.
+///
+/// ## Returns
+/// `Resolution` or `#none`.
+resolved_record_field_pun(res: ResolvedUnitCtx, rec_eid: ExprId, idx: int) -> Resolution
+  | #none = res.record_field_puns.get(resolved_pun_key(rec_eid, idx)) else #notFound -> #none;
+
+/// Immutable typed-unit context view consumed by facet/domain checker passes (`taint`, `order_facet`,
+/// `inexact`, `quant`, `approx`).
+///
+/// ## Fields
+/// - [arena]: Interned semantic `TypeArena`.
+/// - [expr_types]: Map from `ExprId` to `TypeId`.
+/// - [def_types]: Map from `DefId.raw` to `TypeId`.
+/// - [selected_calls]: Map from call `ExprId` to selected callee `DefId`.
+/// - [effects]: Unit external-effect and dead-branch table.
+/// - [diags]: Accumulated diagnostic bag.
+struct TypedUnitCtx {
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  def_types: Map(int, TypeId),
+  selected_calls: Map(int, DefId),
+  effects: EffectTable,
+  diags: DiagBag,
+}
+
+/// Creates a fresh empty [TypedUnitCtx].
+///
+/// ## Returns
+/// Initialized empty [TypedUnitCtx].
+typed_unit_ctx_empty() -> TypedUnitCtx = TypedUnitCtx(
+  arena: ty_arena_new(),
+  expr_types: Map(),
+  def_types: Map(),
+  selected_calls: Map(),
+  effects: effect_table_empty(),
+  diags: diag_bag_new(),
+);
+
+/// Looks up the inferred type of expression [eid] in [ctx].
+///
+/// ## Params
+/// - [ctx]: Typed unit context.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `TypeId` or `#none`.
+typed_expr_ty(ctx: TypedUnitCtx, eid: ExprId) -> TypeId | #none = ctx.expr_types.get(eid)
+  else #notFound -> #none;
+
+/// Looks up the inferred type of definition [def] in [ctx].
+///
+/// ## Params
+/// - [ctx]: Typed unit context.
+/// - [def]: Definition handle.
+///
+/// ## Returns
+/// `TypeId` or `#none`.
+typed_def_ty(ctx: TypedUnitCtx, def: DefId) -> TypeId | #none = ctx.def_types.get(def.raw)
+  else #notFound -> #none;
+
+/// Resolved call argument passed to order/collection method checkers.
+///
+/// ## Fields
+/// - [label]: Optional parameter name label.
+/// - [expr]: Optional source expression handle.
+/// - [ty]: Inferred argument type.
+/// - [span]: Argument source span.
+struct ResolvedCallArg { label: SymId | #none, expr: ExprId | #none, ty: TypeId, span: Span }
+
+/// Collection shape descriptor extracted from array/map/set/range types for `order` checking.
+///
+/// ## Fields
+/// - [key_ty]: Key domain type.
+/// - [val_ty]: Element value type.
+/// - [is_array]: `true` for dense `[T]` array levels.
+/// - [is_finite]: `true` when finite cardinality is guaranteed.
+struct CollShape { key_ty: TypeId, val_ty: TypeId, is_array: bool, is_finite: bool }
+
+/// Remap operation kind classified for sequence order propagation.
+///
+/// ## Variants
+/// - [#map], [#where], [#filter], [#rekey], [#group], [#sort], [#sortBy], [#orderedValues], [#reverse],
+///   [#chunkBy], [#slice], [#sliceByKey], [#take], [#drop].
+type RemapOpKind = #map
+  | #where
+  | #filter
+  | #rekey
+  | #group
+  | #sort
+  | #sortBy
+  | #orderedValues
+  | #reverse
+  | #chunkBy
+  | #slice
+  | #sliceByKey
+  | #take
+  | #drop;

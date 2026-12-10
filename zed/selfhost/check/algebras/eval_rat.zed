@@ -1,0 +1,424 @@
+//! Exact arbitrary-precision (`Rat`) Cayley–Dickson division-algebra evaluator and Hurwitz / associativity /
+//! commutativity / alternativity / power-associativity law verifiers (`design/04-05 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras/eval_rat.rs
+
+import check.algebras.eval.{CdInt, cd_int_conj, cd_int_eq, cd_int_mul, cd_int_norm_sq};
+
+import check.algebras.model.{DivisionAlgebraKind, div_alg_dimension, div_alg_max};
+
+import check.shared_s1.rat_fmt.{nrat_or_zero};
+
+import num.rat.{Rat, rat_add, rat_div, rat_eq, rat_is_zero, rat_mul, rat_neg, rat_one, rat_sub, rat_zero};
+
+/// Exact arbitrary-precision rational Cayley–Dickson division-algebra value (`Rat`).
+///
+/// ## Fields
+/// - [kind]: Division algebra kind.
+/// - [elems]: Component array of exact length `1`, `2`, `4`, or `8`.
+struct CdRat { kind: DivisionAlgebraKind, elems: [Rat] }
+
+/// Constructs a [CdRat] normalized to `div_alg_dimension(kind)` components.
+///
+/// ## Params
+/// - [kind]: Division algebra kind.
+/// - [vals]: Component rationals.
+///
+/// ## Returns
+/// Canonical [CdRat].
+cd_rat_new(kind: DivisionAlgebraKind, vals: [Rat]) -> CdRat {
+  dim = div_alg_dimension(kind);
+  z = rat_zero();
+  elems = loop i {
+    initial .out: [Rat] = [];
+    while i < dim;
+    out' = out.push(vals[i] else #outOfBounds -> z);
+  }.out;
+  CdRat(kind:, elems:)
+}
+
+/// Constructs multiplicative identity `1` in [kind].
+///
+/// ## Params
+/// - [kind]: Division algebra kind.
+///
+/// ## Returns
+/// Identity [CdRat].
+cd_rat_one(kind: DivisionAlgebraKind) -> CdRat = cd_rat_new(kind, [rat_one()]);
+
+/// Embeds [x] upward into [target].
+///
+/// ## Params
+/// - [x]: Input value.
+/// - [target]: Target division algebra kind.
+///
+/// ## Returns
+/// Embedded [CdRat].
+cd_rat_embed(x: CdRat, target: DivisionAlgebraKind) -> CdRat = cd_rat_new(target, x.elems);
+
+/// Cayley–Dickson conjugate $\overline{(a, b)} = (\overline{a}, -b)$.
+///
+/// ## Params
+/// - [x]: Input value.
+///
+/// ## Returns
+/// Conjugate [CdRat].
+cd_rat_conj(x: CdRat) -> CdRat {
+  z = rat_zero();
+  elems = loop i {
+    initial .out: [Rat] = [];
+    while i < x.elems.len;
+    v = x.elems[i] else #outOfBounds -> z;
+    out' = out.push(if i == 0 then v else rat_neg(v));
+  }.out;
+  CdRat(kind: x.kind, elems:)
+}
+
+/// Exact squared norm $\sum c_i^2$.
+///
+/// ## Params
+/// - [x]: Input value.
+///
+/// ## Returns
+/// Exact `Rat` squared norm.
+cd_rat_norm_sq(x: CdRat) -> Rat {
+  z = rat_zero();
+  loop i {
+    initial .acc = z;
+    while i < x.elems.len;
+    v = x.elems[i] else #outOfBounds -> z;
+    acc' = rat_add(acc, rat_mul(v, v));
+  }.acc
+}
+
+/// Exact multiplicative inverse $\overline{x} / \|x\|^2$ (`#none` iff $x = 0$).
+///
+/// ## Params
+/// - [x]: Input value.
+///
+/// ## Returns
+/// Inverse [CdRat] or `#none`.
+cd_rat_inv(x: CdRat) -> CdRat | #none {
+  n = cd_rat_norm_sq(x);
+  if rat_is_zero(n) { #none } else {
+    c = cd_rat_conj(x);
+    z = rat_zero();
+    elems = loop i {
+      initial .out: [Rat] = [];
+      while i < c.elems.len;
+      v = c.elems[i] else #outOfBounds -> z;
+      q = nrat_or_zero(rat_div(v, n));
+      out' = out.push(q);
+    }.out;
+    CdRat(kind: x.kind, elems:)
+  }
+}
+
+/// Complex rational product `(x0, x1) * (y0, y1)`.
+///
+/// ## Params
+/// - [x]: 2-element rational array.
+/// - [y]: 2-element rational array.
+///
+/// ## Returns
+/// 2-element product array.
+local cd_mul2_rat(x: [Rat], y: [Rat]) -> [Rat] {
+  z = rat_zero();
+  x0 = x[0] else #outOfBounds -> z;
+  x1 = x[1] else #outOfBounds -> z;
+  y0 = y[0] else #outOfBounds -> z;
+  y1 = y[1] else #outOfBounds -> z;
+  [rat_sub(rat_mul(x0, y0), rat_mul(x1, y1)), rat_add(rat_mul(x0, y1), rat_mul(x1, y0))]
+}
+
+/// Quaternion rational product via Cayley–Dickson doubling.
+///
+/// ## Params
+/// - [x]: 4-element rational array.
+/// - [y]: 4-element rational array.
+///
+/// ## Returns
+/// 4-element product array.
+local cd_mul4_rat(x: [Rat], y: [Rat]) -> [Rat] {
+  z = rat_zero();
+  a = [x[0] else #outOfBounds -> z, x[1] else #outOfBounds -> z];
+  b = [x[2] else #outOfBounds -> z, x[3] else #outOfBounds -> z];
+  c = [y[0] else #outOfBounds -> z, y[1] else #outOfBounds -> z];
+  d = [y[2] else #outOfBounds -> z, y[3] else #outOfBounds -> z];
+  cd = [d[0], rat_neg(d[1])];
+  cc = [c[0], rat_neg(c[1])];
+  ac = cd_mul2_rat(a, c);
+  cdb = cd_mul2_rat(cd, b);
+  da = cd_mul2_rat(d, a);
+  bcc = cd_mul2_rat(b, cc);
+  [
+    rat_sub(ac[0] else #outOfBounds -> z, cdb[0] else #outOfBounds -> z),
+    rat_sub(ac[1] else #outOfBounds -> z, cdb[1] else #outOfBounds -> z),
+    rat_add(da[0] else #outOfBounds -> z, bcc[0] else #outOfBounds -> z),
+    rat_add(da[1] else #outOfBounds -> z, bcc[1] else #outOfBounds -> z),
+  ]
+}
+
+/// Octonion rational product via Cayley–Dickson doubling.
+///
+/// ## Params
+/// - [x]: 8-element rational array.
+/// - [y]: 8-element rational array.
+///
+/// ## Returns
+/// 8-element product array.
+local cd_mul8_rat(x: [Rat], y: [Rat]) -> [Rat] {
+  z = rat_zero();
+  a = x.slice(0, 4);
+  b = x.slice(4, 8);
+  c = y.slice(0, 4);
+  d = y.slice(4, 8);
+  cd = [
+    d[0] else #outOfBounds -> z,
+    rat_neg(d[1] else #outOfBounds -> z),
+    rat_neg(d[2] else #outOfBounds -> z),
+    rat_neg(d[3] else #outOfBounds -> z),
+  ];
+  cc = [
+    c[0] else #outOfBounds -> z,
+    rat_neg(c[1] else #outOfBounds -> z),
+    rat_neg(c[2] else #outOfBounds -> z),
+    rat_neg(c[3] else #outOfBounds -> z),
+  ];
+  ac = cd_mul4_rat(a, c);
+  cdb = cd_mul4_rat(cd, b);
+  da = cd_mul4_rat(d, a);
+  bcc = cd_mul4_rat(b, cc);
+  lo = loop i {
+    initial .out: [Rat] = [];
+    while i < 4;
+    out' = out.push(rat_sub(ac[i] else #outOfBounds -> z, cdb[i] else #outOfBounds -> z));
+  }.out;
+  loop i {
+    initial .out = lo;
+    while i < 4;
+    out' = out.push(rat_add(da[i] else #outOfBounds -> z, bcc[i] else #outOfBounds -> z));
+  }.out
+}
+
+/// Exact Cayley–Dickson product over `Rat`.
+///
+/// ## Params
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// Product [CdRat].
+cd_rat_mul(lhs: CdRat, rhs: CdRat) -> CdRat {
+  z = rat_zero();
+  k = div_alg_max(lhs.kind, rhs.kind);
+  a = cd_rat_embed(lhs, k);
+  b = cd_rat_embed(rhs, k);
+  elems = match k {
+    #real -> [rat_mul(a.elems[0] else #outOfBounds -> z, b.elems[0] else #outOfBounds -> z)],
+    #complex -> cd_mul2_rat(a.elems, b.elems),
+    #quat -> cd_mul4_rat(a.elems, b.elems),
+    #oct -> cd_mul8_rat(a.elems, b.elems),
+  };
+  CdRat(kind: k, elems:)
+}
+
+/// Exact commutative division (`#real`/`#complex` only; `#none` on `#quat`/`#oct` or zero divisor).
+///
+/// ## Params
+/// - [lhs]: Numerator.
+/// - [rhs]: Denominator.
+///
+/// ## Returns
+/// Quotient [CdRat] or `#none`.
+cd_rat_div(lhs: CdRat, rhs: CdRat) -> CdRat | #none {
+  k = div_alg_max(lhs.kind, rhs.kind);
+  if k == #quat || k == #oct { #none } else {
+    match cd_rat_inv(rhs) { #none -> #none, inv_r -> cd_rat_mul(lhs, inv_r) }
+  }
+}
+
+/// Power-associative integer exponentiation $x^{\text{exp}}$ (supports negative exponents for $x \ne 0$).
+///
+/// ## Params
+/// - [x]: Base [CdRat].
+/// - [exp]: Signed integer exponent.
+///
+/// ## Returns
+/// Exact power [CdRat] or `#none`.
+cd_rat_pow(x: CdRat, exp: int) -> CdRat | #none {
+  (base_opt, mag) = if exp < 0 { (cd_rat_inv(x), 0 - exp) } else { (x, exp) };
+  match base_opt {
+    #none -> #none,
+    base -> loop {
+      initial rem = mag;
+      initial .acc = cd_rat_one(x.kind);
+      initial cur = base;
+      while rem > 0;
+      if rem mod 2 == 1 {
+        acc' = cd_rat_mul(acc, cur);
+      };
+      nr = rem div 2;
+      if nr > 0 {
+        cur' = cd_rat_mul(cur, cur);
+      };
+      rem' = nr;
+    }.acc,
+  }
+}
+
+/// Exact structural equality of two [CdRat] values.
+///
+/// ## Params
+/// - [a]: Left value.
+/// - [b]: Right value.
+///
+/// ## Returns
+/// `true` iff kinds and all rational components match.
+cd_rat_eq(a: CdRat, b: CdRat) -> bool = if a.kind != b.kind || a.elems.len != b.elems.len { false } else {
+  z = rat_zero();
+  loop i {
+    initial .ok = true;
+    while i < a.elems.len && ok;
+    ok' = rat_eq(a.elems[i] else #outOfBounds -> z, b.elems[i] else #outOfBounds -> z);
+  }.ok
+};
+
+/// Result of checking the two Hurwitz normed division algebra identities on `(x, y)`.
+///
+/// ## Fields
+/// - [conj_anti_homomorphism]: `conj(x * y) == conj(y) * conj(x)`.
+/// - [norm_multiplicative]: `normSq(x * y) == normSq(x) * normSq(y)`.
+struct HurwitzCheck { conj_anti_homomorphism: bool, norm_multiplicative: bool }
+
+/// Verifies both Hurwitz identities exactly over `CdInt`.
+///
+/// ## Params
+/// - [x]: First element.
+/// - [y]: Second element.
+///
+/// ## Returns
+/// [HurwitzCheck].
+verify_hurwitz_int(x: CdInt, y: CdInt) -> HurwitzCheck {
+  xy = cd_int_mul(x, y);
+  HurwitzCheck(
+    conj_anti_homomorphism: cd_int_eq(cd_int_conj(xy), cd_int_mul(cd_int_conj(y), cd_int_conj(x))),
+    norm_multiplicative: cd_int_norm_sq(xy) == cd_int_norm_sq(x) * cd_int_norm_sq(y),
+  )
+}
+
+/// Verifies both Hurwitz identities exactly over `CdRat`.
+///
+/// ## Params
+/// - [x]: First element.
+/// - [y]: Second element.
+///
+/// ## Returns
+/// [HurwitzCheck].
+verify_hurwitz_rat(x: CdRat, y: CdRat) -> HurwitzCheck {
+  xy = cd_rat_mul(x, y);
+  HurwitzCheck(
+    conj_anti_homomorphism: cd_rat_eq(cd_rat_conj(xy), cd_rat_mul(cd_rat_conj(y), cd_rat_conj(x))),
+    norm_multiplicative: rat_eq(cd_rat_norm_sq(xy), rat_mul(cd_rat_norm_sq(x), cd_rat_norm_sq(y))),
+  )
+}
+
+/// Checks exact associativity `(a * b) * c == a * (b * c)` over `CdInt`.
+///
+/// ## Params
+/// - [a]: First element.
+/// - [b]: Second element.
+/// - [c]: Third element.
+///
+/// ## Returns
+/// `true` iff associative.
+is_associative_triple_int(a: CdInt, b: CdInt, c: CdInt) -> bool = cd_int_eq(
+  cd_int_mul(cd_int_mul(a, b), c),
+  cd_int_mul(a, cd_int_mul(b, c)),
+);
+
+/// Checks exact associativity `(a * b) * c == a * (b * c)` over `CdRat`.
+///
+/// ## Params
+/// - [a]: First element.
+/// - [b]: Second element.
+/// - [c]: Third element.
+///
+/// ## Returns
+/// `true` iff associative.
+is_associative_triple_rat(a: CdRat, b: CdRat, c: CdRat) -> bool = cd_rat_eq(
+  cd_rat_mul(cd_rat_mul(a, b), c),
+  cd_rat_mul(a, cd_rat_mul(b, c)),
+);
+
+/// Checks exact commutativity `a * b == b * a` over `CdInt`.
+///
+/// ## Params
+/// - [a]: First element.
+/// - [b]: Second element.
+///
+/// ## Returns
+/// `true` iff commutative.
+is_commutative_pair_int(a: CdInt, b: CdInt) -> bool = cd_int_eq(cd_int_mul(a, b), cd_int_mul(b, a));
+
+/// Checks exact commutativity `a * b == b * a` over `CdRat`.
+///
+/// ## Params
+/// - [a]: First element.
+/// - [b]: Second element.
+///
+/// ## Returns
+/// `true` iff commutative.
+is_commutative_pair_rat(a: CdRat, b: CdRat) -> bool = cd_rat_eq(cd_rat_mul(a, b), cd_rat_mul(b, a));
+
+/// Checks left & right alternativity over `CdInt`.
+///
+/// ## Params
+/// - [a]: First element.
+/// - [b]: Second element.
+///
+/// ## Returns
+/// `true` iff both alternative laws hold.
+is_alternative_pair_int(a: CdInt, b: CdInt) -> bool {
+  aa = cd_int_mul(a, a);
+  cd_int_eq(cd_int_mul(aa, b), cd_int_mul(a, cd_int_mul(a, b)))
+    && cd_int_eq(cd_int_mul(cd_int_mul(b, a), a), cd_int_mul(b, aa))
+}
+
+/// Checks left & right alternativity over `CdRat`.
+///
+/// ## Params
+/// - [a]: First element.
+/// - [b]: Second element.
+///
+/// ## Returns
+/// `true` iff both alternative laws hold.
+is_alternative_pair_rat(a: CdRat, b: CdRat) -> bool {
+  aa = cd_rat_mul(a, a);
+  cd_rat_eq(cd_rat_mul(aa, b), cd_rat_mul(a, cd_rat_mul(a, b)))
+    && cd_rat_eq(cd_rat_mul(cd_rat_mul(b, a), a), cd_rat_mul(b, aa))
+}
+
+/// Checks power-associativity `(a * a) * a == a * (a * a)` over `CdInt`.
+///
+/// ## Params
+/// - [a]: Element.
+///
+/// ## Returns
+/// `true` iff power-associative.
+is_power_associative_int(a: CdInt) -> bool {
+  aa = cd_int_mul(a, a);
+  cd_int_eq(cd_int_mul(aa, a), cd_int_mul(a, aa))
+}
+
+/// Checks power-associativity `(a * a) * a == a * (a * a)` over `CdRat`.
+///
+/// ## Params
+/// - [a]: Element.
+///
+/// ## Returns
+/// `true` iff power-associative.
+is_power_associative_rat(a: CdRat) -> bool {
+  aa = cd_rat_mul(a, a);
+  cd_rat_eq(cd_rat_mul(aa, a), cd_rat_mul(a, aa))
+}

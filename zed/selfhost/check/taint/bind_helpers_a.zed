@@ -1,0 +1,425 @@
+//! Top-level and local `Bind` / `IndexedDef` taint collection, alias tracking, and statement-level local
+//! binding evaluation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/bind_helpers.rs
+
+import check.shared_s1.typed_ctx.{resolved_decl_all_defs, resolved_decl_def};
+
+import check.taint.field_flow_a.{peel_tail_expr};
+
+import check.taint.hof_carry_a.{record_def_outer_capture};
+
+import check.taint.lattice_a.{
+  TaintSet,
+  taint_set_clean,
+  taint_set_is_clean,
+  taint_set_join,
+  taint_set_untrusted,
+};
+
+import check.taint.param_mask.{outer_captures_add_owner, param_mask_is_empty};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_intern_node_with_parent};
+
+import check.taint.sink_flow_a.{CallableMeta, binder_def_key};
+
+import check.taint.transfer.{is_taint_label_builtin_port};
+
+import check.taint.transfer_a.{
+  DeclTaintAnnots,
+  TaintVal,
+  extract_ast_type_taint,
+  extract_secret_subset,
+  taint_val_clean,
+  taint_val_eq,
+  taint_val_from_set,
+  taint_val_join,
+  taint_val_strip_param_masks,
+};
+
+import intern.interner.{interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+/// Records captured/declared taint for [def_id] in `b.def_var_taint`, waking readers when changed.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [def_id]: Definition handle.
+/// - [tv]: Taint value to join.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+record_def_var_taint(b: TaintBuilder, def_id: DefId, tv: TaintVal) -> TaintBuilder {
+  prev = b.def_var_taint.get(def_id.raw) else #notFound -> taint_val_clean();
+  joined = taint_val_join(prev, tv);
+  if taint_val_eq(joined, prev) { b } else {
+    readers: [int] = b.def_readers.get(def_id.raw) else #notFound -> [];
+    b with {
+      def_var_taint = b.def_var_taint.set(def_id.raw, joined),
+      dirty_nodes = b.dirty_nodes.concat(readers),
+    }
+  }
+}
+
+/// Records local capture value and outer-parameter flow for [def_id] during fixpoint evaluation.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [def_id]: Bound local definition handle.
+/// - [tv]: Evaluated RHS taint value.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+record_local_capture_flow(b: TaintBuilder, def_id: DefId, tv: TaintVal) -> TaintBuilder = if !b.record_flows {
+  b
+} else {
+  b1 = record_def_var_taint(b, def_id, taint_val_strip_param_masks(tv));
+  cap = match b1.cur_eval_nid {
+    #none -> tv.outer,
+    cur -> if !param_mask_is_empty(tv.param_mask) {
+      outer_captures_add_owner(tv.outer, cur, tv.param_mask)
+    } else { tv.outer },
+  };
+  record_def_outer_capture(b1, def_id, cap)
+};
+
+/// Registers sibling tuple-destructure aliases for a top-level value-bind node [nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [did]: Declaration handle.
+/// - [primary]: Primary definition handle.
+/// - [nid]: Interned value-bind node index.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+register_bind_aliases(b: TaintBuilder, did: DeclId, primary: DefId | #none, nid: int) -> TaintBuilder {
+  all_defs = resolved_decl_all_defs(b.resolved, did);
+  loop i {
+    initial .cur = b;
+    while i < all_defs.len;
+    def_id = all_defs[i] else #outOfBounds -> DefId(raw: 0);
+    is_pri = match primary { #none -> false, p -> p.raw == def_id.raw };
+    if !is_pri {
+      vbn = cur.value_bind_nodes.set(def_id.raw, nid);
+      bad = match primary {
+        #none -> cur.bind_alias_defs,
+        p -> {
+          prev: [DefId] = cur.bind_alias_defs.get(p.raw) else #notFound -> [];
+          cur.bind_alias_defs.set(p.raw, prev.push(def_id))
+        },
+      };
+      cur' = cur with { value_bind_nodes = vbn, bind_alias_defs = bad };
+    };
+  }.cur
+}
+
+/// Records value-bind taint on [primary] and all sibling tuple-destructure aliases.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [primary]: Primary definition handle.
+/// - [tv]: Stripped taint value.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+record_value_bind_taint(b: TaintBuilder, primary: DefId, tv: TaintVal) -> TaintBuilder {
+  b1 = record_def_var_taint(b, primary, tv);
+  aliases: [DefId] = b1.bind_alias_defs.get(primary.raw) else #notFound -> [];
+  loop i {
+    initial .cur = b1;
+    while i < aliases.len;
+    a = aliases[i] else #outOfBounds -> DefId(raw: 0);
+    cur' = record_def_var_taint(cur, a, tv);
+  }.cur
+}
+
+/// Registers a top-level value binding declaration as a taint call-graph node.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [did]: Declaration handle.
+/// - [targets]: Binding targets.
+/// - [value]: RHS expression.
+/// - [extra_exprs]: Additional key/boundary expressions.
+/// - [decl_def]: Optional primary `DefId`.
+/// - [span]: Declaration span.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [parent]: Optional enclosing parent node index.
+/// - [ann]: Extracted declaration annotations.
+///
+/// ## Returns
+/// `(next_b, nid)` pair.
+register_top_bind(
+  b: TaintBuilder,
+  did: DeclId,
+  targets: [BindTarget],
+  value: ExprId,
+  extra_exprs: [ExprId],
+  decl_def: DefId | #none,
+  span: Span,
+  in_cs: bool,
+  parent: int | #none,
+  ann: DeclTaintAnnots,
+) -> (TaintBuilder, int) {
+  nm = if targets.len > 0 {
+    match targets[0] else #outOfBounds -> #wild {
+      #name(s) -> match interner_resolve(b.interner, s) { #none -> "<bind>", t -> t },
+      #wild -> "<bind>",
+    }
+  } else { "<bind>" };
+  key = match decl_def { #none -> #topDeclKey(did), d -> #defKey(d) };
+  meta = CallableMeta(
+    key:,
+    name: nm,
+    span:,
+    body: value,
+    extra_exprs:,
+    params: [],
+    param_name_to_idx: Map(),
+    is_value_bind: true,
+    is_sanitizer: false,
+    in_cryptosafe: in_cs,
+    is_foreign_source: false,
+    declared_annot_taint: ann.declared_taint,
+    declared_ret_taint: #none,
+    ret_span: span,
+  );
+  (b1, nid) = taint_builder_intern_node_with_parent(b, meta, parent);
+  b2 = match decl_def {
+    #none -> b1,
+    d -> b1 with { value_bind_nodes = b1.value_bind_nodes.set(d.raw, nid) },
+  };
+  (b2, nid)
+}
+
+/// Registers a top-level bare expression or push declaration as a taint call-graph node.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [did]: Declaration handle.
+/// - [value]: Primary expression.
+/// - [extra_exprs]: Extra key expressions.
+/// - [span]: Declaration span.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [parent]: Optional enclosing parent node index.
+/// - [ann]: Extracted declaration annotations.
+///
+/// ## Returns
+/// `(next_b, nid)` pair.
+register_top_expr(
+  b: TaintBuilder,
+  did: DeclId,
+  value: ExprId,
+  extra_exprs: [ExprId],
+  span: Span,
+  in_cs: bool,
+  parent: int | #none,
+  ann: DeclTaintAnnots,
+) -> (TaintBuilder, int) = taint_builder_intern_node_with_parent(
+  b,
+  CallableMeta(
+    key: #topDeclKey(did),
+    name: "<top>",
+    span:,
+    body: value,
+    extra_exprs:,
+    params: [],
+    param_name_to_idx: Map(),
+    is_value_bind: false,
+    is_sanitizer: false,
+    in_cryptosafe: in_cs,
+    is_foreign_source: false,
+    declared_annot_taint: ann.declared_taint,
+    declared_ret_taint: #none,
+    ret_span: span,
+  ),
+  parent,
+);
+
+/// Pushes `(DefId, rhs_expr, owner_nid)` alias entries for [targets] and [defs].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [targets]: Binding targets.
+/// - [defs]: Resolved target definitions.
+/// - [value]: RHS expression.
+/// - [owner_nid]: Optional enclosing callable owner.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+local push_alias_binds(
+  b: TaintBuilder,
+  targets: [BindTarget],
+  defs: [DefId],
+  value: ExprId,
+  owner_nid: int | #none,
+) -> TaintBuilder {
+  peeled = peel_tail_expr(b, value);
+  elems: [ExprId] | #none = match arena_expr(b.ast, peeled) {
+    #tuple(es) -> if es.len == targets.len then es else #none,
+    _ -> #none,
+  };
+  match elems {
+    #none -> {
+      raw1 = loop i {
+        initial .raw = b.raw_alias_binds;
+        while i < defs.len;
+        d = defs[i] else #outOfBounds -> DefId(raw: 0);
+        raw' = raw.push((d, value, owner_nid));
+      }.raw;
+      b with { raw_alias_binds = raw1 }
+    },
+    es -> {
+      step = loop ti {
+        initial di = 0;
+        initial .raw = b.raw_alias_binds;
+        while ti < targets.len;
+        t = targets[ti] else #outOfBounds -> #wild;
+        (r2, d2) = match t {
+          #name(_) -> {
+            rx = if di < defs.len {
+              d = defs[di] else #outOfBounds -> DefId(raw: 0);
+              e = es[ti] else #outOfBounds -> value;
+              raw.push((d, e, owner_nid))
+            } else { raw };
+            (rx, di + 1)
+          },
+          #wild -> (raw, di),
+        };
+        raw' = r2;
+        di' = d2;
+      };
+      b with { raw_alias_binds = step.raw }
+    },
+  }
+}
+
+/// Records alias, port, type-facet, and annotation taint metadata across all targets of a binding.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [targets]: Binding targets.
+/// - [ty]: Optional declared type.
+/// - [value]: RHS expression.
+/// - [decl_id]: Optional declaration handle.
+/// - [decl_def]: Optional primary def handle.
+/// - [span]: Binding span.
+/// - [annot_taint]: Optional declaration annotation taint.
+/// - [owner_nid]: Optional enclosing callable owner.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+record_bind_meta(
+  b: TaintBuilder,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+  decl_id: DeclId | #none,
+  decl_def: DefId | #none,
+  span: Span,
+  annot_taint: TaintSet | #none,
+  owner_nid: int | #none,
+) -> TaintBuilder {
+  empty_ds: [DefId] = [];
+  defs0 = match decl_id { #none -> empty_ds, did -> resolved_decl_all_defs(b.resolved, did) };
+  defs = if defs0.len > 0 { defs0 } else {
+    loop i {
+      initial .acc: [DefId] = [];
+      while i < targets.len;
+      t = targets[i] else #outOfBounds -> #wild;
+      acc' = match t {
+        #name(sym) -> match b.binder_defs.get(binder_def_key(sym, span)) {
+          #notFound -> if targets.len == 1 { match decl_def { #none -> acc, d -> acc.push(d) } } else { acc },
+          d -> acc.push(d),
+        },
+        #wild -> acc,
+      };
+    }.acc
+  };
+  if defs.len == 0 { b } else {
+    b1 = push_alias_binds(b, targets, defs, value, owner_nid);
+    is_port = is_taint_label_builtin_port(b1.ast, value, b1.interner);
+    t0 = match annot_taint { #none -> taint_set_clean(), at -> at };
+    (lat2, t1) = match ty {
+      #none -> (b1.lattice, t0),
+      tid -> {
+        (lx, tt) = extract_ast_type_taint(b1.ast, tid, b1.interner, b1.lattice);
+        (lx, match tt { #none -> t0, s -> taint_set_join(t0, s) })
+      },
+    };
+    has_t = !taint_set_is_clean(t1);
+    sec = if has_t then extract_secret_subset(t1, lat2) else taint_set_clean();
+    upd = loop i {
+      initial .pdefs = b1.port_defs;
+      initial .dvt = b1.def_var_taint;
+      while i < defs.len;
+      d = defs[i] else #outOfBounds -> DefId(raw: 0);
+      p1 = if is_port then pdefs.insert(d.raw) else pdefs;
+      v0 = if is_port { dvt.set(d.raw, taint_val_from_set(taint_set_untrusted(), taint_set_clean())) } else {
+        dvt
+      };
+      v1 = if has_t {
+        prev = v0.get(d.raw) else #notFound -> taint_val_clean();
+        v0.set(d.raw, taint_val_join(prev, taint_val_from_set(t1, sec)))
+      } else { v0 };
+      pdefs' = p1;
+      dvt' = v1;
+    };
+    b1 with { lattice = lat2, port_defs = upd.pdefs, def_var_taint = upd.dvt }
+  }
+}
+
+/// Collects a top-level or local `Decl::Bind` declaration into [b] and [expr_work].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [did]: Declaration handle.
+/// - [targets]: Binding targets.
+/// - [ty]: Optional declared type.
+/// - [value]: RHS expression.
+/// - [span]: Declaration span.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [is_top]: `true` for unit top-level declaration.
+/// - [parent]: Optional enclosing parent node index.
+/// - [meta]: Extracted declaration annotations.
+/// - [expr_work]: Expression collection worklist.
+///
+/// ## Returns
+/// `(next_b, next_expr_work)` pair.
+collect_bind_decl(
+  b: TaintBuilder,
+  did: DeclId,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+  span: Span,
+  in_cs: bool,
+  is_top: bool,
+  parent: int | #none,
+  meta: DeclTaintAnnots,
+  expr_work: [(ExprId, bool, int | #none)],
+) -> (TaintBuilder, [(ExprId, bool, int | #none)]) {
+  decl_def: DefId | #none = match resolved_decl_def(b.resolved, did) {
+    #none -> {
+      all = resolved_decl_all_defs(b.resolved, did);
+      if all.len > 0 then (all[0] else #outOfBounds -> #none) else #none
+    },
+    d -> d,
+  };
+  b1 = record_bind_meta(b, targets, ty, value, did, decl_def, span, meta.declared_taint, parent);
+  (b2, owner) = if is_top {
+    (bx, nid) = register_top_bind(b1, did, targets, value, [], decl_def, span, in_cs, parent, meta);
+    (register_bind_aliases(bx, did, decl_def, nid), nid)
+  } else { (b1, parent) };
+  (b2, expr_work.push((value, in_cs, owner)))
+}

@@ -1,0 +1,421 @@
+//! Iterative lowering of surface `[T; d1, ..., dk]` (`ShapeDim`) into validated `TensorShape` descriptors and
+//! nested exact morphism `TypeId`s (`int[0..<d1] -> ... -> int[0..<dk] -> T`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/tensor/lower.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.lit.{parse_int_lexeme};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.interval.{iv_at_least, iv_from_i64};
+
+import domains.shapes.expr.{SizeVarId, aff_const, aff_neg, aff_zero};
+
+import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none};
+
+import domains.shapes.size_expr.{
+  SizeExpr,
+  size_add,
+  size_as_const,
+  size_from_int,
+  size_mul,
+  size_sub,
+  size_to_affine,
+  size_var,
+};
+
+import domains.shapes.unify.{ShapeUnifier, unifier_fresh_var};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.int.{int_as_small};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{BinOp, UnaryOp, bin_op_as_str};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_bounded_morphism, arena_int_interval};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Permanent diagnostic code for negative, non-integer, or malformed tensor dimension expressions (`§8.4`).
+e_tensor_invalid_dim() -> Utf8String = "E_TENSOR_INVALID_DIM";
+
+/// Permanent diagnostic code for exact tensor rank or invariant dimension mismatches (`§8.4`).
+e_tensor_shape_mismatch() -> Utf8String = "E_TENSOR_SHAPE_MISMATCH";
+
+/// Permanent diagnostic code for deterministic proof obligations on nonlinear/coupled sizes (`§8.4`).
+e_tensor_nonlinear_obligation() -> Utf8String = "E_TENSOR_NONLINEAR_OBLIGATION";
+
+/// Permanent diagnostic code for forbidden binary `*` between two tensors (`§8.4`).
+e_tensor_binary_mul() -> Utf8String = "E_TENSOR_BINARY_MUL";
+
+/// Permanent diagnostic code for `cross` outside dimensions 3 or 7 (`§8.4`, Hurwitz's theorem).
+e_tensor_cross_dim() -> Utf8String = "E_TENSOR_CROSS_DIM";
+
+/// Permanent diagnostic code for invalid per-level unit maps or mismatched contracted units (`§8.4`).
+e_tensor_level_unit_error() -> Utf8String = "E_TENSOR_LEVEL_UNIT_ERROR";
+
+/// Permanent diagnostic code for invalid scalar carriers on `inv`/`solve` or tensor ops (`§8.4`).
+e_tensor_carrier_error() -> Utf8String = "E_TENSOR_CARRIER_ERROR";
+
+/// Scoped symbol-to-`SizeVarId` mapping shared across a declaration or signature.
+///
+/// ## Fields
+/// - [by_sym]: Map from `SymId.raw` to `SizeVarId`.
+struct SizeVarScope { by_sym: Map(int, SizeVarId) }
+
+/// Creates an empty [SizeVarScope].
+///
+/// ## Returns
+/// Empty scope.
+size_var_scope_new() -> SizeVarScope = SizeVarScope(by_sym: Map());
+
+/// Looks up or allocates the `SizeVarId` bound to [sym].
+///
+/// ## Params
+/// - [scope]: Current size-variable scope.
+/// - [sym]: Dimension variable symbol.
+/// - [unifier]: Active shape unifier.
+///
+/// ## Returns
+/// Triple `(updated_scope, updated_unifier, SizeVarId)`.
+size_var_scope_get_or_intern(scope: SizeVarScope, sym: SymId, unifier: ShapeUnifier) -> (
+  SizeVarScope,
+  ShapeUnifier,
+  SizeVarId,
+) = match scope.by_sym.get(sym.raw) {
+  #notFound -> {
+    (u1, v) = unifier_fresh_var(unifier);
+    (SizeVarScope(by_sym: scope.by_sym.set(sym.raw, v)), u1, v)
+  },
+  v -> (scope, unifier, v),
+};
+
+/// Looks up an already-bound `SizeVarId` without mutating [scope].
+///
+/// ## Params
+/// - [scope]: Size-variable scope.
+/// - [sym]: Dimension variable symbol.
+///
+/// ## Returns
+/// `SizeVarId | #none`.
+size_var_scope_lookup(scope: SizeVarScope, sym: SymId) -> SizeVarId | #none = scope.by_sym.get(sym.raw)
+  else #notFound -> #none;
+
+/// Combined output of lowering surface `[T; d1, ..., dk]`.
+///
+/// ## Fields
+/// - [type_id]: Desugared nested exact morphism `TypeId`.
+/// - [shape]: Structured dependent `TensorShape`.
+struct LoweredTensorType { type_id: TypeId, shape: TensorShape }
+
+/// Computes `(guarantee, permission)` domain bounds for one tensor axis extent.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [extent]: Axis extent `SizeExpr`.
+///
+/// ## Returns
+/// Triple `(updated_arena, guarantee_ty, permission_ty)`.
+local axis_domain_bounds(arena: TypeArena, extent: SizeExpr) -> (
+  TypeArena,
+  TypeId,
+  TypeId,
+) = match size_as_const(extent) {
+  #none -> {
+    out = arena_int_interval(arena, iv_at_least(0));
+    (out.arena, out.arena.never, out.id)
+  },
+  c -> if c == 0 { (arena, arena.never, arena.never) } else if c > 0 {
+    out = arena_int_interval(arena, iv_from_i64(0, c - 1));
+    (out.arena, out.id, out.id)
+  } else {
+    out = arena_int_interval(arena, iv_at_least(0));
+    (out.arena, out.arena.never, out.id)
+  },
+};
+
+/// Desugars a validated `TensorShape` and leaf element [elem_ty] into nested exact total morphisms.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [shape]: Validated tensor shape.
+/// - [elem_ty]: Leaf element `TypeId`.
+///
+/// ## Returns
+/// Pair `(updated_arena, TypeId)`.
+shape_to_morphism_type_id(arena: TypeArena, shape: TensorShape, elem_ty: TypeId) -> (TypeArena, TypeId) {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  res = loop {
+    initial i = shape.axes.len - 1;
+    initial .ar = arena;
+    initial .cur = elem_ty;
+    while i >= 0;
+    ax = shape.axes[i] else #outOfBounds -> def_ax;
+    (ar1, guar, perm) = axis_domain_bounds(ar, ax.extent);
+    bm = arena_bounded_morphism(ar1, guar, perm, cur, true);
+    ar' = bm.arena;
+    cur' = bm.id;
+    i' = i - 1;
+  };
+  (res.ar, res.cur)
+}
+
+/// Iterative work-stack item for [lower_shape_dim_expr].
+///
+/// ## Variants
+/// - [#enter], [#finishUnary], [#finishBinary].
+local type DimStep = #enter(ExprId) | #finishUnary(UnaryOp, Span) | #finishBinary(BinOp, Span);
+
+/// Computes $a^e$ for small non-negative integer exponent $0 \le e \le 64$.
+///
+/// ## Params
+/// - [base]: Integer base.
+/// - [exp]: Non-negative exponent.
+///
+/// ## Returns
+/// Exact integer power.
+local small_int_pow(base: int, exp: int) -> int = loop {
+  initial rem = exp;
+  initial b = base;
+  initial .acc = 1;
+  while rem > 0;
+  if rem mod 2 == 1 {
+    acc' = acc * b;
+  };
+  b' = b * b;
+  rem' = rem div 2;
+}.acc;
+
+/// Evaluates a unary operator on a lowered dimension `SizeExpr`.
+///
+/// ## Params
+/// - [axis]: Zero-based axis index.
+/// - [op]: Unary operator.
+/// - [operand]: Lowered operand expression.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok(SizeExpr)` or `#err(DiagDoc)`.
+local eval_dim_unary(axis: int, op: UnaryOp, operand: SizeExpr, span: Span) -> #ok(SizeExpr)
+  | #err(DiagDoc) = match op {
+  #neg -> match size_to_affine(operand) {
+    #none -> #ok(size_sub(#affine(aff: aff_zero()), operand)),
+    #some(aff) -> #ok(#affine(aff: aff_neg(aff))),
+  },
+  #not -> #err(
+    diag_error(
+      e_tensor_invalid_dim(),
+      span,
+      "boolean unary `!` is not valid in tensor axis " ++ s1_int_to_str(axis) ++ " extent",
+    ),
+  ),
+};
+
+/// Evaluates a binary operator on two lowered dimension `SizeExpr` values.
+///
+/// ## Params
+/// - [axis]: Zero-based axis index.
+/// - [op]: Binary operator.
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok(SizeExpr)` or `#err(DiagDoc)`.
+local eval_dim_binary(axis: int, op: BinOp, lhs: SizeExpr, rhs: SizeExpr, span: Span) -> #ok(SizeExpr)
+  | #err(DiagDoc) = match op {
+  #add -> #ok(size_add(lhs, rhs)),
+  #sub -> #ok(size_sub(lhs, rhs)),
+  #mul -> #ok(size_mul(lhs, rhs)),
+  #intDiv -> match size_as_const(lhs) {
+    #none -> #ok(#nonLinear(nl: #intDiv(num: lhs, den: rhs))),
+    a -> match size_as_const(rhs) {
+      #none -> #ok(#nonLinear(nl: #intDiv(num: lhs, den: rhs))),
+      b -> if b == 0 {
+        #err(
+          diag_error(
+            e_tensor_invalid_dim(),
+            span,
+            "division by zero in tensor axis " ++ s1_int_to_str(axis) ++ " extent",
+          ),
+        )
+      } else {
+        q = a div b;
+        #ok(#affine(aff: aff_const(q)))
+      },
+    },
+  },
+  #pow -> match size_as_const(lhs) {
+    #none -> #ok(#nonLinear(nl: #pow(base: lhs, exp: rhs))),
+    a -> match size_as_const(rhs) {
+      #none -> #ok(#nonLinear(nl: #pow(base: lhs, exp: rhs))),
+      b -> if b >= 0 && b <= 64 { #ok(#affine(aff: aff_const(small_int_pow(a, b)))) } else {
+        #ok(#nonLinear(nl: #pow(base: lhs, exp: rhs)))
+      },
+    },
+  },
+  _ -> #err(
+    diag_error(
+      e_tensor_invalid_dim(),
+      span,
+      "operator `"
+        ++ bin_op_as_str(op)
+        ++ "` is not valid in integer tensor axis "
+        ++ s1_int_to_str(axis)
+        ++ " extent",
+    ),
+  ),
+};
+
+/// State threaded through [lower_shape_dim_expr].
+///
+/// ## Fields
+/// - [unifier]: Shape unifier.
+/// - [scope]: Size-variable scope.
+/// - [work]: Pending work stack.
+/// - [vals]: Operand value stack.
+local struct DimLowerState { unifier: ShapeUnifier, scope: SizeVarScope, work: [DimStep], vals: [SizeExpr] }
+
+/// Pops one `SizeExpr` off [vals].
+///
+/// ## Params
+/// - [vals]: Value stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, SizeExpr)`.
+local pop_size(vals: [SizeExpr]) -> ([SizeExpr], SizeExpr) = match vals.pop() {
+  #empty -> ([], size_from_int(0)),
+  pair -> pair,
+};
+
+///
+/// ## Params
+/// - [axis]: Axis index for diagnostics.
+/// - [eid]: Expression handle.
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [st1]: Current lowering state.
+///
+/// ## Returns
+/// `#ok(DimLowerState)` or `#err(DiagDoc)`.
+local enter_shape_dim_expr(
+  axis: int,
+  eid: ExprId,
+  ast: AstArena,
+  interner: StringInterner,
+  st1: DimLowerState,
+) -> #ok(DimLowerState) | #err(DiagDoc) {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, eid) {
+    #none -> #err(
+      diag_error(
+        e_tensor_invalid_dim(),
+        sp,
+        "missing dimension expression on tensor axis " ++ s1_int_to_str(axis),
+      ),
+    ),
+    #int(sym) -> {
+      raw = match interner_resolve(interner, sym) { #none -> "", s -> s };
+      match parse_int_lexeme(raw, false) {
+        #none -> #err(
+          diag_error(
+            e_tensor_invalid_dim(),
+            sp,
+            "invalid integer literal `" ++ raw ++ "` on tensor axis " ++ s1_int_to_str(axis),
+          ),
+        ),
+        iv -> match int_as_small(iv) {
+          #none -> #err(diag_error(e_tensor_invalid_dim(), sp, "tensor axis literal exceeds 64-bit range")),
+          n -> #ok(st1 with { vals = st1.vals.push(#affine(aff: aff_const(n))) }),
+        },
+      }
+    },
+    #name(sym) -> {
+      (sc1, u1, v) = size_var_scope_get_or_intern(st1.scope, sym, st1.unifier);
+      #ok(st1 with { scope = sc1, unifier = u1, vals = st1.vals.push(size_var(v)) })
+    },
+    #unary(u) -> #ok(st1 with { work = st1.work.push(#finishUnary(u.op, sp)).push(#enter(u.operand)) }),
+    #binary(b) -> #ok(
+      st1 with { work = st1.work.push(#finishBinary(b.op, sp)).push(#enter(b.rhs)).push(#enter(b.lhs)) },
+    ),
+    _ -> #err(
+      diag_error(
+        e_tensor_invalid_dim(),
+        sp,
+        "tensor axis "
+          ++ s1_int_to_str(axis)
+          ++ " extent must be a non-negative integer expression, size variable, or `_`",
+      ),
+    ),
+  }
+}
+
+/// Iteratively lowers a surface AST dimension expression into a canonical `SizeExpr` (`O(|expr|)`).
+///
+/// ## Params
+/// - [axis]: Zero-based axis index.
+/// - [root]: Dimension expression handle.
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST string interner.
+/// - [unifier]: Active shape unifier.
+/// - [scope]: Active size-variable scope.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, SizeVarScope, SizeExpr))` or `#err(DiagDoc)`. Enters one dimension expression `eid`
+/// onto `st1` during [lower_shape_dim_expr].
+lower_shape_dim_expr(
+  axis: int,
+  root: ExprId,
+  ast: AstArena,
+  interner: StringInterner,
+  unifier: ShapeUnifier,
+  scope: SizeVarScope,
+) -> #ok((ShapeUnifier, SizeVarScope, SizeExpr)) | #err(DiagDoc) {
+  init_st = DimLowerState(unifier:, scope:, work: [#enter(root)], vals: []);
+  done = loop {
+    initial .acc: #ok(DimLowerState) | #err(DiagDoc) = #ok(init_st);
+    while match acc { #ok(s) -> s.work.len > 0, #err(_) -> false };
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(st) -> match st.work.pop() {
+        #empty -> #ok(st),
+        pair -> {
+          st1 = st with { work = pair[0] };
+          match pair[1] {
+            #enter(eid) -> enter_shape_dim_expr(axis, eid, ast, interner, st1),
+            #finishUnary(op, sp) -> {
+              (vs1, operand) = pop_size(st1.vals);
+              match eval_dim_unary(axis, op, operand, sp) {
+                #err(d) -> #err(d),
+                #ok(v) -> #ok(st1 with { vals = vs1.push(v) }),
+              }
+            },
+            #finishBinary(op, sp) -> {
+              (vs1, rhs) = pop_size(st1.vals);
+              (vs2, lhs) = pop_size(vs1);
+              match eval_dim_binary(axis, op, lhs, rhs, sp) {
+                #err(d) -> #err(d),
+                #ok(v) -> #ok(st1 with { vals = vs2.push(v) }),
+              }
+            },
+          }
+        },
+      },
+    };
+  }.acc;
+  match done {
+    #err(d) -> #err(d),
+    #ok(st) -> {
+      (_, top_v) = pop_size(st.vals);
+      #ok((st.unifier, st.scope, top_v))
+    },
+  }
+}

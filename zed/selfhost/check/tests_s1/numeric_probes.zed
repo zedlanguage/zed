@@ -1,0 +1,235 @@
+//! Deterministic differential probes for `unit_check`, `algebras`, `linalg`, `tensor`, and `layout`.
+
+import check.algebras.{alg_check_binary, alg_check_reduction, alg_flags, alg_verify_hurwitz_int};
+
+import check.algebras.eval.{cd_int_new};
+
+import check.algebras.model.{alg_type_complex, alg_type_oct, alg_type_quat, alg_type_real};
+
+import check.layout.{layout_check_remap_transpose};
+
+import check.layout.facet_check.{check_linear_stride_pass_allowed};
+
+import check.linalg.{linalg_closure_matmul, linalg_parse_einsum, linalg_plan_dispatch};
+
+import check.linalg.contraction.{check_hurwitz_cross};
+
+import check.linalg.dispatch.{failure_atom_set_is_infallible};
+
+import check.linalg.einsum.{check_einsum};
+
+import check.linalg.structure.{structured_kind_as_str};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.tensor.{tensor_check_cross, tensor_check_matmul};
+
+import check.tensor.units_a.{tensor_type_plain};
+
+import check.unit_check.{unit_check_env_with_prelude, unit_check_explicit_to, unit_check_resolve_text};
+
+import check.unit_check.model_a.{qty_strict};
+
+import domains.shapes.shape_type.{shape_matrix, shape_rank, shape_vector};
+
+import domains.shapes.size_expr.{size_from_int};
+
+import domains.shapes.unify.{unifier_new};
+
+import domains.units.ext_intern.{interner_new};
+
+import span.types.{span_synthetic};
+
+import zir.layout.core.{zir_layout_is_affine, zir_layout_new, zir_layout_with_swizzle};
+
+import zir.layout.dim.{layout_dim_static_nonneg};
+
+import zir.layout.mode.{layout_mode_leaf, layout_mode_tuple};
+
+import zir.layout.swizzle.{layout_swizzle_from_spec, swizzle_spec_new};
+
+/// Probes `unit_check` prelude loading, unit resolution, and exact/rejected conversions.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_unit_check() -> Utf8String {
+  sp = span_synthetic();
+  match unit_check_env_with_prelude(interner_new()) {
+    #err(_) -> "unit:err_init",
+    #ok(init) -> {
+      (env0, it0) = init;
+      match unit_check_resolve_text(env0, "m", it0, sp) {
+        #err(_) -> "unit:err_m",
+        #ok(rm) -> {
+          (env1, it1, u_m) = rm;
+          q_m = qty_strict(#f64, u_m, #written);
+          to_km = match unit_check_explicit_to(env1, q_m, "km", it1, sp) {
+            #ok(_) -> "ok",
+            #err(d) -> d.code.raw,
+          };
+          to_s = match unit_check_explicit_to(env1, q_m, "s", it1, sp) {
+            #ok(_) -> "ok",
+            #err(d) -> d.code.raw,
+          };
+          "unit:km=" ++ to_km ++ ",s=" ++ to_s
+        },
+      }
+    },
+  }
+}
+
+/// Probes `algebras` flags, non-commutative division, octonion reduction guards, and Hurwitz norm.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_algebras() -> Utf8String {
+  sp = span_synthetic();
+  fq = alg_flags(#quat, #f64);
+  fo = alg_flags(#oct, #f64);
+  red_oct = match alg_check_reduction(alg_type_oct(#f64), #unorderedReduce, #mul, false, sp) {
+    #ok(_) -> "ok",
+    #err(d) -> d.code.raw,
+  };
+  div_tag = match unit_check_env_with_prelude(interner_new()) {
+    #err(_) -> "err_init",
+    #ok(pair) -> {
+      (env, it) = pair;
+      r1 = match alg_check_binary(#div, alg_type_quat(#f64), alg_type_quat(#f64), env, it, sp) {
+        #ok(_) -> "ok",
+        #err(d) -> d.code.raw,
+      };
+      r2 = match alg_check_binary(#add, alg_type_real(#f64), alg_type_complex(#f64), env, it, sp) {
+        #ok(ty) -> if ty.kind == #complex then "complex" else "other",
+        #err(d) -> d.code.raw,
+      };
+      r1 ++ "/" ++ r2
+    },
+  };
+  hx = cd_int_new(#oct, [1, 2, -1, 0, 3, -2, 1, 1]);
+  hy = cd_int_new(#oct, [2, -1, 1, 3, 0, 1, -2, 1]);
+  hurw = alg_verify_hurwitz_int(hx, hy);
+  h_ok = if hurw.conj_anti_homomorphism && hurw.norm_multiplicative then "1" else "0";
+  q_flag = (if fq.mul_comm then "1" else "0") ++ (if fq.mul_assoc then "1" else "0");
+  o_flag = (if fo.mul_assoc then "1" else "0") ++ (if fo.alternative then "1" else "0");
+  "alg:q=" ++ q_flag ++ ",o=" ++ o_flag ++ ",red=" ++ red_oct ++ ",div=" ++ div_tag ++ ",hurw=" ++ h_ok
+}
+
+/// Probes `linalg` dispatch, SPD/triangular closure, Hurwitz cross3/cross4, and einsum checking.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_linalg() -> Utf8String {
+  sp = span_synthetic();
+  p_spd = linalg_plan_dispatch(#cholesky, #spd, #none, true);
+  p_slv = linalg_plan_dispatch(#solve, #spd, #none, true);
+  infall = if failure_atom_set_is_infallible(p_slv.failures) then "1" else "0";
+  ut = #upperTriangular(false, false);
+  cl = structured_kind_as_str(linalg_closure_matmul(ut, ut));
+  det = match unit_check_env_with_prelude(interner_new()) {
+    #err(_) -> "err_init",
+    #ok(pair) -> {
+      (env, it) = pair;
+      v3 = tensor_type_plain(#f64, shape_vector(size_from_int(3)));
+      v4 = tensor_type_plain(#f64, shape_vector(size_from_int(4)));
+      c3 = match check_hurwitz_cross(unifier_new(), env, v3, v3, it, sp) {
+        #ok(_) -> "ok",
+        #err(d) -> d.code.raw,
+      };
+      c4 = match check_hurwitz_cross(unifier_new(), env, v4, v4, it, sp) {
+        #ok(_) -> "ok",
+        #err(d) -> d.code.raw,
+      };
+      ein = match linalg_parse_einsum("ij,jk->ik", sp) {
+        #err(d) -> d.code.raw,
+        #ok(spec) -> {
+          a = tensor_type_plain(#f64, shape_matrix(size_from_int(3), size_from_int(4)));
+          b = tensor_type_plain(#f64, shape_matrix(size_from_int(4), size_from_int(5)));
+          match check_einsum(unifier_new(), env, spec, [a, b], it, sp) {
+            #ok(res) -> s1_int_to_str(shape_rank(res[1].tensor.shape)),
+            #err(d) -> d.code.raw,
+          }
+        },
+      };
+      "c3=" ++ c3 ++ ",c4=" ++ c4 ++ ",ein=" ++ ein
+    },
+  };
+  "lin:spd="
+    ++ structured_kind_as_str(p_spd.result_structure)
+    ++ ",inf="
+    ++ infall
+    ++ ",cl="
+    ++ cl
+    ++ ","
+    ++ det
+}
+
+/// Probes `tensor` matmul shape unification and 3D/7D cross-product checks.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_tensor() -> Utf8String {
+  sp = span_synthetic();
+  match unit_check_env_with_prelude(interner_new()) {
+    #err(_) -> "ten:err_init",
+    #ok(pair) -> {
+      (env, it) = pair;
+      a = tensor_type_plain(#f64, shape_matrix(size_from_int(2), size_from_int(3)));
+      b = tensor_type_plain(#f64, shape_matrix(size_from_int(3), size_from_int(5)));
+      bad = tensor_type_plain(#f64, shape_matrix(size_from_int(4), size_from_int(5)));
+      mm_ok = match tensor_check_matmul(unifier_new(), env, a, b, it, sp) {
+        #ok(r) -> s1_int_to_str(shape_rank(r[1].shape)),
+        #err(d) -> d.code.raw,
+      };
+      mm_bad = match tensor_check_matmul(unifier_new(), env, a, bad, it, sp) {
+        #ok(_) -> "ok",
+        #err(d) -> d.code.raw,
+      };
+      v7 = tensor_type_plain(#f64, shape_vector(size_from_int(7)));
+      c7 = match tensor_check_cross(unifier_new(), env, v7, v7, it, sp) {
+        #ok(_) -> "ok",
+        #err(d) -> d.code.raw,
+      };
+      "ten:mm=" ++ mm_ok ++ ",bad=" ++ mm_bad ++ ",c7=" ++ c7
+    },
+  }
+}
+
+/// Probes `layout` zero-copy transpose and non-affine GF(2) swizzle pass guard.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_layout() -> Utf8String {
+  sp = span_synthetic();
+  match layout_dim_static_nonneg(8) {
+    #err(_) -> "lay:err_dim",
+    d8 -> match layout_dim_static_nonneg(16) {
+      #err(_) -> "lay:err_dim",
+      d16 -> match layout_dim_static_nonneg(1) {
+        #err(_) -> "lay:err_dim",
+        d1 -> {
+          base = zir_layout_new(layout_mode_tuple([layout_mode_leaf(d8, d16), layout_mode_leaf(d16, d1)]));
+          tr = match layout_check_remap_transpose(base, [1, 0], sp) {
+            #ok(info) -> if info.is_affine then "aff" else "nonaff",
+            #err(d) -> d.code.raw,
+          };
+          sw_tag = match swizzle_spec_new(3, 0, 3, 7) {
+            #err(_) -> "err_spec",
+            spec -> match layout_swizzle_from_spec(spec) {
+              #err(_) -> "err_sw",
+              sw -> {
+                sw_lay = zir_layout_with_swizzle(base, sw);
+                aff_s = if zir_layout_is_affine(sw_lay) then "1" else "0";
+                guard = match check_linear_stride_pass_allowed(sw_lay, "vec_load", sp) {
+                  #ok -> "ok",
+                  #err(d) -> d.code.raw,
+                };
+                aff_s ++ "/" ++ guard
+              },
+            },
+          };
+          "lay:tr=" ++ tr ++ ",sw=" ++ sw_tag
+        },
+      },
+    },
+  }
+}

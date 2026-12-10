@@ -1,0 +1,446 @@
+//! Surface AST scale and rounding argument parsers for `Quant(...)` (`design/04-05 §6`).
+//!
+//! Mirrors: crates/zed-check/src/quant/parse_scale.rs
+
+import check.quant.guard_a.{check_stochastic_rounding_seed, e_quant_invalid_spec};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.lit.{parse_int_lexeme};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.int.{int_as_small};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_ty};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ty_pat.{TypeArg};
+
+import types.quant.scale.{QuantScale, ScaleCarrier, ZeroPointMode, scale_carrier_parse};
+
+import types.quant.spec.{QuantRounding, StochasticSeed};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Parses a non-negative `u32` integer literal from type handle [tid].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [tid]: Type handle.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(int)` in `[0, 2^32 - 1]` or `#err(DiagDoc)`.
+parse_type_u32(ast: AstArena, interner: StringInterner, tid: AstTypeId, span: Span) -> #ok(int)
+  | #err(DiagDoc) = match arena_ty(ast, tid) {
+  #litInt(li) -> if !li.neg {
+    raw = match interner_resolve(interner, li.text) { #none -> "", s -> s };
+    match parse_int_lexeme(raw, false) {
+      #none -> #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal")),
+      iv -> match int_as_small(iv) {
+        #none -> #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal")),
+        n -> if n >= 0 && n <= 4294967295 { #ok(n) } else {
+          #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal"))
+        },
+      },
+    }
+  } else { #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal")) },
+  _ -> #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal")),
+};
+
+/// Parses a non-negative `u16` integer literal from type handle [tid].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [tid]: Type handle.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(int)` in `[0, 65535]` or `#err(DiagDoc)`.
+parse_type_u16(ast: AstArena, interner: StringInterner, tid: AstTypeId, span: Span) -> #ok(int)
+  | #err(DiagDoc) = match parse_type_u32(ast, interner, tid, span) {
+  #err(d) -> #err(d),
+  #ok(v) -> if v <= 65535 { #ok(v) } else {
+    #err(
+      diag_error(
+        e_quant_invalid_spec(),
+        span,
+        "integer argument `" ++ s1_int_to_str(v) ++ "` overflows `u16`",
+      ),
+    )
+  },
+};
+
+/// Builds an unknown-parameter error for scale/rounding descriptors.
+///
+/// ## Params
+/// - [kind]: Descriptor tag (`"#mx"`, `"#group"`, ...).
+/// - [name_opt]: Optional parameter name.
+/// - [idx]: Argument index.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+local err_unknown_arg(kind: Utf8String, name_opt: Utf8String | #none, idx: int, span: Span) -> DiagDoc {
+  msg = match name_opt {
+    #none -> "unexpected extra argument #" ++ s1_int_to_str(idx) ++ " in `" ++ kind ++ "`",
+    n -> "unknown `" ++ kind ++ "` parameter `" ++ n ++ "`",
+  };
+  diag_error(e_quant_invalid_spec(), span, msg)
+}
+
+/// Parses a `ScaleCarrier` from type handle [tid].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [tid]: Type handle.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(ScaleCarrier)` or `#err(DiagDoc)`.
+local parse_scale_carrier(ast: AstArena, interner: StringInterner, tid: AstTypeId, span: Span) -> #ok(
+  ScaleCarrier,
+)
+  | #err(DiagDoc) {
+  raw = match arena_ty(ast, tid) {
+    #name(path) -> if path.len == 1 {
+      s = path[0] else #outOfBounds -> SymId(raw: 0);
+      match interner_resolve(interner, s) { #none -> "", t -> t }
+    } else { "" },
+    #atom(sym) -> match interner_resolve(interner, sym) { #none -> "", t -> t },
+    _ -> "",
+  };
+  match scale_carrier_parse(raw) {
+    #none -> #err(
+      diag_error(e_quant_invalid_spec(), span, "invalid quantization scale carrier `" ++ raw ++ "`"),
+    ),
+    sc -> #ok(sc),
+  }
+}
+
+/// Parses `#symmetric` or `#asymmetric` zero-point mode from [tid].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [tid]: Type handle.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(ZeroPointMode)` or `#err(DiagDoc)`.
+local parse_zp(ast: AstArena, interner: StringInterner, tid: AstTypeId, span: Span) -> #ok(ZeroPointMode)
+  | #err(DiagDoc) = match arena_ty(ast, tid) {
+  #atom(sym) -> match interner_resolve(interner, sym) {
+    "symmetric" -> #ok(#symmetric),
+    "asymmetric" -> #ok(#asymmetric),
+    _ -> #err(diag_error(e_quant_invalid_spec(), span, "`zeroPoint:` must be `#symmetric` or `#asymmetric`")),
+  },
+  _ -> #err(diag_error(e_quant_invalid_spec(), span, "`zeroPoint:` must be `#symmetric` or `#asymmetric`")),
+};
+
+/// Returns `true` when [nm] is one of the scale-type label aliases (`type`/`dtype`/`scaleType`/`ty`).
+///
+/// ## Params
+/// - [nm]: Parameter name.
+///
+/// ## Returns
+/// `true` for scale-type aliases.
+local is_scale_type_label(nm: Utf8String) -> bool = nm == "type"
+  || nm == "dtype"
+  || nm == "scaleType"
+  || nm == "ty";
+
+/// Parses `#perTensor`, `#perChannel`, or `#group` scale descriptors (`kind: 0, 1, 2`).
+///
+/// ## Params
+/// - [kind]: `0` perTensor, `1` perChannel, `2` group.
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [args]: Type arguments.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantScale)` or `#err(DiagDoc)`.
+local parse_affine_scale(
+  kind: int,
+  ast: AstArena,
+  interner: StringInterner,
+  args: [TypeArg],
+  span: Span,
+) -> #ok(QuantScale) | #err(DiagDoc) {
+  tag = if kind == 0 { "#perTensor" } else if kind == 1 { "#perChannel" } else { "#group" };
+  off = if kind == 0 then 0 else 1;
+  def_ta = TypeArg(name: #none, ty: 0);
+  scan = loop idx {
+    initial .acc: #ok((int, ScaleCarrier | #none, ZeroPointMode)) | #err(DiagDoc) = #ok(
+      (0, #none, #symmetric),
+    );
+    while idx < args.len && match acc { #ok(_) -> true, #err(_) -> false };
+    a = args[idx] else #outOfBounds -> def_ta;
+    lbl_opt: Utf8String | #none = match a.name { #none -> #none, s -> interner_resolve(interner, s) };
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(st) -> match lbl_opt {
+        #none -> if kind == 1 && idx == 0 {
+          match parse_type_u16(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(ax) -> #ok((ax, st[1], st[2])),
+          }
+        } else if kind == 2 && idx == 0 {
+          match parse_type_u32(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(sz) -> #ok((sz, st[1], st[2])),
+          }
+        } else if idx == off {
+          match parse_scale_carrier(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(sc) -> #ok((st[0], sc, st[2])),
+          }
+        } else if idx == off + 1 {
+          match parse_zp(ast, interner, a.ty, span) { #err(d) -> #err(d), #ok(zp) -> #ok((st[0], st[1], zp)) }
+        } else { #err(err_unknown_arg(tag, #none, idx, span)) },
+        lbl -> if kind == 1 && lbl == "axis" {
+          match parse_type_u16(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(ax) -> #ok((ax, st[1], st[2])),
+          }
+        } else if kind == 2 && lbl == "size" {
+          match parse_type_u32(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(sz) -> #ok((sz, st[1], st[2])),
+          }
+        } else if is_scale_type_label(lbl) {
+          match parse_scale_carrier(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(sc) -> #ok((st[0], sc, st[2])),
+          }
+        } else if lbl == "zeroPoint" {
+          match parse_zp(ast, interner, a.ty, span) { #err(d) -> #err(d), #ok(zp) -> #ok((st[0], st[1], zp)) }
+        } else { #err(err_unknown_arg(tag, lbl, idx, span)) },
+      },
+    };
+  }.acc;
+  match scan {
+    #err(d) -> #err(d),
+    #ok(st) -> match st[1] {
+      #none -> #err(
+        diag_error(e_quant_invalid_spec(), span, "`" ++ tag ++ "` requires a scale carrier type"),
+      ),
+      sc -> if kind == 0 { #ok(#perTensor(sc, st[2])) } else if kind == 1 {
+        #ok(#perChannel(st[0], sc, st[2]))
+      } else { #ok(#group(st[0], sc, st[2])) },
+    },
+  }
+}
+
+/// Parses `#mx(...)` or `#nvfp4(...)` block-scale descriptors.
+///
+/// ## Params
+/// - [is_nvfp4]: `true` for `#nvfp4`, `false` for `#mx`.
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [args]: Type arguments.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantScale)` or `#err(DiagDoc)`.
+local parse_block_scale(
+  is_nvfp4: bool,
+  ast: AstArena,
+  interner: StringInterner,
+  args: [TypeArg],
+  span: Span,
+) -> #ok(QuantScale) | #err(DiagDoc) {
+  tag = if is_nvfp4 then "#nvfp4" else "#mx";
+  def_sc: ScaleCarrier = if is_nvfp4 then #fp8E4M3 else #e8m0;
+  def_ta = TypeArg(name: #none, ty: 0);
+  scan = loop idx {
+    initial .acc: #ok((int, ScaleCarrier, ScaleCarrier)) | #err(DiagDoc) = #ok((0, def_sc, #f32));
+    while idx < args.len && match acc { #ok(_) -> true, #err(_) -> false };
+    a = args[idx] else #outOfBounds -> def_ta;
+    lbl_opt: Utf8String | #none = match a.name { #none -> #none, s -> interner_resolve(interner, s) };
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(st) -> match lbl_opt {
+        #none -> if idx == 0 {
+          match parse_type_u32(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(bk) -> #ok((bk, st[1], st[2])),
+          }
+        } else if idx == 1 {
+          match parse_scale_carrier(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(sc) -> #ok((st[0], sc, st[2])),
+          }
+        } else if is_nvfp4 && idx == 2 {
+          match parse_scale_carrier(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(oc) -> #ok((st[0], st[1], oc)),
+          }
+        } else { #err(err_unknown_arg(tag, #none, idx, span)) },
+        lbl -> if lbl == "block" {
+          match parse_type_u32(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(bk) -> #ok((bk, st[1], st[2])),
+          }
+        } else if is_scale_type_label(lbl) {
+          match parse_scale_carrier(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(sc) -> #ok((st[0], sc, st[2])),
+          }
+        } else if is_nvfp4 && lbl == "outer" {
+          match parse_scale_carrier(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(oc) -> #ok((st[0], st[1], oc)),
+          }
+        } else { #err(err_unknown_arg(tag, lbl, idx, span)) },
+      },
+    };
+  }.acc;
+  match scan {
+    #err(d) -> #err(d),
+    #ok(st) -> if is_nvfp4 then #ok(#nvFp4(st[0], st[1], st[2])) else #ok(#mx(st[0], st[1])),
+  }
+}
+
+/// Parses a `QuantScale` type argument (`#none`, `#perTensor`, `#perChannel`, `#group`, `#mx`, `#nvfp4`).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [tid]: Scale type handle.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantScale)` or `#err(DiagDoc)`.
+parse_quant_scale_ty(ast: AstArena, interner: StringInterner, tid: AstTypeId, span: Span) -> #ok(QuantScale)
+  | #err(DiagDoc) = match arena_ty(ast, tid) {
+  #atom(sym) -> if match interner_resolve(interner, sym) { #none -> "", s -> s } == "none" {
+    #ok(#none)
+  } else {
+    #err(
+      diag_error(
+        e_quant_invalid_spec(),
+        span,
+        "`Quant` `scale:` must be `#none`, `#perTensor(...)`, `#perChannel(...)`, `#group(...)`,"
+          ++ " `#mx(...)`, or `#nvfp4(...)`",
+      ),
+    )
+  },
+  #atomApply(aa) -> match interner_resolve(interner, aa.name) {
+    "perTensor" -> parse_affine_scale(0, ast, interner, aa.args, span),
+    "perChannel" -> parse_affine_scale(1, ast, interner, aa.args, span),
+    "group" -> parse_affine_scale(2, ast, interner, aa.args, span),
+    "mx" -> parse_block_scale(false, ast, interner, aa.args, span),
+    "nvfp4" -> parse_block_scale(true, ast, interner, aa.args, span),
+    other -> {
+      nm = match other { #none -> "?", s -> s };
+      #err(diag_error(e_quant_invalid_spec(), span, "unknown `Quant` scale descriptor `#" ++ nm ++ "`"))
+    },
+  },
+  _ -> #err(
+    diag_error(
+      e_quant_invalid_spec(),
+      span,
+      "`Quant` `scale:` must be `#none`, `#perTensor(...)`, `#perChannel(...)`, `#group(...)`, `#mx(...)`,"
+        ++ " or `#nvfp4(...)`",
+    ),
+  ),
+};
+
+/// Parses a `QuantRounding` type argument (`#nearestEven`, `#nearestAway`, `#toZero`, `#stochastic(seed:)`).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [tid]: Rounding type handle.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantRounding)` or `#err(DiagDoc)`.
+parse_quant_rounding_ty(ast: AstArena, interner: StringInterner, tid: AstTypeId, span: Span) -> #ok(
+  QuantRounding,
+)
+  | #err(DiagDoc) = match arena_ty(ast, tid) {
+  #atom(sym) -> match interner_resolve(interner, sym) {
+    "nearestEven" -> #ok(#nearestEven),
+    "nearestAway" -> #ok(#nearestAway),
+    "toZero" -> #ok(#toZero),
+    "stochastic" -> match check_stochastic_rounding_seed(false, span) {
+      #err(d) -> #err(d),
+      #ok -> #ok(#nearestEven),
+    },
+    other -> {
+      nm = match other { #none -> "?", s -> s };
+      #err(diag_error(e_quant_invalid_spec(), span, "unknown rounding atom `#" ++ nm ++ "`"))
+    },
+  },
+  #atomApply(aa) -> if match interner_resolve(interner, aa.name) { #none -> "", s -> s } == "stochastic" {
+    def_ta = TypeArg(name: #none, ty: 0);
+    s_res = loop idx {
+      initial .acc: #ok(AstTypeId | #none) | #err(DiagDoc) = #ok(#none);
+      while idx < aa.args.len && match acc { #ok(_) -> true, #err(_) -> false };
+      a = aa.args[idx] else #outOfBounds -> def_ta;
+      lbl = match a.name { #none -> #none, s -> interner_resolve(interner, s) };
+      acc' = match acc {
+        #err(d) -> #err(d),
+        #ok(_) -> match lbl {
+          #none -> if idx == 0 then #ok(a.ty) else #err(err_unknown_arg("#stochastic", #none, idx, span)),
+          "seed" -> #ok(a.ty),
+          other -> #err(err_unknown_arg("#stochastic", other, idx, span)),
+        },
+      };
+    }.acc;
+    match s_res {
+      #err(d) -> #err(d),
+      #ok(stid_opt) -> match stid_opt {
+        #none -> match check_stochastic_rounding_seed(false, span) {
+          #err(d) -> #err(d),
+          #ok -> #ok(#nearestEven),
+        },
+        stid -> match arena_ty(ast, stid) {
+          #litInt(li) -> if !li.neg {
+            raw = match interner_resolve(interner, li.text) { #none -> "", s -> s };
+            match parse_int_lexeme(raw, false) {
+              #none -> #err(diag_error(e_quant_invalid_spec(), span, "invalid stochastic seed literal")),
+              iv -> match int_as_small(iv) {
+                #none -> #err(diag_error(e_quant_invalid_spec(), span, "invalid stochastic seed literal")),
+                v -> #ok(#stochastic(#constSeed(v))),
+              },
+            }
+          } else { #err(diag_error(e_quant_invalid_spec(), span, "invalid stochastic seed literal")) },
+          #name(path) -> if path.len == 1 {
+            s0 = path[0] else #outOfBounds -> SymId(raw: 0);
+            #ok(#stochastic(#dynamicSeed(s0.raw)))
+          } else {
+            #err(
+              diag_error(
+                e_quant_invalid_spec(),
+                span,
+                "`#stochastic(seed:)` expects a `u64` constant or seed parameter",
+              ),
+            )
+          },
+          _ -> #err(
+            diag_error(
+              e_quant_invalid_spec(),
+              span,
+              "`#stochastic(seed:)` expects a `u64` constant or seed parameter",
+            ),
+          ),
+        },
+      },
+    }
+  } else { #err(diag_error(e_quant_invalid_spec(), span, "invalid `Quant` `rounding:` descriptor")) },
+  _ -> #err(diag_error(e_quant_invalid_spec(), span, "invalid `Quant` `rounding:` descriptor")),
+};

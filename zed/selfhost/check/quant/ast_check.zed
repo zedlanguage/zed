@@ -1,0 +1,367 @@
+//! Unit-level driver, fixpoint type-alias & signature collection, and declaration dispatch for `quant`
+//! (`R6-01b/fixed-quant`, `design/04-05 §5–§6`).
+//!
+//! Mirrors: crates/zed-check/src/quant/ast_check.rs
+
+import check.quant.ast_call_a.{QuantWalkCtx};
+
+import check.quant.ast_check_a.{
+  UnitQuantEnv,
+  check_fn_body,
+  check_quant_compat_opt,
+  collect_fn_quant_sigs,
+  collect_type_aliases_fixpoint,
+  parse_or_record,
+};
+
+import check.quant.ast_walk.{check_quant_expr_tree};
+
+import check.quant.fixed_lower.{lower_fixed_body_dag};
+
+import check.quant.fixed_site.{check_fixed_site, collect_unit_and_nested_decls, unwrap_annots};
+
+import check.quant.guard_a.{QuantCheckReport, quant_report_empty};
+
+import check.quant.parse_ty.{QuantCarrierType, parse_ast_quant_or_fixed_type};
+
+import check.shared_s1.effects.{DeadBranchTable};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_decl_def};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.decl_item.{DeclBind};
+
+import syntax.ast.ids.{DeclId};
+
+/// Checks one top-level binding or callable declaration.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+/// - [uenv]: Unit quant env.
+/// - [dead]: Dead branch table. Checks a top-level `#bind` declaration for `Fixed`/`Quant` constraints and
+///   updates [uenv].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+/// - [uenv]: Unit quant environment.
+/// - [dead]: Dead branch table.
+/// - [def_id]: Optional binding `DefId`.
+/// - [b]: Binding declaration payload.
+/// - [sp]: Binding span.
+/// - [pending]: Pending nested declarations.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// Triple `(UnitQuantEnv, [DeclId], QuantCheckReport)`.
+local check_top_bind_decl(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  uenv: UnitQuantEnv,
+  dead: DeadBranchTable,
+  def_id: DefId | #none,
+  b: DeclBind,
+  sp: Span,
+  pending: [DeclId],
+  report: QuantCheckReport,
+) -> (UnitQuantEnv, [DeclId], QuantCheckReport) {
+  decl_c = match b.ty {
+    #none -> #none,
+    tid -> match parse_ast_quant_or_fixed_type(
+      ast,
+      tid,
+      interner,
+      report.fixed_aliases,
+      report.quant_aliases,
+    ) {
+      #ok(v) -> v,
+      #err(_) -> #none,
+    },
+  };
+  ctx = QuantWalkCtx(
+    ast:,
+    resolved:,
+    typed:,
+    interner:,
+    fn_sigs: uenv.fn_sigs,
+    fn_by_name: uenv.fn_by_name,
+    global_by_def: uenv.global_by_def,
+    fn_params: [],
+    fn_param_tys: [],
+    this_carrier: #none,
+  );
+  (val_ty, pend1, rep1) = check_quant_expr_tree(
+    ctx,
+    dead,
+    uenv.global_env,
+    uenv.global_keys,
+    decl_c,
+    b.value,
+    pending,
+    report,
+  );
+  rep2 = check_quant_compat_opt(decl_c, val_ty, sp, rep1);
+  rep3 = match decl_c {
+    #fixed(target) -> check_fixed_site(
+      lower_fixed_body_dag(ctx, dead, uenv.global_keys, uenv.global_env, b.value),
+      target,
+      sp,
+      rep2,
+    ),
+    _ -> rep2,
+  };
+  chosen = match decl_c { #none -> val_ty, dc -> dc };
+  uenv1 = match chosen {
+    #none -> uenv,
+    ct -> {
+      (ge1, gk1) = if b.targets.len == 1 {
+        match b.targets[0] else #outOfBounds -> #none {
+          #name(sym) -> (uenv.global_env.set(sym.raw, ct), uenv.global_keys.push(sym)),
+          _ -> (uenv.global_env, uenv.global_keys),
+        }
+      } else { (uenv.global_env, uenv.global_keys) };
+      gd1 = match def_id { #none -> uenv.global_by_def, d -> uenv.global_by_def.set(d.raw, ct) };
+      uenv with { global_env = ge1, global_keys = gk1, global_by_def = gd1 }
+    },
+  };
+  (uenv1, pend1, rep3)
+}
+
+/// Checks one top-level or nested declaration [raw_did] under [uenv].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+/// - [uenv]: Unit quant environment.
+/// - [dead]: Dead branch table.
+/// - [raw_did]: Declaration handle.
+/// - [pending]: Pending nested declarations.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// Triple `(UnitQuantEnv, [DeclId], QuantCheckReport)`.
+local check_top_decl(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  uenv: UnitQuantEnv,
+  dead: DeadBranchTable,
+  raw_did: DeclId,
+  pending: [DeclId],
+  report: QuantCheckReport,
+) -> (UnitQuantEnv, [DeclId], QuantCheckReport) {
+  did = unwrap_annots(ast, raw_did);
+  sp = match arena_decl_span(ast, did) { #none -> span_synthetic(), s -> s };
+  def_id = resolved_decl_def(resolved, did);
+  match arena_decl(ast, did) {
+    #function(f) -> {
+      (p1, r1) = check_fn_body(
+        ast,
+        resolved,
+        typed,
+        interner,
+        uenv,
+        dead,
+        def_id,
+        false,
+        SymId(raw: 0),
+        f.params,
+        f.ret_ty,
+        f.body,
+        sp,
+        pending,
+        report,
+      );
+      (uenv, p1, r1)
+    },
+    #method(m) -> {
+      (p1, r1) = check_fn_body(
+        ast,
+        resolved,
+        typed,
+        interner,
+        uenv,
+        dead,
+        def_id,
+        true,
+        m.receiver,
+        m.params,
+        m.ret_ty,
+        m.body,
+        sp,
+        pending,
+        report,
+      );
+      (uenv, p1, r1)
+    },
+    #bind(b) -> check_top_bind_decl(
+      ast,
+      resolved,
+      typed,
+      interner,
+      uenv,
+      dead,
+      def_id,
+      b,
+      sp,
+      pending,
+      report,
+    ),
+    _ -> (uenv, pending, report),
+  }
+}
+
+/// Seeds top-level binding carrier types into the initial global quant environment.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [interner]: AST interner.
+/// - [rep1]: Check report after signature collection.
+///
+/// ## Returns
+/// 4-tuple `(global_env, global_keys, global_by_def, report)`.
+local seed_global_quant_binds(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  interner: StringInterner,
+  rep1: QuantCheckReport,
+) -> (Map(int, QuantCarrierType), [SymId], Map(int, QuantCarrierType), QuantCheckReport) {
+  s = loop i {
+    initial .ge: Map(int, QuantCarrierType) = Map();
+    initial .gk: [SymId] = [];
+    initial .gd: Map(int, QuantCarrierType) = Map();
+    initial .r = rep1;
+    while i < top_decls.len;
+    did = unwrap_annots(ast, top_decls[i] else #outOfBounds -> 0);
+    (ge2, gk2, gd2, r2) = match arena_decl(ast, did) {
+      #bind(b) -> match b.ty {
+        #none -> (ge, gk, gd, r),
+        tid -> {
+          (r1, ct_opt) = parse_or_record(ast, tid, interner, r);
+          match ct_opt {
+            #none -> (ge, gk, gd, r1),
+            ct -> {
+              (ge_x, gk_x) = if b.targets.len == 1 {
+                match b.targets[0] else #outOfBounds -> #none {
+                  #name(sym) -> (ge.set(sym.raw, ct), gk.push(sym)),
+                  _ -> (ge, gk),
+                }
+              } else { (ge, gk) };
+              gd_x = match resolved_decl_def(resolved, did) { #none -> gd, d -> gd.set(d.raw, ct) };
+              (ge_x, gk_x, gd_x, r1)
+            },
+          }
+        },
+      },
+      _ -> (ge, gk, gd, r),
+    };
+    ge' = ge2;
+    gk' = gk2;
+    gd' = gd2;
+    r' = r2;
+  };
+  (s.ge, s.gk, s.gd, s.r)
+}
+
+/// Checks all `Fixed`/`UFixed` and `Quant` declarations and expressions under explicit [dead].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+/// - [dead]: Dead branch table.
+///
+/// ## Returns
+/// Complete [QuantCheckReport].
+check_unit_fixed_quant_with_dead(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  dead: DeadBranchTable,
+) -> QuantCheckReport {
+  all_decls = collect_unit_and_nested_decls(ast, top_decls);
+  rep0 = collect_type_aliases_fixpoint(ast, all_decls, interner, quant_report_empty());
+  (fn_sigs, fn_by_name, rep1) = collect_fn_quant_sigs(ast, all_decls, resolved, interner, rep0);
+  (ge, gk, gd, rep2) = seed_global_quant_binds(ast, top_decls, resolved, interner, rep1);
+  uenv0 = UnitQuantEnv(fn_sigs:, fn_by_name:, global_env: ge, global_keys: gk, global_by_def: gd);
+  ordered = loop i {
+    initial .bs: [DeclId] = [];
+    initial .rest: [DeclId] = [];
+    while i < top_decls.len;
+    rd = top_decls[i] else #outOfBounds -> 0;
+    is_b = match arena_decl(ast, unwrap_annots(ast, rd)) { #bind(_) -> true, _ -> false };
+    if is_b {
+      bs' = bs.push(rd);
+    } else {
+      rest' = rest.push(rd);
+    };
+  };
+  loop {
+    initial idx = 0;
+    initial work = ordered.bs.concat(ordered.rest);
+    initial visited: Set(int) = Set();
+    initial .ue = uenv0;
+    initial .rep = rep2;
+    while idx < work.len;
+    raw_did = work[idx] else #outOfBounds -> 0;
+    idx' = idx + 1;
+    did = unwrap_annots(ast, raw_did);
+    if !visited.contains(did) {
+      visited' = visited.insert(did);
+      (ue1, w1, r1) = check_top_decl(ast, resolved, typed, interner, ue, dead, raw_did, work, rep);
+      ue' = ue1;
+      work' = w1;
+      rep' = r1;
+    };
+  }.rep
+}
+
+/// Checks all `Fixed`/`UFixed` and `Quant` declarations and expressions using `typed.effects.dead_branches`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// Complete [QuantCheckReport].
+check_unit_fixed_quant(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+) -> QuantCheckReport = check_unit_fixed_quant_with_dead(
+  ast,
+  top_decls,
+  resolved,
+  typed,
+  interner,
+  typed.effects.dead_branches,
+);

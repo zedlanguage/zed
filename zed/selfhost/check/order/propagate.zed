@@ -1,0 +1,181 @@
+//! Automatic per-expression and inter-binding [SeqOrderFact] propagation across literals, ranges, blocks,
+//! `if`/`match`/`else` joins, bindings, `.where`/`.discard`, `.map`, 2-arg `.slice`, `.keys`, `Set(...)`, and
+//! callee return summaries (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/propagate.rs
+
+import check.order.ast_walk.{is_exportable_order_fact};
+
+import check.order.ast_walk_a.{
+  OrderCheckEnv,
+  OrderCheckInputs,
+  collect_callable_returns,
+  order_table_expr_fact,
+};
+
+import check.order.check_helpers.{propagate_array_lit_order};
+
+import check.order.check_slice_a.{intrinsic_type_order};
+
+import check.order.field_alg.{is_int_type_len_le_one, preserve_recv_key_type};
+
+import check.order.lattice.{seq_order_join};
+
+import check.order.lattice_a.{SeqOrderFact, order_key_identity, order_rel_strict_asc, seq_order_is_unknown};
+
+import check.order.propagate_a.{
+  is_never_expr,
+  join_expr_key_types,
+  propagate_call_order,
+  propagate_ctrl_order,
+  propagate_method_call_order,
+  propagate_selected_fn_order,
+};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.atoms.{without_atoms};
+
+/// Propagates sequence order fact for finished expression [id] of inferred type [ty].
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [id]: Finished expression handle.
+/// - [ty]: Inferred type of [id].
+///
+/// ## Returns
+/// Updated [OrderCheckEnv].
+propagate_expr_order(
+  env: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  id: ExprId,
+  ty: TypeId,
+) -> OrderCheckEnv = if env.orders.expr_facts.contains(id) { env } else {
+  match arena_expr(inputs.ast, id) {
+    #none -> env,
+    expr -> {
+      rp = without_atoms(env.arena, ty);
+      e0 = env with { arena = rp.arena };
+      pure = rp.id;
+      (e1, fact, pin_unknown) = match expr {
+        #name(_) -> match resolved_expr_lookup(inputs.resolved, id) {
+          #resSingle(d) -> {
+            ad = if e0.orders.array_derived_defs.contains(d.raw) {
+              e0.orders.array_derived_exprs.insert(id)
+            } else { e0.orders.array_derived_exprs };
+            ek = match e0.orders.def_key_types.get(d.raw) {
+              #notFound -> e0.orders.expr_key_types,
+              kty -> e0.orders.expr_key_types.set(id, kty),
+            };
+            ex = e0 with { orders = e0.orders with { array_derived_exprs = ad, expr_key_types = ek } };
+            match ex.orders.def_facts.get(d.raw) {
+              #notFound -> (ex, intrinsic_type_order(ex.arena, pure), false),
+              f -> (ex, f, true),
+            }
+          },
+          _ -> (e0, intrinsic_type_order(e0.arena, pure), false),
+        },
+        #range(_) -> {
+          f = match arena_get(e0.arena, pure) {
+            #range(elem, _) -> if is_int_type_len_le_one(e0.arena, elem) { #trivial } else {
+              #ordered(order_rel_strict_asc(order_key_identity()))
+            },
+            _ -> #ordered(order_rel_strict_asc(order_key_identity())),
+          };
+          (e0, f, false)
+        },
+        #array(elems) -> (e0, propagate_array_lit_order(inputs, elems), false),
+        #block(blk) -> match blk.tail {
+          #none -> (e0, intrinsic_type_order(e0.arena, pure), false),
+          t -> {
+            f = order_table_expr_fact(e0.orders, t);
+            ad = if e0.orders.array_derived_exprs.contains(t) {
+              e0.orders.array_derived_exprs.insert(id)
+            } else { e0.orders.array_derived_exprs };
+            ex = preserve_recv_key_type(
+              e0 with { orders = e0.orders with { array_derived_exprs = ad } },
+              t,
+              id,
+              f,
+            );
+            (ex, f, ex.orders.expr_facts.contains(t))
+          },
+        },
+        #if(ix) -> propagate_ctrl_order(e0, id, #if(ix)),
+        #else(ex_n) -> propagate_ctrl_order(e0, id, #else(ex_n)),
+        #match(mx) -> propagate_ctrl_order(e0, id, #match(mx)),
+        #field(_) -> if e0.map_keys_ops.contains(id) {
+          (e0, #ordered(order_rel_strict_asc(order_key_identity())), false)
+        } else if e0.selected_calls.contains(id) {
+          (ex, f) = propagate_selected_fn_order(e0, id, pure);
+          (ex, f, false)
+        } else { (e0, intrinsic_type_order(e0.arena, pure), false) },
+        #methodCall(mc) -> propagate_method_call_order(e0, inputs, id, mc.receiver, mc.method, pure),
+        #call(c) -> propagate_call_order(e0, inputs, id, c.callee, c.args, pure),
+        _ -> (e0, intrinsic_type_order(e0.arena, pure), false),
+      };
+      if !seq_order_is_unknown(fact) || pin_unknown {
+        e1 with { orders = e1.orders with { expr_facts = e1.orders.expr_facts.set(id, fact) } }
+      } else { e1 }
+    },
+  }
+};
+
+/// Records the sound joined return [SeqOrderFact] for callable [def_id], walking all early returns.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [def_id]: Optional callable definition handle.
+/// - [body]: Callable body expression handle.
+///
+/// ## Returns
+/// Updated [OrderCheckEnv].
+record_callable_return_order(
+  env: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  def_id: DefId | #none,
+  body: ExprId,
+) -> OrderCheckEnv = match def_id {
+  #none -> env,
+  def -> {
+    (returns, has_non_single) = collect_callable_returns(inputs.ast, body);
+    s0: [ExprId] = if !is_never_expr(env, body) || returns.len == 0 then [body] else [];
+    sites = s0.concat(returns);
+    scan = loop i {
+      initial .acc: SeqOrderFact = if has_non_single then #unknown else #trivial;
+      initial .any_arr = false;
+      while i < sites.len;
+      eid = sites[i] else #outOfBounds -> 0;
+      acc' = seq_order_join(acc, order_table_expr_fact(env.orders, eid));
+      any_arr' = any_arr || env.orders.array_derived_exprs.contains(eid);
+    };
+    e1 = if scan.any_arr {
+      env with {
+        orders = env.orders with { array_derived_fn_rets = env.orders.array_derived_fn_rets.insert(def.raw) },
+      }
+    } else { env };
+    if is_exportable_order_fact(inputs.resolved, scan.acc) {
+      (e2, kopt) = join_expr_key_types(e1, sites);
+      fk = match kopt {
+        #none -> e2.orders.fn_ret_key_types,
+        kty -> e2.orders.fn_ret_key_types.set(def.raw, kty),
+      };
+      e2 with {
+        orders = e2.orders with {
+          fn_ret_key_types = fk,
+          fn_ret_facts = e2.orders.fn_ret_facts.set(def.raw, scan.acc),
+        },
+      }
+    } else { e1 }
+  },
+};

@@ -1,0 +1,290 @@
+//! Field-path peeling across `Expr::With`, `ParamPathBind` extraction, pattern parameter-path destructuring,
+//! direct-def field-flow lookup, and resolve helpers (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/field_flow.rs
+
+import check.shared_s1.arr.{s1_push_unique_int};
+
+import check.shared_s1.effects.{effect_table_is_branch_dead};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup, resolved_overload_candidates};
+
+import check.taint.field_flow_a.{FlowReadDeps, collect_def_sinks, resolve_param_def_owner_in, reverse_syms};
+
+import check.taint.param_flow_a.{
+  ExprFlowVal,
+  ParamFlowRef,
+  expr_flow_val_empty,
+  merge_param_refs,
+  path_param_map_empty,
+  project_param_refs_path,
+};
+
+import check.taint.path_map.{path_int_map_merge, project_int_entries_by_path};
+
+import check.taint.path_map_a.{
+  merge_ints,
+  path_int_map_empty,
+  path_str_map_empty,
+  path_str_map_merge,
+  project_str_entries_by_path,
+};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{taint_node_key_str};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Collects direct callable node IDs for [def_id] into [out].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [def_id]: Definition handle.
+/// - [out]: Existing callable node IDs.
+///
+/// ## Returns
+/// Updated callable node IDs array.
+collect_def_fn_targets(b: TaintBuilder, def_id: DefId, out: [int]) -> [int] {
+  o1 = match b.node_idx.get(taint_node_key_str(#defKey(def_id))) {
+    #notFound -> out,
+    nid -> if !taint_builder_node(b, nid).is_value_bind then s1_push_unique_int(out, nid) else out,
+  };
+  match b.local_fn_aliases.get(def_id.raw) { #notFound -> o1, aliases -> merge_ints(o1, aliases)[0] }
+}
+
+/// Resolves direct callable node IDs at call site [call_eid] / [callee].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee]: Optional callee expression handle.
+/// - [out]: Existing target node IDs.
+///
+/// ## Returns
+/// Extended target node IDs.
+resolve_call_nodes(b: TaintBuilder, call_eid: ExprId, callee: ExprId | #none, out: [int]) -> [int] {
+  sel_hit: int | #none = match b.selected_calls {
+    #none -> #none,
+    sel -> match sel.get(call_eid) {
+      #notFound -> #none,
+      def_id -> b.node_idx.get(taint_node_key_str(#defKey(def_id))) else #notFound -> #none,
+    },
+  };
+  match sel_hit {
+    #none -> {
+      target_eid = match callee { #none -> call_eid, c -> c };
+      is_lam = match (callee, arena_expr(b.ast, target_eid)) {
+        (#none, _) -> false,
+        (_, #lambda(_)) -> true,
+        _ -> false,
+      };
+      if is_lam {
+        match b.node_idx.get(taint_node_key_str(#lambdaKey(target_eid))) {
+          #notFound -> out,
+          nid -> out.push(nid),
+        }
+      } else {
+        match resolved_expr_lookup(b.resolved, target_eid) {
+          #resSingle(def_id) -> match b.node_idx.get(taint_node_key_str(#defKey(def_id))) {
+            #notFound -> match b.local_fn_aliases.get(def_id.raw) {
+              #notFound -> out,
+              aliased -> out.concat(aliased),
+            },
+            nid -> if !taint_builder_node(b, nid).is_value_bind { out.push(nid) } else {
+              match b.local_fn_aliases.get(def_id.raw) { #notFound -> out, aliased -> out.concat(aliased) }
+            },
+          },
+          #resOverload(set_id) -> {
+            cands = resolved_overload_candidates(b.resolved, set_id.raw);
+            loop i {
+              initial .acc = out;
+              while i < cands.len;
+              d = cands[i] else #outOfBounds -> DefId(raw: 0);
+              acc' = match b.node_idx.get(taint_node_key_str(#defKey(d))) {
+                #notFound -> acc,
+                nid -> acc.push(nid),
+              };
+            }.acc
+          },
+          _ -> out,
+        }
+      }
+    },
+    nid -> out.push(nid),
+  }
+}
+
+/// Resolves method callable node IDs at [call_eid] / [method].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Method call expression handle.
+/// - [method]: Method name symbol.
+/// - [out]: Existing target node IDs.
+///
+/// ## Returns
+/// Extended target node IDs.
+resolve_method_nodes(b: TaintBuilder, call_eid: ExprId, method: SymId, out: [int]) -> [int] {
+  sel_hit: int | #none = match b.selected_calls {
+    #none -> #none,
+    sel -> match sel.get(call_eid) {
+      #notFound -> #none,
+      def_id -> b.node_idx.get(taint_node_key_str(#defKey(def_id))) else #notFound -> #none,
+    },
+  };
+  match sel_hit {
+    #none -> match b.method_defs.get(method.raw) { #notFound -> out, cands -> out.concat(cands) },
+    nid -> out.push(nid),
+  }
+}
+
+/// Computes the [ExprFlowVal] of [def_id] in lexical context [cur_owner], recording read deps.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [def_id]: Definition handle.
+/// - [cur_owner]: Optional active owner node index.
+/// - [deps]: Optional dependency collector.
+///
+/// ## Returns
+/// `(ExprFlowVal, next_deps)` pair.
+flow_for_def_deps_in(b: TaintBuilder, def_id: DefId, cur_owner: int | #none, deps: FlowReadDeps | #none) -> (
+  ExprFlowVal,
+  FlowReadDeps | #none,
+) {
+  d1: FlowReadDeps | #none = match deps { #none -> #none, dp -> dp with { defs = dp.defs.push(def_id) } };
+  sinks = collect_def_sinks(b, def_id, []);
+  fns = collect_def_fn_targets(b, def_id, []);
+  fs = match b.flows.local_field_sinks.get(def_id.raw) {
+    #notFound -> path_str_map_empty(),
+    m -> path_str_map_merge(path_str_map_empty(), m)[0],
+  };
+  ff = match b.flows.local_field_fns.get(def_id.raw) {
+    #notFound -> path_int_map_empty(),
+    m -> path_int_map_merge(path_int_map_empty(), m)[0],
+  };
+  pr0 = match resolve_param_def_owner_in(b, def_id, cur_owner) {
+    #none -> [],
+    pair -> [ParamFlowRef(owner_nid: pair[0], param_idx: pair[1], src_path: [], excluded_paths: [])],
+  };
+  pr1 = match b.flows.local_param_refs.get(def_id.raw) {
+    #notFound -> pr0,
+    lpr -> merge_param_refs(pr0, lpr)[0],
+  };
+  fpr = b.flows.local_field_param_refs.get(def_id.raw) else #notFound -> path_param_map_empty();
+  (ExprFlowVal(sinks:, fns:, field_sinks: fs, field_fns: ff, param_refs: pr1, field_param_refs: fpr), d1)
+}
+
+/// Fast `$O(|\text{matching}|)$` lookup for `base.f1...fk` where `base` is a resolved `Expr::Name`.
+///
+/// Projects field sinks, callables, and parameter references on [def_id] along [path].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [def_id]: Root definition handle.
+/// - [path]: Field segment path.
+/// - [cur_owner]: Optional active owner node index.
+///
+/// ## Returns
+/// Projected [ExprFlowVal].
+local project_def_field_flow(
+  b: TaintBuilder,
+  def_id: DefId,
+  path: [SymId],
+  cur_owner: int | #none,
+) -> ExprFlowVal {
+  (s0, fs0, had_fs) = match b.flows.local_field_sinks.get(def_id.raw) {
+    #notFound -> ([], path_str_map_empty(), false),
+    m -> if m.entries.len > 0 {
+      (ds, sub) = project_str_entries_by_path(m, path, [], path_str_map_empty());
+      (ds, sub, true)
+    } else { ([], path_str_map_empty(), false) },
+  };
+  (f0, ff0, had_ff) = match b.flows.local_field_fns.get(def_id.raw) {
+    #notFound -> ([], path_int_map_empty(), false),
+    m -> if m.entries.len > 0 {
+      (df, sub) = project_int_entries_by_path(m, path, [], path_int_map_empty());
+      (df, sub, true)
+    } else { ([], path_int_map_empty(), false) },
+  };
+  owner_ctx = match cur_owner { #none -> b.cur_eval_nid, o -> o };
+  pr_base = match resolve_param_def_owner_in(b, def_id, owner_ctx) {
+    #none -> [],
+    pair -> [ParamFlowRef(owner_nid: pair[0], param_idx: pair[1], src_path: [], excluded_paths: [])],
+  };
+  pr_dir = match b.flows.local_param_refs.get(def_id.raw) {
+    #notFound -> pr_base,
+    lpr -> merge_param_refs(pr_base, lpr)[0],
+  };
+  fpr_map = b.flows.local_field_param_refs.get(def_id.raw) else #notFound -> path_param_map_empty();
+  (pr1, fpr1) = project_param_refs_path(pr_dir, fpr_map, path, [], path_param_map_empty());
+  had_fields = had_fs || had_ff || fpr_map.entries.len > 0;
+  s1 = if !had_fields && path.len == 1 then collect_def_sinks(b, def_id, s0) else s0;
+  f1 = if !had_fields && path.len == 1 then collect_def_fn_targets(b, def_id, f0) else f0;
+  ExprFlowVal(sinks: s1, fns: f1, field_sinks: fs0, field_fns: ff0, param_refs: pr1, field_param_refs: fpr1)
+}
+
+/// Fast-path field projection when receiver chain peels down to a direct definition name.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [recv]: Receiver expression handle.
+/// - [first_field]: Outermost field symbol.
+/// - [cur_owner]: Optional active owner node index.
+/// - [deps]: Optional dependency collector.
+///
+/// ## Returns
+/// `(ExprFlowVal | #none, next_deps)` pair.
+try_direct_def_field_flow(
+  b: TaintBuilder,
+  recv: ExprId,
+  first_field: SymId,
+  cur_owner: int | #none,
+  deps: FlowReadDeps | #none,
+) -> (ExprFlowVal | #none, FlowReadDeps | #none) {
+  walk = loop {
+    initial .cur = recv;
+    initial .rev: [SymId] = [first_field];
+    initial .kind = 0;
+    while kind == 0;
+    if effect_table_is_branch_dead(b.effects, cur) {
+      kind' = 1;
+    } else {
+      match arena_expr(b.ast, cur) {
+        #field(f) -> {
+          rev' = rev.push(f.field);
+          cur' = f.receiver;
+        },
+        #safeField(f) -> {
+          rev' = rev.push(f.field);
+          cur' = f.receiver;
+        },
+        #name(_) -> {
+          kind' = 2;
+        },
+        _ -> {
+          kind' = 3;
+        },
+      };
+    };
+  };
+  if walk.kind == 1 { (expr_flow_val_empty(), deps) } else if walk.kind != 2 { (#none, deps) } else {
+    match resolved_expr_lookup(b.resolved, walk.cur) {
+      #resSingle(def_id) -> {
+        d1: FlowReadDeps | #none = match deps {
+          #none -> #none,
+          dp -> dp with { defs = dp.defs.push(def_id) },
+        };
+        (project_def_field_flow(b, def_id, reverse_syms(walk.rev), cur_owner), d1)
+      },
+      _ -> (#none, deps),
+    }
+  }
+}

@@ -1,0 +1,340 @@
+//! Core quantity-type model, `UnitCheckEnv`, `assumedUnits(u)` position & 1-bit flag propagation (`§4.6`),
+//! function subtyping, and diagnostic/repair construction helpers.
+//!
+//! Mirrors: crates/zed-check/src/unit_check/model.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.unit_check.model_a.{
+  QuantityType,
+  UnitCheckEnv,
+  e_unit_invalid_text,
+  e_unit_mismatch,
+  unit_env_format_base,
+  unit_env_format_diag,
+};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{RepairOption, RepairSafety, TextEdit};
+
+import domains.units.expand.{reg_resolve_text};
+
+import domains.units.ext_intern.{StringInterner, SymId};
+
+import domains.units.ext_rat.{Rat, rat_from_int, rat_new};
+
+import domains.units.types.{GradedUnit, Unit, UnitError, unit_eq};
+
+import domains.units_affine.types.{ConstNumericVal, NumericKind};
+
+import span.types.{Span};
+
+/// Call/binding site requesting implicit lossless argument rescaling (`§4.7`).
+///
+/// ## Variants
+/// - [#parameter], [#structField], [#morphismKey], [#annotationArg].
+type RescaleSite = #parameter | #structField | #morphismKey | #annotationArg;
+
+/// Diagnostic site label for [site].
+///
+/// ## Params
+/// - [site]: Rescaling site.
+///
+/// ## Returns
+/// Human-readable label.
+rescale_site_label(site: RescaleSite) -> Utf8String = match site {
+  #parameter -> "parameter",
+  #structField -> "struct field",
+  #morphismKey -> "morphism key",
+  #annotationArg -> "annotation argument",
+};
+
+/// Concrete unit-annotated function parameter descriptor.
+///
+/// ## Fields
+/// - [name]: Parameter name symbol.
+/// - [numeric]: Scalar numeric carrier.
+/// - [unit]: Optional declared graded unit.
+struct UnitFnParam { name: SymId, numeric: NumericKind, unit: GradedUnit | #none }
+
+/// Concrete unit-annotated function signature for bidirectional checking & subtyping.
+///
+/// ## Fields
+/// - [name]: Function name symbol.
+/// - [params]: Ordered parameters.
+/// - [ret_numeric]: Return numeric kind.
+/// - [ret_unit]: Optional declared return graded unit.
+struct UnitFnSig {
+  name: SymId,
+  params: [UnitFnParam],
+  ret_numeric: NumericKind,
+  ret_unit: GradedUnit | #none,
+}
+
+/// $O(1)$ zero-allocation parameter function-subtyping check (`§4.6`).
+///
+/// ## Params
+/// - [expected]: Expected parameter unit.
+/// - [actual]: Actual parameter unit.
+///
+/// ## Returns
+/// `true` iff [actual] satisfies [expected] contravariantly.
+fn_param_subtype_ok(expected: GradedUnit | #none, actual: GradedUnit | #none) -> bool = match expected {
+  #none -> match actual { #none -> true, _ -> false },
+  exp -> match actual { #none -> false, act -> unit_eq(exp.unit, act.unit) && (exp.assumed || !act.assumed) },
+};
+
+/// $O(1)$ zero-allocation return-type function-subtyping check (`§4.6`).
+///
+/// ## Params
+/// - [expected]: Expected return unit.
+/// - [actual]: Actual return unit.
+///
+/// ## Returns
+/// `true` iff [actual] satisfies [expected] covariantly.
+fn_return_subtype_ok(expected: GradedUnit | #none, actual: GradedUnit | #none) -> bool = match expected {
+  #none -> match actual { #none -> true, _ -> false },
+  exp -> match actual { #none -> false, act -> unit_eq(exp.unit, act.unit) && (!exp.assumed || act.assumed) },
+};
+
+/// Formats an optional `GradedUnit` for diagnostics.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [graded]: Optional graded unit.
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// `"unitless"`, `"units(...)"`, or `"assumedUnits(...)"`.
+describe_opt_graded(
+  env: UnitCheckEnv,
+  graded: GradedUnit | #none,
+  interner: StringInterner,
+) -> Utf8String = match graded {
+  #none -> "unitless",
+  g -> {
+    rendered = unit_env_format_diag(env, g.unit, interner);
+    if g.assumed { "assumedUnits(\"" ++ rendered ++ "\")" } else { "units(\"" ++ rendered ++ "\")" }
+  },
+};
+
+/// Checks full function subtyping `actual <: expected` (`§4.6`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [actual]: Candidate function signature.
+/// - [expected]: Required function signature.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+check_fn_sig_subtype(
+  env: UnitCheckEnv,
+  actual: UnitFnSig,
+  expected: UnitFnSig,
+  interner: StringInterner,
+  span: Span,
+) -> #ok | #err(DiagDoc) = if actual.params.len != expected.params.len {
+  #err(
+    diag_error(
+      e_unit_mismatch(),
+      span,
+      "function arity mismatch: expected "
+        ++ s1_int_to_str(expected.params.len)
+        ++ " parameter(s), found "
+        ++ s1_int_to_str(actual.params.len),
+    ),
+  )
+} else {
+  def_p = UnitFnParam(name: SymId(raw: 0), numeric: #int, unit: #none);
+  param_err = loop i {
+    initial .err: DiagDoc | #none = #none;
+    while i < expected.params.len && match err { #none -> true, _ -> false };
+    exp_p = expected.params[i] else #outOfBounds -> def_p;
+    act_p = actual.params[i] else #outOfBounds -> def_p;
+    if exp_p.numeric != act_p.numeric || !fn_param_subtype_ok(exp_p.unit, act_p.unit) {
+      exp_desc = describe_opt_graded(env, exp_p.unit, interner);
+      act_desc = describe_opt_graded(env, act_p.unit, interner);
+      d0 = diag_with_note(
+        diag_error(
+          e_unit_mismatch(),
+          span,
+          "function parameter #"
+            ++ s1_int_to_str(i + 1)
+            ++ " unit subtyping mismatch: expected `"
+            ++ exp_desc
+            ++ "`, found `"
+            ++ act_desc
+            ++ "`",
+        ),
+        "an `assumedUnits(u)` parameter accepts `units(u)` or `assumedUnits(u)`, whereas a strict"
+          ++ " `units(u)` parameter accepts only `units(u)`",
+      );
+      err' = match exp_p.unit {
+        #none -> d0,
+        eu -> if !eu.assumed {
+          u_str = unit_env_format_base(env, eu.unit, interner);
+          diag_with_repair(
+            d0,
+            RepairOption(
+              description: "tighten parameter to strict `units(\"" ++ u_str ++ "\")`",
+              edits: [TextEdit(span:, replacement: "with units(\"" ++ u_str ++ "\")")],
+              safety: #apiChanging,
+            ),
+          )
+        } else { d0 },
+      };
+    };
+  }.err;
+  match param_err {
+    #none -> if actual.ret_numeric != expected.ret_numeric
+      || !fn_return_subtype_ok(expected.ret_unit, actual.ret_unit) {
+      exp_desc = describe_opt_graded(env, expected.ret_unit, interner);
+      act_desc = describe_opt_graded(env, actual.ret_unit, interner);
+      #err(
+        diag_error(
+          e_unit_mismatch(),
+          span,
+          "function return unit subtyping mismatch: expected `"
+            ++ exp_desc
+            ++ "`, found `"
+            ++ act_desc
+            ++ "`",
+        ),
+      )
+    } else { #ok },
+    d -> #err(d),
+  }
+};
+
+/// Converts a `UnitError` into a structured `E_UNIT_INVALID_TEXT` diagnostic with closed repairs.
+///
+/// ## Params
+/// - [err]: Domain unit error.
+/// - [span]: Diagnostic source span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+unit_error_to_diag(err: UnitError, span: Span) -> DiagDoc {
+  empty_rep: [Utf8String] = [];
+  (headline, repairs) = match err {
+    #parseError(p) -> ("invalid unit text `" ++ p[0] ++ "`: " ++ p[1], p[2]),
+    #undeclaredUnit(p) -> ("undeclared unit `" ++ p[0] ++ "`", p[1]),
+    #nonPositiveFactor(p) -> ("unit `" ++ p[0] ++ "` must declare positive factor", empty_rep),
+    #baseNotUnitScale(name) -> ("base unit `" ++ name ++ "` must have unit scale and zero offset", empty_rep),
+    #pointUnitHasPrefixes(name) -> ("point unit `" ++ name ++ "` cannot declare prefixes", empty_rep),
+    #unknownPrefix(p) -> ("unit `" ++ p[0] ++ "` references unknown prefix `" ++ p[1] ++ "`", empty_rep),
+    #invalidUnitName(p) -> ("declaration `" ++ p[0] ++ "` has invalid unit name `" ++ p[1] ++ "`", empty_rep),
+    #conflictingDeclaration(name) -> ("conflicting unit declaration `" ++ name ++ "`", empty_rep),
+    #spellingCollision(p) -> (
+      "unit spelling collision `" ++ p[0] ++ "` between `" ++ p[1] ++ "` and `" ++ p[2] ++ "`",
+      empty_rep,
+    ),
+    #aliasCycle(_) -> ("cyclic unit alias definition", empty_rep),
+    #pointUnitInCompound(name) -> ("point unit `" ++ name ++ "` cannot appear in compound unit", empty_rep),
+    #conflictingKinds -> ("conflicting unit kinds in one unit text", empty_rep),
+    #invalidOp(p) -> ("invalid unit operation `" ++ p[0] ++ "`: " ++ p[1], empty_rep),
+    #dimensionMismatch(p) -> ("unit dimension mismatch at constraint #" ++ s1_int_to_str(p[2]), empty_rep),
+    #invalidReduceLen(len) -> ("invalid reduction length " ++ s1_int_to_str(len), empty_rep),
+  };
+  base = diag_error(e_unit_invalid_text(), span, headline);
+  loop i {
+    initial .doc = base;
+    while i < repairs.len;
+    sug = repairs[i] else #outOfBounds -> "";
+    doc' = diag_with_repair(
+      doc,
+      RepairOption(
+        description: "replace unit text with `" ++ sug ++ "`",
+        edits: [TextEdit(span:, replacement: "\"" ++ sug ++ "\"")],
+        safety: #behaviorPreserving,
+      ),
+    );
+  }.doc
+}
+
+/// Parses and resolves a `UnitText` string into its canonical `Unit`.
+///
+/// ## Params
+/// - [env]: Checking environment.
+/// - [text]: Compile-time `UnitText` string.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic source span.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, Unit))` or `#err(DiagDoc)`.
+unit_env_resolve_text(env: UnitCheckEnv, text: Utf8String, interner: StringInterner, span: Span) -> #ok(
+  (UnitCheckEnv, StringInterner, Unit),
+)
+  | #err(DiagDoc) = match reg_resolve_text(env.registry, text, interner) {
+  #ok(res) -> #ok((env with { registry = res[0] }, res[1], res[2])),
+  err -> #err(unit_error_to_diag(err, span)),
+};
+
+/// Attaches text repair options to [doc] at [span] with [safety].
+///
+/// ## Params
+/// - [doc]: Target diagnostic document.
+/// - [span]: Replacement span.
+/// - [repairs]: Replacement text suggestions.
+/// - [safety]: Normative `RepairSafety` tier.
+///
+/// ## Returns
+/// Enriched `DiagDoc`.
+attach_text_repairs(
+  doc: DiagDoc,
+  span: Span,
+  repairs: [Utf8String],
+  safety: RepairSafety,
+) -> DiagDoc = loop i {
+  initial .cur = doc;
+  while i < repairs.len;
+  r = repairs[i] else #outOfBounds -> "";
+  cur' = diag_with_repair(
+    cur,
+    RepairOption(description: "use `" ++ r ++ "`", edits: [TextEdit(span:, replacement: r)], safety:),
+  );
+}.cur;
+
+/// Converts an optional `ConstNumericVal` to an exact domain `Rat` when integral or rational.
+///
+/// ## Params
+/// - [val]: Optional compile-time constant numeric value.
+///
+/// ## Returns
+/// Exact `Rat` or `#none`.
+const_val_as_rat(val: ConstNumericVal | #none) -> Rat | #none = match val {
+  #none -> #none,
+  #int(n) -> rat_from_int(n),
+  #rat(r) -> r,
+  #f64(f) -> if f.bits == 0 { rat_from_int(0) } else if f.bits == 4611686018427387904 {
+    rat_from_int(2)
+  } else if f.bits == 4621819117588971520 { rat_from_int(10) } else if f.bits == 4602678819172646912 {
+    match rat_new(1, 2) { #divByZero -> #none, r -> r }
+  } else { #none },
+  #f32(f) -> if f.bits == 0 { rat_from_int(0) } else if f.bits == 1073741824 {
+    rat_from_int(2)
+  } else if f.bits == 1092616192 { rat_from_int(10) } else if f.bits == 1056964608 {
+    match rat_new(1, 2) { #divByZero -> #none, r -> r }
+  } else { #none },
+};
+
+/// Constructs a derived [QuantityType] with explicit [numeric], [unit], and [assumed] flag.
+///
+/// ## Params
+/// - [numeric]: Scalar numeric kind.
+/// - [unit]: Derived `Unit`.
+/// - [assumed]: Propagated 1-bit `assumed` flag.
+///
+/// ## Returns
+/// Derived [QuantityType].
+make_derived_qty(numeric: NumericKind, unit: Unit, assumed: bool) -> QuantityType = QuantityType(
+  numeric:,
+  unit: GradedUnit(unit:, assumed:),
+  origin: #derived,
+  written: #none,
+  const_val: #none,
+  int_bounds: #none,
+);

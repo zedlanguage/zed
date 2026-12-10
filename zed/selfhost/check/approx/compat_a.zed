@@ -1,0 +1,425 @@
+//! Carrier detection, operation-family scanning, and `prefer:` / `strategy:` / declared-target compatibility
+//! rules for `@approx` sites (`design/04-05 §4.2, §5, §6, §7, §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/approx/compat.rs
+
+import check.quant.parse_ty.{parse_ast_quant_or_fixed_type};
+
+import check.shared_s1.effects.{
+  EffectTable,
+  effect_table_is_branch_dead,
+  push_non_block_children,
+  push_stmt_body_exprs,
+  unwrap_decl_id,
+};
+
+import check.shared_s1.error_bounds_a.{NumericCarrier};
+
+import check.shared_s1.typed_ctx.{TypedUnitCtx, typed_def_ty, typed_expr_ty};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import types.arena_node as ty_node;
+
+import types.arena_node.{TypeNode, arena_get};
+
+import types.quant.fixed.{FixedSpec};
+
+import types.quant.spec.{QuantSpec};
+
+/// Local alias for semantic `TypeId`.
+local type SemTypeId = ty_node.TypeId;
+
+/// Resolved top-level `Fixed(m, n)` and `Quant(...)` type aliases.
+///
+/// ## Fields
+/// - [fixed]: Map from alias `SymId.raw` to `FixedSpec`.
+/// - [quant]: Map from alias `SymId.raw` to `QuantSpec`.
+struct TargetAliases { fixed: Map(int, FixedSpec), quant: Map(int, QuantSpec) }
+
+/// Collects direct and chained top-level `Fixed`/`Quant` type aliases iteratively.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Resolved [TargetAliases].
+collect_target_aliases(ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> TargetAliases {
+  pending = loop i {
+    initial .ps: [(SymId, TypeId)] = [];
+    while i < top_decls.len;
+    did = unwrap_decl_id(ast, top_decls[i] else #outOfBounds -> 0);
+    ps' = match arena_decl(ast, did) { #typeAlias(ta) -> ps.push((ta.name, ta.ty)), _ -> ps };
+  }.ps;
+  done0 = loop i {
+    initial .ds: [bool] = [];
+    while i < pending.len;
+    ds' = ds.push(false);
+  }.ds;
+  run = loop {
+    initial .fixed: Map(int, FixedSpec) = Map();
+    initial .quant: Map(int, QuantSpec) = Map();
+    initial done = done0;
+    initial changed = true;
+    while changed;
+    step = loop i {
+      initial .f = fixed;
+      initial .q = quant;
+      initial .dn = done;
+      initial .chg = false;
+      while i < pending.len;
+      if !(dn[i] else #outOfBounds -> true) {
+        pair = pending[i] else #outOfBounds -> (SymId(raw: 0), 0);
+        (f2, q2, dn2, c2) = match parse_ast_quant_or_fixed_type(ast, pair[1], interner, f, q) {
+          #ok(kind_opt) -> match kind_opt {
+            #none -> (f, q, dn, chg),
+            #fixed(fs) -> (f.set(pair[0].raw, fs), q, dn.set(i, true) else #outOfBounds -> [], true),
+            #quant(qs) -> (f, q.set(pair[0].raw, qs), dn.set(i, true) else #outOfBounds -> [], true),
+            #quantTensor(qs) -> (f, q.set(pair[0].raw, qs), dn.set(i, true) else #outOfBounds -> [], true),
+          },
+          #err(_) -> (f, q, dn, chg),
+        };
+        f' = f2;
+        q' = q2;
+        dn' = dn2;
+        chg' = c2;
+      };
+    };
+    fixed' = step.f;
+    quant' = step.q;
+    done' = step.dn;
+    changed' = step.chg;
+  };
+  TargetAliases(fixed: run.fixed, quant: run.quant)
+}
+
+/// Operation families present in an annotated expression.
+///
+/// ## Fields
+/// - [matmul]: Matrix/dot/solve operations present.
+/// - [transcendental]: Elementary transcendental calls present.
+/// - [div_sqrt]: Division or sqrt/rsqrt/recip/norm/hypot/inv present.
+struct OpFamilies { matmul: bool, transcendental: bool, div_sqrt: bool }
+
+/// Declared `Fixed(m, n)` / `Quant(...)` result target of the enclosing function.
+///
+/// ## Variants
+/// - [#noneTarget], [#fixedTarget], [#quantTarget].
+type DeclaredTarget = #noneTarget | #fixedTarget | #quantTarget;
+
+/// Extracts the scalar or element [NumericCarrier] of semantic type [start_tid].
+///
+/// ## Params
+/// - [typed]: Typed unit context.
+/// - [start_tid]: Semantic type handle.
+///
+/// ## Returns
+/// [NumericCarrier] or `#none`.
+local carrier_of_type(typed: TypedUnitCtx, start_tid: SemTypeId) -> NumericCarrier | #none = loop step {
+  initial tid = start_tid;
+  initial .found: NumericCarrier | #none = #none;
+  initial done = false;
+  while step < 16 && !done;
+  match arena_get(typed.arena, tid) {
+    #float(fd) -> {
+      found' = match fd.kind { #f16 -> #f16, #bf16 -> #bf16, #f32 -> #f32, #f64 -> #f64 };
+      done' = true;
+    },
+    #int(_) -> {
+      found' = #exact;
+      done' = true;
+    },
+    #rat -> {
+      found' = #exact;
+      done' = true;
+    },
+    #array(elem, _) -> {
+      tid' = elem;
+    },
+    #morphism(_, _, val, _) -> {
+      tid' = val;
+    },
+    #union(members) -> {
+      non_atom = loop i {
+        initial .hit: SemTypeId | #none = #none;
+        while i < members.len && match hit { #none -> true, _ -> false };
+        m = members[i] else #outOfBounds -> tid;
+        is_at = match arena_get(typed.arena, m) {
+          #atom(_) -> true,
+          #atomPayload(_, _) -> true,
+          #anyAtom -> true,
+          _ -> false,
+        };
+        if !is_at {
+          hit' = m;
+        };
+      }.hit;
+      match non_atom {
+        #none -> {
+          done' = true;
+        },
+        nt -> {
+          tid' = nt;
+        },
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;
+
+/// Numeric carrier of expression [eid] from [typed].
+///
+/// ## Params
+/// - [typed]: Typed unit context.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// [NumericCarrier] or `#none`.
+site_carrier(typed: TypedUnitCtx, eid: ExprId) -> NumericCarrier | #none = match typed_expr_ty(typed, eid) {
+  #none -> #none,
+  tid -> carrier_of_type(typed, tid),
+};
+
+/// Numeric carrier of callable definition [def]'s return type.
+///
+/// ## Params
+/// - [typed]: Typed unit context.
+/// - [def]: Definition handle.
+///
+/// ## Returns
+/// [NumericCarrier] or `#none`.
+def_ret_carrier(typed: TypedUnitCtx, def: DefId) -> NumericCarrier | #none = match typed_def_ty(typed, def) {
+  #none -> #none,
+  tid -> match arena_get(typed.arena, tid) { #fnTy(_, ret) -> carrier_of_type(typed, ret), _ -> #none },
+};
+
+/// Returns `true` iff semantic [node] is definitely non-numeric.
+///
+/// ## Params
+/// - [node]: Semantic type node.
+///
+/// ## Returns
+/// `true` for booleans, strings, bytes, atoms, unit, functions, records, tuples, sets.
+local is_non_numeric_leaf(node: TypeNode) -> bool = match node {
+  #bool -> true,
+  #boolLit(_) -> true,
+  #utf8String -> true,
+  #bytes -> true,
+  #atom(_) -> true,
+  #atomPayload(_, _) -> true,
+  #anyAtom -> true,
+  #unit -> true,
+  #fnTy(_, _) -> true,
+  #record(_) -> true,
+  #tuple(_) -> true,
+  #set(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` when the checked type of [eid] is definitely non-numeric.
+///
+/// ## Params
+/// - [typed]: Typed unit context.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `true` when definitely non-numeric.
+is_clearly_non_numeric(typed: TypedUnitCtx, eid: ExprId) -> bool = match typed_expr_ty(typed, eid) {
+  #none -> false,
+  start_tid -> loop step {
+    initial tid = start_tid;
+    initial .res = false;
+    initial done = false;
+    while step < 16 && !done;
+    match arena_get(typed.arena, tid) {
+      #none -> {
+        res' = false;
+        done' = true;
+      },
+      #array(elem, _) -> {
+        tid' = elem;
+      },
+      #morphism(_, _, val, _) -> {
+        tid' = val;
+      },
+      #union(members) -> {
+        all_nn = members.len > 0
+          && loop i {
+            initial .ok = true;
+            while i < members.len && ok;
+            m = members[i] else #outOfBounds -> tid;
+            ok' = match arena_get(typed.arena, m) { #none -> false, mn -> is_non_numeric_leaf(mn) };
+          }.ok;
+        res' = all_nn;
+        done' = true;
+      },
+      other -> {
+        res' = is_non_numeric_leaf(other);
+        done' = true;
+      },
+    };
+  }.res,
+};
+
+/// Returns `true` for recognized transcendental math names.
+///
+/// ## Params
+/// - [name]: Callee/method identifier.
+///
+/// ## Returns
+/// `true` iff transcendental.
+local is_transcendental(name: Utf8String) -> bool = match name {
+  "exp" -> true,
+  "exp2" -> true,
+  "expm1" -> true,
+  "log" -> true,
+  "log2" -> true,
+  "log10" -> true,
+  "log1p" -> true,
+  "sin" -> true,
+  "cos" -> true,
+  "tan" -> true,
+  "atan" -> true,
+  "atan2" -> true,
+  "asin" -> true,
+  "acos" -> true,
+  "pow" -> true,
+  "tanh" -> true,
+  "sigmoid" -> true,
+  "gelu" -> true,
+  "silu" -> true,
+  "erf" -> true,
+  "softmax" -> true,
+  "layernorm" -> true,
+  "rmsnorm" -> true,
+  "sinh" -> true,
+  "cosh" -> true,
+  _ -> false,
+};
+
+/// Classifies operation name [name] into [ops].
+///
+/// ## Params
+/// - [name]: Callee/method identifier.
+/// - [ops]: Accumulated operation families.
+///
+/// ## Returns
+/// Updated [OpFamilies].
+local classify_op_name(name: Utf8String, ops: OpFamilies) -> OpFamilies = if name == "matmul"
+  || name == "dot"
+  || name == "solve" { ops with { matmul = true } } else if is_transcendental(name) {
+  ops with { transcendental = true }
+} else if name == "sqrt"
+  || name == "rsqrt"
+  || name == "recip"
+  || name == "norm"
+  || name == "hypot"
+  || name == "inv" { ops with { div_sqrt = true } } else { ops };
+
+/// Pushes every child expression of [expr] onto [stack] (including blocks, lambdas, and loops).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [expr]: AST expression node.
+/// - [stack]: Worklist stack.
+///
+/// ## Returns
+/// Extended worklist stack.
+push_expr_children(ast: AstArena, expr: Expr, stack: [ExprId]) -> [ExprId] = match expr {
+  #block(blk) -> {
+    s0 = match blk.tail { #none -> stack, t -> stack.push(t) };
+    loop i {
+      initial .st = s0;
+      while i < blk.stmts.len;
+      sid = blk.stmts[blk.stmts.len - 1 - i] else #outOfBounds -> 0;
+      st' = push_stmt_body_exprs(ast, sid, st);
+    }.st
+  },
+  #lambda(lam) -> loop i {
+    initial .st = stack.push(lam.body);
+    while i < lam.params.len;
+    p = lam.params[i]
+      else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+    st' = match p.default { #none -> st, d -> st.push(d) };
+  }.st,
+  #loop(l) -> stack.push(l.body),
+  _ -> {
+    kids = push_non_block_children(expr, []);
+    loop i {
+      initial .st = stack;
+      while i < kids.len;
+      st' = st.push(kids[kids.len - 1 - i] else #outOfBounds -> 0);
+    }.st
+  },
+};
+
+/// Iteratively scans live operations in the annotated expression subtree [root].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [effects]: Dead-branch table.
+/// - [interner]: String interner.
+/// - [root]: Annotated expression handle.
+///
+/// ## Returns
+/// Discovered [OpFamilies].
+scan_op_families(
+  ast: AstArena,
+  effects: EffectTable,
+  interner: StringInterner,
+  root: ExprId,
+) -> OpFamilies = loop {
+  initial stack: [ExprId] = [root];
+  initial .ops = OpFamilies(matmul: false, transcendental: false, div_sqrt: false);
+  while stack.len > 0;
+  eid = stack[stack.len - 1] else #outOfBounds -> 0;
+  rest = stack.slice(0, stack.len - 1);
+  if effect_table_is_branch_dead(effects, eid) {
+    stack' = rest;
+  } else {
+    (o2, s2) = match arena_expr(ast, eid) {
+      #none -> (ops, rest),
+      expr -> {
+        ox = match expr {
+          #call(c) -> match arena_expr(ast, c.callee) {
+            #name(s) -> match interner_resolve(interner, s) { #none -> ops, nm -> classify_op_name(nm, ops) },
+            _ -> ops,
+          },
+          #methodCall(mc) -> match interner_resolve(interner, mc.method) {
+            #none -> ops,
+            nm -> classify_op_name(nm, ops),
+          },
+          #mutMethodCall(mc) -> match interner_resolve(interner, mc.method) {
+            #none -> ops,
+            nm -> classify_op_name(nm, ops),
+          },
+          #infixCall(ic) -> match interner_resolve(interner, ic.op) {
+            #none -> ops,
+            nm -> classify_op_name(nm, ops),
+          },
+          #binary(bn) -> match bn.op { #div -> ops with { div_sqrt = true }, _ -> ops },
+          _ -> ops,
+        };
+        (ox, push_expr_children(ast, expr, rest))
+      },
+    };
+    ops' = o2;
+    stack' = s2;
+  };
+}.ops;

@@ -1,0 +1,406 @@
+//! Surface method checking for `sliceByKey`, 1-argument range `slice(lo..hi)`, `take(n)`, `drop(n)`, and
+//! shared receiver-order/intrinsic-order helpers (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/check_slice.rs
+
+import check.order.ast_walk.{callback_body_has_atoms};
+
+import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs};
+
+import check.order.field_alg.{
+  is_type_len_le_one,
+  preserve_recv_key_type,
+  resolve_field_path_type,
+  resolve_tuple_index_type,
+};
+
+import check.order.key_extract.{extract_first_arg_key};
+
+import check.order.key_extract_a.{ExtractedOrderKey};
+
+import check.order.lattice_a.{
+  OrderKeyId,
+  SeqOrderFact,
+  order_key_as_field_path,
+  order_key_from_canonical,
+  order_key_identity,
+  order_key_is_identity,
+  order_key_surface_lambda_hint,
+  order_rel_strict_asc,
+};
+
+import check.order.slice_diag.{
+  RangeSlicePlan,
+  SliceByKeyDiagCtx,
+  check_slice_by_key_requirement,
+  range_slice_plan_with_flags,
+};
+
+import check.shared_s1.typed_ctx.{CollShape, ResolvedCallArg};
+
+import diag.bag.{diag_bag_push};
+
+import diag.model.{diag_error, diag_with_note};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_bounded_morphism, arena_set};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Context shared across order method checkers (`sort`, `sortBy`, `chunkBy`, `sliceByKey`, etc.).
+///
+/// ## Fields
+/// - [call_id]: Call expression handle.
+/// - [recv_expr]: Optional receiver expression handle.
+/// - [recv_span]: Receiver expression span.
+/// - [pure_r]: Atom-stripped receiver type.
+/// - [shape]: Extracted [CollShape].
+/// - [is_set]: `true` when receiver is a `Set(T)`.
+/// - [is_bytes]: `true` when receiver is `Bytes`.
+/// - [span]: Whole call span.
+struct OrderCallCtx {
+  call_id: ExprId,
+  recv_expr: ExprId | #none,
+  recv_span: Span,
+  pure_r: TypeId,
+  shape: CollShape,
+  is_set: bool,
+  is_bytes: bool,
+  span: Span,
+}
+
+/// Returns the intrinsic static order guaranteed solely by pure collection type [pure].
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [pure]: Atom-stripped collection `TypeId`.
+///
+/// ## Returns
+/// `#trivial` when `len <= 1`, `#ordered(strict_asc(id))` for sets/ranges, else `#unknown`.
+intrinsic_type_order(arena: TypeArena, pure: TypeId) -> SeqOrderFact = if is_type_len_le_one(arena, pure) {
+  #trivial
+} else {
+  match arena_get(arena, pure) {
+    #set(_) -> #ordered(order_rel_strict_asc(order_key_identity())),
+    #range(_, _) -> #ordered(order_rel_strict_asc(order_key_identity())),
+    _ -> #unknown,
+  }
+};
+
+/// Resolves the observed receiver [SeqOrderFact] at a method call site.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [recv_expr]: Optional receiver expression handle.
+/// - [pure_r]: Atom-stripped receiver type.
+/// - [allow_map_key_order]: `true` when genuine map-key ordering is admissible (`sliceByKey`).
+///
+/// ## Returns
+/// Resolved [SeqOrderFact].
+resolve_receiver_order(
+  env: OrderCheckEnv,
+  recv_expr: ExprId | #none,
+  pure_r: TypeId,
+  allow_map_key_order: bool,
+) -> SeqOrderFact {
+  stored: SeqOrderFact | #none = match recv_expr {
+    #none -> #none,
+    re -> env.orders.expr_facts.get(re) else #notFound -> #none,
+  };
+  match stored {
+    #none -> {
+      is_morph = match arena_get(env.arena, pure_r) { #morphism(_, _, _, _) -> true, _ -> false };
+      arr_der = match recv_expr { #none -> false, re -> env.orders.array_derived_exprs.contains(re) };
+      if allow_map_key_order && is_morph && !arr_der {
+        #ordered(order_rel_strict_asc(order_key_from_canonical("map_key")))
+      } else { intrinsic_type_order(env.arena, pure_r) }
+    },
+    fact -> {
+      is_mk = match fact { #ordered(r) -> r.key_id.canonical == "map_key", _ -> false };
+      if allow_map_key_order || !is_mk then fact else #unknown
+    },
+  }
+}
+
+/// Wraps [core_ty] with failure [atoms] via `arena_union` when non-`never`.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [core_ty]: Result value type.
+/// - [atoms]: Failure atoms type.
+///
+/// ## Returns
+/// `(next_arena, wrapped_type_id)` pair.
+wrap_order_atoms(arena: TypeArena, core_ty: TypeId, atoms: TypeId) -> (TypeArena, TypeId) = if type_id_eq(
+  atoms,
+  arena.never,
+) { (arena, core_ty) } else {
+  res = arena_union(arena, [core_ty, atoms]);
+  (res.arena, res.id)
+};
+
+/// Computes the result collection type of `sliceByKey` matching receiver carrier.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [ctx]: Order call context.
+///
+/// ## Returns
+/// `(next_arena, result_type_id)` pair.
+slice_result_type(arena: TypeArena, ctx: OrderCallCtx) -> (TypeArena, TypeId) = if ctx.is_set {
+  r = arena_set(arena, ctx.shape.val_ty);
+  (r.arena, r.id)
+} else {
+  match arena_get(arena, ctx.pure_r) {
+    #morphism(_, _, _, _) -> {
+      r = arena_bounded_morphism(arena, arena.never, ctx.shape.key_ty, ctx.shape.val_ty, ctx.shape.is_finite);
+      (r.arena, r.id)
+    },
+    _ -> {
+      r = arena_array(arena, ctx.shape.val_ty);
+      (r.arena, r.id)
+    },
+  }
+};
+
+/// Parses a `.`-separated sequence of non-negative decimal integers (`tuple_idx:0.1`).
+///
+/// ## Params
+/// - [s]: Dot-separated index string.
+///
+/// ## Returns
+/// `[int]` or `#none`.
+local parse_tuple_idx_list(s: Utf8String) -> [int] | #none {
+  segs = s.split(".");
+  scan = loop i {
+    initial .out: [int] = [];
+    initial .ok = true;
+    while i < segs.len && ok;
+    seg = segs[i] else #outOfBounds -> "";
+    if seg.byte_len == 0 {
+      ok' = false;
+    } else {
+      num = loop j {
+        initial .acc = 0;
+        initial .good = true;
+        while j < seg.byte_len && good;
+        b = seg.byte_at(j) else #outOfBounds -> 0;
+        if b >= 48 && b <= 57 {
+          acc' = acc * 10 + (b - 48);
+        } else {
+          good' = false;
+        };
+      };
+      if num.good {
+        out' = out.push(num.acc);
+      } else {
+        ok' = false;
+      };
+    };
+  };
+  if scan.ok then scan.out else #none
+}
+
+/// Resolves the expected bound key `TypeId` for `sliceByKey`.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [interner]: String interner.
+/// - [ctx]: Order call context.
+/// - [explicit]: Explicit callback return key type, if any.
+/// - [input_order]: Observed receiver order fact.
+/// - [is_genuine_map]: `true` for genuine map receivers.
+///
+/// ## Returns
+/// `(next_env, expected_key_ty)` pair.
+resolve_slice_key_ty(
+  env: OrderCheckEnv,
+  interner: StringInterner,
+  ctx: OrderCallCtx,
+  explicit: TypeId | #none,
+  input_order: SeqOrderFact,
+  is_genuine_map: bool,
+) -> (OrderCheckEnv, TypeId) = match explicit {
+  #none -> if is_genuine_map { (env, ctx.shape.key_ty) } else {
+    (ar1, inf_opt) = match input_order {
+      #trivial -> (env.arena, ctx.shape.val_ty),
+      #unknown -> (env.arena, ctx.shape.val_ty),
+      #ordered(rel) -> if order_key_is_identity(rel.key_id) { (env.arena, ctx.shape.val_ty) } else {
+        match order_key_as_field_path(rel.key_id) {
+          #none -> {
+            from_tup: TypeId | #none = if rel.key_id.canonical.byte_len > 10
+              && rel.key_id.canonical.slice(0, 10) == "tuple_idx:" {
+              match parse_tuple_idx_list(rel.key_id.canonical.slice(10, rel.key_id.canonical.byte_len)) {
+                #none -> #none,
+                idxs -> resolve_tuple_index_type(env.arena, ctx.shape.val_ty, idxs),
+              }
+            } else { #none };
+            match from_tup {
+              #none -> match ctx.recv_expr {
+                #none -> (env.arena, #none),
+                re -> (env.arena, env.orders.expr_key_types.get(re) else #notFound -> #none),
+              },
+              t -> (env.arena, t),
+            }
+          },
+          segs -> resolve_field_path_type(env.arena, interner, ctx.shape.val_ty, segs),
+        }
+      },
+    };
+    e1 = env with { arena = ar1 };
+    match inf_opt {
+      #none -> (
+        e1 with {
+          diags = diag_bag_push(
+            e1.diags,
+            diag_error(
+              "E_INVALID_OP",
+              ctx.span,
+              "bare `sliceByKey` cannot determine the ordered key type; pass an explicit key callback"
+                ++ " `sliceByKey(k, lo..hi)`",
+            ),
+          ),
+        },
+        e1.arena.any,
+      ),
+      kty -> (e1, kty),
+    }
+  },
+  kty -> (env, kty),
+};
+
+/// Checks `sliceByKey(lo..hi)` / `sliceByKey(k, lo..hi)` and records its [RangeSlicePlan].
+///
+/// Extracts optional leading key-projector callback metadata for `.sliceByKey(...)`.
+///
+/// ## Params
+/// - [e0]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [ctx]: Order call context.
+/// - [rest]: Resolved non-receiver arguments.
+/// - [arg_exprs]: Non-receiver argument expression handles.
+/// - [a0]: First argument.
+/// - [has_key_fn]: `true` when [a0] is a key-projector callback.
+///
+/// ## Returns
+/// 6-tuple `(env, key_atoms, key_may_fail, exp_key, exp_kty, bound_args)`.
+extract_slice_key_cb(
+  e0: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  ctx: OrderCallCtx,
+  rest: [ResolvedCallArg],
+  arg_exprs: [ExprId],
+  a0: ResolvedCallArg,
+  has_key_fn: bool,
+) -> (
+  OrderCheckEnv,
+  TypeId,
+  bool,
+  ExtractedOrderKey | #none,
+  TypeId | #none,
+  [ResolvedCallArg],
+) = if !has_key_fn { (e0, e0.arena.never, false, #none, #none, rest) } else {
+  ra = extract_atoms(e0.arena, a0.ty);
+  rp = without_atoms(ra.arena, a0.ty);
+  (two_arg, kret) = match arena_get(rp.arena, rp.id) {
+    #fnTy(ps, ret) -> (ps.len == 2, ret),
+    _ -> (false, rp.arena.any),
+  };
+  rka = extract_atoms(rp.arena, kret);
+  rkp = without_atoms(rka.arena, kret);
+  (ar_k, ext) = extract_first_arg_key(
+    inputs,
+    rkp.arena,
+    e0.binder_defs,
+    arg_exprs,
+    ctx.shape.val_ty,
+    two_arg,
+  );
+  ru = arena_union(ar_k, [ra.id, rka.id]);
+  ex = e0 with { arena = ru.arena };
+  (ex2, body_at) = if arg_exprs.len > 0 {
+    callback_body_has_atoms(ex, inputs.ast, arg_exprs[0] else #outOfBounds -> 0)
+  } else { (ex, false) };
+  may_fail = !type_id_eq(ra.id, ex2.arena.never) || !type_id_eq(rka.id, ex2.arena.never) || body_at;
+  (ex2, ru.id, may_fail, ext, rkp.id, rest.slice(1, rest.len))
+};
+
+/// Records a checked `.sliceByKey` plan and wraps output type with failure atoms.
+///
+/// ## Params
+/// - [e3]: Order check environment after bound checking.
+/// - [ctx]: Order call context.
+/// - [input_order]: Observed input order fact.
+/// - [req_key]: Required key id.
+/// - [output_trivial]: `true` when output length `<= 1` is proven.
+/// - [diag_ctx]: Diagnostic context.
+/// - [has_key_fn]: `true` when explicit key callback was supplied.
+/// - [is_genuine_map]: `true` when receiver is a genuine map.
+/// - [arr_der]: `true` when receiver is array-derived.
+/// - [key_may_fail]: `true` when key callback may fail.
+/// - [key_proj_id]: `true` when key callback is identity projection.
+/// - [key_atoms]: Key failure atoms type.
+/// - [bound_atoms]: Bound failure atoms type.
+///
+/// ## Returns
+/// `(next_env, result_type_id)` pair.
+finalize_slice_by_key(
+  e3: OrderCheckEnv,
+  ctx: OrderCallCtx,
+  input_order: SeqOrderFact,
+  req_key: OrderKeyId | #none,
+  output_trivial: bool,
+  diag_ctx: SliceByKeyDiagCtx,
+  has_key_fn: bool,
+  is_genuine_map: bool,
+  arr_der: bool,
+  key_may_fail: bool,
+  key_proj_id: bool,
+  key_atoms: TypeId,
+  bound_atoms: TypeId,
+) -> (OrderCheckEnv, TypeId) {
+  (e4, raw_plan) = match check_slice_by_key_requirement(input_order, req_key, output_trivial, diag_ctx) {
+    #proven(p) -> (e3, p),
+    #rejected(p, d0) -> {
+      d1 = if !has_key_fn && !is_genuine_map {
+        match input_order {
+          #ordered(rel) -> if !order_key_is_identity(rel.key_id) {
+            diag_with_note(
+              d0,
+              "receiver is ordered by non-identity key `"
+                ++ rel.key_id.canonical
+                ++ "`; pass the explicit key projector `.sliceByKey("
+                ++ order_key_surface_lambda_hint(rel.key_id)
+                ++ ", ...)` so runtime comparison uses the same key",
+            )
+          } else { d0 },
+          _ -> d0,
+        }
+      } else { d0 };
+      (e3 with { diags = diag_bag_push(e3.diags, d1) }, p)
+    },
+  };
+  plan = range_slice_plan_with_flags(raw_plan, key_may_fail, key_proj_id);
+  e5 = preserve_recv_key_type(e4, ctx.recv_expr, ctx.call_id, plan.output_order);
+  ad = if arr_der then e5.orders.array_derived_exprs.insert(ctx.call_id) else e5.orders.array_derived_exprs;
+  e6 = e5 with {
+    orders = e5.orders with {
+      array_derived_exprs = ad,
+      expr_facts = e5.orders.expr_facts.set(ctx.call_id, plan.output_order),
+      plans = e5.orders.plans.set(ctx.call_id, #rangeSlicePlan(plan)),
+    },
+  };
+  (ar_out, out_ty) = slice_result_type(e6.arena, ctx);
+  ru = arena_union(ar_out, [key_atoms, bound_atoms]);
+  (ar_fin, fin_ty) = wrap_order_atoms(ru.arena, out_ty, ru.id);
+  (e6 with { arena = ar_fin }, fin_ty)
+}

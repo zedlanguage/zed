@@ -1,0 +1,426 @@
+//! Unit-level driver, fixpoint type-alias & signature collection, and declaration dispatch for `quant`
+//! (`R6-01b/fixed-quant`, `design/04-05 §5–§6`).
+//!
+//! Mirrors: crates/zed-check/src/quant/ast_check.rs
+
+import check.quant.ast_call_a.{FnQuantSig, QuantWalkCtx, quant_spec_of};
+
+import check.quant.ast_walk.{check_quant_expr_tree};
+
+import check.quant.fixed_lower.{lower_fixed_body_dag};
+
+import check.quant.fixed_site.{check_fixed_site, unwrap_annots};
+
+import check.quant.guard_a.{QuantCheckReport, check_quant_assign_or_call_compat};
+
+import check.quant.parse_ty.{QuantCarrierType, parse_ast_quant_or_fixed_type};
+
+import check.shared_s1.arr.{s1_set_bool};
+
+import check.shared_s1.effects.{DeadBranchTable};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_decl_def, typed_def_ty};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeId, arena_get};
+
+/// Local alias for AST `TypeId`.
+local type AstTyId = ast_ids.TypeId;
+
+/// Unit-wide environment threaded across top-level and nested declaration checks.
+///
+/// ## Fields
+/// - [fn_sigs]: Map `DefId.raw -> FnQuantSig`.
+/// - [fn_by_name]: Map `SymId.raw -> [DefId]`.
+/// - [global_env]: Map `SymId.raw -> QuantCarrierType`.
+/// - [global_keys]: Known keys in [global_env].
+/// - [global_by_def]: Map `DefId.raw -> QuantCarrierType`.
+struct UnitQuantEnv {
+  fn_sigs: Map(int, FnQuantSig),
+  fn_by_name: Map(int, [DefId]),
+  global_env: Map(int, QuantCarrierType),
+  global_keys: [SymId],
+  global_by_def: Map(int, QuantCarrierType),
+}
+
+/// Resolves a receiver type symbol against known `Fixed`/`Quant` aliases.
+///
+/// ## Params
+/// - [recv]: Receiver symbol.
+/// - [report]: Report holding alias maps.
+///
+/// ## Returns
+/// `QuantCarrierType | #none`.
+local resolve_receiver_carrier(recv: SymId, report: QuantCheckReport) -> QuantCarrierType
+  | #none = match report.fixed_aliases.get(recv.raw) {
+  #notFound -> match report.quant_aliases.get(recv.raw) { #notFound -> #none, qs -> #quant(qs) },
+  fs -> #fixed(fs),
+};
+
+/// Parses [tid] into `QuantCarrierType`, recording any parse error into [report].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [tid]: Type handle.
+/// - [interner]: AST interner.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// Pair `(updated_report, QuantCarrierType | #none)`.
+parse_or_record(ast: AstArena, tid: AstTyId, interner: StringInterner, report: QuantCheckReport) -> (
+  QuantCheckReport,
+  QuantCarrierType | #none,
+) = match parse_ast_quant_or_fixed_type(ast, tid, interner, report.fixed_aliases, report.quant_aliases) {
+  #ok(v) -> (report, v),
+  #err(d) -> (report with { diagnostics = report.diagnostics.push(d) }, #none),
+};
+
+/// Runs one fixpoint sweep over unresolved type aliases in [pending].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [pending]: Pending `(alias_sym, ty_id)` pairs.
+/// - [interner]: AST interner.
+/// - [r]: Current check report.
+/// - [flags]: Resolved flags per alias.
+///
+/// ## Returns
+/// Triple `(report, flags, changed)`.
+local step_alias_fixpoint_pass(
+  ast: AstArena,
+  pending: [(SymId, AstTyId)],
+  interner: StringInterner,
+  r: QuantCheckReport,
+  flags: [bool],
+) -> (QuantCheckReport, [bool], bool) {
+  pass = loop i {
+    initial .rc = r;
+    initial .fl = flags;
+    initial .chg = false;
+    while i < pending.len;
+    if !(fl[i] else #outOfBounds -> true) {
+      pair = pending[i] else #outOfBounds -> (SymId(raw: 0), 0);
+      (rc2, fl2, chg2) = match parse_ast_quant_or_fixed_type(
+        ast,
+        pair[1],
+        interner,
+        rc.fixed_aliases,
+        rc.quant_aliases,
+      ) {
+        #ok(ct_opt) -> match ct_opt {
+          #none -> (rc, fl, chg),
+          #fixed(fs) -> (
+            rc with {
+              fixed_aliases = rc.fixed_aliases.set(pair[0].raw, fs),
+              checked_fixed_sites = rc.checked_fixed_sites + 1,
+            },
+            s1_set_bool(fl, i, true),
+            true,
+          ),
+          #quant(qs) -> (
+            rc with {
+              quant_aliases = rc.quant_aliases.set(pair[0].raw, qs),
+              checked_quant_sites = rc.checked_quant_sites + 1,
+            },
+            s1_set_bool(fl, i, true),
+            true,
+          ),
+          #quantTensor(qs) -> (
+            rc with {
+              quant_aliases = rc.quant_aliases.set(pair[0].raw, qs),
+              checked_quant_sites = rc.checked_quant_sites + 1,
+            },
+            s1_set_bool(fl, i, true),
+            true,
+          ),
+        },
+        #err(_) -> (rc, fl, chg),
+      };
+      rc' = rc2;
+      fl' = fl2;
+      chg' = chg2;
+    };
+  };
+  (pass.rc, pass.fl, pass.chg)
+}
+
+/// Resolves all `Fixed`/`Quant` type aliases in [all_decls] via monotonic fixpoint.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [all_decls]: Top-level and nested declaration handles.
+/// - [interner]: AST interner.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// Updated `QuantCheckReport`.
+collect_type_aliases_fixpoint(
+  ast: AstArena,
+  all_decls: [DeclId],
+  interner: StringInterner,
+  report: QuantCheckReport,
+) -> QuantCheckReport {
+  pending = loop i {
+    initial .out: [(SymId, AstTyId)] = [];
+    while i < all_decls.len;
+    did = unwrap_annots(ast, all_decls[i] else #outOfBounds -> 0);
+    out' = match arena_decl(ast, did) { #typeAlias(ta) -> out.push((ta.name, ta.ty)), _ -> out };
+  }.out;
+  flags0 = loop _i {
+    initial .bs: [bool] = [];
+    while _i < pending.len;
+    bs' = bs.push(false);
+  }.bs;
+  fp = loop {
+    initial .r = report;
+    initial .flags = flags0;
+    initial changed = true;
+    while changed;
+    (r1, fl1, chg1) = step_alias_fixpoint_pass(ast, pending, interner, r, flags);
+    r' = r1;
+    flags' = fl1;
+    changed' = chg1;
+  };
+  loop i {
+    initial .r = fp.r;
+    while i < pending.len;
+    if !(fp.flags[i] else #outOfBounds -> true) {
+      pair = pending[i] else #outOfBounds -> (SymId(raw: 0), 0);
+      r' = match parse_ast_quant_or_fixed_type(ast, pair[1], interner, r.fixed_aliases, r.quant_aliases) {
+        #ok(_) -> r,
+        #err(d) -> r with { diagnostics = r.diagnostics.push(d) },
+      };
+    };
+  }.r
+}
+
+/// Collects `FnQuantSig` metadata across all functions and methods in [all_decls].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [all_decls]: All declarations.
+/// - [resolved]: Resolved unit context.
+/// - [interner]: AST interner.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// Triple `(fn_sigs, fn_by_name, updated_report)`.
+collect_fn_quant_sigs(
+  ast: AstArena,
+  all_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  interner: StringInterner,
+  report: QuantCheckReport,
+) -> (Map(int, FnQuantSig), Map(int, [DefId]), QuantCheckReport) {
+  def_p: Param = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  empty_ps: [Param] = [];
+  res = loop i {
+    initial .sigs: Map(int, FnQuantSig) = Map();
+    initial .fbn: Map(int, [DefId]) = Map();
+    initial .r = report;
+    while i < all_decls.len;
+    did = unwrap_annots(ast, all_decls[i] else #outOfBounds -> 0);
+    (s2, fbn2, r_nxt) = match resolved_decl_def(resolved, did) {
+      #none -> (sigs, fbn, r),
+      def_id -> {
+        info = match arena_decl(ast, did) {
+          #function(f) -> (f.name, #none, f.params, f.ret_ty, true),
+          #method(m) -> (m.name, m.receiver, m.params, m.ret_ty, true),
+          _ -> (SymId(raw: 0), #none, empty_ps, #none, false),
+        };
+        if info[4] {
+          (name, recv_opt, params, ret_ty, _) = info;
+          prev_cs: [DefId] = fbn.get(name.raw) else #notFound -> [];
+          init_pn: [SymId | #none] = match recv_opt { #none -> [], _ -> [#none] };
+          init_pt: [QuantCarrierType | #none] = match recv_opt {
+            #none -> [],
+            rv -> [resolve_receiver_carrier(rv, r)],
+          };
+          p_scan = loop j {
+            initial .pn = init_pn;
+            initial .pt = init_pt;
+            initial .rc = r;
+            while j < params.len;
+            p = params[j] else #outOfBounds -> def_p;
+            (rc1, ct) = match p.ty { #none -> (rc, #none), tid -> parse_or_record(ast, tid, interner, rc) };
+            pn' = pn.push(p.name);
+            pt' = pt.push(ct);
+            rc' = rc1;
+          };
+          (r2, ret_ct) = match ret_ty {
+            #none -> (p_scan.rc, #none),
+            tid -> parse_or_record(ast, tid, interner, p_scan.rc),
+          };
+          (
+            sigs.set(def_id.raw, FnQuantSig(param_names: p_scan.pn, params: p_scan.pt, ret: ret_ct)),
+            fbn.set(name.raw, prev_cs.push(def_id)),
+            r2,
+          )
+        } else { (sigs, fbn, r) }
+      },
+    };
+    sigs' = s2;
+    fbn' = fbn2;
+    r' = r_nxt;
+  };
+  (res.sigs, res.fbn, res.r)
+}
+
+/// Checks optional `Quant` compatibility between [expected] and [actual].
+///
+/// ## Params
+/// - [expected]: Optional expected carrier.
+/// - [actual]: Optional actual carrier.
+/// - [span]: Diagnostic span.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// Updated `QuantCheckReport`.
+check_quant_compat_opt(
+  expected: QuantCarrierType | #none,
+  actual: QuantCarrierType | #none,
+  span: Span,
+  report: QuantCheckReport,
+) -> QuantCheckReport = match quant_spec_of(expected) {
+  #none -> report,
+  exp -> match quant_spec_of(actual) {
+    #none -> report,
+    act -> {
+      r1 = report with { checked_quant_sites = report.checked_quant_sites + 1 };
+      match check_quant_assign_or_call_compat(act, exp, span) {
+        #ok -> r1,
+        #err(d) -> r1 with { diagnostics = r1.diagnostics.push(d) },
+      }
+    },
+  },
+};
+
+/// Seeds local carrier environment from callable [params] on top of [uenv] globals.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [uenv]: Unit quant environment.
+/// - [params]: Formal parameter list.
+/// - [report]: Check report carrying alias maps.
+///
+/// ## Returns
+/// Pair `(env, keys)`.
+local seed_fn_param_carriers(
+  ast: AstArena,
+  interner: StringInterner,
+  uenv: UnitQuantEnv,
+  params: [Param],
+  report: QuantCheckReport,
+) -> (Map(int, QuantCarrierType), [SymId]) {
+  def_p: Param = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  res = loop i {
+    initial .e = uenv.global_env;
+    initial .ks = uenv.global_keys;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    ct = match p.ty {
+      #none -> #none,
+      tid -> match parse_ast_quant_or_fixed_type(
+        ast,
+        tid,
+        interner,
+        report.fixed_aliases,
+        report.quant_aliases,
+      ) {
+        #ok(v) -> v,
+        #err(_) -> #none,
+      },
+    };
+    (e2, ks2) = match ct { #none -> (e, ks), c -> (e.set(p.name.raw, c), ks.push(p.name)) };
+    e' = e2;
+    ks' = ks2;
+  };
+  (res.e, res.ks)
+}
+
+/// Checks one function or method body for `Quant` guards and `Fixed` overflow.
+///
+/// ## Params
+/// - [ast], [resolved], [typed], [interner], [uenv], [dead], [def_id], [has_recv], [recv_sym], [params],
+///   [ret_ty], [body], [sp], [pending], [report].
+///
+/// ## Returns
+/// Pair `([DeclId], QuantCheckReport)`.
+check_fn_body(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  uenv: UnitQuantEnv,
+  dead: DeadBranchTable,
+  def_id: DefId | #none,
+  has_recv: bool,
+  recv_sym: SymId,
+  params: [Param],
+  ret_ty: AstTyId | #none,
+  body: ExprId,
+  sp: Span,
+  pending: [DeclId],
+  report: QuantCheckReport,
+) -> ([DeclId], QuantCheckReport) {
+  (seed_e, seed_ks) = seed_fn_param_carriers(ast, interner, uenv, params, report);
+  this_c: QuantCarrierType | #none = if has_recv then resolve_receiver_carrier(recv_sym, report) else #none;
+  ret_c = match ret_ty {
+    #none -> #none,
+    tid -> match parse_ast_quant_or_fixed_type(
+      ast,
+      tid,
+      interner,
+      report.fixed_aliases,
+      report.quant_aliases,
+    ) {
+      #ok(v) -> v,
+      #err(_) -> #none,
+    },
+  };
+  ptys: [TypeId] = match def_id {
+    #none -> [],
+    d -> match typed_def_ty(typed, d) {
+      #none -> [],
+      tid -> match arena_get(typed.arena, tid) { #fnTy(ps, _) -> ps, _ -> [] },
+    },
+  };
+  ctx = QuantWalkCtx(
+    ast:,
+    resolved:,
+    typed:,
+    interner:,
+    fn_sigs: uenv.fn_sigs,
+    fn_by_name: uenv.fn_by_name,
+    global_by_def: uenv.global_by_def,
+    fn_params: params,
+    fn_param_tys: ptys,
+    this_carrier: this_c,
+  );
+  (body_ty, pend1, rep1) = check_quant_expr_tree(ctx, dead, seed_e, seed_ks, ret_c, body, pending, report);
+  rep2 = check_quant_compat_opt(ret_c, body_ty, sp, rep1);
+  rep3 = match ret_c {
+    #fixed(target) -> check_fixed_site(
+      lower_fixed_body_dag(ctx, dead, seed_ks, seed_e, body),
+      target,
+      sp,
+      rep2,
+    ),
+    _ -> rep2,
+  };
+  (pend1, rep3)
+}

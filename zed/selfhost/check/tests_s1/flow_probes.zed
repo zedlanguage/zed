@@ -1,0 +1,153 @@
+//! Deterministic differential probes for `taint`, `order`, and `order_facet`.
+
+import check.order.{order_check_slice_by_key, order_discharge_sort, order_synthesize_chunk_by};
+
+import check.order.chunk.{chunk_by_cert_is_global_unique, chunk_by_cert_verify_digest};
+
+import check.order.discharge.{sort_decision_hash_tag, sort_plan_verify_digest, sort_request_stable};
+
+import check.order.lattice.{seq_order_join};
+
+import check.order.lattice_a.{
+  order_key_field_path,
+  order_key_identity,
+  order_rel_stable_asc,
+  order_rel_strict_asc,
+  order_rel_strict_desc,
+};
+
+import check.order.slice_diag.{SliceByKeyDiagCtx, range_slice_plan_verify_digest};
+
+import check.order_facet.{order_facet_check_join, order_facet_check_without};
+
+import check.order_facet.nonblocking.{nonblocking_is_blocking, nonblocking_join};
+
+import check.order_facet.order_rules_a.{order_facet_canonical_label};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.taint.{taint_check_without_rejected, taint_standard_config, taint_standard_lattice};
+
+import check.taint.lattice.{taint_lattice_format_set};
+
+import check.taint.lattice_a.{
+  taint_lattice_label_set_or_top,
+  taint_set_ideal_size,
+  taint_set_join,
+  taint_set_le,
+};
+
+import check.taint.param_mask.{param_mask_bits, param_mask_contains, param_mask_single, param_mask_union};
+
+import span.types.{span_synthetic};
+
+/// Probes `taint` 128-bit lattice join/ordering, 60-bit-word `ParamMask` high indices, and `without` refusal.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_taint() -> Utf8String {
+  sp = span_synthetic();
+  lat0 = taint_standard_lattice();
+  cfg = taint_standard_config();
+  (lat1, s_user) = taint_lattice_label_set_or_top(lat0, "user");
+  (lat2, s_sec) = taint_lattice_label_set_or_top(lat1, "secret");
+  (lat3, s_pii) = taint_lattice_label_set_or_top(lat2, "pii");
+  joined = taint_set_join(taint_set_join(s_user, s_sec), s_pii);
+  le_ok = if taint_set_le(s_user, joined) && !taint_set_le(joined, s_user) then "1" else "0";
+  pm = param_mask_union(param_mask_single(2), param_mask_single(73));
+  pm_ok = if param_mask_contains(pm, 2) && param_mask_contains(pm, 73) && !param_mask_contains(pm, 72) {
+    s1_int_to_str(param_mask_bits(pm).len)
+  } else { "0" };
+  wo_code = match taint_check_without_rejected("user", false, sp) { #err(d) -> d.code.raw };
+  "taint:sinks="
+    ++ s1_int_to_str(cfg.sinks.len)
+    ++ ",sz="
+    ++ s1_int_to_str(taint_set_ideal_size(joined))
+    ++ ",le="
+    ++ le_ok
+    ++ ",pm="
+    ++ pm_ok
+    ++ ",wo="
+    ++ wo_code
+    ++ ",lbl="
+    ++ taint_lattice_format_set(lat3, s_user)
+}
+
+/// Probes `order` sort pruning, `chunkBy` uniqueness certificates, and `sliceByKey` preconditions.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_order() -> Utf8String {
+  sp = span_synthetic();
+  k_id = order_key_identity();
+  k_ts = order_key_field_path(["ts"]);
+  asc_strict = #ordered(order_rel_strict_asc(k_id));
+  desc_strict = #ordered(order_rel_strict_desc(k_id));
+  asc_stable = #ordered(order_rel_stable_asc(k_ts));
+  p1 = order_discharge_sort(asc_strict, sort_request_stable(k_id, #asc));
+  p2 = order_discharge_sort(desc_strict, sort_request_stable(k_id, #asc));
+  p3 = order_discharge_sort(asc_stable, sort_request_stable(k_ts, #desc));
+  d_ok = if sort_plan_verify_digest(p1) && sort_plan_verify_digest(p2) && sort_plan_verify_digest(p3) {
+    "1"
+  } else { "0" };
+  c_ok = order_synthesize_chunk_by(asc_strict, k_id, #none);
+  c_tag = (if chunk_by_cert_is_global_unique(c_ok) then "1" else "0")
+    ++ (if chunk_by_cert_verify_digest(c_ok) then "1" else "0");
+  dctx = SliceByKeyDiagCtx(
+    call_span: sp,
+    receiver_span: sp,
+    source: #none,
+    explicit_key_text: #none,
+    offer_positional_slice_hint: false,
+  );
+  s_ok = match order_check_slice_by_key(asc_strict, k_id, false, dctx) {
+    #proven(pl) -> if range_slice_plan_verify_digest(pl) then "ok" else "bad_dig",
+    #rejected(_, d) -> d.code.raw,
+  };
+  s_rej = match order_check_slice_by_key(#unknown, k_id, false, dctx) {
+    #proven(_) -> "ok",
+    #rejected(_, d) -> d.code.raw,
+  };
+  jn = match seq_order_join(asc_strict, desc_strict) { #unknown -> "unk", _ -> "other" };
+  "ord:d="
+    ++ s1_int_to_str(sort_decision_hash_tag(p1.decision))
+    ++ s1_int_to_str(sort_decision_hash_tag(p2.decision))
+    ++ s1_int_to_str(sort_decision_hash_tag(p3.decision))
+    ++ ",v="
+    ++ d_ok
+    ++ ",cb="
+    ++ c_tag
+    ++ ",sbk="
+    ++ s_ok
+    ++ "/"
+    ++ s_rej
+    ++ ",jn="
+    ++ jn
+}
+
+/// Probes `order_facet` join conflict rules, `without order(...)` checks, and `NonblockingStatus` join.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_order_facet() -> Utf8String {
+  sp = span_synthetic();
+  j_ok = match order_facet_check_join(#portMode(#keypath), #portMode(#keypath), sp) {
+    #ok(f) -> order_facet_canonical_label(f),
+    #err(d) -> d.code.raw,
+  };
+  j_err = match order_facet_check_join(#portMode(#keypath), #portMode(#arrival), sp) {
+    #ok(_) -> "ok",
+    #err(d) -> d.code.raw,
+  };
+  w_ok = match order_facet_check_without(#portMode(#keypath), #portMode(#keypath), false, sp) {
+    #ok(f) -> order_facet_canonical_label(f),
+    #err(d) -> d.code.raw,
+  };
+  w_err = match order_facet_check_without(#portMode(#keypath), #portMode(#wave), false, sp) {
+    #ok(_) -> "ok",
+    #err(d) -> d.code.raw,
+  };
+  nb = nonblocking_join(#nonblocking, #blocking(#blockingPortOp("net"), sp));
+  nb_s = if nonblocking_is_blocking(nb) then "1" else "0";
+  "of:ok=" ++ j_ok ++ ",err=" ++ j_err ++ ",wo=" ++ w_ok ++ "/" ++ w_err ++ ",blk=" ++ nb_s
+}

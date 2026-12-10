@@ -1,0 +1,447 @@
+//! Iterative expression worklist backing `algebras.ast_check` (`O(|AST|)`, zero native recursion).
+//!
+//! Mirrors: crates/zed-check/src/algebras/ast_check_expr.rs
+
+import check.algebras.ast_check_calls_a.{
+  classify_float_literal,
+  has_reals_atom_arg,
+  is_recognized_algebra_fn,
+};
+
+import check.algebras.ast_check_ops.{finish_pow, finish_reduce};
+
+import check.algebras.ast_check_walk.{collect_container_children, lower_ast_algebra_type};
+
+import check.algebras.ast_check_walk_a.{
+  AstBindingType,
+  EvalStep,
+  ExprEvalCtx,
+  ctx_bind_scoped,
+  ctx_push_resolved,
+  ctx_record_alg_result,
+  extract_str_arg,
+};
+
+import check.algebras.model.{AlgebraBinOp, alg_type_real};
+
+import check.algebras.ops_a.{check_algebra_binary};
+
+import check.shared_s1.effects.{unwrap_decl_id};
+
+import check.shared_s1.lit.{eval_const_small_int};
+
+import domains.interval.{iv_singleton, iv_top};
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_span,
+  arena_expr,
+  arena_expr_span,
+  arena_stmt,
+  arena_stmt_span,
+};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, Param};
+
+import syntax.ast.gen_keys.{BoundaryItem};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Pushes a binding statement/declaration onto [ctx.work].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [targets]: Binding targets.
+/// - [ty]: Optional declared type.
+/// - [value]: Initializer expression.
+/// - [span]: Statement span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+local push_bind_step(
+  ctx: ExprEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  targets: [BindTarget],
+  ty: AstTypeId | #none,
+  value: ExprId,
+  span: Span,
+) -> ExprEvalCtx {
+  (env1, ui1, ann, rep1) = match ty {
+    #none -> (ctx.env, ctx.unit_it, #none, ctx.report),
+    tid -> lower_ast_algebra_type(ctx.env, ctx.unit_it, ast, tid, ast_it, ctx.report),
+  };
+  ctx1 = ctx with { env = env1, unit_it = ui1, report = rep1 };
+  t0_opt: BindTarget | #none = targets[0] else #outOfBounds -> #none;
+  step: EvalStep = match t0_opt { #name(sym) -> #bindLocal(sym, ann, span), _ -> #dropValue };
+  ctx1 with { work = ctx1.work.push(step).push(#enter(value)) }
+}
+
+/// Pushes a single block statement onto [ctx.work].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [sid]: Statement handle.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+local enter_stmt(ctx: ExprEvalCtx, ast: AstArena, ast_it: AstInterner, sid: StmtId) -> ExprEvalCtx {
+  sp = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_stmt(ast, sid) {
+    #none -> ctx,
+    #bind(b) -> push_bind_step(ctx, ast, ast_it, b.targets, b.ty, b.value, sp),
+    #expr(e) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(e)) },
+    #initial(ini) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(ini.value)) },
+    #while(e) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(e)) },
+    #until(e) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(e)) },
+    #push(p) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(p.value)) },
+    #return(es) -> {
+      w = loop {
+        initial i = es.len - 1;
+        initial .out = ctx.work;
+        while i >= 0;
+        out' = out.push(#dropValue).push(#enter(es[i] else #outOfBounds -> 0));
+        i' = i - 1;
+      }.out;
+      ctx with { work = w }
+    },
+    #indexedDef(ix) -> {
+      def_b = BoundaryItem(name: SymId(raw: 0), keys: [], value: 0, span: span_synthetic());
+      w1 = loop {
+        initial i = ix.boundaries.len - 1;
+        initial .out = ctx.work;
+        while i >= 0;
+        b = ix.boundaries[i] else #outOfBounds -> def_b;
+        out' = out.push(#dropValue).push(#enter(b.value));
+        i' = i - 1;
+      }.out;
+      ctx with { work = w1.push(#dropValue).push(#enter(ix.value)) }
+    },
+    #decl(did) -> ctx with { work = ctx.work.push(#enterLocalDecl(did)) },
+    _ -> ctx,
+  }
+}
+
+/// Binds parameter annotations into [ctx] for local functions or lambdas.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [params]: Parameter list.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+local bind_param_types(ctx: ExprEvalCtx, ast: AstArena, ast_it: AstInterner, params: [Param]) -> ExprEvalCtx {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .cur = ctx;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    cur' = match p.ty {
+      #none -> cur,
+      tid -> {
+        (e1, u1, b_opt, r1) = lower_ast_algebra_type(cur.env, cur.unit_it, ast, tid, ast_it, cur.report);
+        c1 = cur with { env = e1, unit_it = u1, report = r1 };
+        match b_opt { #none -> c1, bty -> ctx_bind_scoped(c1, p.name, bty) }
+      },
+    };
+  }.cur
+}
+
+/// Enters a nested local declaration inside a block.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [raw_id]: Local declaration handle.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+enter_local_decl(ctx: ExprEvalCtx, ast: AstArena, ast_it: AstInterner, raw_id: DeclId) -> ExprEvalCtx {
+  id = unwrap_decl_id(ast, raw_id);
+  sp = match arena_decl_span(ast, id) { #none -> span_synthetic(), s -> s };
+  match arena_decl(ast, id) {
+    #function(f) -> {
+      ul = ctx.scope_undo.len;
+      c1 = bind_param_types(ctx, ast, ast_it, f.params);
+      c1 with { work = c1.work.push(#finishLocalFn(ul)).push(#enter(f.body)) }
+    },
+    #method(m) -> {
+      ul = ctx.scope_undo.len;
+      c1 = bind_param_types(ctx, ast, ast_it, m.params);
+      c1 with { work = c1.work.push(#finishLocalFn(ul)).push(#enter(m.body)) }
+    },
+    #bind(b) -> push_bind_step(ctx, ast, ast_it, b.targets, b.ty, b.value, sp),
+    #expr(e) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(e)) },
+    _ -> ctx,
+  }
+}
+
+/// Collects present value expression handles from [args].
+///
+/// ## Params
+/// - [args]: Call argument list.
+///
+/// ## Returns
+/// Present `[ExprId]` array.
+local collect_arg_exprs(args: [CallArg]) -> [ExprId] {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  loop i {
+    initial .out: [ExprId] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    out' = match a.value { #none -> out, v -> out.push(v) };
+  }.out
+}
+
+/// Pushes `#enter` for [items] in reverse onto [work].
+///
+/// ## Params
+/// - [work]: Work stack.
+/// - [items]: Expression handles.
+///
+/// ## Returns
+/// Extended work stack.
+local push_enter_rev(work: [EvalStep], items: [ExprId]) -> [EvalStep] = loop {
+  initial i = items.len - 1;
+  initial .out = work;
+  while i >= 0;
+  out' = out.push(#enter(items[i] else #outOfBounds -> 0));
+  i' = i - 1;
+}.out;
+
+/// Expands compound control, lambda, method, infix, and container expressions.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [eid]: Expression handle.
+/// - [expr]: Expression node.
+/// - [sp]: Expression span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+local enter_compound_expr(
+  ctx: ExprEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  eid: ExprId,
+  expr: Expr,
+  sp: Span,
+) -> ExprEvalCtx = match expr {
+  #if(ix) -> {
+    has_e = match ix.else_branch { #none -> false, _ -> true };
+    w1 = match ix.else_branch {
+      #none -> ctx.work.push(#finishIf(eid, has_e)),
+      eb -> ctx.work.push(#finishIf(eid, has_e)).push(#enter(eb)),
+    };
+    ctx with { work = w1.push(#enter(ix.then_branch)).push(#enter(ix.cond)) }
+  },
+  #else(ex) -> {
+    def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
+    w1 = loop {
+      initial i = ex.arms.len - 1;
+      initial .out = ctx.work.push(#finishElse(eid, ex.arms.len));
+      while i >= 0;
+      a = ex.arms[i] else #outOfBounds -> def_ea;
+      out' = out.push(#enter(a.body));
+      i' = i - 1;
+    }.out;
+    ctx with { work = w1.push(#enter(ex.expr)) }
+  },
+  #lambda(l) -> {
+    ul = ctx.scope_undo.len;
+    c1 = bind_param_types(ctx, ast, ast_it, l.params);
+    c1 with { work = c1.work.push(#finishLambda(ul)).push(#enter(l.body)) }
+  },
+  #methodCall(mc) -> {
+    nm = match interner_resolve(ast_it, mc.method) { #none -> "", s -> s };
+    a_es = collect_arg_exprs(mc.args);
+    tot = 1 + a_es.len;
+    step: EvalStep = if is_recognized_algebra_fn(nm) { #finishCall(eid, mc.method, nm, tot, sp) } else {
+      #dropCount(tot)
+    };
+    ctx with { work = push_enter_rev(ctx.work.push(step), a_es).push(#enter(mc.receiver)) }
+  },
+  #mutMethodCall(mc) -> {
+    a_es = collect_arg_exprs(mc.args);
+    ctx with {
+      work = push_enter_rev(ctx.work.push(#dropCount(1 + a_es.len)), a_es).push(#enter(mc.receiver)),
+    }
+  },
+  #infixCall(ic) -> {
+    nm = match interner_resolve(ast_it, ic.op) { #none -> "", s -> s };
+    step: EvalStep = if is_recognized_algebra_fn(nm) { #finishCall(eid, ic.op, nm, 2, sp) } else {
+      #dropCount(2)
+    };
+    ctx with { work = ctx.work.push(step).push(#enter(ic.rhs)).push(#enter(ic.lhs)) }
+  },
+  #is(ix) -> {
+    (e1, u1, _bt, r1) = lower_ast_algebra_type(ctx.env, ctx.unit_it, ast, ix.ty, ast_it, ctx.report);
+    ctx with {
+      env = e1,
+      unit_it = u1,
+      report = r1,
+      work = ctx.work.push(#dropCount(1)).push(#enter(ix.expr)),
+    }
+  },
+  other -> {
+    kids = collect_container_children(other);
+    if kids.len == 0 { ctx with { vals = ctx.vals.push(#none) } } else {
+      ctx with { work = push_enter_rev(ctx.work.push(#dropCount(kids.len)), kids) }
+    }
+  },
+};
+
+/// Expands one `#enter(eid)` expression step onto [ctx].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+enter_expr(ctx: ExprEvalCtx, ast: AstArena, ast_it: AstInterner, eid: ExprId) -> ExprEvalCtx {
+  ctx0 = ctx with { report = ctx.report with { checked_exprs = ctx.report.checked_exprs + 1 } };
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, eid) {
+    #none -> ctx0 with { vals = ctx0.vals.push(#none) },
+    #int(_) -> {
+      iv = match eval_const_small_int(ast, ast_it, eid) { #none -> iv_top(), n -> iv_singleton(n) };
+      ctx_push_resolved(ctx0, eid, #algebra(alg_type_real(#int), iv))
+    },
+    #rat(_) -> ctx_push_resolved(ctx0, eid, #algebra(alg_type_real(#rat), #none)),
+    #float(sym) -> {
+      car = classify_float_literal(match interner_resolve(ast_it, sym) { #none -> "", s -> s });
+      ctx_push_resolved(ctx0, eid, #algebra(alg_type_real(car), #none))
+    },
+    #name(sym) -> {
+      hit: AstBindingType | #none = ctx0.locals.get(sym.raw) else #notFound -> #none;
+      ctx0 with { vals = ctx0.vals.push(hit) }
+    },
+    #unary(u) -> ctx0 with { work = ctx0.work.push(#finishUnary(eid, u.op, sp)).push(#enter(u.operand)) },
+    #binary(b) -> ctx0 with {
+      work = ctx0.work.push(#finishBinary(eid, b.op, b.rhs, sp)).push(#enter(b.rhs)).push(#enter(b.lhs)),
+    },
+    #array(items) -> ctx0 with {
+      work = push_enter_rev(ctx0.work.push(#finishArray(eid, items.len, sp)), items),
+    },
+    #block(blk) -> {
+      ul = ctx0.scope_undo.len;
+      has_t = match blk.tail { #none -> false, _ -> true };
+      w1 = match blk.tail {
+        #none -> ctx0.work.push(#finishBlock(has_t, ul)),
+        t -> ctx0.work.push(#finishBlock(has_t, ul)).push(#enter(t)),
+      };
+      loop {
+        initial i = blk.stmts.len - 1;
+        initial .cur = ctx0 with { work = w1 };
+        while i >= 0;
+        sid = blk.stmts[i] else #outOfBounds -> 0;
+        cur' = enter_stmt(cur, ast, ast_it, sid);
+        i' = i - 1;
+      }.cur
+    },
+    #call(c) -> {
+      (csym, cname) = match arena_expr(ast, c.callee) {
+        #name(sym) -> (sym, match interner_resolve(ast_it, sym) { #none -> "", s -> s }),
+        _ -> (#none, ""),
+      };
+      a_es = collect_arg_exprs(c.args);
+      ctx0 with { work = push_enter_rev(ctx0.work.push(#finishCall(eid, csym, cname, a_es.len, sp)), a_es) }
+    },
+    #withFacet(wf) -> {
+      fnm = match interner_resolve(ast_it, wf.facet) { #none -> "", s -> s };
+      utxt = if fnm == "units" || fnm == "assumedUnits" { extract_str_arg(ast, wf.args, ast_it) } else {
+        #none
+      };
+      reals = fnm == "laws" && has_reals_atom_arg(ast, wf.args, ast_it);
+      ctx0 with { work = ctx0.work.push(#finishWithFacet(eid, fnm, utxt, reals, sp)).push(#enter(wf.base)) }
+    },
+    expr -> enter_compound_expr(ctx0, ast, ast_it, eid, expr, sp),
+  }
+}
+
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [eid]: Expression handle.
+/// - [op]: Binary operator.
+/// - [rhs_id]: RHS expression handle.
+/// - [sp]: Operator span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+finish_binary_step(
+  ctx: ExprEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  eid: ExprId,
+  op: BinOp,
+  rhs_id: ExprId,
+  sp: Span,
+) -> ExprEvalCtx {
+  empty_vals: [AstBindingType | #none] = [];
+  (v1, rhs) = match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p };
+  (v2, lhs) = match v1.pop() { #empty -> (empty_vals, #none), p -> p };
+  c1 = ctx with { vals = v2 };
+  if op == #reduce { finish_reduce(c1, ast, eid, lhs, rhs_id, sp) } else {
+    match lhs {
+      #algebra(lt, l_iv) -> if op == #pow {
+        finish_pow(c1, ast, ast_it, eid, lt, l_iv, rhs, rhs_id, sp)
+      } else {
+        match rhs {
+          #algebra(rt, _) -> {
+            aop_opt: AlgebraBinOp | #none = match op {
+              #add -> #add,
+              #sub -> #sub,
+              #mul -> #mul,
+              #div -> #div,
+              _ -> #none,
+            };
+            match aop_opt {
+              #none -> c1 with { vals = c1.vals.push(#none) },
+              aop -> ctx_record_alg_result(
+                c1,
+                eid,
+                check_algebra_binary(aop, lt, rt, c1.env, c1.unit_it, sp),
+              ),
+            }
+          },
+          _ -> c1 with { vals = c1.vals.push(#none) },
+        }
+      },
+      _ -> c1 with { vals = c1.vals.push(#none) },
+    }
+  }
+}

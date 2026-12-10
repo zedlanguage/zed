@@ -1,0 +1,429 @@
+//! Strictly `O(|AST| + V + E)` reverse-dependency worklist fixed-point solver for Phase-1
+//! sink/callable/parameter value flows, summary seeding/joining, and sanitizer usage accounting.
+//!
+//! Mirrors: crates/zed-check/src/taint/flow_worklist.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.taint.field_flow_a.{FlowReadDeps, flow_read_deps_empty};
+
+import check.taint.param_flow_a.{
+  ExprFlowVal,
+  PatFlowBind,
+  merge_fn_param_ret_flows,
+  merge_param_refs,
+  path_param_map_empty,
+  path_param_map_merge,
+};
+
+import check.taint.param_flow_b.{extract_fn_param_ret_flows, project_flow_by_path};
+
+import check.taint.path_map.{path_int_map_merge};
+
+import check.taint.path_map_a.{
+  merge_ints,
+  merge_strings,
+  path_int_map_empty,
+  path_str_map_empty,
+  path_str_map_merge,
+};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{StructDefaultExprRec, sentinel_param_taint_info, struct_field_key};
+
+import check.taint.sink_nested.{eval_expr_flow_in_deps};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.ids.{ExprId};
+
+/// Reverse dependency graph waking only direct consumers when Phase-1 flow maps grow.
+///
+/// ## Fields
+/// - [def_readers]: Map from `DefId.raw` to consumer item indices.
+/// - [def_seen]: Deduplication set of `def_raw:item`.
+/// - [fn_readers]: Map from `fn_nid` to consumer item indices.
+/// - [fn_seen]: Deduplication set of `fn_nid:item`.
+/// - [struct_readers]: Map from `struct_field_key` to consumer item indices.
+/// - [struct_seen]: Deduplication set of `key:item`.
+local struct FlowDepGraph {
+  def_readers: Map(int, [int]),
+  def_seen: Set(Utf8String),
+  fn_readers: Map(int, [int]),
+  fn_seen: Set(Utf8String),
+  struct_readers: Map(Utf8String, [int]),
+  struct_seen: Set(Utf8String),
+}
+
+/// Empty [FlowDepGraph].
+///
+/// ## Returns
+/// Empty `FlowDepGraph`.
+flow_dep_graph_empty() -> FlowDepGraph = FlowDepGraph(
+  def_readers: Map(),
+  def_seen: Set(),
+  fn_readers: Map(),
+  fn_seen: Set(),
+  struct_readers: Map(),
+  struct_seen: Set(),
+);
+
+/// Registers all read dependencies of [item] into [g].
+///
+/// ## Params
+/// - [g]: Dependency graph.
+/// - [item]: Worklist item index.
+/// - [deps]: Recorded read dependencies.
+///
+/// ## Returns
+/// Updated [FlowDepGraph].
+local flow_dep_register(g: FlowDepGraph, item: int, deps: FlowReadDeps) -> FlowDepGraph {
+  is_s = s1_int_to_str(item);
+  g1 = loop i {
+    initial .cur = g;
+    while i < deps.defs.len;
+    d = deps.defs[i] else #outOfBounds -> DefId(raw: 0);
+    k = s1_int_to_str(d.raw) ++ ":" ++ is_s;
+    if !cur.def_seen.contains(k) {
+      prev: [int] = cur.def_readers.get(d.raw) else #notFound -> [];
+      cur' = cur with {
+        def_seen = cur.def_seen.insert(k),
+        def_readers = cur.def_readers.set(d.raw, prev.push(item)),
+      };
+    };
+  }.cur;
+  g2 = loop j {
+    initial .cur = g1;
+    while j < deps.fns.len;
+    f = deps.fns[j] else #outOfBounds -> 0;
+    k = s1_int_to_str(f) ++ ":" ++ is_s;
+    if !cur.fn_seen.contains(k) {
+      prev: [int] = cur.fn_readers.get(f) else #notFound -> [];
+      cur' = cur with {
+        fn_seen = cur.fn_seen.insert(k),
+        fn_readers = cur.fn_readers.set(f, prev.push(item)),
+      };
+    };
+  }.cur;
+  loop m {
+    initial .cur = g2;
+    while m < deps.struct_defaults.len;
+    sd = deps.struct_defaults[m] else #outOfBounds -> "";
+    k = sd ++ ":" ++ is_s;
+    if !cur.struct_seen.contains(k) {
+      prev: [int] = cur.struct_readers.get(sd) else #notFound -> [];
+      cur' = cur with {
+        struct_seen = cur.struct_seen.insert(k),
+        struct_readers = cur.struct_readers.set(sd, prev.push(item)),
+      };
+    };
+  }.cur
+}
+
+/// Wakes every reader in [readers] not currently queued.
+///
+/// ## Params
+/// - [readers]: Consumer item indices.
+/// - [in_q]: Per-item queued flags.
+/// - [queue]: Worklist FIFO buffer.
+///
+/// ## Returns
+/// `(next_in_q, next_queue)` pair.
+local wake_list(readers: [int], in_q: [bool], queue: [int]) -> ([bool], [int]) {
+  res = loop i {
+    initial .iq = in_q;
+    initial .q = queue;
+    while i < readers.len;
+    r = readers[i] else #outOfBounds -> -1;
+    if r >= 0 && r < iq.len && !(iq[r] else #outOfBounds -> true) {
+      iq' = iq.set(r, true) else #outOfBounds -> [];
+      q' = q.push(r);
+    };
+  };
+  (res.iq, res.q)
+}
+
+/// Initializes declared sink metadata map and parameter-owner index before flow resolution.
+///
+/// ## Params
+/// - [b]: Taint builder.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+init_sink_and_param_owners(b: TaintBuilder) -> TaintBuilder {
+  scan = loop nid {
+    initial .smap: Map(Utf8String, int) = Map();
+    initial .pmap: Map(int, (int, int)) = Map();
+    while nid < b.nodes.len;
+    meta = taint_builder_node(b, nid);
+    is_def = match meta.key { #defKey(_) -> true, _ -> false };
+    is_fn_or_lam = match meta.key { #defKey(_) -> true, #lambdaKey(_) -> true, _ -> false };
+    sm1 = if !meta.is_value_bind && meta.params.len > 0 && is_def && !smap.contains(meta.name) {
+      smap.set(meta.name, nid)
+    } else { smap };
+    pm1 = if is_fn_or_lam && !meta.is_value_bind {
+      loop pidx {
+        initial .pm = pmap;
+        while pidx < meta.params.len;
+        p = meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+        pm' = match p.def_id { #none -> pm, d -> pm.set(d.raw, (nid, pidx)) };
+      }.pm
+    } else { pmap };
+    smap' = sm1;
+    pmap' = pm1;
+  };
+  b with { flows = b.flows with { sink_decl_meta_by_name = scan.smap, param_def_owner = scan.pmap } }
+}
+
+/// Merges [flow] into all per-def flow maps for [def_id], returning `(next_b, changed)`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [def_id]: Definition handle.
+/// - [flow]: Evaluated flow summary.
+///
+/// ## Returns
+/// `(next_b, changed)` pair.
+local merge_def_flow(b: TaintBuilder, def_id: DefId, flow: ExprFlowVal) -> (TaintBuilder, bool) {
+  (s1, c1) = if flow.sinks.len > 0 {
+    prev = b.flows.local_sink_aliases.get(def_id.raw) else #notFound -> [];
+    (m, c) = merge_strings(prev, flow.sinks);
+    (if c then b.flows.local_sink_aliases.set(def_id.raw, m) else b.flows.local_sink_aliases, c)
+  } else { (b.flows.local_sink_aliases, false) };
+  (f1, c2) = if flow.fns.len > 0 {
+    prev = b.local_fn_aliases.get(def_id.raw) else #notFound -> [];
+    (m, c) = merge_ints(prev, flow.fns);
+    (if c then b.local_fn_aliases.set(def_id.raw, m) else b.local_fn_aliases, c)
+  } else { (b.local_fn_aliases, false) };
+  (fs1, c3) = if flow.field_sinks.entries.len > 0 {
+    prev = b.flows.local_field_sinks.get(def_id.raw) else #notFound -> path_str_map_empty();
+    (m, c) = path_str_map_merge(prev, flow.field_sinks);
+    (if c then b.flows.local_field_sinks.set(def_id.raw, m) else b.flows.local_field_sinks, c)
+  } else { (b.flows.local_field_sinks, false) };
+  (ff1, c4) = if flow.field_fns.entries.len > 0 {
+    prev = b.flows.local_field_fns.get(def_id.raw) else #notFound -> path_int_map_empty();
+    (m, c) = path_int_map_merge(prev, flow.field_fns);
+    (if c then b.flows.local_field_fns.set(def_id.raw, m) else b.flows.local_field_fns, c)
+  } else { (b.flows.local_field_fns, false) };
+  (pr1, c5) = if flow.param_refs.len > 0 {
+    prev = b.flows.local_param_refs.get(def_id.raw) else #notFound -> [];
+    (m, c) = merge_param_refs(prev, flow.param_refs);
+    (if c then b.flows.local_param_refs.set(def_id.raw, m) else b.flows.local_param_refs, c)
+  } else { (b.flows.local_param_refs, false) };
+  (fpr1, c6) = if flow.field_param_refs.entries.len > 0 {
+    prev = b.flows.local_field_param_refs.get(def_id.raw) else #notFound -> path_param_map_empty();
+    (m, c) = path_param_map_merge(prev, flow.field_param_refs);
+    (if c then b.flows.local_field_param_refs.set(def_id.raw, m) else b.flows.local_field_param_refs, c)
+  } else { (b.flows.local_field_param_refs, false) };
+  changed = c1 || c2 || c3 || c4 || c5 || c6;
+  nb = if changed {
+    b with {
+      local_fn_aliases = f1,
+      flows = b.flows with {
+        local_sink_aliases = s1,
+        local_field_sinks = fs1,
+        local_field_fns = ff1,
+        local_param_refs = pr1,
+        local_field_param_refs = fpr1,
+      },
+    }
+  } else { b };
+  (nb, changed)
+}
+
+/// Updates flow tables for one struct field default record.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [rec]: Struct default record.
+///
+/// ## Returns
+/// `(next_b, sd_changed, fn_changed, deps)` tuple.
+local update_struct_default_flows(b: TaintBuilder, rec: StructDefaultExprRec) -> (
+  TaintBuilder,
+  bool,
+  bool,
+  FlowReadDeps,
+) {
+  (flow, deps_opt) = eval_expr_flow_in_deps(b, rec.def_expr, rec.dnid, flow_read_deps_empty());
+  deps = match deps_opt { #none -> flow_read_deps_empty(), d -> d };
+  k = struct_field_key(rec.decl_id, rec.field);
+  (s1, c1) = if flow.sinks.len > 0 {
+    prev = b.flows.struct_default_sinks.get(k) else #notFound -> [];
+    (m, c) = merge_strings(prev, flow.sinks);
+    (if c then b.flows.struct_default_sinks.set(k, m) else b.flows.struct_default_sinks, c)
+  } else { (b.flows.struct_default_sinks, false) };
+  (f1, c2) = if flow.fns.len > 0 {
+    prev = b.flows.struct_default_fns.get(k) else #notFound -> [];
+    (m, c) = merge_ints(prev, flow.fns);
+    (if c then b.flows.struct_default_fns.set(k, m) else b.flows.struct_default_fns, c)
+  } else { (b.flows.struct_default_fns, false) };
+  (fs1, c3) = if flow.field_sinks.entries.len > 0 {
+    prev = b.flows.struct_default_field_sinks.get(k) else #notFound -> path_str_map_empty();
+    (m, c) = path_str_map_merge(prev, flow.field_sinks);
+    (if c then b.flows.struct_default_field_sinks.set(k, m) else b.flows.struct_default_field_sinks, c)
+  } else { (b.flows.struct_default_field_sinks, false) };
+  (ff1, c4) = if flow.field_fns.entries.len > 0 {
+    prev = b.flows.struct_default_field_fns.get(k) else #notFound -> path_int_map_empty();
+    (m, c) = path_int_map_merge(prev, flow.field_fns);
+    (if c then b.flows.struct_default_field_fns.set(k, m) else b.flows.struct_default_field_fns, c)
+  } else { (b.flows.struct_default_field_fns, false) };
+  pflows = extract_fn_param_ret_flows(rec.dnid, flow);
+  (pf1, fn_chg) = if pflows.len > 0 {
+    prev = b.flows.fn_ret_param_flows.get(rec.dnid) else #notFound -> [];
+    (m, c) = merge_fn_param_ret_flows(prev, pflows);
+    (if c then b.flows.fn_ret_param_flows.set(rec.dnid, m) else b.flows.fn_ret_param_flows, c)
+  } else { (b.flows.fn_ret_param_flows, false) };
+  sd_chg = c1 || c2 || c3 || c4;
+  nb = if sd_chg || fn_chg {
+    b with {
+      flows = b.flows with {
+        struct_default_sinks = s1,
+        struct_default_fns = f1,
+        struct_default_field_sinks = fs1,
+        struct_default_field_fns = ff1,
+        fn_ret_param_flows = pf1,
+      },
+    }
+  } else { b };
+  (nb, sd_chg, fn_chg, deps)
+}
+
+/// Updates return-flow tables for one callable node `(fn_nid, body)`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [fn_nid]: Callable node index.
+/// - [body]: Body expression handle.
+///
+/// ## Returns
+/// `(next_b, changed, deps)` triple.
+local update_fn_ret_flows(b: TaintBuilder, fn_nid: int, body: ExprId) -> (TaintBuilder, bool, FlowReadDeps) {
+  owner_eval: int | #none = match taint_builder_node(b, fn_nid).key {
+    #paramDefaultKey(_) -> match b.param_default_owner.get(fn_nid) { #notFound -> #none, p -> p[0] },
+    _ -> fn_nid,
+  };
+  (flow, deps_opt) = eval_expr_flow_in_deps(b, body, owner_eval, flow_read_deps_empty());
+  deps = match deps_opt { #none -> flow_read_deps_empty(), d -> d };
+  (s1, c1) = if flow.sinks.len > 0 {
+    prev = b.flows.fn_ret_sinks.get(fn_nid) else #notFound -> [];
+    (m, c) = merge_strings(prev, flow.sinks);
+    (if c then b.flows.fn_ret_sinks.set(fn_nid, m) else b.flows.fn_ret_sinks, c)
+  } else { (b.flows.fn_ret_sinks, false) };
+  (f1, c2) = if flow.fns.len > 0 {
+    prev = b.flows.fn_ret_fns.get(fn_nid) else #notFound -> [];
+    (m, c) = merge_ints(prev, flow.fns);
+    (if c then b.flows.fn_ret_fns.set(fn_nid, m) else b.flows.fn_ret_fns, c)
+  } else { (b.flows.fn_ret_fns, false) };
+  (fs1, c3) = if flow.field_sinks.entries.len > 0 {
+    prev = b.flows.fn_ret_field_sinks.get(fn_nid) else #notFound -> path_str_map_empty();
+    (m, c) = path_str_map_merge(prev, flow.field_sinks);
+    (if c then b.flows.fn_ret_field_sinks.set(fn_nid, m) else b.flows.fn_ret_field_sinks, c)
+  } else { (b.flows.fn_ret_field_sinks, false) };
+  (ff1, c4) = if flow.field_fns.entries.len > 0 {
+    prev = b.flows.fn_ret_field_fns.get(fn_nid) else #notFound -> path_int_map_empty();
+    (m, c) = path_int_map_merge(prev, flow.field_fns);
+    (if c then b.flows.fn_ret_field_fns.set(fn_nid, m) else b.flows.fn_ret_field_fns, c)
+  } else { (b.flows.fn_ret_field_fns, false) };
+  (pf1, c5) = match owner_eval {
+    #none -> (b.flows.fn_ret_param_flows, false),
+    tgt -> {
+      pflows = extract_fn_param_ret_flows(tgt, flow);
+      if pflows.len > 0 {
+        prev = b.flows.fn_ret_param_flows.get(fn_nid) else #notFound -> [];
+        (m, c) = merge_fn_param_ret_flows(prev, pflows);
+        (if c then b.flows.fn_ret_param_flows.set(fn_nid, m) else b.flows.fn_ret_param_flows, c)
+      } else { (b.flows.fn_ret_param_flows, false) }
+    },
+  };
+  chg = c1 || c2 || c3 || c4 || c5;
+  nb = if chg {
+    b with {
+      flows = b.flows with {
+        fn_ret_sinks = s1,
+        fn_ret_fns = f1,
+        fn_ret_field_sinks = fs1,
+        fn_ret_field_fns = ff1,
+        fn_ret_param_flows = pf1,
+      },
+    }
+  } else { b };
+  (nb, chg, deps)
+}
+
+/// Processes one Phase-1 flow worklist item index [item] and wakes dependent readers.
+///
+/// ## Params
+/// - [cur]: Taint builder.
+/// - [depg]: Flow dependency graph.
+/// - [item]: Worklist item index.
+/// - [struct_defs]: Struct default expression records.
+/// - [raw_binds]: Raw alias binding records.
+/// - [pat_binds]: Pattern destructure flow bindings.
+/// - [fn_bodies]: Callable body `(nid, expr_id)` pairs.
+/// - [iq0]: Current in-queue flags.
+/// - [queue]: Current queue.
+///
+/// ## Returns
+/// 4-tuple `(next_b, next_depg, next_iq, next_queue)`.
+step_flow_worklist_item(
+  cur: TaintBuilder,
+  depg: FlowDepGraph,
+  item: int,
+  struct_defs: [StructDefaultExprRec],
+  raw_binds: [(DefId, ExprId, int | #none)],
+  pat_binds: [PatFlowBind],
+  fn_bodies: [(int, ExprId)],
+  iq0: [bool],
+  queue: [int],
+) -> (TaintBuilder, FlowDepGraph, [bool], [int]) {
+  n_struct = struct_defs.len;
+  n_bind = n_struct + raw_binds.len;
+  n_pat = n_bind + pat_binds.len;
+  if item < n_struct {
+    def_sd = StructDefaultExprRec(decl_id: 0, field: SymId(raw: 0), def_expr: 0, dnid: 0);
+    rec = struct_defs[item] else #outOfBounds -> def_sd;
+    (cx, sd_c, fn_c, rdeps) = update_struct_default_flows(cur, rec);
+    dgx = flow_dep_register(depg, item, rdeps);
+    k = struct_field_key(rec.decl_id, rec.field);
+    (iqx, qx) = if sd_c { wake_list(dgx.struct_readers.get(k) else #notFound -> [], iq0, queue) } else {
+      (iq0, queue)
+    };
+    (iqy, qy) = if fn_c { wake_list(dgx.fn_readers.get(rec.dnid) else #notFound -> [], iqx, qx) } else {
+      (iqx, qx)
+    };
+    (cx, dgx, iqy, qy)
+  } else if item < n_bind {
+    rb = raw_binds[item - n_struct] else #outOfBounds -> (DefId(raw: 0), 0, #none);
+    (flow, dopt) = eval_expr_flow_in_deps(cur, rb[1], rb[2], flow_read_deps_empty());
+    rdeps = match dopt { #none -> flow_read_deps_empty(), d -> d };
+    (cx, chg) = merge_def_flow(cur, rb[0], flow);
+    dgx = flow_dep_register(depg, item, rdeps);
+    (iqx, qx) = if chg { wake_list(dgx.def_readers.get(rb[0].raw) else #notFound -> [], iq0, queue) } else {
+      (iq0, queue)
+    };
+    (cx, dgx, iqx, qx)
+  } else if item < n_pat {
+    def_pb = PatFlowBind(def_id: DefId(raw: 0), src: 0, path: [], owner_nid: #none);
+    pb = pat_binds[item - n_bind] else #outOfBounds -> def_pb;
+    (src_flow, dopt) = eval_expr_flow_in_deps(cur, pb.src, pb.owner_nid, flow_read_deps_empty());
+    rdeps = match dopt { #none -> flow_read_deps_empty(), d -> d };
+    (cx, chg) = merge_def_flow(cur, pb.def_id, project_flow_by_path(src_flow, pb.path));
+    dgx = flow_dep_register(depg, item, rdeps);
+    (iqx, qx) = if chg {
+      wake_list(dgx.def_readers.get(pb.def_id.raw) else #notFound -> [], iq0, queue)
+    } else { (iq0, queue) };
+    (cx, dgx, iqx, qx)
+  } else {
+    fb = fn_bodies[item - n_pat] else #outOfBounds -> (0, 0);
+    (cx, chg, rdeps) = update_fn_ret_flows(cur, fb[0], fb[1]);
+    dgx = flow_dep_register(depg, item, rdeps);
+    (iqx, qx) = if chg { wake_list(dgx.fn_readers.get(fb[0]) else #notFound -> [], iq0, queue) } else {
+      (iq0, queue)
+    };
+    (cx, dgx, iqx, qx)
+  }
+}

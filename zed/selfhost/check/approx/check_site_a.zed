@@ -1,0 +1,428 @@
+//! Per-site `@approx` context, secret/cryptosafe, specification, strategy, and static error-budget checks
+//! invoked by the iterative unit walker (`design/04-05 §4`).
+//!
+//! Mirrors: crates/zed-check/src/approx/check_site.rs
+
+import check.approx.compat_a.{TargetAliases, push_expr_children};
+
+import check.approx.spec_a.{
+  ApproxAnnotSpec,
+  ApproxConfig,
+  ApproxReport,
+  ApproxSite,
+  ApproxSiteKind,
+  BudgetVerdict,
+  approx_report_push_site,
+};
+
+import check.shared_s1.effects.{EffectTable, effect_table_is_branch_dead, push_stmt_body_exprs};
+
+import check.shared_s1.error_bounds_a.{NumericCarrier};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
+
+import check.taint.{check_typed_unit_taint, taint_table_def_summary, taint_table_expr_summary};
+
+import check.taint.lattice_a.{taint_lattice_lookup_name, taint_set_is_clean};
+
+import check.taint.sink_flow_a.{TaintSummary, TaintTable, taint_summary_has_label};
+
+import diag.bag.{diag_bag_push};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+
+/// Lexical context active while visiting a declaration or expression.
+///
+/// ## Fields
+/// - [in_cs]: `true` when inside a `@cryptosafe` scope.
+/// - [owner]: Optional index into `ApproxChecker.owners`.
+struct ApproxCtx { in_cs: bool, owner: int | #none }
+
+/// Enclosing declaration metadata for `@approx` site checks.
+///
+/// ## Fields
+/// - [name]: Enclosing callable or `<top>` name.
+/// - [decl]: Outer `DeclId`.
+/// - [is_method]: `true` for `Decl::Method`.
+/// - [is_callable]: `true` for functions and methods.
+/// - [params]: Formal parameter AST list.
+/// - [ret_ty]: Optional AST return type handle.
+/// - [body]: Body/value expression handle.
+/// - [def]: Optional resolved `DefId`.
+/// - [decl_span]: Outer declaration span.
+struct ApproxOwner {
+  name: Utf8String,
+  decl: DeclId,
+  is_method: bool,
+  is_callable: bool,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  body: ExprId,
+  def: DefId | #none,
+  decl_span: Span,
+}
+
+/// Sentinel [ApproxOwner] for unreachable `#outOfBounds` fallbacks.
+///
+/// ## Returns
+/// Empty sentinel [ApproxOwner].
+sentinel_approx_owner() -> ApproxOwner = ApproxOwner(
+  name: "<top>",
+  decl: 0,
+  is_method: false,
+  is_callable: false,
+  params: [],
+  ret_ty: #none,
+  body: 0,
+  def: #none,
+  decl_span: span_synthetic(),
+);
+
+/// Active enclosing branch condition tracked for secret-control checking.
+///
+/// ## Variants
+/// - [#condExpr(ExprId)]: Single condition/scrutinee/guard expression.
+/// - [#parSibling(ExprId, int)]: Parallel boolean `(par_expr, own_index)` sibling dependency.
+type CtrlCond = #condExpr(ExprId) | #parSibling(ExprId, int);
+
+/// Stateful checker threaded through iterative unit walk and per-site validation.
+///
+/// ## Fields
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Unit top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: String interner.
+/// - [config]: Active [ApproxConfig].
+/// - [aliases]: Pre-collected `Fixed`/`Quant` type aliases.
+/// - [owners]: Accumulated enclosing owners.
+/// - [taint]: Lazily computed unit [TaintTable].
+/// - [ctrl_conds]: Stack of enclosing branch conditions.
+/// - [par_secret_cache]: Cache `(count, lone_idx)` for `Expr::ParBool` secret counts.
+/// - [report]: Accumulated [ApproxReport].
+struct ApproxChecker {
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  config: ApproxConfig,
+  aliases: TargetAliases,
+  owners: [ApproxOwner],
+  taint: TaintTable | #none,
+  ctrl_conds: [CtrlCond],
+  par_secret_cache: Map(int, (int, int | #none)),
+  report: ApproxReport,
+}
+
+/// Pushes an error diagnostic [doc] onto `c.report.diags` and returns `(next_c, 1)`.
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [doc]: Error diagnostic.
+///
+/// ## Returns
+/// `(next_c, 1)` pair.
+approx_checker_error(c: ApproxChecker, doc: DiagDoc) -> (ApproxChecker, int) = (
+  c with { report = c.report with { diags = diag_bag_push(c.report.diags, doc) } },
+  1,
+);
+
+/// Appends one checked [ApproxSite] to `c.report`.
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [kind]: Site location.
+/// - [spec]: Optional validated contract.
+/// - [carrier]: Optional detected numeric carrier.
+/// - [ctx]: Active lexical context.
+/// - [budget]: Static budget verdict.
+/// - [accepted]: `true` when zero errors occurred on this site.
+///
+/// ## Returns
+/// Updated [ApproxChecker].
+approx_checker_push_site(
+  c: ApproxChecker,
+  kind: ApproxSiteKind,
+  spec: ApproxAnnotSpec | #none,
+  carrier: NumericCarrier | #none,
+  ctx: ApproxCtx,
+  budget: BudgetVerdict,
+  accepted: bool,
+) -> ApproxChecker {
+  owner_name = match ctx.owner {
+    #none -> "<top>",
+    idx -> (c.owners[idx] else #outOfBounds -> sentinel_approx_owner()).name,
+  };
+  site = ApproxSite(kind:, owner: owner_name, spec:, carrier:, in_cryptosafe: ctx.in_cs, budget:, accepted:);
+  c with { report = approx_report_push_site(c.report, site) }
+}
+
+/// Returns `true` iff `(kind, target)` represents the whole body of [owner].
+///
+/// ## Params
+/// - [kind]: Site kind.
+/// - [target]: Target expression handle.
+/// - [owner]: Enclosing owner record.
+///
+/// ## Returns
+/// `true` for whole-body annotation.
+is_whole_body(kind: ApproxSiteKind, target: ExprId, owner: ApproxOwner) -> bool = match kind {
+  #declSite(d) -> owner.decl == d,
+  #exprSite(e) -> owner.body == e || owner.body == target,
+};
+
+/// Returns `true` iff any annotation in [annots] is named `cryptosafe`.
+///
+/// ## Params
+/// - [annots]: Annotation list.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `true` when `@cryptosafe` appears.
+local annots_have_cryptosafe(annots: [Annot], interner: StringInterner) -> bool = loop i {
+  initial .hit = false;
+  while i < annots.len && !hit;
+  a = annots[i]
+    else #outOfBounds -> Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+  hit' = match interner_resolve(interner, a.name) { #none -> false, s -> s == "cryptosafe" };
+}.hit;
+
+/// Pushes default expressions of [params] in reverse order onto [stack].
+///
+/// ## Params
+/// - [params]: Parameter list.
+/// - [stack]: Expression stack.
+///
+/// ## Returns
+/// Extended stack.
+local push_params_defaults_rev(params: [Param], stack: [ExprId]) -> [ExprId] = loop i {
+  initial .st = stack;
+  while i < params.len;
+  p = params[params.len - 1 - i]
+    else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  st' = match p.default { #none -> st, d -> st.push(d) };
+}.st;
+
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [stmts]: Block statement handles.
+/// - [s0]: Initial stack with optional tail pushed.
+///
+/// ## Returns
+/// `(hit_cryptosafe, next_stack)` pair.
+local scan_block_cryptosafe(ast: AstArena, interner: StringInterner, stmts: [StmtId], s0: [ExprId]) -> (
+  bool,
+  [ExprId],
+) {
+  step = loop i {
+    initial .st = s0;
+    initial .hit = false;
+    while i < stmts.len && !hit;
+    sid = stmts[stmts.len - 1 - i] else #outOfBounds -> 0;
+    match arena_stmt(ast, sid) {
+      #decl(raw_did) -> {
+        peel = loop {
+          initial .did = raw_did;
+          initial .cs = false;
+          initial done = false;
+          while !done && !cs;
+          match arena_decl(ast, did) {
+            #annotated(a) -> if annots_have_cryptosafe(a.annots, interner) {
+              cs' = true;
+            } else {
+              did' = a.decl;
+            },
+            _ -> {
+              done' = true;
+            },
+          };
+        };
+        if peel.cs {
+          hit' = true;
+        } else {
+          st1 = match arena_decl(ast, peel.did) {
+            #function(f) -> push_params_defaults_rev(f.params, st.push(f.body)),
+            #method(m) -> push_params_defaults_rev(m.params, st.push(m.body)),
+            _ -> st,
+          };
+          st' = push_stmt_body_exprs(ast, sid, st1);
+        };
+      },
+      _ -> {
+        st' = push_stmt_body_exprs(ast, sid, st);
+      },
+    };
+  };
+  (step.hit, step.st)
+}
+
+/// Returns `true` iff any live subexpression or inner declaration inside [root] enters `@cryptosafe`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [effects]: Dead-branch table.
+/// - [interner]: String interner.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// `true` when `@cryptosafe` is entered inside [root]. Inspects one block's statements for `@cryptosafe`
+/// inner declarations.
+target_enters_cryptosafe(
+  ast: AstArena,
+  effects: EffectTable,
+  interner: StringInterner,
+  root: ExprId,
+) -> bool = loop {
+  initial stack: [ExprId] = [root];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  eid = stack[stack.len - 1] else #outOfBounds -> 0;
+  rest = stack.slice(0, stack.len - 1);
+  if effect_table_is_branch_dead(effects, eid) {
+    stack' = rest;
+  } else {
+    match arena_expr(ast, eid) {
+      #none -> {
+        stack' = rest;
+      },
+      #annotated(a) -> if annots_have_cryptosafe(a.annots, interner) {
+        found' = true;
+        stack' = rest;
+      } else {
+        stack' = push_expr_children(ast, #annotated(a), rest);
+      },
+      #withFacet(wf) -> {
+        nm = match interner_resolve(interner, wf.facet) { #none -> "", s -> s };
+        if nm == "cryptosafe" {
+          found' = true;
+          stack' = rest;
+        } else {
+          stack' = push_expr_children(ast, #withFacet(wf), rest);
+        };
+      },
+      #block(blk) -> {
+        s0 = match blk.tail { #none -> rest, t -> rest.push(t) };
+        (hit, st1) = scan_block_cryptosafe(ast, interner, blk.stmts, s0);
+        if hit {
+          found' = true;
+          stack' = rest;
+        } else {
+          stack' = st1;
+        };
+      },
+      expr -> {
+        stack' = push_expr_children(ast, expr, rest);
+      },
+    };
+  };
+}.found;
+
+/// Checks whether [summary] carries `#secret` taint under [table].
+///
+/// ## Params
+/// - [table]: Unit taint table.
+/// - [summary]: Taint summary.
+///
+/// ## Returns
+/// `true` when secret-tainted.
+local summary_is_secret(table: TaintTable, summary: TaintSummary) -> bool = !taint_set_is_clean(
+  summary.secret_taint,
+)
+  || match taint_lattice_lookup_name(table.lattice, "secret") {
+    #none -> false,
+    id -> taint_summary_has_label(summary, table.lattice, id),
+  };
+
+/// Lazily runs unit taint analysis and checks whether `(kind, ctx, target)` depends on `#secret`.
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [kind]: Site kind.
+/// - [ctx]: Active context.
+/// - [target]: Target expression handle.
+///
+/// ## Returns
+/// `(next_c, bool)` pair.
+depends_on_secret(c: ApproxChecker, kind: ApproxSiteKind, ctx: ApproxCtx, target: ExprId) -> (
+  ApproxChecker,
+  bool,
+) {
+  def_opt: DefId | #none = match ctx.owner {
+    #none -> #none,
+    idx -> {
+      o = c.owners[idx] else #outOfBounds -> sentinel_approx_owner();
+      if is_whole_body(kind, target, o) then o.def else #none
+    },
+  };
+  (c1, table) = match c.taint {
+    #none -> {
+      t = check_typed_unit_taint(c.ast, c.top_decls, c.resolved, c.typed, c.interner);
+      (c with { taint = t }, t)
+    },
+    t -> (c, t),
+  };
+  direct = summary_is_secret(table, taint_table_expr_summary(table, target))
+    || match def_opt { #none -> false, d -> summary_is_secret(table, taint_table_def_summary(table, d)) };
+  if direct { (c1, true) } else {
+    scan = loop i {
+      initial .cache = c1.par_secret_cache;
+      initial .hit = false;
+      while i < c1.ctrl_conds.len && !hit;
+      cond = c1.ctrl_conds[i] else #outOfBounds -> #condExpr(0);
+      match cond {
+        #condExpr(ce) -> if summary_is_secret(table, taint_table_expr_summary(table, ce)) {
+          hit' = true;
+        },
+        #parSibling(par, own) -> {
+          (c2, pair) = match cache.get(par) {
+            #notFound -> {
+              res = match arena_expr(c1.ast, par) {
+                #parBool(pb) -> loop j {
+                  initial .cnt = 0;
+                  initial .lone: int | #none = #none;
+                  while j < pb.operands.len;
+                  op_e = pb.operands[j] else #outOfBounds -> 0;
+                  if summary_is_secret(table, taint_table_expr_summary(table, op_e)) {
+                    nc = cnt + 1;
+                    cnt' = nc;
+                    lone' = if nc == 1 then j else #none;
+                  };
+                },
+                _ -> {
+                  .cnt = 0;
+                  .lone = #none;
+                },
+              };
+              p = (res.cnt, res.lone);
+              (cache.set(par, p), p)
+            },
+            p -> (cache, p),
+          };
+          cache' = c2;
+          is_other = pair[0] >= 2 || pair[0] == 1 && match pair[1] { #none -> true, l -> l != own };
+          if is_other {
+            hit' = true;
+          };
+        },
+      };
+    };
+    (c1 with { par_secret_cache = scan.cache }, scan.hit)
+  }
+}

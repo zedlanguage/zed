@@ -1,0 +1,395 @@
+//! Phase 1 of taint analysis: strictly iterative `$O(|AST|)$` collection of callables, lambdas, declared
+//! parameter/return taint facets, `@sanitizer` boundaries, `@cryptosafe` scopes, and port bindings
+//! (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/collect.rs
+
+import check.shared_s1.effects.{push_non_block_children, push_stmt_body_exprs};
+
+import check.shared_s1.struct_table.{UnitStructIndex, unit_struct_index_from_unit};
+
+import check.taint.bind_helpers_a.{collect_bind_decl, record_bind_meta, register_top_expr};
+
+import check.taint.bind_helpers_b.{collect_indexed_decl};
+
+import check.taint.collect_a.{build_param_infos, collect_pat_flow_binds, register_fn};
+
+import check.taint.hof_carry_a.{push_indexed_extra_exprs};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_intern_node_with_parent};
+
+import check.taint.sink_flow_a.{CallableMeta, sentinel_param_taint_info};
+
+import check.taint.struct_defaults_a.{collect_struct_decl};
+
+import check.taint.transfer_a.{DeclTaintAnnots, extract_decl_taint_annots};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Returns `true` iff [expr] enters a `@cryptosafe` scope via facet or annotation.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [expr]: AST expression node.
+///
+/// ## Returns
+/// `true` when entering `@cryptosafe`.
+local expr_enters_cryptosafe(b: TaintBuilder, expr: Expr) -> bool = match expr {
+  #withFacet(wf) -> match interner_resolve(b.interner, wf.facet) { #none -> false, s -> s == "cryptosafe" },
+  #annotated(a) -> loop i {
+    initial .hit = false;
+    while i < a.annots.len && !hit;
+    an = a.annots[i]
+      else #outOfBounds -> Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+    hit' = match interner_resolve(b.interner, an.name) { #none -> false, s -> s == "cryptosafe" };
+  }.hit,
+  _ -> false,
+};
+
+/// Pushes default expressions of [params] onto [expr_work].
+///
+/// ## Params
+/// - [params]: Formal parameters.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [owner]: Enclosing callable node id.
+/// - [expr_work]: Expression collection queue.
+///
+/// ## Returns
+/// Extended queue.
+local push_param_defaults_work(
+  params: [Param],
+  in_cs: bool,
+  owner: int | #none,
+  expr_work: [(ExprId, bool, int | #none)],
+) -> [(ExprId, bool, int | #none)] = loop i {
+  initial .ew = expr_work;
+  while i < params.len;
+  p = params[i]
+    else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  ew' = match p.default { #none -> ew, d -> ew.push((d, in_cs, owner)) };
+}.ew;
+
+/// Registers a top-level bare expression or push declaration and enqueues its expressions.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [did]: Declaration handle.
+/// - [value]: Value expression.
+/// - [keys]: Push key expressions.
+/// - [span]: Declaration span.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [is_top]: Top-level flag.
+/// - [parent]: Optional parent node index.
+/// - [meta]: Extracted declaration annotations.
+/// - [expr_work]: Expression collection queue.
+///
+/// ## Returns
+/// `(next_b, next_expr_work)` pair.
+local collect_expr_or_push(
+  b: TaintBuilder,
+  did: DeclId,
+  value: ExprId,
+  keys: [ExprId],
+  span: Span,
+  in_cs: bool,
+  is_top: bool,
+  parent: int | #none,
+  meta: DeclTaintAnnots,
+  expr_work: [(ExprId, bool, int | #none)],
+) -> (TaintBuilder, [(ExprId, bool, int | #none)]) {
+  (b1, owner) = if is_top {
+    (bx, nid) = register_top_expr(b, did, value, keys, span, in_cs, parent, meta);
+    (bx, nid)
+  } else { (b, parent) };
+  ew1 = loop i {
+    initial .ew = expr_work.push((value, in_cs, owner));
+    while i < keys.len;
+    ew' = ew.push((keys[i] else #outOfBounds -> 0, in_cs, owner));
+  }.ew;
+  (b1, ew1)
+}
+
+/// Dispatches an un-annotated declaration [did] after peeling leading annotations.
+///
+/// ## Params
+/// - [b0], [raw_did], [did], [sp], [cs], [is_top], [parent], [meta], [struct_table], [expr_work].
+///
+/// ## Returns
+/// `(next_b, next_expr_work)` pair.
+local collect_unwrapped_decl(
+  b0: TaintBuilder,
+  raw_did: DeclId,
+  did: DeclId,
+  sp: Span,
+  cs: bool,
+  is_top: bool,
+  parent: int | #none,
+  meta: DeclTaintAnnots,
+  struct_table: UnitStructIndex,
+  expr_work: [(ExprId, bool, int | #none)],
+) -> (TaintBuilder, [(ExprId, bool, int | #none)]) = match arena_decl(b0.ast, did) {
+  #function(f) -> {
+    (b1, fn_nid) = register_fn(b0, did, f.name, sp, f.params, f.ret_ty, f.body, false, cs, parent, meta);
+    cp = match fn_nid { #none -> parent, id -> id };
+    (b1, push_param_defaults_work(f.params, cs, cp, expr_work).push((f.body, cs, cp)))
+  },
+  #method(m) -> {
+    (b1, fn_nid) = register_fn(b0, did, m.name, sp, m.params, m.ret_ty, m.body, true, cs, parent, meta);
+    cp = match fn_nid { #none -> parent, id -> id };
+    (b1, push_param_defaults_work(m.params, cs, cp, expr_work).push((m.body, cs, cp)))
+  },
+  #signature(sg) -> {
+    (b1, _nid) = register_fn(b0, did, sg.name, sp, [], sg.ty, #none, false, cs, parent, meta);
+    (b1, expr_work)
+  },
+  #bind(bd) -> collect_bind_decl(
+    b0,
+    did,
+    bd.targets,
+    bd.ty,
+    bd.value,
+    sp,
+    cs,
+    is_top,
+    parent,
+    meta,
+    expr_work,
+  ),
+  #indexedDef(ix) -> collect_indexed_decl(
+    b0,
+    did,
+    ix.name,
+    ix.keys,
+    ix.value,
+    ix.boundaries,
+    sp,
+    cs,
+    is_top,
+    parent,
+    meta,
+    expr_work,
+  ),
+  #expr(v) -> collect_expr_or_push(b0, did, v, [], sp, cs, is_top, parent, meta, expr_work),
+  #push(p) -> collect_expr_or_push(b0, did, p.value, p.target.keys, sp, cs, is_top, parent, meta, expr_work),
+  #struct(sd) -> collect_struct_decl(b0, did, raw_did, sd.name, sd.fields, cs, struct_table, expr_work),
+  _ -> (b0, expr_work),
+};
+
+/// Collects one declaration [raw_did] during Phase-1 traversal.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [raw_did]: Declaration handle.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [is_top]: `true` at unit top level.
+/// - [parent]: Optional enclosing callable parent.
+/// - [struct_table]: Pre-indexed unit structs.
+/// - [expr_work]: Expression collection queue.
+///
+/// ## Returns
+/// `(next_b, next_expr_work)` pair.
+local collect_decl(
+  b: TaintBuilder,
+  raw_did: DeclId,
+  in_cs: bool,
+  is_top: bool,
+  parent: int | #none,
+  struct_table: UnitStructIndex,
+  expr_work: [(ExprId, bool, int | #none)],
+) -> (TaintBuilder, [(ExprId, bool, int | #none)]) {
+  peel = loop {
+    initial .did = raw_did;
+    initial .annots: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(b.ast, did) {
+      #annotated(a) -> {
+        annots' = annots.concat(a.annots);
+        did' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (lat1, meta) = extract_decl_taint_annots(b.ast, peel.annots, b.interner, b.lattice);
+  b0 = b with { lattice = lat1 };
+  cs = in_cs || meta.is_cryptosafe;
+  sp = match arena_decl_span(b0.ast, peel.did) { #none -> span_synthetic(), s -> s };
+  collect_unwrapped_decl(b0, raw_did, peel.did, sp, cs, is_top, parent, meta, struct_table, expr_work)
+}
+
+/// Processes one statement [sid] during Phase-1 collection.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [sid]: Statement handle.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [parent]: Enclosing callable parent.
+/// - [decl_work]: Declaration worklist.
+/// - [expr_work]: Expression worklist.
+///
+/// ## Returns
+/// `(next_b, next_decl_work, next_expr_work)` triple.
+local collect_stmt(
+  b: TaintBuilder,
+  sid: StmtId,
+  in_cs: bool,
+  parent: int | #none,
+  decl_work: [(DeclId, bool, bool, int | #none)],
+  expr_work: [(ExprId, bool, int | #none)],
+) -> (TaintBuilder, [(DeclId, bool, bool, int | #none)], [(ExprId, bool, int | #none)]) = match arena_stmt(
+  b.ast,
+  sid,
+) {
+  #decl(did) -> (b, decl_work.push((did, in_cs, false, parent)), expr_work),
+  stmt -> {
+    sp = match arena_stmt_span(b.ast, sid) { #none -> span_synthetic(), s -> s };
+    b1 = match stmt {
+      #bind(bd) -> record_bind_meta(b, bd.targets, bd.ty, bd.value, #none, #none, sp, #none, parent),
+      _ -> b,
+    };
+    k0 = push_stmt_body_exprs(b1.ast, sid, []);
+    k1 = match stmt { #indexedDef(ix) -> push_indexed_extra_exprs(ix.keys, ix.boundaries, k0), _ -> k0 };
+    ew1 = loop i {
+      initial .ew = expr_work;
+      while i < k1.len;
+      ew' = ew.push((k1[i] else #outOfBounds -> 0, in_cs, parent));
+    }.ew;
+    (b1, decl_work, ew1)
+  },
+};
+
+/// Processes one expression during Phase-1 collection.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Expression handle.
+/// - [in_cs0]: Enclosing `@cryptosafe` flag.
+/// - [parent]: Enclosing callable parent.
+/// - [decl_work]: Declaration worklist.
+/// - [expr_work]: Expression worklist.
+///
+/// ## Returns
+/// `(next_b, next_decl_work, next_expr_work)` triple.
+local collect_expr(
+  b: TaintBuilder,
+  eid: ExprId,
+  in_cs0: bool,
+  parent: int | #none,
+  decl_work: [(DeclId, bool, bool, int | #none)],
+  expr_work: [(ExprId, bool, int | #none)],
+) -> (TaintBuilder, [(DeclId, bool, bool, int | #none)], [(ExprId, bool, int | #none)]) = match arena_expr(
+  b.ast,
+  eid,
+) {
+  #none -> (b, decl_work, expr_work),
+  expr -> {
+    in_cs = in_cs0 || expr_enters_cryptosafe(b, expr);
+    match expr {
+      #lambda(lam) -> {
+        sp = match arena_expr_span(b.ast, eid) { #none -> span_synthetic(), s -> s };
+        (b1, pinfos) = build_param_infos(b, lam.params, false, "<lambda>", in_cs);
+        meta = CallableMeta(
+          key: #lambdaKey(eid),
+          name: "<lambda>",
+          span: sp,
+          body: lam.body,
+          extra_exprs: [],
+          params: pinfos,
+          param_name_to_idx: Map(),
+          is_value_bind: false,
+          is_sanitizer: false,
+          in_cryptosafe: in_cs,
+          is_foreign_source: false,
+          declared_annot_taint: #none,
+          declared_ret_taint: #none,
+          ret_span: sp,
+        );
+        (b2, lnid) = taint_builder_intern_node_with_parent(b1, meta, parent);
+        pdo = loop i {
+          initial .m = b2.param_default_owner;
+          while i < pinfos.len;
+          pi = pinfos[i] else #outOfBounds -> sentinel_param_taint_info();
+          m' = match pi.default_nid { #none -> m, dnid -> m.set(dnid, (lnid, i)) };
+        }.m;
+        ew1 = push_param_defaults_work(lam.params, in_cs, lnid, expr_work).push((lam.body, in_cs, lnid));
+        (b2 with { param_default_owner = pdo }, decl_work, ew1)
+      },
+      #block(blk) -> {
+        ew0 = match blk.tail { #none -> expr_work, t -> expr_work.push((t, in_cs, parent)) };
+        step = loop i {
+          initial .cur = b;
+          initial .dw = decl_work;
+          initial .ew = ew0;
+          while i < blk.stmts.len;
+          sid = blk.stmts[i] else #outOfBounds -> 0;
+          (c2, d2, e2) = collect_stmt(cur, sid, in_cs, parent, dw, ew);
+          cur' = c2;
+          dw' = d2;
+          ew' = e2;
+        };
+        (step.cur, step.dw, step.ew)
+      },
+      _ -> {
+        b1 = collect_pat_flow_binds(b, expr, parent);
+        kids = push_non_block_children(expr, []);
+        ew1 = loop i {
+          initial .ew = expr_work;
+          while i < kids.len;
+          ew' = ew.push((kids[i] else #outOfBounds -> 0, in_cs, parent));
+        }.ew;
+        (b1, decl_work, ew1)
+      },
+    }
+  },
+};
+
+/// Runs Phase-1 iterative `$O(|AST|)$` collection over [top_decls] into [b].
+///
+/// ## Params
+/// - [b]: Initial taint builder.
+/// - [top_decls]: Top-level declaration handles.
+///
+/// ## Returns
+/// Populated [TaintBuilder].
+collect_unit(b: TaintBuilder, top_decls: [DeclId]) -> TaintBuilder {
+  struct_table = unit_struct_index_from_unit(b.ast, top_decls);
+  dw0 = loop i {
+    initial .dw: [(DeclId, bool, bool, int | #none)] = [];
+    while i < top_decls.len;
+    dw' = dw.push((top_decls[top_decls.len - 1 - i] else #outOfBounds -> 0, false, true, #none));
+  }.dw;
+  loop {
+    initial .cur = b;
+    initial dw = dw0;
+    initial ew: [(ExprId, bool, int | #none)] = [];
+    while dw.len > 0 || ew.len > 0;
+    if dw.len > 0 {
+      top = dw[dw.len - 1] else #outOfBounds -> (0, false, true, #none);
+      dw' = dw.slice(0, dw.len - 1);
+      (c2, ew2) = collect_decl(cur, top[0], top[1], top[2], top[3], struct_table, ew);
+      cur' = c2;
+      ew' = ew2;
+    } else {
+      top = ew[ew.len - 1] else #outOfBounds -> (0, false, #none);
+      ew_rest = ew.slice(0, ew.len - 1);
+      (c2, dw2, ew2) = collect_expr(cur, top[0], top[1], top[2], dw, ew_rest);
+      cur' = c2;
+      dw' = dw2;
+      ew' = ew2;
+    };
+  }.cur
+}

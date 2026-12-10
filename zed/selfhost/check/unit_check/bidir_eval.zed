@@ -1,0 +1,303 @@
+//! Iterative bidirectional physical-unit evaluator entry point and pre-order work-stack expansion over
+//! `UnitArena` (`O(|AST|)` time, zero native recursion, `§4.1`, `§4.6`–`§4.13`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/bidir_eval.rs
+
+import check.unit_check.attach.{UnitDeclAnnotation, check_decl_unit_spec};
+
+import check.unit_check.bidir.{
+  CheckedUnitExpr,
+  CheckedUnitFn,
+  UnitArena,
+  UnitCheckContext,
+  UnitCheckMode,
+  UnitExprId,
+  UnitFnDecl,
+  UnitFnParamDecl,
+  apply_check_mode,
+  checked_unit_expr_empty,
+  pop_qty,
+  unit_arena_get,
+  unit_arena_span,
+};
+
+import check.unit_check.bidir_finish.{finish_step};
+
+import check.unit_check.bidir_finish_a.{EvalState, WorkBindLet, WorkItem};
+
+import check.unit_check.model.{UnitFnParam, UnitFnSig};
+
+import check.unit_check.model_a.{UnitCheckEnv, e_unit_mismatch, qty_strict, qty_unitless};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units.ext_intern.{StringInterner, SymId};
+
+import span.types.{span_synthetic};
+
+/// Pushes [finish] followed by `#enter(child)` onto [work].
+///
+/// ## Params
+/// - [work]: Work stack.
+/// - [finish]: Post-order work item.
+/// - [child]: Child expression handle.
+///
+/// ## Returns
+/// Updated work stack.
+local push_single(work: [WorkItem], finish: WorkItem, child: UnitExprId) -> [WorkItem] = work
+  .push(finish)
+  .push(#enter(child));
+
+/// Pushes [finish] followed by `#enter(rhs)` and `#enter(lhs)` onto [work].
+///
+/// ## Params
+/// - [work]: Work stack.
+/// - [finish]: Post-order work item.
+/// - [lhs]: Left child handle.
+/// - [rhs]: Right child handle.
+///
+/// ## Returns
+/// Updated work stack.
+local push_pair(work: [WorkItem], finish: WorkItem, lhs: UnitExprId, rhs: UnitExprId) -> [WorkItem] = work
+  .push(finish)
+  .push(#enter(rhs))
+  .push(#enter(lhs));
+
+/// Pushes [finish] followed by `#enter` for every argument in reverse order.
+///
+/// ## Params
+/// - [work]: Work stack.
+/// - [finish]: Post-order work item.
+/// - [args]: Argument expression handles.
+///
+/// ## Returns
+/// Updated work stack.
+local push_call_args(work: [WorkItem], finish: WorkItem, args: [UnitExprId]) -> [WorkItem] = loop {
+  initial i = args.len - 1;
+  initial .w = work.push(finish);
+  while i >= 0;
+  a = args[i] else #outOfBounds -> UnitExprId(raw: 0);
+  w' = w.push(#enter(a));
+  i' = i - 1;
+}.w;
+
+/// Expands one pre-order `#enter(id)` node onto [st].
+///
+/// ## Params
+/// - [st]: Current evaluator state.
+/// - [arena]: Expression arena.
+/// - [id]: Expression handle to enter.
+///
+/// ## Returns
+/// `#ok(EvalState)` or `#err(DiagDoc)`.
+local enter_node(st: EvalState, arena: UnitArena, id: UnitExprId) -> #ok(EvalState) | #err(DiagDoc) {
+  sp = unit_arena_span(arena, id);
+  match unit_arena_get(arena, id) {
+    #none -> #err(diag_error(e_unit_mismatch(), sp, "missing expression node in unit arena")),
+    #lit(q) -> #ok(st with { vals = st.vals.push(q) }),
+    #var(sym) -> match st.scope.get(sym.raw) {
+      #notFound -> #err(diag_error(e_unit_mismatch(), sp, "unbound variable in unit check scope")),
+      q -> #ok(st with { vals = st.vals.push(q) }),
+    },
+    #withUnits(inner, txt) -> #ok(st with { work = push_single(st.work, #finishWithUnits(id, txt), inner) }),
+    #withoutUnits(inner, txt) -> #ok(
+      st with { work = push_single(st.work, #finishWithoutUnits(id, txt), inner) },
+    ),
+    #to(inner, txt) -> #ok(st with { work = push_single(st.work, #finishTo(id, txt), inner) }),
+    #unary(op, operand) -> #ok(st with { work = push_single(st.work, #finishUnary(id, op), operand) }),
+    #binary(op, lhs, rhs) -> #ok(st with { work = push_pair(st.work, #finishBinary(id, op), lhs, rhs) }),
+    #cmp(op, lhs, rhs) -> #ok(st with { work = push_pair(st.work, #finishCmp(id, op), lhs, rhs) }),
+    #ternary(op, a, b, c) -> #ok(
+      st with { work = st.work.push(#finishTernary(id, op)).push(#enter(c)).push(#enter(b)).push(#enter(a)) },
+    ),
+    #range(lo, hi) -> #ok(st with { work = push_pair(st.work, #finishRange(id), lo, hi) }),
+    #lenRefinement(le, be) -> #ok(st with { work = push_pair(st.work, #finishLenRef(id), le, be) }),
+    #callConcrete(callee, args) -> #ok(
+      st with { work = push_call_args(st.work, #finishCallConcrete(id, callee, args.len), args) },
+    ),
+    #callPoly(callee, args) -> #ok(
+      st with { work = push_call_args(st.work, #finishCallPoly(id, callee, args.len), args) },
+    ),
+    #structInit(sname, fields) -> {
+      fnames = loop i {
+        initial .ns: [SymId] = [];
+        while i < fields.len;
+        pair = fields[i] else #outOfBounds -> (SymId(raw: 0), UnitExprId(raw: 0));
+        ns' = ns.push(pair[0]);
+      }.ns;
+      w1 = loop {
+        initial i = fields.len - 1;
+        initial .w = st.work.push(#finishStructInit(id, sname, fnames));
+        while i >= 0;
+        pair = fields[i] else #outOfBounds -> (SymId(raw: 0), UnitExprId(raw: 0));
+        w' = w.push(#enter(pair[1]));
+        i' = i - 1;
+      }.w;
+      #ok(st with { work = w1 })
+    },
+    #morphismIndex(kn, ku, ke) -> #ok(
+      st with { work = push_single(st.work, #finishMorphismIndex(id, kn, ku), ke) },
+    ),
+    #annotArg(en, eu, ae) -> #ok(st with { work = push_single(st.work, #finishAnnotArg(id, en, eu), ae) }),
+    #letExpr(le) -> {
+      bl = WorkBindLet(
+        id:,
+        name: le.name,
+        declared_units: le.declared_units,
+        declared_assumed: le.declared_assumed,
+        body: le.body,
+      );
+      #ok(st with { work = push_single(st.work, #bindLetInit(bl), le.init) })
+    },
+    #ifExpr(c, t, e) -> #ok(
+      st with { work = st.work.push(#finishIf(id)).push(#enter(e)).push(#enter(t)).push(#enter(c)) },
+    ),
+    #readUnits(inner) -> #ok(st with { work = push_single(st.work, #finishReadUnits(id), inner) }),
+    #interpolate(inner) -> #ok(st with { work = push_single(st.work, #finishInterpolate(id), inner) }),
+    #opaque(res, parts) -> #ok(
+      st with { work = push_call_args(st.work, #finishOpaque(parts.len, res), parts) },
+    ),
+  }
+}
+
+/// Checks [root] bidirectionally in strictly iterative $O(|\text{AST}|)$ time (`§4.1`, `§4.6`–`§4.13`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [arena]: Expression arena.
+/// - [ctx]: Ambient checking context.
+/// - [root]: Root expression handle.
+/// - [mode]: Bidirectional checking mode (`#synth` or `#check`).
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, CheckedUnitExpr))` or `#err(DiagDoc)`.
+check_unit_expr(
+  env: UnitCheckEnv,
+  arena: UnitArena,
+  ctx: UnitCheckContext,
+  root: UnitExprId,
+  mode: UnitCheckMode,
+  interner: StringInterner,
+) -> #ok((UnitCheckEnv, StringInterner, CheckedUnitExpr)) | #err(DiagDoc) {
+  init_st = EvalState(
+    env:,
+    interner:,
+    scope: ctx.vars,
+    work: [#enter(root)],
+    vals: [],
+    out: checked_unit_expr_empty(),
+  );
+  done = loop {
+    initial .acc: #ok(EvalState) | #err(DiagDoc) = #ok(init_st);
+    while match acc { #ok(s) -> s.work.len > 0, #err(_) -> false };
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(cur) -> match cur.work.pop() {
+        #empty -> #ok(cur),
+        pair -> {
+          st1 = cur with { work = pair[0] };
+          match pair[1] {
+            #enter(id) -> enter_node(st1, arena, id),
+            other -> finish_step(st1, arena, ctx, other),
+          }
+        },
+      },
+    };
+  }.acc;
+  match done {
+    #err(d) -> #err(d),
+    #ok(st) -> {
+      (_, synth) = pop_qty(st.vals);
+      root_sp = unit_arena_span(arena, root);
+      match apply_check_mode(st.env, root, synth, mode, st.out.rescales, st.interner, root_sp) {
+        #err(d) -> #err(d),
+        #ok(res) -> #ok((st.env, st.interner, st.out with { ty = res[0], rescales = res[1] })),
+      }
+    },
+  }
+}
+
+/// Checks a complete function declaration's parameters, return unit spec, and body in strict `#check` mode.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [arena]: Expression arena.
+/// - [ctx]: Ambient checking context.
+/// - [decl]: Function declaration to check.
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, CheckedUnitFn))` or `#err(DiagDoc)`.
+check_unit_fn_decl(
+  env: UnitCheckEnv,
+  arena: UnitArena,
+  ctx: UnitCheckContext,
+  decl: UnitFnDecl,
+  interner: StringInterner,
+) -> #ok((UnitCheckEnv, StringInterner, CheckedUnitFn)) | #err(DiagDoc) {
+  def_p = UnitFnParamDecl(
+    name: SymId(raw: 0),
+    numeric: #int,
+    units_text: #none,
+    assumed_units_text: #none,
+    span: span_synthetic(),
+  );
+  p_init: #ok((UnitCheckEnv, StringInterner, UnitCheckContext, [UnitFnParam])) | #err(DiagDoc) = #ok(
+    (env, interner, ctx, []),
+  );
+  p_done = loop i {
+    initial .acc = p_init;
+    while i < decl.params.len && match acc { #ok(_) -> true, #err(_) -> false };
+    p = decl.params[i] else #outOfBounds -> def_p;
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(st) -> {
+        spec = UnitDeclAnnotation(
+          units_text: p.units_text,
+          assumed_units_text: p.assumed_units_text,
+          position: #paramOrStructField,
+          span: p.span,
+        );
+        match check_decl_unit_spec(st[0], spec, st[1]) {
+          #err(d) -> #err(d),
+          #ok(r) -> {
+            (env1, it1, graded) = r;
+            body_qty = match graded {
+              #none -> qty_unitless(p.numeric),
+              g -> qty_strict(p.numeric, g.unit, #written),
+            };
+            ctx1 = st[2] with { vars = st[2].vars.set(p.name.raw, body_qty) };
+            ps1 = st[3].push(UnitFnParam(name: p.name, numeric: p.numeric, unit: graded));
+            #ok((env1, it1, ctx1, ps1))
+          },
+        }
+      },
+    };
+  }.acc;
+  match p_done {
+    #err(d) -> #err(d),
+    #ok(st) -> {
+      ret_spec = UnitDeclAnnotation(
+        units_text: decl.ret_units,
+        assumed_units_text: decl.ret_assumed,
+        position: #resultType,
+        span: decl.span,
+      );
+      match check_decl_unit_spec(st[0], ret_spec, st[1]) {
+        #err(d) -> #err(d),
+        #ok(r) -> {
+          (env2, it2, ret_unit) = r;
+          mode: UnitCheckMode = #check(decl.ret_numeric, ret_unit, #none);
+          match check_unit_expr(env2, arena, st[2], decl.body, mode, it2) {
+            #err(d) -> #err(d),
+            #ok(br) -> {
+              sig = UnitFnSig(name: decl.name, params: st[3], ret_numeric: decl.ret_numeric, ret_unit:);
+              #ok((br[0], br[1], CheckedUnitFn(sig:, body: br[2])))
+            },
+          }
+        },
+      }
+    },
+  }
+}

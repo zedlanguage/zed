@@ -1,0 +1,441 @@
+//! Tensor contraction checking: batched `matmul`, `matvec`, `outer`, `dot`, Hurwitz 3D/7D `cross`, `norm2`,
+//! and `frobeniusNorm` (`R6-02a/linalg-ops`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/linalg/contraction.rs
+
+import check.linalg.contraction_a.{
+  CheckedLinalgResult,
+  check_batch_prefix,
+  check_same_carrier,
+  contract_k_axis,
+  validate_tensor_pair,
+};
+
+import check.linalg.dispatch.{LinalgDispatchPlan, failure_atom_set_none, plan_dispatch};
+
+import check.linalg.structure.{StructuredMatrixKind, e_linalg_cross_dim, e_linalg_shape_mismatch};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.tensor.lower_a.{e_tensor_cross_dim};
+
+import check.tensor.ops.{check_tensor_cross, check_tensor_dot, check_tensor_norm};
+
+import check.tensor.ops_a.{shape_error_to_diag};
+
+import check.tensor.units_a.{TensorType, static_usize, tensor_validate_level_units, unit_mul};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.shape_type.{
+  ShapeAxis,
+  opt_sym_none,
+  shape_new,
+  shape_rank,
+  shape_validate_static_nonneg,
+};
+
+import domains.shapes.size_expr.{size_eq, size_from_int};
+
+import domains.shapes.unify.{ShapeUnifier, unifier_unify_size};
+
+import domains.units.ext_intern.{StringInterner};
+
+import span.types.{Span};
+
+/// Checks matrix-vector product `[T; b..., m, k] * [T; b..., k] -> [T; b..., m]`.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [mat]: Matrix tensor.
+/// - [vec]: Vector tensor.
+/// - [mat_struct]: Matrix structure.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_matvec(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  mat: TensorType,
+  vec: TensorType,
+  mat_struct: StructuredMatrixKind,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = match validate_tensor_pair(
+  mat,
+  vec,
+  "matvec",
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok -> {
+    mr = shape_rank(mat.shape);
+    vr = shape_rank(vec.shape);
+    if mr < 2 || vr + 1 != mr {
+      #err(
+        diag_error(
+          e_linalg_shape_mismatch(),
+          span,
+          "`matvec` expects `[b..., m, k]` and `[b..., k]`, found rank `"
+            ++ s1_int_to_str(mr)
+            ++ "` and rank `"
+            ++ s1_int_to_str(vr)
+            ++ "`",
+        ),
+      )
+    } else {
+      def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+      match check_batch_prefix(unifier, env, mat, vec, mr - 2, span) {
+        #err(d) -> #err(d),
+        #ok(bp) -> match contract_k_axis(bp[0], env, mr - 1, mat, vec, vr - 1, "matvec", interner, span) {
+          #err(d) -> #err(d),
+          #ok(ku) -> {
+            axes = bp[1].push(mat.shape.axes[mr - 2] else #outOfBounds -> def_ax);
+            lu = bp[2].push(mat.level_units[mr - 2] else #outOfBounds -> #none);
+            match shape_new(axes) {
+              #err(err) -> #err(shape_error_to_diag(err, span)),
+              #ok(shape) -> #ok(
+                (
+                  ku[0],
+                  CheckedLinalgResult(
+                    tensor: TensorType(carrier: mat.carrier, shape:, leaf_unit: ku[1], level_units: lu),
+                    dispatch: plan_dispatch(#matvec, mat_struct, #none, true),
+                  ),
+                ),
+              ),
+            }
+          },
+        },
+      }
+    }
+  },
+};
+
+/// Checks rank-1 outer product `outer([T; m], [T; n]) -> [T; m, n]`.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left vector.
+/// - [rhs]: Right vector.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedLinalgResult)` or `#err(DiagDoc)`.
+check_outer(env: UnitCheckEnv, lhs: TensorType, rhs: TensorType, span: Span) -> #ok(CheckedLinalgResult)
+  | #err(DiagDoc) = match check_same_carrier(lhs.carrier, rhs.carrier, "outer", span) {
+  #err(d) -> #err(d),
+  #ok -> match shape_validate_static_nonneg(lhs.shape) {
+    #err(err) -> #err(shape_error_to_diag(err, span)),
+    #ok -> match shape_validate_static_nonneg(rhs.shape) {
+      #err(err) -> #err(shape_error_to_diag(err, span)),
+      #ok -> match tensor_validate_level_units(lhs, span) {
+        #err(d) -> #err(d),
+        #ok -> match tensor_validate_level_units(rhs, span) {
+          #err(d) -> #err(d),
+          #ok -> if shape_rank(lhs.shape) != 1 || shape_rank(rhs.shape) != 1 {
+            #err(
+              diag_error(
+                e_linalg_shape_mismatch(),
+                span,
+                "`outer` requires two rank-1 vectors, found rank `"
+                  ++ s1_int_to_str(shape_rank(lhs.shape))
+                  ++ "` and rank `"
+                  ++ s1_int_to_str(shape_rank(rhs.shape))
+                  ++ "`",
+              ),
+            )
+          } else {
+            def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+            match unit_mul(env, lhs.leaf_unit, rhs.leaf_unit, span) {
+              #err(d) -> #err(d),
+              #ok(leaf_unit) -> {
+                axes = [
+                  lhs.shape.axes[0] else #outOfBounds -> def_ax,
+                  rhs.shape.axes[0] else #outOfBounds -> def_ax,
+                ];
+                lu = [
+                  lhs.level_units[0] else #outOfBounds -> #none,
+                  rhs.level_units[0] else #outOfBounds -> #none,
+                ];
+                match shape_new(axes) {
+                  #err(err) -> #err(shape_error_to_diag(err, span)),
+                  #ok(shape) -> #ok(
+                    CheckedLinalgResult(
+                      tensor: TensorType(carrier: lhs.carrier, shape:, leaf_unit:, level_units: lu),
+                      dispatch: plan_dispatch(#outer, #dense, #none, true),
+                    ),
+                  ),
+                }
+              },
+            }
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Unifies a Hurwitz cross-product tensor against optional explicit dimension [expected_dim].
+///
+/// ## Params
+/// - [u1]: Shape unifier.
+/// - [tensor]: Cross-product result tensor.
+/// - [expected_dim]: Optional explicit dimension (`3` or `7`).
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, TensorType))` or `#err(DiagDoc)`.
+local enforce_cross_dim(u1: ShapeUnifier, tensor: TensorType, expected_dim: int | #none, span: Span) -> #ok(
+  (ShapeUnifier, TensorType),
+)
+  | #err(DiagDoc) = match expected_dim {
+  #none -> #ok((u1, tensor)),
+  req -> {
+    def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(3));
+    ax0 = tensor.shape.axes[0] else #outOfBounds -> def_ax;
+    req_e = size_from_int(req);
+    u2_res = if !size_eq(ax0.extent, req_e) {
+      match unifier_unify_size(u1, 0, ax0.extent, req_e) {
+        #ok(u2) -> #ok(u2),
+        #err(_) -> #err(
+          diag_error(
+            e_linalg_cross_dim(),
+            span,
+            "`cross" ++ s1_int_to_str(req) ++ "` requires dimension `" ++ s1_int_to_str(req) ++ "`",
+          ),
+        ),
+      }
+    } else { #ok(u1) };
+    match u2_res {
+      #err(d) -> #err(d),
+      #ok(u2) -> #ok(
+        (u2, tensor with { shape = tensor.shape with { axes = [ShapeAxis(name: ax0.name, extent: req_e)] } }),
+      ),
+    }
+  },
+};
+
+/// Shared Hurwitz cross-product checker with optional explicit dimension (`3` or `7`).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left vector.
+/// - [rhs]: Right vector.
+/// - [expected_dim]: Optional explicit dimension (`3` or `7`).
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+local check_hurwitz_cross_dim(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  expected_dim: int | #none,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = match check_tensor_cross(
+  unifier,
+  env,
+  lhs,
+  rhs,
+  interner,
+  span,
+) {
+  #err(diag) -> if diag.code.raw == e_tensor_cross_dim() {
+    #err(
+      diag_error(
+        e_linalg_cross_dim(),
+        span,
+        diag.headline ++ " (Hurwitz's theorem admits orthogonal cross products only in dimensions 3 and 7)",
+      ),
+    )
+  } else { #err(diag) },
+  #ok(res) -> match enforce_cross_dim(res[0], res[1], expected_dim, span) {
+    #err(d) -> #err(d),
+    #ok(pair) -> {
+      def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(3));
+      dim = match expected_dim {
+        #none -> match static_usize((pair[1].shape.axes[0] else #outOfBounds -> def_ax).extent) {
+          #none -> 3,
+          d -> d,
+        },
+        d -> d,
+      };
+      alg = if dim == 7 then #hurwitzCross7 else #hurwitzCross3;
+      #ok(
+        (
+          pair[0],
+          CheckedLinalgResult(
+            tensor: pair[1],
+            dispatch: LinalgDispatchPlan(
+              op: #cross,
+              algorithm: alg,
+              complexity: #o1,
+              result_structure: #dense,
+              failures: failure_atom_set_none(),
+            ),
+          ),
+        ),
+      )
+    },
+  },
+};
+
+/// Checks Hurwitz cross product `cross(u, v)` enforcing exact dimension `3` or `7`.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left vector.
+/// - [rhs]: Right vector.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_hurwitz_cross(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = check_hurwitz_cross_dim(
+  unifier,
+  env,
+  lhs,
+  rhs,
+  #none,
+  interner,
+  span,
+);
+
+/// Checks explicit-dimension Hurwitz cross product (`cross3` or `cross7`).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left vector.
+/// - [rhs]: Right vector.
+/// - [expected_dim]: `3` or `7`.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_hurwitz_cross_exact(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  expected_dim: int,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = check_hurwitz_cross_dim(
+  unifier,
+  env,
+  lhs,
+  rhs,
+  expected_dim,
+  interner,
+  span,
+);
+
+/// Checks inner product `dot(u, v)`.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left tensor.
+/// - [rhs]: Right tensor.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_dot_op(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = match check_tensor_dot(
+  unifier,
+  env,
+  lhs,
+  rhs,
+  interner,
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok(res) -> #ok(
+    (res[0], CheckedLinalgResult(tensor: res[1], dispatch: plan_dispatch(#dot, #dense, #none, true))),
+  ),
+};
+
+/// Checks vector Euclidean 2-norm `norm2(v)` (rank 1).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [vec]: Input vector.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedLinalgResult)` or `#err(DiagDoc)`.
+check_norm2_op(env: UnitCheckEnv, vec: TensorType, interner: StringInterner, span: Span) -> #ok(
+  CheckedLinalgResult,
+)
+  | #err(DiagDoc) = if shape_rank(vec.shape) != 1 {
+  #err(
+    diag_error(
+      e_linalg_shape_mismatch(),
+      span,
+      "`norm2` requires a rank-1 vector, found rank `" ++ s1_int_to_str(shape_rank(vec.shape)) ++ "`",
+    ),
+  )
+} else {
+  match check_tensor_norm(env, vec, interner, span) {
+    #err(d) -> #err(d),
+    #ok(tensor) -> #ok(CheckedLinalgResult(tensor:, dispatch: plan_dispatch(#norm2, #dense, #none, true))),
+  }
+};
+
+/// Checks matrix Frobenius norm `frobeniusNorm(a)` (rank 2).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [mat]: Input matrix.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedLinalgResult)` or `#err(DiagDoc)`.
+check_frobenius_norm_op(env: UnitCheckEnv, mat: TensorType, interner: StringInterner, span: Span) -> #ok(
+  CheckedLinalgResult,
+)
+  | #err(DiagDoc) = if shape_rank(mat.shape) != 2 {
+  #err(
+    diag_error(
+      e_linalg_shape_mismatch(),
+      span,
+      "`frobeniusNorm` requires a rank-2 matrix, found rank `" ++ s1_int_to_str(shape_rank(mat.shape)) ++ "`",
+    ),
+  )
+} else {
+  match check_tensor_norm(env, mat, interner, span) {
+    #err(d) -> #err(d),
+    #ok(tensor) -> #ok(
+      CheckedLinalgResult(tensor:, dispatch: plan_dispatch(#frobeniusNorm, #dense, #none, true)),
+    ),
+  }
+};

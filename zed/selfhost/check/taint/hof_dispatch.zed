@@ -1,0 +1,364 @@
+//! Interprocedural HOF parameter-call dispatch, struct-constructor omitted-default evaluation,
+//! call/method/infix sink prechecks, and sink demand propagation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/hof_dispatch.rs
+
+import check.shared_s1.struct_table.{supplied_struct_fields};
+
+import check.taint.call_chains.{CallChainMap};
+
+import check.taint.closure_env_map.{ClosureEnvMap, cenv_attach_expr_field, closure_env_map_is_empty};
+
+import check.taint.closure_env_ret.{propagate_atom_ctor_closure_envs};
+
+import check.taint.closure_env_ret_a.{collect_struct_default_closure_env, dispatch_struct_default_calls};
+
+import check.taint.dispatch_work_a.{DispatchCtx};
+
+import check.taint.env_arena.{arena_instantiate};
+
+import check.taint.env_arena_a.{EnvId, MappedArgSlot, env_id_empty, env_id_is_empty};
+
+import check.taint.hof_carry.{apply_captured_outer};
+
+import check.taint.hof_carry_a.{combine_hof_value, finish_domain_hof_val, hof_callback_pmask};
+
+import check.taint.hof_dispatch_b.{seed_struct_ctor_env};
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join};
+
+import check.taint.outer_calls_b.{apply_closure_env_captures};
+
+import check.taint.param_flow_a.{ParamPathBind};
+
+import check.taint.param_mask.{outer_captures_join, param_mask_bits, param_mask_empty, param_mask_is_empty};
+
+import check.taint.sink_demand_a.{check_single_param_bound, check_target_param_slot};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{
+  ParamTaintInfo,
+  TaintSummary,
+  sentinel_param_taint_info,
+  struct_field_key,
+  taint_summary_effective,
+};
+
+import check.taint.sink_unresolved_a.{record_lambda_param_taint};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.struct_defaults.{map_ctor_arg_slots};
+
+import check.taint.struct_defaults_a.{
+  build_struct_default_prev_slots,
+  eval_struct_default_scalar_val,
+  resolve_struct_ctor_decl,
+};
+
+import check.taint.transfer.{is_domain_taint_method};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_join};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Evaluates one omitted struct field default [dnid] with sibling sink demands and closure captures.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Constructor call expression handle.
+/// - [call_span]: Call span.
+/// - [fname]: Field name symbol.
+/// - [orig_decl]: Origin struct `DeclId`.
+/// - [orig_field]: Origin field symbol.
+/// - [dnid]: Default node index.
+/// - [fslots]: Accumulated field slot map.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged summaries.
+/// - [param_paths]: Local parameter-path map.
+/// - [call_chains]: Active call-chain map.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [ce]: Active closure environment map.
+/// - [acc_out]: Accumulated omitted default taint.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_ce, next_fslots, next_out, next_violations)` tuple.
+local eval_one_omitted_default(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  call_span: Span,
+  fname: SymId,
+  orig_decl: DeclId,
+  orig_field: SymId,
+  dnid: int,
+  fslots: Map(int, MappedArgSlot),
+  in_cs: bool,
+  summaries: [TaintSummary],
+  param_paths: Map(int, ParamPathBind),
+  call_chains: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+  ce: ClosureEnvMap,
+  acc_out: TaintVal,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, ClosureEnvMap, Map(int, MappedArgSlot), TaintVal, [TaintViolation] | #none) {
+  tv0 = eval_struct_default_scalar_val(b, dnid, summaries, fslots);
+  smask = b.node_sink_pmask[dnid] else #outOfBounds -> param_mask_empty();
+  (b1, v1) = if param_mask_is_empty(smask) { (b, violations) } else {
+    match b.struct_default_owner.get(dnid) {
+      #notFound -> (b, violations),
+      sp -> {
+        metas: [ParamTaintInfo] = b.struct_fields_meta.get(sp[0]) else #notFound -> [];
+        bits = param_mask_bits(smask);
+        sub = loop i {
+          initial .cur = b;
+          initial .vs = violations;
+          while i < bits.len;
+          pidx = bits[i] else #outOfBounds -> -1;
+          if pidx >= 0 && pidx < sp[1] && pidx < metas.len {
+            p = metas[pidx] else #outOfBounds -> sentinel_param_taint_info();
+            (cx, vx) = match fslots.get(p.name.raw) {
+              #notFound -> (cur, vs),
+              sl -> check_target_param_slot(cur, dnid, false, pidx, sl.val, sl.span, vs),
+            };
+            cur' = cx;
+            vs' = vx;
+          };
+        };
+        (sub.cur, sub.vs)
+      },
+    }
+  };
+  ok = struct_field_key(orig_decl, orig_field);
+  stored_e = b1.node_ret_closure_env[dnid] else #outOfBounds -> env_id_empty();
+  needs_prev = !env_id_is_empty(stored_e)
+    || (b1.node_param_fn_calls[dnid] else #outOfBounds -> []).len > 0
+    || b1.flows.struct_default_fns.contains(ok)
+    || b1.flows.struct_default_field_fns.contains(ok);
+  (b2, ce2, tv1, field_env, v2) = if !needs_prev { (b1, ce, tv0, #none, v1) } else {
+    (bx, prev_slots) = build_struct_default_prev_slots(b1, dnid, fslots, call_span);
+    (ar1, ret_env) = if env_id_is_empty(stored_e) { (bx.env_arena, #none) } else {
+      (ax, inst) = arena_instantiate(bx.env_arena, stored_e, prev_slots);
+      (ax, if env_id_is_empty(inst) then #none else inst)
+    };
+    by = bx with { env_arena = ar1 };
+    (bz, dt_tv, vx) = if prev_slots.raw != 0 {
+      ctx = DispatchCtx(in_cs:, summaries:, param_paths:, call_chains:, expr_vals:, closure_envs: ce);
+      dispatch_struct_default_calls(by, dnid, prev_slots, ctx, v1)
+    } else { (by, taint_val_clean(), v1) };
+    (bw, comb) = collect_struct_default_closure_env(bz, orig_decl, orig_field, dnid, prev_slots, ret_env);
+    (cex, ar2) = match comb {
+      #none -> (ce, bw.env_arena),
+      fe -> cenv_attach_expr_field(ce, bw.env_arena, call_eid, [fname], fe),
+    };
+    (bw with { env_arena = ar2 }, cex, taint_val_join(tv0, dt_tv), comb, vx)
+  };
+  fslot = MappedArgSlot(
+    expr: taint_builder_node(b2, dnid).body,
+    pun_def: #none,
+    src_path: [],
+    val: tv1,
+    span: call_span,
+    carried_env: field_env,
+  );
+  (b2, ce2, fslots.set(fname.raw, fslot), taint_val_join(acc_out, tv1), v2)
+}
+
+/// Evaluates omitted struct-field defaults (including imported and chained sibling-capturing defaults).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Constructor call expression handle.
+/// - [callee]: Constructor callee expression handle.
+/// - [args]: Constructor call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged summaries.
+/// - [param_paths]: Local parameter-path map.
+/// - [call_chains]: Active call-chain map.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [closure_envs]: Active closure environment map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, omitted_taint, next_closure_envs, next_violations)` tuple.
+eval_struct_ctor_omitted_defaults(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  in_cs: bool,
+  summaries: [TaintSummary],
+  param_paths: Map(int, ParamPathBind),
+  call_chains: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+  closure_envs: ClosureEnvMap,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, ClosureEnvMap, [TaintViolation] | #none) = match resolve_struct_ctor_decl(
+  b,
+  callee,
+) {
+  #none -> {
+    is_atom = match arena_expr(b.ast, callee) { #atom(_) -> true, _ -> false };
+    if is_atom && (!closure_env_map_is_empty(closure_envs) || b.value_bind_nodes.len > 0) {
+      (b1, ce1) = propagate_atom_ctor_closure_envs(b, call_eid, args, closure_envs);
+      (b1, taint_val_clean(), ce1, violations)
+    } else { (b, taint_val_clean(), closure_envs, violations) }
+  },
+  struct_decl -> match b.flows.struct_field_order.get(struct_decl) {
+    #notFound -> (b, taint_val_clean(), closure_envs, violations),
+    order -> {
+      call_span = match arena_expr_span(b.ast, call_eid) { #none -> span_synthetic(), s -> s };
+      fslots0 = map_ctor_arg_slots(b, call_eid, order, args, arg_vals, closure_envs);
+      (b0, ce0) = seed_struct_ctor_env(b, call_eid, order, fslots0, closure_envs);
+      supplied = supplied_struct_fields(order, args);
+      run = loop i {
+        initial .cur = b0;
+        initial .ce = ce0;
+        initial .fslots = fslots0;
+        initial .out = taint_val_clean();
+        initial .vs = violations;
+        while i < order.len;
+        fname = order[i] else #outOfBounds -> SymId(raw: 0);
+        if !supplied.contains(fname.raw) {
+          orig_opt = cur.flows.struct_field_origin.get(struct_field_key(struct_decl, fname))
+            else #notFound -> #none;
+          (c2, ce2, fs2, o2, v2) = match orig_opt {
+            #none -> (cur, ce, fslots, out, vs),
+            orig -> match cur.flows.struct_default_nodes.get(struct_field_key(orig[0], orig[1])) {
+              #notFound -> (cur, ce, fslots, out, vs),
+              dnid -> eval_one_omitted_default(
+                cur,
+                call_eid,
+                call_span,
+                fname,
+                orig[0],
+                orig[1],
+                dnid,
+                fslots,
+                in_cs,
+                summaries,
+                param_paths,
+                call_chains,
+                expr_vals,
+                ce,
+                out,
+                vs,
+              ),
+            },
+          };
+          cur' = c2;
+          ce' = ce2;
+          fslots' = fs2;
+          out' = o2;
+          vs' = v2;
+        };
+      };
+      (run.cur, run.out, run.ce, run.vs)
+    },
+  },
+};
+
+/// Records HOF callback parameter taints onto lambda [lam_eid] when flow recording is active.
+///
+/// ## Params
+/// - [b], [lam_eid], [cb_arg_taints].
+///
+/// ## Returns
+/// Updated `TaintBuilder`.
+record_hof_lambda_param_taints(
+  b: TaintBuilder,
+  lam_eid: ExprId | #none,
+  cb_arg_taints: [TaintSet],
+) -> TaintBuilder = if b.record_flows {
+  match lam_eid {
+    #none -> b,
+    eid -> loop s {
+      initial .cur = b;
+      while s < cb_arg_taints.len;
+      cur' = record_lambda_param_taint(cur, eid, s, cb_arg_taints[s] else #outOfBounds -> taint_set_clean());
+    }.cur,
+  }
+} else { b };
+
+/// Finishes a non-sanitizer HOF callback target [nid], checking param bounds and closure captures.
+///
+/// ## Params
+/// - [b2], [nid], [mname], [arg_pos], [arg], [arg_val], [pun_env], [arg_span], [cb], [recv_val], [extra_val],
+///   [cb_arg_taints], [carried_secret], [outer_ret], [ctx], [v2].
+///
+/// ## Returns
+/// `(next_b, result_tv, next_violations)` triple.
+finish_non_san_hof_node(
+  b2: TaintBuilder,
+  nid: int,
+  mname: Utf8String,
+  arg_pos: int,
+  arg: CallArg,
+  arg_val: TaintVal,
+  pun_env: EnvId | #none,
+  arg_span: Span,
+  cb: TaintSummary,
+  recv_val: TaintVal,
+  extra_val: TaintVal,
+  cb_arg_taints: [TaintSet],
+  carried_secret: TaintSet,
+  outer_ret: TaintVal,
+  ctx: DispatchCtx,
+  v2: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  v3: [TaintViolation] | #none = match v2 {
+    #none -> #none,
+    vs -> loop p {
+      initial .out = vs;
+      while p < cb_arg_taints.len;
+      out' = check_single_param_bound(
+        b2,
+        nid,
+        p,
+        cb_arg_taints[p] else #outOfBounds -> taint_set_clean(),
+        arg_span,
+        out,
+      );
+    }.out,
+  };
+  ret_mask = b2.node_ret_pmask[nid] else #outOfBounds -> param_mask_empty();
+  bits = param_mask_bits(ret_mask);
+  cb_out = loop i {
+    initial .t = taint_summary_effective(cb);
+    while i < bits.len;
+    idx = bits[i] else #outOfBounds -> -1;
+    if idx >= 0 && idx < cb_arg_taints.len {
+      t' = taint_set_join(t, cb_arg_taints[idx] else #outOfBounds -> taint_set_clean());
+    };
+  }.t;
+  cb_pmask = hof_callback_pmask(mname, ret_mask, recv_val, extra_val);
+  outer = outer_captures_join(recv_val.outer, extra_val.outer);
+  o0 = if is_domain_taint_method(mname) {
+    finish_domain_hof_val(
+      b2.interner,
+      mname,
+      arg_pos,
+      arg.label,
+      recv_val,
+      cb,
+      cb_out,
+      carried_secret,
+      cb_pmask,
+      outer,
+    )
+  } else { combine_hof_value(mname, recv_val, extra_val, cb, cb_out, carried_secret, cb_pmask, outer) };
+  o1 = apply_captured_outer(b2, nid, o0);
+  (b3, o2) = apply_closure_env_captures(b2, nid, arg.value, pun_env, arg_val, ctx.closure_envs, o1);
+  (b3, taint_val_join(o2, outer_ret), v3)
+}

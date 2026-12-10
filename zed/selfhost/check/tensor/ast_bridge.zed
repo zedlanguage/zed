@@ -1,0 +1,425 @@
+//! Strictly iterative AST bridge auditing dependent tensor shapes `[T; d1, ..., dk]` and per-level finite
+//! unit maps `with units(["u0", ...])` across parsed Zed modules (`R6-02a/tensor-shape`,
+//! `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/tensor/ast_bridge.rs
+
+import check.shared_s1.effects.{push_non_block_children, push_stmt_body_exprs};
+
+import check.tensor.ast_domain.{classify_level_domain, extract_units_facet_arg};
+
+import check.tensor.lower.{lower_shape_dims};
+
+import check.tensor.lower_a.{e_tensor_level_unit_error, size_var_scope_new};
+
+import check.tensor.units_a.{LevelUnitMap, level_unit_map_from_texts};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.shape_type.{TensorShape};
+
+import domains.shapes.unify.{unifier_new};
+
+import domains.units.ext_intern as unit_it_m;
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.side.{arena_array_type_dims, arena_type_facets};
+
+import syntax.ast.ty_pat.{ArrowParam, Type, TypeArg, TypeFacet, TypeField};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Summary produced by [check_ast_tensor_shapes] over a parsed Zed module.
+///
+/// ## Fields
+/// - [shapes]: Dependent `[T; d1, ..., dk]` shapes validated across declarations and types.
+/// - [level_unit_maps]: Per-level finite unit maps validated on domain types.
+/// - [diagnostics]: Diagnostics collected across all audited tensor shapes and level unit maps.
+struct AstTensorCheckReport { shapes: [TensorShape], level_unit_maps: [LevelUnitMap], diagnostics: [DiagDoc] }
+
+/// Creates an empty [AstTensorCheckReport].
+///
+/// ## Returns
+/// Fresh empty report.
+ast_tensor_report_empty() -> AstTensorCheckReport = AstTensorCheckReport(
+  shapes: [],
+  level_unit_maps: [],
+  diagnostics: [],
+);
+
+/// Iterative walker state for [check_ast_tensor_shapes].
+///
+/// ## Fields
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [report]: Accumulated check report.
+/// - [decl_work]: Pending declaration handles.
+/// - [type_work]: Pending type handles.
+/// - [expr_work]: Pending expression handles.
+local struct AstTensorWalker {
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  report: AstTensorCheckReport,
+  decl_work: [DeclId],
+  type_work: [AstTypeId],
+  expr_work: [ExprId],
+}
+
+/// Pushes child `AstTypeId`s of [ty] onto [stack].
+///
+/// ## Params
+/// - [ty]: Surface AST type node.
+/// - [stack]: Pending type stack.
+///
+/// ## Returns
+/// Extended type stack.
+local push_child_types(ty: Type, stack: [AstTypeId]) -> [AstTypeId] = match ty {
+  #apply(a) -> push_targs(a.args, stack),
+  #atomApply(a) -> push_targs(a.args, stack),
+  #arrow(arr) -> {
+    def_ap = ArrowParam(name: #none, ty: 0);
+    loop {
+      initial i = arr.params.len - 1;
+      initial .out = stack.push(arr.ret);
+      while i >= 0;
+      p = arr.params[i] else #outOfBounds -> def_ap;
+      out' = out.push(p.ty);
+      i' = i - 1;
+    }.out
+  },
+  #array(inner) -> stack.push(inner),
+  #not(inner) -> stack.push(inner),
+  #range(r) -> stack.push(r.base),
+  #tuple(xs) -> push_tids_rev(xs, stack),
+  #and(xs) -> push_tids_rev(xs, stack),
+  #or(xs) -> push_tids_rev(xs, stack),
+  #record(fs) -> {
+    def_tf = TypeField(name: SymId(raw: 0), ty: 0, span: span_synthetic());
+    loop {
+      initial i = fs.len - 1;
+      initial .out = stack;
+      while i >= 0;
+      f = fs[i] else #outOfBounds -> def_tf;
+      out' = out.push(f.ty);
+      i' = i - 1;
+    }.out
+  },
+  #diff(d) -> stack.push(d.without_ty).push(d.base),
+  _ -> stack,
+};
+
+/// Pushes type arguments [args] in reverse onto [stack].
+///
+/// ## Params
+/// - [args]: Type argument slice.
+/// - [stack]: Type work stack.
+///
+/// ## Returns
+/// Extended type stack.
+local push_targs(args: [TypeArg], stack: [AstTypeId]) -> [AstTypeId] {
+  def_ta = TypeArg(name: #none, ty: 0);
+  loop {
+    initial i = args.len - 1;
+    initial .out = stack;
+    while i >= 0;
+    a = args[i] else #outOfBounds -> def_ta;
+    out' = out.push(a.ty);
+    i' = i - 1;
+  }.out
+}
+
+/// Pushes [xs] type handles in reverse onto [stack].
+///
+/// ## Params
+/// - [xs]: Type handle slice.
+/// - [stack]: Type work stack.
+///
+/// ## Returns
+/// Extended type stack.
+local push_tids_rev(xs: [AstTypeId], stack: [AstTypeId]) -> [AstTypeId] = loop {
+  initial i = xs.len - 1;
+  initial .out = stack;
+  while i >= 0;
+  out' = out.push(xs[i] else #outOfBounds -> 0);
+  i' = i - 1;
+}.out;
+
+/// Pushes parameter type annotations and defaults onto [w].
+///
+/// ## Params
+/// - [params]: Callable parameters.
+/// - [w]: Walker state.
+///
+/// ## Returns
+/// Updated [AstTensorWalker].
+local push_params(params: [Param], w: AstTensorWalker) -> AstTensorWalker {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop {
+    initial i = params.len - 1;
+    initial .cur = w;
+    while i >= 0;
+    p = params[i] else #outOfBounds -> def_p;
+    tw = match p.ty { #none -> cur.type_work, tid -> cur.type_work.push(tid) };
+    ew = match p.default { #none -> cur.expr_work, de -> cur.expr_work.push(de) };
+    cur' = cur with { type_work = tw, expr_work = ew };
+    i' = i - 1;
+  }.cur
+}
+
+/// Visits one type handle [tid] to lower sized array dims and audit `with units([...])` facets.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [tid]: Type handle.
+///
+/// ## Returns
+/// Updated [AstTensorWalker].
+local visit_type(w: AstTensorWalker, ast: AstArena, ast_it: AstInterner, tid: AstTypeId) -> AstTensorWalker {
+  w1 = match arena_array_type_dims(ast, tid) {
+    #none -> w,
+    dims -> match lower_shape_dims(dims, ast, ast_it, unifier_new(), size_var_scope_new()) {
+      #ok(r) -> w with { report = w.report with { shapes = w.report.shapes.push(r[2]) } },
+      #err(ds) -> w with { report = w.report with { diagnostics = w.report.diagnostics.concat(ds) } },
+    },
+  };
+  w2 = match arena_type_facets(ast, tid) {
+    #none -> w1,
+    facets -> check_level_unit_facets(w1, ast, ast_it, tid, facets),
+  };
+  match arena_ty(ast, tid) { #none -> w2, ty -> w2 with { type_work = push_child_types(ty, w2.type_work) } }
+}
+
+/// Validates every array-form `with units([...])` facet attached to [tid].
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [tid]: Host domain type handle.
+/// - [facets]: Attached type facets.
+///
+/// ## Returns
+/// Updated [AstTensorWalker].
+local check_level_unit_facets(
+  w: AstTensorWalker,
+  ast: AstArena,
+  ast_it: AstInterner,
+  tid: AstTypeId,
+  facets: [TypeFacet],
+) -> AstTensorWalker {
+  def_f = TypeFacet(facet: SymId(raw: 0), args: [], span: span_synthetic());
+  loop i {
+    initial .cur = w;
+    while i < facets.len;
+    f = facets[i] else #outOfBounds -> def_f;
+    name = match interner_resolve(ast_it, f.facet) { #none -> "", s -> s };
+    if name == "units" {
+      cur' = match extract_units_facet_arg(ast, f.args, ast_it) {
+        #scalarOrOther -> cur,
+        #invalid(msg) -> cur with {
+          report = cur.report with {
+            diagnostics = cur.report.diagnostics.push(diag_error(e_tensor_level_unit_error(), f.span, msg)),
+          },
+        },
+        #list(raw_list) -> match classify_level_domain(tid, ast, ast_it) {
+          #invalid(msg) -> cur with {
+            report = cur.report with {
+              diagnostics = cur.report.diagnostics.push(diag_error(e_tensor_level_unit_error(), f.span, msg)),
+            },
+          },
+          fin -> {
+            exp_len: int | #none = match fin { #exact(k) -> k, _ -> #none };
+            match level_unit_map_from_texts(cur.env, raw_list, #none, exp_len, cur.unit_it, f.span) {
+              #err(d) -> cur with {
+                report = cur.report with { diagnostics = cur.report.diagnostics.push(d) },
+              },
+              #ok(r) -> cur with {
+                env = r[0],
+                unit_it = r[1],
+                report = cur.report with { level_unit_maps = cur.report.level_unit_maps.push(r[2]) },
+              },
+            }
+          },
+        },
+      };
+    };
+  }.cur
+}
+
+/// Visits one declaration [did] and pushes its child declarations, types, and expressions.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ast]: Surface AST arena.
+/// - [did]: Declaration handle.
+///
+/// ## Returns
+/// Updated [AstTensorWalker].
+local visit_decl(w: AstTensorWalker, ast: AstArena, did: DeclId) -> AstTensorWalker = match arena_decl(
+  ast,
+  did,
+) {
+  #none -> w,
+  #annotated(a) -> w with { decl_work = w.decl_work.push(a.decl) },
+  #function(f) -> {
+    w1 = push_params(f.params, w);
+    tw = match f.ret_ty { #none -> w1.type_work, rt -> w1.type_work.push(rt) };
+    w1 with { type_work = tw, expr_work = w1.expr_work.push(f.body) }
+  },
+  #method(m) -> {
+    w1 = push_params(m.params, w);
+    tw = match m.ret_ty { #none -> w1.type_work, rt -> w1.type_work.push(rt) };
+    w1 with { type_work = tw, expr_work = w1.expr_work.push(m.body) }
+  },
+  #struct(s) -> loop {
+    initial i = s.fields.len - 1;
+    initial .cur = w;
+    while i >= 0;
+    f_opt = s.fields[i] else #outOfBounds -> #none;
+    cur' = match f_opt {
+      #none -> cur,
+      #typed(tf) -> {
+        ew = match tf.default { #none -> cur.expr_work, de -> cur.expr_work.push(de) };
+        cur with { type_work = cur.type_work.push(tf.ty), expr_work = ew }
+      },
+      #import(im) -> cur with { type_work = push_targs(im.args, cur.type_work) },
+    };
+    i' = i - 1;
+  }.cur,
+  #typeAlias(ta) -> w with { type_work = w.type_work.push(ta.ty) },
+  #signature(sg) -> w with { type_work = w.type_work.push(sg.ty) },
+  #bind(b) -> {
+    tw = match b.ty { #none -> w.type_work, tid -> w.type_work.push(tid) };
+    w with { type_work = tw, expr_work = w.expr_work.push(b.value) }
+  },
+  #expr(e) -> w with { expr_work = w.expr_work.push(e) },
+  #push(p) -> w with { expr_work = w.expr_work.push(p.value) },
+  #indexedDef(ix) -> w with { expr_work = w.expr_work.push(ix.value) },
+  _ -> w,
+};
+
+/// Visits one expression [eid] and pushes its nested types, decls, and child expressions.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ast]: Surface AST arena.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Updated [AstTensorWalker].
+local visit_expr(w: AstTensorWalker, ast: AstArena, eid: ExprId) -> AstTensorWalker = match arena_expr(
+  ast,
+  eid,
+) {
+  #none -> w,
+  #block(blk) -> {
+    ew0 = match blk.tail { #none -> w.expr_work, t -> w.expr_work.push(t) };
+    loop {
+      initial i = blk.stmts.len - 1;
+      initial .cur = w with { expr_work = ew0 };
+      while i >= 0;
+      sid = blk.stmts[i] else #outOfBounds -> 0;
+      cur' = match arena_stmt(ast, sid) {
+        #none -> cur,
+        #bind(b) -> {
+          tw = match b.ty { #none -> cur.type_work, tid -> cur.type_work.push(tid) };
+          cur with { type_work = tw, expr_work = cur.expr_work.push(b.value) }
+        },
+        #initial(ini) -> {
+          tw = match ini.target { #typed(it) -> cur.type_work.push(it.ty), _ -> cur.type_work };
+          cur with { type_work = tw, expr_work = cur.expr_work.push(ini.value) }
+        },
+        #decl(did) -> cur with { decl_work = cur.decl_work.push(did) },
+        _ -> cur with { expr_work = push_stmt_body_exprs(ast, sid, cur.expr_work) },
+      };
+      i' = i - 1;
+    }.cur
+  },
+  #is(ix) -> w with { type_work = w.type_work.push(ix.ty), expr_work = w.expr_work.push(ix.expr) },
+  #lambda(l) -> {
+    w1 = push_params(l.params, w);
+    w1 with { expr_work = w1.expr_work.push(l.body) }
+  },
+  expr -> w with { expr_work = push_non_block_children(expr, w.expr_work) },
+};
+
+/// Audits every dependent tensor shape `[T; d1, ..., dk]` and per-level `with units(["u0", ...])` map across
+/// [top_decls] using strictly iterative queues (`O(|AST|)`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [ast_it]: AST string interner.
+/// - [unit_it]: Domains unit interner.
+///
+/// ## Returns
+/// Triple `(updated_env, updated_unit_it, AstTensorCheckReport)`.
+check_ast_tensor_shapes(
+  env: UnitCheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  ast_it: AstInterner,
+  unit_it: UnitInterner,
+) -> (UnitCheckEnv, UnitInterner, AstTensorCheckReport) {
+  init_decls = loop {
+    initial i = top_decls.len - 1;
+    initial .out: [DeclId] = [];
+    while i >= 0;
+    out' = out.push(top_decls[i] else #outOfBounds -> 0);
+    i' = i - 1;
+  }.out;
+  init_w = AstTensorWalker(
+    env:,
+    unit_it:,
+    report: ast_tensor_report_empty(),
+    decl_work: init_decls,
+    type_work: [],
+    expr_work: [],
+  );
+  done = loop {
+    initial .w = init_w;
+    while w.decl_work.len > 0 || w.type_work.len > 0 || w.expr_work.len > 0;
+    w' = if w.decl_work.len > 0 {
+      match w.decl_work.pop() {
+        #empty -> w,
+        pair -> visit_decl(w with { decl_work = pair[0] }, ast, pair[1]),
+      }
+    } else if w.type_work.len > 0 {
+      match w.type_work.pop() {
+        #empty -> w,
+        pair -> visit_type(w with { type_work = pair[0] }, ast, ast_it, pair[1]),
+      }
+    } else {
+      match w.expr_work.pop() {
+        #empty -> w,
+        pair -> visit_expr(w with { expr_work = pair[0] }, ast, pair[1]),
+      }
+    };
+  }.w;
+  (done.env, done.unit_it, done.report)
+}

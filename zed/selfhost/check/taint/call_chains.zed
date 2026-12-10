@@ -1,0 +1,173 @@
+//! Chained indirect call-return tracking (`CallChainMap`, `ParamCallChain`) for multi-hop thunks and curried
+//! callables (`local d = t(); d(x)` / `t()(x)`).
+//!
+//! Mirrors: crates/zed-check/src/taint/call_chains.rs
+
+import check.taint.closure_env_map.{OuterParamFnCallArg};
+
+import check.taint.param_flow.{ParamFnCallArg};
+
+import check.taint.param_mask.{ParamMask, outer_captures_empty};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.ids.{ExprId};
+
+/// Tracks a value produced by calling a parameter (or outer-captured parameter) callable one or more times.
+///
+/// ## Fields
+/// - [owner_nid]: Optional enclosing outer callable owner (`#none` for current callable).
+/// - [fn_param_mask]: Parameter bitmask of the root callable.
+/// - [field_path]: Field path inside that parameter.
+/// - [prior_steps]: Sequence of prior call-step argument lists.
+struct ParamCallChain {
+  owner_nid: int | #none,
+  fn_param_mask: ParamMask,
+  field_path: [SymId],
+  prior_steps: [[ParamFnCallArg]],
+}
+
+/// Per-evaluation map tracking call-return origins across expressions and locals.
+///
+/// ## Fields
+/// - [expr_chain]: Map from `ExprId` to [ParamCallChain].
+/// - [local_chain]: Map from `DefId.raw` to [ParamCallChain].
+struct CallChainMap { expr_chain: Map(int, ParamCallChain), local_chain: Map(int, ParamCallChain) }
+
+/// Empty [CallChainMap].
+///
+/// ## Returns
+/// Empty `CallChainMap`.
+call_chain_map_empty() -> CallChainMap = CallChainMap(expr_chain: Map(), local_chain: Map());
+
+/// Returns `true` iff [m] has no recorded call chains.
+///
+/// ## Params
+/// - [m]: Call chain map.
+///
+/// ## Returns
+/// `true` when empty.
+call_chain_map_is_empty(m: CallChainMap) -> bool = m.expr_chain.len == 0 && m.local_chain.len == 0;
+
+/// Copies `m.expr_chain[from]` onto `m.expr_chain[to]`.
+///
+/// ## Params
+/// - [m]: Call chain map.
+/// - [from]: Source expression.
+/// - [to]: Destination expression.
+///
+/// ## Returns
+/// Updated [CallChainMap].
+cchain_copy_expr_to_expr(m: CallChainMap, from: ExprId, to: ExprId) -> CallChainMap = match m.expr_chain.get(
+  from,
+) {
+  #notFound -> m,
+  c -> m with { expr_chain = m.expr_chain.set(to, c) },
+};
+
+/// Copies `m.expr_chain[from]` onto `m.local_chain[to.raw]`.
+///
+/// ## Params
+/// - [m]: Call chain map.
+/// - [from]: Source expression.
+/// - [to]: Destination definition.
+///
+/// ## Returns
+/// Updated [CallChainMap].
+cchain_copy_expr_to_local(m: CallChainMap, from: ExprId, to: DefId) -> CallChainMap = match m.expr_chain.get(
+  from,
+) {
+  #notFound -> m,
+  c -> m with { local_chain = m.local_chain.set(to.raw, c) },
+};
+
+/// Copies `m.local_chain[from.raw]` onto `m.expr_chain[to]`.
+///
+/// ## Params
+/// - [m]: Call chain map.
+/// - [from]: Source definition.
+/// - [to]: Destination expression.
+///
+/// ## Returns
+/// Updated [CallChainMap].
+cchain_copy_local_to_expr(m: CallChainMap, from: DefId, to: ExprId) -> CallChainMap = match m.local_chain.get(
+  from.raw,
+) {
+  #notFound -> m,
+  c -> m with { expr_chain = m.expr_chain.set(to, c) },
+};
+
+/// Looks up a [ParamCallChain] by optional expression or punned definition handle.
+///
+/// ## Params
+/// - [m]: Call chain map.
+/// - [expr]: Optional expression handle.
+/// - [pun_def]: Optional punned definition handle.
+///
+/// ## Returns
+/// [ParamCallChain] or `#none`.
+cchain_get_expr_or_def(m: CallChainMap, expr: ExprId | #none, pun_def: DefId | #none) -> ParamCallChain
+  | #none = match expr {
+  #none -> match pun_def { #none -> #none, d -> m.local_chain.get(d.raw) else #notFound -> #none },
+  e -> m.expr_chain.get(e) else #notFound -> #none,
+};
+
+/// Builds a [ParamFnCallArg] list of length [count] from evaluated [arg_vals].
+///
+/// ## Params
+/// - [count]: Number of call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+///
+/// ## Returns
+/// Recorded `[ParamFnCallArg]` step.
+build_param_call_args(count: int, arg_vals: [TaintVal]) -> [ParamFnCallArg] = loop pos {
+  initial .out: [ParamFnCallArg] = [];
+  while pos < count;
+  av = arg_vals[pos] else #outOfBounds -> taint_val_clean();
+  out' = out.push(ParamFnCallArg(label: #none, param_mask: av.param_mask, taint: taint_val_effective(av)));
+}.out;
+
+/// Converts a local [ParamFnCallArg] into an [OuterParamFnCallArg].
+///
+/// ## Params
+/// - [a]: Local parameter call argument.
+///
+/// ## Returns
+/// Equivalent [OuterParamFnCallArg].
+param_arg_to_outer(a: ParamFnCallArg) -> OuterParamFnCallArg = OuterParamFnCallArg(
+  label: a.label,
+  param_mask: a.param_mask,
+  outer: outer_captures_empty(),
+  taint: a.taint,
+);
+
+/// Seeds an initial [ParamCallChain] entry on `call_eid` inside [call_chains].
+///
+/// ## Params
+/// - [call_chains]: Existing call-chain map.
+/// - [call_eid]: Call expression handle.
+/// - [owner_nid]: Optional enclosing outer owner.
+/// - [fn_param_mask]: Parameter mask of callee.
+/// - [field_path]: Field path inside parameter.
+/// - [arg_count]: Number of arguments passed.
+/// - [arg_vals]: Evaluated argument taint values.
+///
+/// ## Returns
+/// Updated [CallChainMap].
+seed_call_chain(
+  call_chains: CallChainMap,
+  call_eid: ExprId,
+  owner_nid: int | #none,
+  fn_param_mask: ParamMask,
+  field_path: [SymId],
+  arg_count: int,
+  arg_vals: [TaintVal],
+) -> CallChainMap {
+  step = build_param_call_args(arg_count, arg_vals);
+  chain = ParamCallChain(owner_nid:, fn_param_mask:, field_path:, prior_steps: [step]);
+  call_chains with { expr_chain = call_chains.expr_chain.set(call_eid, chain) }
+}

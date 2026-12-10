@@ -1,0 +1,318 @@
+//! Strictly `O(|AST| + V + E)` reverse-dependency worklist fixed-point solver for Phase-1
+//! sink/callable/parameter value flows, summary seeding/joining, and sanitizer usage accounting.
+//!
+//! Mirrors: crates/zed-check/src/taint/flow_worklist.rs
+
+import check.shared_s1.effects.{is_builtin_or_unresolved_callee};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import check.taint.flow_worklist_a.{
+  flow_dep_graph_empty,
+  init_sink_and_param_owners,
+  step_flow_worklist_item,
+};
+
+import check.taint.lattice_a.{
+  TaintSet,
+  taint_lattice_singleton,
+  taint_set_clean,
+  taint_set_eq,
+  taint_set_join,
+};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{CallableMeta, TaintSummary};
+
+import check.taint.sinks_a.{SanitizerAuditEntry, taint_config_is_prelude_sanitizer};
+
+import check.taint.transfer.{untrusted_id};
+
+import check.taint.transfer_a.{TaintVal, extract_secret_subset, taint_val_effective, taint_val_from_set};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Resolves all Phase-1 sink/callable/parameter value flows in `$O(|AST| + V + E)` via reverse-dep worklist.
+///
+/// ## Params
+/// - [b0]: Taint builder after Phase-1 collection.
+///
+/// ## Returns
+/// Updated [TaintBuilder] with converged Phase-1 flow tables.
+resolve_all_sink_and_fn_flows(b0: TaintBuilder) -> TaintBuilder {
+  b = init_sink_and_param_owners(b0);
+  struct_defs = b.flows.struct_default_exprs;
+  raw_binds = b.raw_alias_binds;
+  pat_binds = b.flows.pat_flow_binds;
+  fn_bodies = loop nid {
+    initial .out: [(int, ExprId)] = [];
+    while nid < b.nodes.len;
+    m = taint_builder_node(b, nid);
+    keep = !m.is_value_bind
+      && match m.key { #defKey(_) -> true, #lambdaKey(_) -> true, #paramDefaultKey(_) -> true, _ -> false };
+    if keep {
+      out' = match m.body { #none -> out, body -> out.push((nid, body)) };
+    };
+  }.out;
+  total = struct_defs.len + raw_binds.len + pat_binds.len + fn_bodies.len;
+  if total == 0 { b } else {
+    init = loop i {
+      initial .iq: [bool] = [];
+      initial .q: [int] = [];
+      while i < total;
+      iq' = iq.push(true);
+      q' = q.push(i);
+    };
+    loop {
+      initial .cur = b;
+      initial depg = flow_dep_graph_empty();
+      initial in_q = init.iq;
+      initial queue = init.q;
+      initial head = 0;
+      while head < queue.len;
+      item = queue[head] else #outOfBounds -> 0;
+      iq0 = if item < in_q.len then (in_q.set(item, false) else #outOfBounds -> []) else in_q;
+      (c2, dg2, iq2, q2) = step_flow_worklist_item(
+        cur,
+        depg,
+        item,
+        struct_defs,
+        raw_binds,
+        pat_binds,
+        fn_bodies,
+        iq0,
+        queue,
+      );
+      cur' = c2;
+      depg' = dg2;
+      in_q' = iq2;
+      queue' = q2;
+      head' = head + 1;
+    }.cur
+  }
+}
+
+/// Seeds the initial [TaintSummary] for [meta] before SCC solving.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [meta]: Callable metadata.
+///
+/// ## Returns
+/// Seeded [TaintSummary].
+seed_summary(b: TaintBuilder, meta: CallableMeta) -> TaintSummary {
+  v0 = match meta.declared_annot_taint { #none -> taint_set_clean(), t -> t };
+  no_body = match meta.body { #none -> true, _ -> false };
+  v1 = if meta.is_foreign_source && no_body {
+    taint_set_join(v0, taint_lattice_singleton(b.lattice, untrusted_id()))
+  } else { v0 };
+  v2 = if no_body { match meta.declared_ret_taint { #none -> v1, rt -> taint_set_join(v1, rt) } } else { v1 };
+  sec = extract_secret_subset(v2, b.lattice);
+  vt = if meta.is_sanitizer { match meta.declared_ret_taint { #none -> taint_set_clean(), t -> t } } else {
+    v2
+  };
+  TaintSummary(
+    value_taint: vt,
+    domain_taint: taint_set_clean(),
+    secret_taint: sec,
+    param_to_return_mask: 0,
+    param_sink_mask: 0,
+    is_sanitizer: meta.is_sanitizer,
+    in_cryptosafe: meta.in_cryptosafe,
+    declared_return_taint: meta.declared_ret_taint,
+    digest: digest_zero(),
+  )
+}
+
+/// Joins two [TaintSummary] records monotonically.
+///
+/// ## Params
+/// - [prev]: Previous summary.
+/// - [next]: Newly computed summary.
+///
+/// ## Returns
+/// Joined [TaintSummary].
+join_summary(prev: TaintSummary, next: TaintSummary) -> TaintSummary = if next.is_sanitizer { next } else {
+  next with {
+    value_taint = taint_set_join(prev.value_taint, next.value_taint),
+    domain_taint = taint_set_join(prev.domain_taint, next.domain_taint),
+    secret_taint = taint_set_join(prev.secret_taint, next.secret_taint),
+    param_to_return_mask = bitOr(prev.param_to_return_mask, next.param_to_return_mask),
+    param_sink_mask = bitOr(prev.param_sink_mask, next.param_sink_mask),
+  }
+};
+
+/// Returns `true` iff any semantic field of [next] differs from [prev].
+///
+/// ## Params
+/// - [prev]: Previous summary.
+/// - [next]: Candidate summary.
+///
+/// ## Returns
+/// `true` when changed.
+summary_changed(prev: TaintSummary, next: TaintSummary) -> bool = !taint_set_eq(
+  prev.value_taint,
+  next.value_taint,
+)
+  || !taint_set_eq(prev.domain_taint, next.domain_taint)
+  || !taint_set_eq(prev.secret_taint, next.secret_taint)
+  || prev.param_to_return_mask != next.param_to_return_mask
+  || prev.param_sink_mask != next.param_sink_mask;
+
+/// Returns `true` iff `mname == "run"` resolved to a user method rather than prelude `run`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [mname]: Method name.
+/// - [call_eid]: Method call expression handle.
+///
+/// ## Returns
+/// `true` when user-defined `.run(...)`.
+is_user_run_method(b: TaintBuilder, mname: Utf8String, call_eid: ExprId) -> bool = mname == "run"
+  && match b.selected_calls {
+    #none -> false,
+    sel -> match sel.get(call_eid) {
+      #notFound -> false,
+      d -> match b.resolved.def_kinds.get(d.raw) { #dkPrelude(_) -> false, #notFound -> false, _ -> true },
+    },
+  };
+
+/// Records one live invocation of a user `@sanitizer` node [nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Sanitizer node index.
+/// - [in_taint]: Observed input taint set.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+record_user_sanitizer_use(
+  b: TaintBuilder,
+  nid: int,
+  in_taint: TaintSet,
+) -> TaintBuilder = match taint_builder_node(b, nid).key {
+  #defKey(d) -> match b.sanitizer_by_def.get(d.raw) {
+    #notFound -> b,
+    sidx -> {
+      ent = b.sanitizers[sidx]
+        else #outOfBounds -> SanitizerAuditEntry(
+          def_id: d,
+          name: "",
+          span: span_synthetic(),
+          observed_input_taint: taint_set_clean(),
+          output_taint: taint_set_clean(),
+          call_count: 0,
+          is_prelude: false,
+        );
+      upd = ent with {
+        call_count = ent.call_count + 1,
+        observed_input_taint = taint_set_join(ent.observed_input_taint, in_taint),
+      };
+      sans = if sidx < b.sanitizers.len then (b.sanitizers.set(sidx, upd)
+        else #outOfBounds -> []) else b.sanitizers;
+      b with { sanitizers = sans }
+    },
+  },
+  _ -> b,
+};
+
+/// Records one live invocation of a prelude sanitizer [name].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [name]: Prelude sanitizer name.
+/// - [span]: Call site span.
+/// - [in_taint]: Observed input taint.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+record_prelude_sanitizer_use(
+  b: TaintBuilder,
+  name: Utf8String,
+  span: Span,
+  in_taint: TaintSet,
+) -> TaintBuilder = match b.sanitizer_by_prelude.get(name) {
+  #notFound -> {
+    idx = b.sanitizers.len;
+    ent = SanitizerAuditEntry(
+      def_id: #none,
+      name:,
+      span:,
+      observed_input_taint: in_taint,
+      output_taint: taint_set_clean(),
+      call_count: 1,
+      is_prelude: true,
+    );
+    b with {
+      sanitizer_by_prelude = b.sanitizer_by_prelude.set(name, idx),
+      sanitizers = b.sanitizers.push(ent),
+    }
+  },
+  idx -> {
+    ent = b.sanitizers[idx]
+      else #outOfBounds -> SanitizerAuditEntry(
+        def_id: #none,
+        name:,
+        span:,
+        observed_input_taint: taint_set_clean(),
+        output_taint: taint_set_clean(),
+        call_count: 0,
+        is_prelude: true,
+      );
+    upd = ent with {
+      call_count = ent.call_count + 1,
+      observed_input_taint = taint_set_join(ent.observed_input_taint, in_taint),
+    };
+    sans = if idx < b.sanitizers.len then (b.sanitizers.set(idx, upd)
+      else #outOfBounds -> []) else b.sanitizers;
+    b with { sanitizers = sans }
+  },
+};
+
+/// Checks whether unresolved call [callee] invokes a configured prelude sanitizer.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee]: Callee expression handle.
+/// - [joined_args]: Joined argument taint value.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [record_use]: `true` during final check pass.
+///
+/// ## Returns
+/// `(next_b, TaintVal | #none)` pair.
+try_prelude_sanitizer(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee: ExprId,
+  joined_args: TaintVal,
+  in_cs: bool,
+  record_use: bool,
+) -> (TaintBuilder, TaintVal | #none) = match arena_expr(b.ast, callee) {
+  #name(sym) -> if !is_builtin_or_unresolved_callee(
+    resolved_expr_lookup(b.resolved, callee),
+    b.resolved.def_kinds,
+  ) { (b, #none) } else {
+    match interner_resolve(b.interner, sym) {
+      #none -> (b, #none),
+      nm -> if !taint_config_is_prelude_sanitizer(b.config, nm) { (b, #none) } else {
+        b1 = if record_use {
+          csp = match arena_expr_span(b.ast, call_eid) { #none -> span_synthetic(), s -> s };
+          record_prelude_sanitizer_use(b, nm, csp, taint_val_effective(joined_args))
+        } else { b };
+        sec = if in_cs && b1.config.strict_cryptosafe_secrets then joined_args.secret else taint_set_clean();
+        (b1, taint_val_from_set(taint_set_clean(), sec))
+      },
+    }
+  },
+  _ -> (b, #none),
+};

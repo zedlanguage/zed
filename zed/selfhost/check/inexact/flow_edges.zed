@@ -1,0 +1,61 @@
+//! Live-branch call-graph edge construction covering direct, overloaded, UFCS, infix, and punned references
+//! across all live AST forms for `inexact` (`design/04-05 §3`, `design/04-04 §2.5`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/flow_edges.rs
+
+import check.inexact.flow_edges_a.{EdgeCtx, push_live_children, record_expr_edges};
+
+import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
+
+import ds.graph.{DiGraphBuilder};
+
+import ds.id.{NodeId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Adds live call/reference edges from [from] to every unit definition reachable from [root].
+///
+/// ## Params
+/// - [ctx]: Edge context.
+/// - [dead]: Dead branch table.
+/// - [root]: Body root expression.
+/// - [from]: Source graph `NodeId`.
+/// - [builder]: Graph builder.
+///
+/// ## Returns
+/// Updated `DiGraphBuilder`.
+add_live_call_edges(
+  ctx: EdgeCtx,
+  dead: DeadBranchTable,
+  root: ExprId,
+  from: NodeId,
+  builder: DiGraphBuilder,
+) -> DiGraphBuilder = loop {
+  initial stack: [ExprId] = [root];
+  initial .b = builder;
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      stack' = [];
+    },
+    pair -> {
+      s1 = pair[0];
+      eid = pair[1];
+      if dead_branch_is_dead(dead, eid) {
+        stack' = s1;
+      } else {
+        match arena_expr(ctx.ast, eid) {
+          #none -> {
+            stack' = s1;
+          },
+          expr -> {
+            b' = record_expr_edges(ctx, eid, expr, from, b);
+            stack' = push_live_children(ctx.ast, dead, expr, s1);
+          },
+        };
+      };
+    },
+  };
+}.b;

@@ -1,0 +1,256 @@
+//! Bidirectional physical-unit checker, exact lossless argument rescaling, explicit `.to(t)` conversions,
+//! affine point & logarithmic unit checking, sparse Gaussian polymorphic unit unification, and user-facet law
+//! integration (`R6-01a/unit-check`, `design/04-04 §2.1–§2.5, §4.1, §4.6–§4.13`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check.rs
+
+import check.unit_check.ast_bridge as ab;
+
+import check.unit_check.ast_bridge_a as ab_a;
+
+import check.unit_check.attach as att;
+
+import check.unit_check.bidir as bd;
+
+import check.unit_check.bidir_eval as be;
+
+import check.unit_check.convert_a as cv_a;
+
+import check.unit_check.model as md;
+
+import check.unit_check.model_a as md_a;
+
+import check.unit_check.ops as uo;
+
+import check.unit_check.ops_bin_a as ub_a;
+
+import check.unit_check.poly as pl;
+
+import check.unit_check.poly_call as pc;
+
+import check.unit_check.user_facet as uf;
+
+import diag.model.{DiagDoc};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{Unit, UnitError};
+
+import intern.interner as ast_it_m;
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Re-exported checking environment (`md_a.UnitCheckEnv`).
+type UnitCheckEnv = md_a.UnitCheckEnv;
+
+/// Re-exported quantity type (`md_a.QuantityType`).
+type QuantityType = md_a.QuantityType;
+
+/// Re-exported unit provenance (`md_a.UnitOrigin`).
+type UnitOrigin = md_a.UnitOrigin;
+
+/// Re-exported `assumedUnits` position (`md_a.AssumedUnitPosition`).
+type AssumedUnitPosition = md_a.AssumedUnitPosition;
+
+/// Re-exported `assumedUnits` propagation op (`md_a.AssumedFlagOp`).
+type AssumedFlagOp = md_a.AssumedFlagOp;
+
+/// Re-exported rescaling site (`md.RescaleSite`).
+type RescaleSite = md.RescaleSite;
+
+/// Re-exported concrete function signature (`md.UnitFnSig`).
+type UnitFnSig = md.UnitFnSig;
+
+/// Re-exported declaration annotation (`att.UnitDeclAnnotation`).
+type UnitDeclAnnotation = att.UnitDeclAnnotation;
+
+/// Re-exported checked rescale (`cv_a.CheckedRescale`).
+type CheckedRescale = cv_a.CheckedRescale;
+
+/// Re-exported checked conversion (`cv_a.CheckedConversion`).
+type CheckedConversion = cv_a.CheckedConversion;
+
+/// Re-exported checked comparison (`cv_a.CheckedComparison`).
+type CheckedComparison = cv_a.CheckedComparison;
+
+/// Re-exported unary unit operator (`uo.UnaryUnitOp`).
+type UnaryUnitOp = uo.UnaryUnitOp;
+
+/// Re-exported binary unit operator (`ub_a.BinaryUnitOp`).
+type BinaryUnitOp = ub_a.BinaryUnitOp;
+
+/// Re-exported ternary unit operator (`uo.TernaryUnitOp`).
+type TernaryUnitOp = uo.TernaryUnitOp;
+
+/// Re-exported polymorphic unit scheme (`pl.PolyUnitScheme`).
+type PolyUnitScheme = pl.PolyUnitScheme;
+
+/// Re-exported polymorphic unifier (`pl.PolyUnitUnifier`).
+type PolyUnitUnifier = pl.PolyUnitUnifier;
+
+/// Re-exported instantiated call (`pl.InstantiatedCall`).
+type InstantiatedCall = pl.InstantiatedCall;
+
+/// Re-exported unit arena (`bd.UnitArena`).
+type UnitArena = bd.UnitArena;
+
+/// Re-exported unit checking context (`bd.UnitCheckContext`).
+type UnitCheckContext = bd.UnitCheckContext;
+
+/// Re-exported bidirectional check mode (`bd.UnitCheckMode`).
+type UnitCheckMode = bd.UnitCheckMode;
+
+/// Re-exported checked expression (`bd.CheckedUnitExpr`).
+type CheckedUnitExpr = bd.CheckedUnitExpr;
+
+/// Re-exported checked function (`bd.CheckedUnitFn`).
+type CheckedUnitFn = bd.CheckedUnitFn;
+
+/// Re-exported AST unit check report (`ab_a.AstUnitCheckReport`).
+type AstUnitCheckReport = ab_a.AstUnitCheckReport;
+
+/// Re-exported user facet checker (`uf.UserFacetChecker`).
+type UserFacetChecker = uf.UserFacetChecker;
+
+/// Re-exported facet read stage (`uf.FacetReadStage`).
+type FacetReadStage = uf.FacetReadStage;
+
+/// Builds a prelude-loaded [UnitCheckEnv] (`948` prelude units, `24` prelude facets).
+///
+/// ## Params
+/// - [interner]: Domains unit interner.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner))` or `#err(UnitError)`.
+unit_check_env_with_prelude(interner: StringInterner) -> #ok((UnitCheckEnv, StringInterner))
+  | #err(UnitError) = md_a.unit_env_with_prelude(interner);
+
+/// Resolves a `UnitText` string using [env].
+///
+/// ## Params
+/// - [env]: Checking environment.
+/// - [text]: Compile-time `UnitText`.
+/// - [interner]: Domains interner.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, Unit))` or `#err(DiagDoc)`.
+unit_check_resolve_text(env: UnitCheckEnv, text: Utf8String, interner: StringInterner, span: Span) -> #ok(
+  (UnitCheckEnv, StringInterner, Unit),
+)
+  | #err(DiagDoc) = md.unit_env_resolve_text(env, text, interner, span);
+
+/// Facade entry checking a `UnitArena` expression bidirectionally.
+///
+/// ## Params
+/// - [env]: Checking environment.
+/// - [arena]: Expression arena.
+/// - [ctx]: Checking context.
+/// - [root]: Root expression handle.
+/// - [mode]: Checking mode.
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, CheckedUnitExpr))` or `#err(DiagDoc)`.
+unit_check_expr(
+  env: UnitCheckEnv,
+  arena: UnitArena,
+  ctx: UnitCheckContext,
+  root: bd.UnitExprId,
+  mode: UnitCheckMode,
+  interner: StringInterner,
+) -> #ok((UnitCheckEnv, StringInterner, CheckedUnitExpr)) | #err(DiagDoc) = be.check_unit_expr(
+  env,
+  arena,
+  ctx,
+  root,
+  mode,
+  interner,
+);
+
+/// Facade entry checking an explicit `.to(target_text)` conversion.
+///
+/// ## Params
+/// - [env]: Checking environment.
+/// - [src]: Source quantity.
+/// - [target_text]: Target `UnitText`.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, CheckedConversion))` or `#err(DiagDoc)`.
+unit_check_explicit_to(
+  env: UnitCheckEnv,
+  src: QuantityType,
+  target_text: Utf8String,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((UnitCheckEnv, StringInterner, CheckedConversion)) | #err(DiagDoc) = cv_a.check_explicit_to(
+  env,
+  src,
+  target_text,
+  interner,
+  span,
+);
+
+/// Facade entry checking a polymorphic call instantiation.
+///
+/// ## Params
+/// - [env]: Checking environment.
+/// - [scheme]: Generalized scheme.
+/// - [args]: Concrete argument quantities.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(InstantiatedCall)` or `#err(DiagDoc)`.
+unit_check_instantiate_poly(
+  env: UnitCheckEnv,
+  scheme: PolyUnitScheme,
+  args: [QuantityType],
+  interner: StringInterner,
+  span: Span,
+) -> #ok(InstantiatedCall) | #err(DiagDoc) = pc.instantiate_poly_call(env, scheme, args, interner, span);
+
+/// Facade entry instantiating a prelude-seeded [UserFacetChecker].
+///
+/// ## Params
+/// - [env]: Checking environment owning `FacetRegistry`.
+///
+/// ## Returns
+/// Prelude-seeded [UserFacetChecker].
+unit_check_user_facets(env: UnitCheckEnv) -> UserFacetChecker = uf.user_facet_checker_with_prelude(
+  env.facets,
+);
+
+/// Facade entry auditing all surface AST unit facets and annotations across [top_decls].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [ast_it]: AST string interner.
+/// - [unit_it]: Domains unit interner.
+///
+/// ## Returns
+/// Triple `(UnitCheckEnv, StringInterner, AstUnitCheckReport)`.
+unit_check_ast_annotations(
+  env: UnitCheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  ast_it: AstInterner,
+  unit_it: StringInterner,
+) -> (UnitCheckEnv, StringInterner, AstUnitCheckReport) = ab.check_ast_unit_annotations(
+  env,
+  ast,
+  top_decls,
+  ast_it,
+  unit_it,
+);

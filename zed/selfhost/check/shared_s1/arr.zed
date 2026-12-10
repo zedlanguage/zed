@@ -1,0 +1,299 @@
+//! Linear-ownership array helpers, deterministic sorting/deduplication, and UTF-8 string utilities shared
+//! across `zed/selfhost/check/` facet/domain checker modules.
+//!
+//! Imports `ds.id` and `span.types` directly so hot loops keep `RC=1` in-place `.set` reuse with zero
+//! quadratic copies and zero ambient host capabilities (`PortCaps = []`).
+
+import ds.id.{int_to_str, set_bool, set_int, set_str};
+
+/// Formats an arbitrary signed integer as canonical base-10 decimal text.
+///
+/// ## Params
+/// - [n]: Signed integer to render.
+///
+/// ## Returns
+/// Canonical decimal string.
+s1_int_to_str(n: int) -> Utf8String = int_to_str(n);
+
+/// Linear-ownership `RC=1` in-place integer array update.
+///
+/// ## Params
+/// - [xs]: Owned integer array.
+/// - [idx]: Target index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array with `xs[idx] = val` when in range, else [xs].
+s1_set_int(xs: [int], idx: int, val: int) -> [int] = set_int(xs, idx, val);
+
+/// Linear-ownership `RC=1` in-place boolean array update.
+///
+/// ## Params
+/// - [xs]: Owned boolean array.
+/// - [idx]: Target index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array with `xs[idx] = val` when in range, else [xs].
+s1_set_bool(xs: [bool], idx: int, val: bool) -> [bool] = set_bool(xs, idx, val);
+
+/// Linear-ownership `RC=1` in-place string array update.
+///
+/// ## Params
+/// - [xs]: Owned string array.
+/// - [idx]: Target index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array with `xs[idx] = val` when in range, else [xs].
+s1_set_str(xs: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] = set_str(xs, idx, val);
+
+/// Compares two UTF-8 strings lexicographically by unsigned byte order (`-1`, `0`, `1`).
+///
+/// ## Params
+/// - [a]: Left string.
+/// - [b]: Right string.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+s1_str_cmp(a: Utf8String, b: Utf8String) -> int {
+  la = a.byte_len;
+  lb = b.byte_len;
+  lim = min(la, lb);
+  ord = loop i {
+    initial .res = 0;
+    while i < lim && res == 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
+    if ba < bb {
+      res' = -1;
+    } else if ba > bb {
+      res' = 1;
+    };
+  }.res;
+  if ord != 0 { ord } else if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+/// Joins an array of strings with separator [sep] in linear time.
+///
+/// ## Params
+/// - [parts]: Ordered strings to concatenate.
+/// - [sep]: Separator inserted between adjacent items.
+///
+/// ## Returns
+/// Joined UTF-8 string.
+s1_join_strs(parts: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
+  initial .out = "";
+  while i < parts.len;
+  item = parts[i] else #outOfBounds -> "";
+  out' = if i == 0 then item else out ++ sep ++ item;
+}.out;
+
+/// Checks whether [xs] contains integer [target].
+///
+/// ## Params
+/// - [xs]: Integer array to scan.
+/// - [target]: Integer value to locate.
+///
+/// ## Returns
+/// `true` iff [target] appears in [xs].
+s1_contains_int(xs: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  v = xs[i] else #outOfBounds -> 0;
+  if v == target {
+    found' = true;
+  };
+}.found;
+
+/// Appends [target] to [xs] only when absent.
+///
+/// ## Params
+/// - [xs]: Existing integer array.
+/// - [target]: Candidate integer to insert.
+///
+/// ## Returns
+/// Updated array containing [target].
+s1_push_unique_int(xs: [int], target: int) -> [int] = if s1_contains_int(xs, target) { xs } else {
+  xs.push(target)
+};
+
+/// Checks whether [xs] contains string [target].
+///
+/// ## Params
+/// - [xs]: String array to scan.
+/// - [target]: String value to locate.
+///
+/// ## Returns
+/// `true` iff [target] appears in [xs].
+s1_contains_str(xs: [Utf8String], target: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  v = xs[i] else #outOfBounds -> "";
+  if v == target {
+    found' = true;
+  };
+}.found;
+
+/// Appends [target] to [xs] only when absent.
+///
+/// ## Params
+/// - [xs]: Existing string array.
+/// - [target]: Candidate string to insert.
+///
+/// ## Returns
+/// Updated array containing [target].
+s1_push_unique_str(xs: [Utf8String], target: Utf8String) -> [Utf8String] = if s1_contains_str(xs, target) {
+  xs
+} else { xs.push(target) };
+
+/// Merges two ascending integer slices `[lo..mid]` and `[mid..hi]` during bottom-up merge sort.
+///
+/// ## Params
+/// - [src]: Source array.
+/// - [lo]: Start index.
+/// - [mid]: Middle split index.
+/// - [hi]: Exclusive end index.
+///
+/// ## Returns
+/// Merged sorted slice of length `hi - lo`.
+local merge_int_runs(src: [int], lo: int, mid: int, hi: int) -> [int] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .out: [int] = [];
+  while i < mid || j < hi;
+  if i < mid && (j >= hi || (src[i] else #outOfBounds -> 0) <= (src[j] else #outOfBounds -> 0)) {
+    out' = out.push(src[i] else #outOfBounds -> 0);
+    i' = i + 1;
+  } else {
+    out' = out.push(src[j] else #outOfBounds -> 0);
+    j' = j + 1;
+  };
+}.out;
+
+/// Sorts an integer array in ascending order using iterative $O(n \log n)$ bottom-up merge sort.
+///
+/// ## Params
+/// - [xs]: Input integer array.
+///
+/// ## Returns
+/// New ascending sorted array.
+s1_sort_ints(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < n;
+    next_arr = loop {
+      initial lo = 0;
+      initial .acc: [int] = [];
+      while lo < n;
+      mid = min(lo + width, n);
+      hi = min(lo + width * 2, n);
+      run = merge_int_runs(cur, lo, mid, hi);
+      acc' = acc.concat(run);
+      lo' = hi;
+    }.acc;
+    cur' = next_arr;
+    width' = width * 2;
+  }.cur
+};
+
+/// Sorts and deduplicates an integer array in $O(n \log n)$ time.
+///
+/// ## Params
+/// - [xs]: Input integer array.
+///
+/// ## Returns
+/// Strictly ascending deduplicated integer array.
+s1_sort_dedup_ints(xs: [int]) -> [int] {
+  sorted = s1_sort_ints(xs);
+  loop i {
+    initial .out: [int] = [];
+    while i < sorted.len;
+    v = sorted[i] else #outOfBounds -> 0;
+    keep = if out.len == 0 { true } else { (out[out.len - 1] else #outOfBounds -> v) != v };
+    if keep {
+      out' = out.push(v);
+    };
+  }.out
+}
+
+/// Merges two ascending string slices `[lo..mid]` and `[mid..hi]` during bottom-up merge sort.
+///
+/// ## Params
+/// - [src]: Source string array.
+/// - [lo]: Start index.
+/// - [mid]: Middle split index.
+/// - [hi]: Exclusive end index.
+///
+/// ## Returns
+/// Merged sorted string slice of length `hi - lo`.
+local merge_str_runs(src: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .out: [Utf8String] = [];
+  while i < mid || j < hi;
+  take_left = if i < mid {
+    if j >= hi { true } else {
+      a = src[i] else #outOfBounds -> "";
+      b = src[j] else #outOfBounds -> "";
+      s1_str_cmp(a, b) <= 0
+    }
+  } else { false };
+  if take_left {
+    out' = out.push(src[i] else #outOfBounds -> "");
+    i' = i + 1;
+  } else {
+    out' = out.push(src[j] else #outOfBounds -> "");
+    j' = j + 1;
+  };
+}.out;
+
+/// Sorts a string array lexicographically in $O(n \log n)$ time.
+///
+/// ## Params
+/// - [xs]: Input string array.
+///
+/// ## Returns
+/// Ascending sorted string array.
+s1_sort_strs(xs: [Utf8String]) -> [Utf8String] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < n;
+    next_arr = loop {
+      initial lo = 0;
+      initial .acc: [Utf8String] = [];
+      while lo < n;
+      mid = min(lo + width, n);
+      hi = min(lo + width * 2, n);
+      run = merge_str_runs(cur, lo, mid, hi);
+      acc' = acc.concat(run);
+      lo' = hi;
+    }.acc;
+    cur' = next_arr;
+    width' = width * 2;
+  }.cur
+};
+
+/// Sorts and deduplicates a string array in $O(n \log n)$ time.
+///
+/// ## Params
+/// - [xs]: Input string array.
+///
+/// ## Returns
+/// Strictly ascending deduplicated string array.
+s1_sort_dedup_strs(xs: [Utf8String]) -> [Utf8String] {
+  sorted = s1_sort_strs(xs);
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < sorted.len;
+    v = sorted[i] else #outOfBounds -> "";
+    keep = if out.len == 0 { true } else { (out[out.len - 1] else #outOfBounds -> v) != v };
+    if keep {
+      out' = out.push(v);
+    };
+  }.out
+}

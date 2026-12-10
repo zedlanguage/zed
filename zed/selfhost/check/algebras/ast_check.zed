@@ -1,0 +1,282 @@
+//! Strictly iterative $O(|\text{AST}|)$ surface Zed AST checker for division algebras (`complex(T)`,
+//! `quat(T)`, `oct(T)`), whole-algebra physical units, non-commutative `/` and non-associative `>< (*)`
+//! guards, real-vs-complex elementary functions, and exact integer domains (`design/04-05 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras/ast_check.rs
+
+import check.algebras.ast_check_expr.{eval_decl_body_iter};
+
+import check.algebras.ast_check_walk.{lower_ast_algebra_type};
+
+import check.algebras.ast_check_walk_a.{
+  AstAlgebraCheckReport,
+  AstBindingType,
+  ast_alg_report_empty,
+  check_binding_annotation,
+};
+
+import check.algebras.model.{AlgebraType};
+
+import check.algebras.ops_a.{opt_unit_eq};
+
+import check.shared_s1.effects.{unwrap_decl_id};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import domains.interval.{Interval, iv_eq};
+
+import domains.units.ext_intern as unit_it_m;
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Structural equality for `AlgebraType`.
+///
+/// ## Params
+/// - [a]: Left algebra type.
+/// - [b]: Right algebra type.
+///
+/// ## Returns
+/// `true` iff kind, carrier, and unit match.
+local alg_ty_eq(a: AlgebraType, b: AlgebraType) -> bool = a.kind == b.kind
+  && a.carrier == b.carrier
+  && opt_unit_eq(a.unit, b.unit);
+
+/// Structural equality for optional `Interval`.
+///
+/// ## Params
+/// - [a]: Left optional interval.
+/// - [b]: Right optional interval.
+///
+/// ## Returns
+/// `true` iff both match.
+local opt_iv_eq(a: Interval | #none, b: Interval | #none) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  ia -> match b { #none -> false, ib -> iv_eq(ia, ib) },
+};
+
+/// Structural equality for optional `AstBindingType`.
+///
+/// ## Params
+/// - [a]: Left optional binding type.
+/// - [b]: Right optional binding type.
+///
+/// ## Returns
+/// `true` iff both match.
+local opt_binding_eq(a: AstBindingType | #none, b: AstBindingType | #none) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  #algebra(ta, ia) -> match b { #algebra(tb, ib) -> alg_ty_eq(ta, tb) && opt_iv_eq(ia, ib), _ -> false },
+  #array(ta, la) -> match b { #array(tb, lb) -> alg_ty_eq(ta, tb) && la == lb, _ -> false },
+};
+
+/// State threaded while collecting top-level function return types.
+///
+/// ## Fields
+/// - [e]: Unit checking environment.
+/// - [ui]: Domains unit interner.
+/// - [rets]: Return type map keyed by `(name.raw, arity)`.
+local struct FnRetScan { e: UnitCheckEnv, ui: UnitInterner, rets: Map((int, int), AstBindingType | #none) }
+
+/// Collects top-level function return types keyed by `(name.raw, arity)`.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [ast_it]: AST interner.
+///
+/// ## Returns
+/// Triple `(env, unit_it, fn_rets_map)`.
+local collect_top_fn_rets(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  top_decls: [DeclId],
+  ast_it: AstInterner,
+) -> (UnitCheckEnv, UnitInterner, Map((int, int), AstBindingType | #none)) {
+  scan = loop i {
+    initial .st = FnRetScan(e: env, ui: unit_it, rets: Map());
+    while i < top_decls.len;
+    id = unwrap_decl_id(ast, top_decls[i] else #outOfBounds -> 0);
+    st' = match arena_decl(ast, id) {
+      #function(f) -> {
+        (e1, ui1, ret, _) = match f.ret_ty {
+          #none -> (st.e, st.ui, #none, ast_alg_report_empty()),
+          tid -> lower_ast_algebra_type(st.e, st.ui, ast, tid, ast_it, ast_alg_report_empty()),
+        };
+        key = (f.name.raw, f.params.len);
+        next_rets = if st.rets.contains(key) {
+          prev = st.rets.get(key) else #notFound -> #none;
+          if !opt_binding_eq(prev, ret) then st.rets.set(key, #none) else st.rets
+        } else { st.rets.set(key, ret) };
+        FnRetScan(e: e1, ui: ui1, rets: next_rets)
+      },
+      _ -> st,
+    };
+  }.st;
+  (scan.e, scan.ui, scan.rets)
+}
+
+/// Lowers parameter types into a local binding map for a function or method body.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [params]: Parameter declarations.
+/// - [top_bindings]: Enclosing top-level bindings.
+/// - [ast_it]: AST interner.
+/// - [report]: Current check report.
+///
+/// ## Returns
+/// 4-tuple `(env, unit_it, locals, report)`.
+local lower_callable_params(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  params: [Param],
+  top_bindings: Map(int, AstBindingType),
+  ast_it: AstInterner,
+  report: AstAlgebraCheckReport,
+) -> (UnitCheckEnv, UnitInterner, Map(int, AstBindingType), AstAlgebraCheckReport) {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  res = loop i {
+    initial .acc = (env, unit_it, top_bindings, report);
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    acc' = match p.ty {
+      #none -> acc,
+      tid -> {
+        (e1, u1, b_opt, r1) = lower_ast_algebra_type(acc[0], acc[1], ast, tid, ast_it, acc[3]);
+        loc1 = match b_opt { #none -> acc[2], bty -> acc[2].set(p.name.raw, bty) };
+        (e1, u1, loc1, r1)
+      },
+    };
+  }.acc;
+  res
+}
+
+/// Checks one top-level declaration and updates top-level bindings and report.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [raw_id]: Top-level declaration handle.
+/// - [top_bindings]: Active top-level binding map.
+/// - [fn_rets]: Collected top-level function return map.
+/// - [ast_it]: AST interner.
+/// - [report]: Current check report.
+///
+/// ## Returns
+/// 4-tuple `(env, unit_it, top_bindings, report)`.
+local check_one_top_decl(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  raw_id: DeclId,
+  top_bindings: Map(int, AstBindingType),
+  fn_rets: Map((int, int), AstBindingType | #none),
+  ast_it: AstInterner,
+  report: AstAlgebraCheckReport,
+) -> (UnitCheckEnv, UnitInterner, Map(int, AstBindingType), AstAlgebraCheckReport) {
+  id = unwrap_decl_id(ast, raw_id);
+  rep0 = report with { checked_decls = report.checked_decls + 1 };
+  sp = match arena_decl_span(ast, id) { #none -> span_synthetic(), s -> s };
+  match arena_decl(ast, id) {
+    #function(f) -> {
+      (e1, u1, loc, r1) = lower_callable_params(env, unit_it, ast, f.params, top_bindings, ast_it, rep0);
+      (e2, u2, _bt, r2) = eval_decl_body_iter(e1, u1, ast, f.body, loc, fn_rets, ast_it, r1);
+      (e2, u2, top_bindings, r2)
+    },
+    #method(m) -> {
+      (e1, u1, loc, r1) = lower_callable_params(env, unit_it, ast, m.params, top_bindings, ast_it, rep0);
+      (e2, u2, _bt, r2) = eval_decl_body_iter(e1, u1, ast, m.body, loc, fn_rets, ast_it, r1);
+      (e2, u2, top_bindings, r2)
+    },
+    #bind(b) -> {
+      (e1, u1, val_ty, r1) = eval_decl_body_iter(
+        env,
+        unit_it,
+        ast,
+        b.value,
+        top_bindings,
+        fn_rets,
+        ast_it,
+        rep0,
+      );
+      (e2, u2, ann_ty, r2) = match b.ty {
+        #none -> (e1, u1, #none, r1),
+        tid -> lower_ast_algebra_type(e1, u1, ast, tid, ast_it, r1),
+      };
+      r3 = check_binding_annotation(e2, u2, ann_ty, val_ty, sp, r2);
+      chosen = match ann_ty { #none -> val_ty, a -> a };
+      tb1 = match chosen {
+        #none -> top_bindings,
+        ch -> loop i {
+          initial .m = top_bindings;
+          while i < b.targets.len;
+          t_opt = b.targets[i] else #outOfBounds -> #none;
+          m' = match t_opt { #name(sym) -> m.set(sym.raw, ch), _ -> m };
+        }.m,
+      };
+      (e2, u2, tb1, r3)
+    },
+    #expr(e) -> {
+      (e1, u1, _bt, r1) = eval_decl_body_iter(env, unit_it, ast, e, top_bindings, fn_rets, ast_it, rep0);
+      (e1, u1, top_bindings, r1)
+    },
+    _ -> (env, unit_it, top_bindings, rep0),
+  }
+}
+
+/// Iteratively checks every top-level declaration in [ast] for division-algebra rules (`O(|AST|)`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [ast_it]: AST string interner.
+/// - [unit_it]: Domains unit interner.
+///
+/// ## Returns
+/// Triple `(updated_env, updated_unit_it, AstAlgebraCheckReport)`.
+check_ast_algebras(
+  env: UnitCheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  ast_it: AstInterner,
+  unit_it: UnitInterner,
+) -> (UnitCheckEnv, UnitInterner, AstAlgebraCheckReport) {
+  (e0, u0, fn_rets) = collect_top_fn_rets(env, unit_it, ast, top_decls, ast_it);
+  done = loop i {
+    initial .e = e0;
+    initial .ui = u0;
+    initial .tb: Map(int, AstBindingType) = Map();
+    initial .rep = ast_alg_report_empty();
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> 0;
+    (e1, u1, tb1, r1) = check_one_top_decl(e, ui, ast, raw_id, tb, fn_rets, ast_it, rep);
+    e' = e1;
+    ui' = u1;
+    tb' = tb1;
+    rep' = r1;
+  };
+  (done.e, done.ui, done.rep)
+}

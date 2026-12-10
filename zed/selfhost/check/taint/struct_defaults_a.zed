@@ -1,0 +1,430 @@
+//! Canonical `DeclId`-keyed struct declaration collection, `$O(F)` sibling-field default node interning,
+//! call-graph edge wiring, and constructor slot mapping (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/struct_defaults.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.struct_table.{
+  FlattenedStructField,
+  UnitStructIndex,
+  supplied_struct_fields,
+  unit_struct_index_expand,
+};
+
+import check.shared_s1.typed_ctx.{resolved_decl_def, resolved_expr_lookup};
+
+import check.taint.env_arena_a.{MappedArgSlot, SlotSetId, arena_alloc_slots, mapped_arg_slot_plain};
+
+import check.taint.hof_carry.{apply_captured_outer};
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join};
+
+import check.taint.param_mask.{
+  outer_captures_empty,
+  outer_captures_join,
+  param_mask_bits,
+  param_mask_empty,
+  param_mask_is_empty,
+  param_mask_union,
+};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_intern_node_with_parent};
+
+import check.taint.sink_flow_a.{
+  CallableMeta,
+  ParamTaintInfo,
+  StructDefaultExprRec,
+  TaintSummary,
+  binder_def_key,
+  sentinel_param_taint_info,
+  struct_field_key,
+  taint_summary_clean,
+  taint_summary_effective,
+};
+
+import check.taint.transfer_a.{TaintVal, extract_ast_type_taint, taint_val_clean, taint_val_effective};
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
+
+import ds.id.{NodeId};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.decl_item.{StructField, StructFieldImport, StructFieldTyped};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Resolves struct constructor callee [callee] to its canonical `DeclId`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [callee]: Callee expression handle.
+///
+/// ## Returns
+/// Canonical `DeclId` or `#none`.
+resolve_struct_ctor_decl(b: TaintBuilder, callee: ExprId) -> DeclId | #none = match resolved_expr_lookup(
+  b.resolved,
+  callee,
+) {
+  #resSingle(def_id) -> b.flows.struct_decl_by_def.get(def_id.raw) else #notFound -> #none,
+  #none -> match arena_expr(b.ast, callee) {
+    #name(s) -> b.flows.struct_decl_by_unique_sym.get(s.raw) else #notFound -> #none,
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Interns a synthetic callable node for a struct field default expression in `$O(1)`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [struct_decl]: Canonical struct `DeclId`.
+/// - [struct_sym]: Struct name symbol.
+/// - [field_sym]: Field name symbol.
+/// - [def_expr]: Default expression handle.
+/// - [declared_taint]: Optional declared field taint bound.
+/// - [field_span]: Field span.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+///
+/// ## Returns
+/// `(next_b, dnid)` pair.
+intern_struct_field_default_node(
+  b: TaintBuilder,
+  struct_decl: DeclId,
+  struct_sym: SymId,
+  field_sym: SymId,
+  def_expr: ExprId,
+  declared_taint: TaintSet | #none,
+  field_span: Span,
+  in_cs: bool,
+) -> (TaintBuilder, int) {
+  sname = match interner_resolve(b.interner, struct_sym) { #none -> "struct", s -> s };
+  fname = match interner_resolve(b.interner, field_sym) { #none -> "field", s -> s };
+  sp = match arena_expr_span(b.ast, def_expr) { #none -> span_synthetic(), s -> s };
+  meta = CallableMeta(
+    key: #structFieldDefaultKey(struct_decl, field_sym),
+    name: sname ++ "." ++ fname,
+    span: sp,
+    body: def_expr,
+    extra_exprs: [],
+    params: [],
+    param_name_to_idx: Map(),
+    is_value_bind: false,
+    is_sanitizer: false,
+    in_cryptosafe: in_cs,
+    is_foreign_source: false,
+    declared_annot_taint: #none,
+    declared_ret_taint: declared_taint,
+    ret_span: field_span,
+  );
+  (b1, nid) = taint_builder_intern_node_with_parent(b, meta, #none);
+  k = struct_field_key(struct_decl, field_sym);
+  b2 = b1 with { flows = b1.flows with { struct_default_nodes = b1.flows.struct_default_nodes.set(k, nid) } };
+  (b2, nid)
+}
+
+/// Collects one typed struct field's metadata and optional default node on struct [did].
+///
+/// ## Params
+/// - [cur]: Taint builder.
+/// - [did]: Struct `DeclId`.
+/// - [name]: Struct name symbol.
+/// - [tf]: Typed struct field node.
+/// - [fidx]: Field index.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [ew]: Expression collection worklist.
+///
+/// ## Returns
+/// Triple `(next_b, ParamTaintInfo, next_expr_work)`.
+local collect_typed_struct_field(
+  cur: TaintBuilder,
+  did: DeclId,
+  name: SymId,
+  tf: StructFieldTyped,
+  fidx: int,
+  in_cs: bool,
+  ew: [(ExprId, bool, int | #none)],
+) -> (TaintBuilder, ParamTaintInfo, [(ExprId, bool, int | #none)]) {
+  def_id: int | #none = match cur.binder_defs.get(binder_def_key(tf.name, tf.span)) {
+    #notFound -> #none,
+    d -> d.raw,
+  };
+  cur1 = match def_id {
+    #none -> cur,
+    dr -> cur with {
+      struct_field_def_idx = cur.struct_field_def_idx.set(
+        s1_int_to_str(did) ++ ":" ++ s1_int_to_str(dr),
+        fidx,
+      ),
+    },
+  };
+  (lat2, declared) = extract_ast_type_taint(cur1.ast, tf.ty, cur1.interner, cur1.lattice);
+  cur2 = cur1 with { lattice = lat2 };
+  (cur3, dnid_opt, ew2) = match tf.default {
+    #none -> (cur2, #none, ew),
+    def_e -> {
+      (cx, dnid) = intern_struct_field_default_node(
+        cur2,
+        did,
+        name,
+        tf.name,
+        def_e,
+        declared,
+        tf.span,
+        in_cs,
+      );
+      rec = StructDefaultExprRec(decl_id: did, field: tf.name, def_expr: def_e, dnid:);
+      cx2 = cx with {
+        struct_default_owner = cx.struct_default_owner.set(dnid, (did, fidx)),
+        flows = cx.flows with { struct_default_exprs = cx.flows.struct_default_exprs.push(rec) },
+      };
+      (cx2, dnid, ew.push((def_e, in_cs, dnid)))
+    },
+  };
+  pdef = cur3.binder_defs.get(binder_def_key(tf.name, tf.span)) else #notFound -> #none;
+  info = ParamTaintInfo(
+    name: tf.name,
+    def_id: pdef,
+    declared_taint: declared,
+    default_expr: tf.default,
+    default_nid: dnid_opt,
+    span: tf.span,
+  );
+  (cur3, info, ew2)
+}
+
+/// Collects struct field metadata, field default nodes, and expanded field origins for struct [did].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [did]: Inner struct `DeclId`.
+/// - [raw_did]: Outer possibly-annotated `DeclId`.
+/// - [name]: Struct name symbol.
+/// - [fields]: Raw struct fields.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [struct_table]: Unit struct index.
+/// - [expr_work]: Expression collection worklist.
+///
+/// ## Returns
+/// `(next_b, next_expr_work)` pair.
+collect_struct_decl(
+  b: TaintBuilder,
+  did: DeclId,
+  raw_did: DeclId,
+  name: SymId,
+  fields: [StructField],
+  in_cs: bool,
+  struct_table: UnitStructIndex,
+  expr_work: [(ExprId, bool, int | #none)],
+) -> (TaintBuilder, [(ExprId, bool, int | #none)]) {
+  def_opt = match resolved_decl_def(b.resolved, did) {
+    #none -> resolved_decl_def(b.resolved, raw_did),
+    d -> d,
+  };
+  f0 = match def_opt {
+    #none -> b.flows,
+    d -> b.flows with { struct_decl_by_def = b.flows.struct_decl_by_def.set(d.raw, did) },
+  };
+  uniq_val: DeclId | #none = if f0.struct_decl_by_unique_sym.contains(name.raw) then #none else did;
+  b0 = b with {
+    flows = f0 with { struct_decl_by_unique_sym = f0.struct_decl_by_unique_sym.set(name.raw, uniq_val) },
+  };
+  def_imp: StructField = #import(StructFieldImport(path: [], args: [], span: span_synthetic()));
+  fscan = loop i {
+    initial .cur = b0;
+    initial .metas: [ParamTaintInfo] = [];
+    initial .ew = expr_work;
+    while i < fields.len;
+    (nc, nm, ne) = match fields[i] else #outOfBounds -> def_imp {
+      #import(_) -> (cur, metas, ew),
+      #typed(tf) -> {
+        (c1, info, ew2) = collect_typed_struct_field(cur, did, name, tf, metas.len, in_cs, ew);
+        (c1, metas.push(info), ew2)
+      },
+    };
+    cur' = nc;
+    metas' = nm;
+    ew' = ne;
+  };
+  flat = unit_struct_index_expand(struct_table, did);
+  def_ff = FlattenedStructField(
+    owner_decl: 0,
+    owner_struct: SymId(raw: 0),
+    is_local: false,
+    name: SymId(raw: 0),
+    ty: 0,
+    default_expr: #none,
+    span: span_synthetic(),
+    from_import: false,
+  );
+  fl = loop j {
+    initial .order: [SymId] = [];
+    initial .orig = fscan.cur.flows.struct_field_origin;
+    while j < flat.len;
+    ff = flat[j] else #outOfBounds -> def_ff;
+    order' = order.push(ff.name);
+    orig' = orig.set(struct_field_key(did, ff.name), (ff.owner_decl, ff.name));
+  };
+  b_final = fscan.cur with {
+    struct_fields_meta = fscan.cur.struct_fields_meta.set(did, fscan.metas),
+    flows = fscan.cur.flows with {
+      struct_field_order = fscan.cur.flows.struct_field_order.set(did, fl.order),
+      struct_field_origin = fl.orig,
+    },
+  };
+  (b_final, fscan.ew)
+}
+
+/// Wires call-graph edges from [caller] to omitted struct field default nodes.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [callee]: Constructor callee expression.
+/// - [args]: Constructor call arguments.
+/// - [caller]: Caller graph node index.
+/// - [gb]: Call graph builder.
+///
+/// ## Returns
+/// Updated [DiGraphBuilder].
+wire_omitted_struct_default_edges(
+  b: TaintBuilder,
+  callee: ExprId,
+  args: [CallArg],
+  caller: int,
+  gb: DiGraphBuilder,
+) -> DiGraphBuilder = match resolve_struct_ctor_decl(b, callee) {
+  #none -> gb,
+  struct_decl -> match b.flows.struct_field_order.get(struct_decl) {
+    #notFound -> gb,
+    order -> {
+      supplied = supplied_struct_fields(order, args);
+      loop i {
+        initial .g = gb;
+        while i < order.len;
+        fname = order[i] else #outOfBounds -> SymId(raw: 0);
+        if !supplied.contains(fname.raw) {
+          g' = match b.flows.struct_field_origin.get(struct_field_key(struct_decl, fname)) {
+            #notFound -> g,
+            orig -> match b.flows.struct_default_nodes.get(struct_field_key(orig[0], orig[1])) {
+              #notFound -> g,
+              dnid -> digraph_builder_add_edge(g, NodeId(raw: caller), NodeId(raw: dnid)),
+            },
+          };
+        };
+      }.g
+    },
+  },
+};
+
+/// Evaluates the scalar taint of an omitted struct default node [dnid] against preceding [field_slots].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [dnid]: Struct default node index.
+/// - [summaries]: Converged callable summaries.
+/// - [field_slots]: Map from preceding field `SymId.raw` to [MappedArgSlot].
+///
+/// ## Returns
+/// Evaluated [TaintVal].
+eval_struct_default_scalar_val(
+  b: TaintBuilder,
+  dnid: int,
+  summaries: [TaintSummary],
+  field_slots: Map(int, MappedArgSlot),
+) -> TaintVal {
+  sum = summaries[dnid] else #outOfBounds -> taint_summary_clean();
+  ret_mask = b.node_ret_pmask[dnid] else #outOfBounds -> param_mask_empty();
+  acc = if !param_mask_is_empty(ret_mask) {
+    match b.struct_default_owner.get(dnid) {
+      #notFound -> ({
+        val: taint_summary_effective(sum),
+        pmask: param_mask_empty(),
+        outer: outer_captures_empty(),
+        in_sec: taint_set_clean(),
+      }),
+      sp -> {
+        metas: [ParamTaintInfo] = b.struct_fields_meta.get(sp[0]) else #notFound -> [];
+        bits = param_mask_bits(ret_mask);
+        loop i {
+          initial .val = taint_summary_effective(sum);
+          initial .pmask = param_mask_empty();
+          initial .outer = outer_captures_empty();
+          initial .in_sec = taint_set_clean();
+          while i < bits.len;
+          idx = bits[i] else #outOfBounds -> -1;
+          if idx >= 0 && idx < sp[1] && idx < metas.len {
+            p = metas[idx] else #outOfBounds -> sentinel_param_taint_info();
+            (v2, pm2, ou2, is2) = match field_slots.get(p.name.raw) {
+              #notFound -> (val, pmask, outer, in_sec),
+              slot -> (
+                taint_set_join(val, taint_val_effective(slot.val)),
+                param_mask_union(pmask, slot.val.param_mask),
+                outer_captures_join(outer, slot.val.outer),
+                taint_set_join(in_sec, slot.val.secret),
+              ),
+            };
+            val' = v2;
+            pmask' = pm2;
+            outer' = ou2;
+            in_sec' = is2;
+          };
+        }
+      },
+    }
+  } else {
+    {
+      val: taint_summary_effective(sum),
+      pmask: param_mask_empty(),
+      outer: outer_captures_empty(),
+      in_sec: taint_set_clean(),
+    }
+  };
+  tv = TaintVal(
+    val: acc.val,
+    domain: sum.domain_taint,
+    secret: taint_set_join(sum.secret_taint, acc.in_sec),
+    param_mask: acc.pmask,
+    outer: acc.outer,
+  );
+  apply_captured_outer(b, dnid, tv)
+}
+
+/// Allocates preceding field slots `[0..<limit]` for struct default [dnid] in `b.env_arena`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [dnid]: Struct default node index.
+/// - [field_slots]: Evaluated preceding field slots.
+/// - [call_span]: Constructor call span.
+///
+/// ## Returns
+/// `(next_b, SlotSetId)` pair.
+build_struct_default_prev_slots(
+  b: TaintBuilder,
+  dnid: int,
+  field_slots: Map(int, MappedArgSlot),
+  call_span: Span,
+) -> (TaintBuilder, SlotSetId) = match b.struct_default_owner.get(dnid) {
+  #notFound -> (b, SlotSetId(raw: 0)),
+  sp -> {
+    metas: [ParamTaintInfo] = b.struct_fields_meta.get(sp[0]) else #notFound -> [];
+    lim = min(sp[1], metas.len);
+    slots = loop i {
+      initial .out: [MappedArgSlot] = [];
+      while i < lim;
+      p = metas[i] else #outOfBounds -> sentinel_param_taint_info();
+      slot = field_slots.get(p.name.raw)
+        else #notFound -> mapped_arg_slot_plain(#none, #none, taint_val_clean(), call_span);
+      out' = out.push(slot);
+    }.out;
+    (ar2, sid) = arena_alloc_slots(b.env_arena, slots);
+    (b with { env_arena = ar2 }, sid)
+  },
+};

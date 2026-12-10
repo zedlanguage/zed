@@ -1,0 +1,178 @@
+//! Strictly iterative $O(|\text{AST}|)$ surface Zed AST checker for linear algebra: dependent matrix/vector
+//! shapes `[T; d...]`, structured matrix wrappers, Hurwitz 3D/7D `cross`, `einsum`, physical unit algebra,
+//! and structured dispatch plans (`R6-02a/linalg-ops`).
+//!
+//! Mirrors: crates/zed-check/src/linalg/ast_check.rs
+
+import check.linalg.ast_enter_a.{AstLinalgCheckReport, AstLinalgType, ast_linalg_report_empty};
+
+import check.linalg.ast_enter_b.{lower_ast_linalg_type};
+
+import check.linalg.ast_eval.{eval_linalg_body_iter};
+
+import check.shared_s1.effects.{unwrap_decl_id};
+
+import check.tensor.lower_a.{SizeVarScope, size_var_scope_new};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import domains.shapes.unify.{ShapeUnifier, unifier_new};
+
+import domains.units.ext_intern as unit_it_m;
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Seeds callable parameter bindings into a local `Map(int, AstLinalgType)`.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [params]: Parameter list.
+/// - [top_bindings]: Enclosing top-level bindings.
+/// - [ast_it]: AST interner.
+/// - [unifier]: Shape unifier.
+/// - [scope]: Size variable scope.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// 6-tuple `(env, unit_it, unifier, scope, locals, report)`.
+local seed_param_bindings(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  params: [Param],
+  top_bindings: Map(int, AstLinalgType),
+  ast_it: AstInterner,
+  unifier: ShapeUnifier,
+  scope: SizeVarScope,
+  report: AstLinalgCheckReport,
+) -> (UnitCheckEnv, UnitInterner, ShapeUnifier, SizeVarScope, Map(int, AstLinalgType), AstLinalgCheckReport) {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .acc = (env, unit_it, unifier, scope, top_bindings, report);
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    acc' = match p.ty {
+      #none -> acc,
+      tid -> {
+        r = lower_ast_linalg_type(acc[0], acc[1], ast, tid, ast_it, acc[2], acc[3], acc[5]);
+        loc1 = match r[4] { #none -> acc[4], lty -> acc[4].set(p.name.raw, lty) };
+        (r[0], r[1], r[2], r[3], loc1, r[5])
+      },
+    };
+  }.acc
+}
+
+/// Checks one top-level declaration and updates top-level bindings and report.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [raw_id]: Top-level declaration handle.
+/// - [top_bindings]: Active top-level binding map.
+/// - [ast_it]: AST interner.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// 4-tuple `(env, unit_it, top_bindings, report)`.
+local check_top_decl(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  raw_id: DeclId,
+  top_bindings: Map(int, AstLinalgType),
+  ast_it: AstInterner,
+  report: AstLinalgCheckReport,
+) -> (UnitCheckEnv, UnitInterner, Map(int, AstLinalgType), AstLinalgCheckReport) {
+  id = unwrap_decl_id(ast, raw_id);
+  rep0 = report with { checked_decls = report.checked_decls + 1 };
+  u0 = unifier_new();
+  sc0 = size_var_scope_new();
+  match arena_decl(ast, id) {
+    #function(f) -> {
+      p = seed_param_bindings(env, unit_it, ast, f.params, top_bindings, ast_it, u0, sc0, rep0);
+      r = eval_linalg_body_iter(p[0], p[1], ast, f.body, p[4], p[2], p[3], ast_it, p[5]);
+      (r[0], r[1], top_bindings, r[5])
+    },
+    #method(m) -> {
+      p = seed_param_bindings(env, unit_it, ast, m.params, top_bindings, ast_it, u0, sc0, rep0);
+      r = eval_linalg_body_iter(p[0], p[1], ast, m.body, p[4], p[2], p[3], ast_it, p[5]);
+      (r[0], r[1], top_bindings, r[5])
+    },
+    #bind(b) -> {
+      r1 = eval_linalg_body_iter(env, unit_it, ast, b.value, top_bindings, u0, sc0, ast_it, rep0);
+      r2 = match b.ty {
+        #none -> (r1[0], r1[1], r1[2], r1[3], #none, r1[5]),
+        tid -> lower_ast_linalg_type(r1[0], r1[1], ast, tid, ast_it, r1[2], r1[3], r1[5]),
+      };
+      chosen = match r2[4] { #none -> r1[4], a -> a };
+      tb1 = match chosen {
+        #none -> top_bindings,
+        ch -> loop i {
+          initial .m = top_bindings;
+          while i < b.targets.len;
+          t_opt = b.targets[i] else #outOfBounds -> #none;
+          m' = match t_opt { #name(sym) -> m.set(sym.raw, ch), _ -> m };
+        }.m,
+      };
+      (r2[0], r2[1], tb1, r2[5])
+    },
+    #expr(e) -> {
+      r1 = eval_linalg_body_iter(env, unit_it, ast, e, top_bindings, u0, sc0, ast_it, rep0);
+      (r1[0], r1[1], top_bindings, r1[5])
+    },
+    _ -> (env, unit_it, top_bindings, rep0),
+  }
+}
+
+/// Iteratively audits every top-level declaration in [ast] for linear-algebra rules (`O(|AST|)`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [ast_it]: AST interner.
+/// - [unit_it]: Domains unit interner.
+///
+/// ## Returns
+/// Triple `(env, unit_it, AstLinalgCheckReport)`.
+check_ast_linalg(
+  env: UnitCheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  ast_it: AstInterner,
+  unit_it: UnitInterner,
+) -> (UnitCheckEnv, UnitInterner, AstLinalgCheckReport) {
+  done = loop i {
+    initial .e = env;
+    initial .ui = unit_it;
+    initial .tb: Map(int, AstLinalgType) = Map();
+    initial .rep = ast_linalg_report_empty();
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> 0;
+    (e1, u1, tb1, r1) = check_top_decl(e, ui, ast, raw_id, tb, ast_it, rep);
+    e' = e1;
+    ui' = u1;
+    tb' = tb1;
+    rep' = r1;
+  };
+  (done.e, done.ui, done.rep)
+}

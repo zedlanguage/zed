@@ -1,0 +1,183 @@
+//! Static capability port descriptor types and validation shared by `order_facet.nonblocking`.
+//!
+//! Mirrors the core descriptor definitions (`PortCommitStrength`, `PortOverflowPolicy`, `PortKind`,
+//! `PortDirection`, `PortFailureAction`, `PortSpec`, `check_port_descriptor`) of
+//! `crates/zed-check/src/ports.rs`, importing `span.types`, `intern.interner`, and `diag.model` directly.
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+/// Diagnostic code for invalid port descriptor contracts.
+e_port_contract() -> Utf8String = "E_TYPE_MISMATCH";
+
+/// Output port commit strength governing retry/hedge legality (`design/03-06 §6.1`).
+///
+/// ## Variants
+/// - [#transactional]: Wave-atomic transactional batches.
+/// - [#idempotent]: Per-key retry-safe writes.
+/// - [#raw]: At-least-once streaming sink.
+type PortCommitStrength = #transactional | #idempotent | #raw;
+
+/// Static port buffer overflow policy (`design/03-06 §6.9`).
+///
+/// ## Variants
+/// - [#block]: Suspend producer until buffer space opens.
+/// - [#dropOldest]: Evict oldest unread entry.
+/// - [#dropNewest]: Drop incoming entry.
+/// - [#full]: Reject push immediately with `#full`.
+type PortOverflowPolicy = #block | #dropOldest | #dropNewest | #full;
+
+/// Six normative port buffer kinds (`design/03-06 §6.9`).
+///
+/// ## Variants
+/// - [#pausableInput], [#listen], [#output], [#call], [#nonPausingSource], [#signals].
+type PortKind = #pausableInput | #listen | #output | #call | #nonPausingSource | #signals;
+
+/// Structural port interaction direction (`design/03-06 §6.2`).
+///
+/// ## Variants
+/// - [#inStream], [#outStream], [#pull], [#store].
+type PortDirection = #inStream | #outStream | #pull | #store;
+
+/// Unread failing acknowledgment behavior (`design/03-06 §6.1`).
+///
+/// ## Variants
+/// - [#bubble], [#abortWave].
+type PortFailureAction = #bubble | #abortWave;
+
+/// Port commutation class (`design/03-06 §6.6`).
+///
+/// ## Variants
+/// - [#none], [#distinctKeys], [#all].
+type PortCommutes = #none | #distinctKeys | #all;
+
+/// Static capability port descriptor.
+///
+/// ## Fields
+/// - [name]: Interned port name.
+/// - [direction]: Structural port direction.
+/// - [kind]: Buffer/overflow classification.
+/// - [commit_strength]: Durability class.
+/// - [commutes]: Declared commutation class.
+/// - [overflow]: Optional explicit overflow policy.
+/// - [bound]: Optional explicit buffer bound.
+/// - [has_coalesce]: Whether `with coalesce(...)` is attached.
+/// - [has_timeout]: Whether `@timeout(d)` is attached.
+/// - [nonblocking]: Whether the port is `@nonblocking`.
+/// - [failure_action]: Failing acknowledgment action.
+/// - [is_log]: `true` when structured `log` sink.
+/// - [span]: Declaration source span.
+struct PortSpec {
+  name: SymId,
+  direction: PortDirection,
+  kind: PortKind,
+  commit_strength: PortCommitStrength,
+  commutes: PortCommutes,
+  overflow: PortOverflowPolicy | #none,
+  bound: int | #none,
+  has_coalesce: bool,
+  has_timeout: bool,
+  nonblocking: bool,
+  failure_action: PortFailureAction,
+  is_log: bool,
+  span: Span,
+}
+
+/// Default overflow policy for [kind] (`design/03-06 §6.9`).
+///
+/// ## Params
+/// - [kind]: Port buffer kind.
+///
+/// ## Returns
+/// Default [PortOverflowPolicy] or `#none`.
+port_kind_default_overflow(kind: PortKind) -> PortOverflowPolicy | #none = match kind {
+  #pausableInput -> #block,
+  #listen -> #block,
+  #output -> #block,
+  #call -> #block,
+  #nonPausingSource -> #none,
+  #signals -> #none,
+};
+
+/// Returns `true` iff [kind] permits overflow policy [policy].
+///
+/// ## Params
+/// - [kind]: Port buffer kind.
+/// - [policy]: Candidate overflow policy.
+///
+/// ## Returns
+/// `true` when [policy] is valid for [kind].
+port_kind_permits_overflow(kind: PortKind, policy: PortOverflowPolicy) -> bool = match kind {
+  #pausableInput -> match policy { #full -> false, _ -> true },
+  #listen -> match policy { #block -> true, #dropNewest -> true, _ -> false },
+  #output -> true,
+  #call -> match policy { #block -> true, #full -> true, _ -> false },
+  #nonPausingSource -> match policy { #dropOldest -> true, #dropNewest -> true, _ -> false },
+  #signals -> false,
+};
+
+/// Returns `true` iff [kind] permits `with coalesce(...)`.
+///
+/// ## Params
+/// - [kind]: Port buffer kind.
+///
+/// ## Returns
+/// `true` for pausable input, listen, and non-pausing sources.
+port_kind_permits_coalesce(kind: PortKind) -> bool = match kind {
+  #pausableInput -> true,
+  #listen -> true,
+  #nonPausingSource -> true,
+  _ -> false,
+};
+
+/// Returns the effective overflow policy of [spec].
+///
+/// ## Params
+/// - [spec]: Port descriptor.
+///
+/// ## Returns
+/// Effective [PortOverflowPolicy] or `#none`.
+port_spec_effective_overflow(spec: PortSpec) -> PortOverflowPolicy | #none = match spec.overflow {
+  #none -> port_kind_default_overflow(spec.kind),
+  p -> p,
+};
+
+/// Validates a static [PortSpec] descriptor against `design/03-06 §6.7 & §6.9`.
+///
+/// ## Params
+/// - [spec]: Port descriptor to validate.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok` when valid, or `#err([DiagDoc])` listing every contract violation.
+check_port_descriptor(spec: PortSpec, interner: StringInterner) -> #ok | #err([DiagDoc]) {
+  pname = match interner_resolve(interner, spec.name) { #none -> "port", s -> s };
+  d0: [DiagDoc] = [];
+  d1 = match spec.overflow {
+    #none -> d0,
+    pol -> if !port_kind_permits_overflow(spec.kind, pol) {
+      d0.push(diag_error(e_port_contract(), spec.span, "port `" ++ pname ++ "` forbids this overflow policy"))
+    } else { d0 },
+  };
+  d2 = if spec.has_coalesce && !port_kind_permits_coalesce(spec.kind) {
+    d1.push(
+      diag_error(e_port_contract(), spec.span, "port `" ++ pname ++ "` does not permit `with coalesce(...)`"),
+    )
+  } else { d1 };
+  d3 = if spec.nonblocking {
+    match port_spec_effective_overflow(spec) {
+      #block -> d2.push(
+        diag_error(
+          e_port_contract(),
+          spec.span,
+          "`@nonblocking` port `" ++ pname ++ "` cannot use `#block` overflow policy",
+        ),
+      ),
+      _ -> d2,
+    }
+  } else { d2 };
+  if d3.len > 0 then #err(d3) else #ok
+}

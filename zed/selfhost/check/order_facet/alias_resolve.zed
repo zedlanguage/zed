@@ -1,0 +1,381 @@
+//! Core `order_facet` builder types (`OrderCapConfig`, [OrderCapSummary], `OrderCapTable`,
+//! [OrderCapBuilder]), `$O(N + E)` alias worklist resolver, call resolution, and reverse-BFS helpers.
+//!
+//! Mirrors: crates/zed-check/src/order_facet/alias_resolve.rs
+
+import check.order_facet.alias_resolve_a.{
+  CapNodeMeta,
+  OrderCapBuilder,
+  OrderCapSummary,
+  cap_builder_node,
+  cap_node_key_str,
+  seed_alias_worklist,
+  sentinel_cap_node_meta,
+};
+
+import check.order_facet.capability.{builtin_ambient_capability};
+
+import check.order_facet.capability_a.{capability_summary_has_capability};
+
+import check.order_facet.nonblocking.{NonblockingStatus, is_blocking_builtin_name, nonblocking_join};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.effects.{is_builtin_or_unresolved_callee};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup, resolved_overload_candidates};
+
+import ds.graph.{DiGraph, digraph_successors};
+
+import ds.id.{NodeId};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.manifest_model.{Capability};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Resolves all collected alias chains in strictly linear `$O(N + E)` time via reverse-dep worklist.
+///
+/// ## Params
+/// - [b]: Order/cap builder after collection.
+///
+/// ## Returns
+/// Updated [OrderCapBuilder] with converged `fn_aliases` and `builtin_aliases`.
+resolve_collected_aliases(b: OrderCapBuilder) -> OrderCapBuilder {
+  seeded = seed_alias_worklist(b);
+  prop = loop {
+    initial .fa = seeded.fa;
+    initial .ba = seeded.ba;
+    initial fseen = seeded.fseen;
+    initial queue = seeded.q;
+    initial inq = seeded.inq;
+    initial head = 0;
+    while head < queue.len;
+    src = queue[head] else #outOfBounds -> DefId(raw: 0);
+    h_next = head + 1;
+    inq0 = inq.remove(src.raw);
+    ds: [DefId] = seeded.deps.get(src.raw) else #notFound -> [];
+    src_fns: [int] = fa.get(src.raw) else #notFound -> [];
+    src_bi: SymId | #none = ba.get(src.raw) else #notFound -> #none;
+    step = loop i {
+      initial .f = fa;
+      initial .bi = ba;
+      initial .fs = fseen;
+      initial .q = queue;
+      initial .iq = inq0;
+      while i < ds.len;
+      dst = ds[i] else #outOfBounds -> DefId(raw: 0);
+      fstep = loop j {
+        initial .fm = f;
+        initial .fsm = fs;
+        initial .chg = false;
+        while j < src_fns.len;
+        nid = src_fns[j] else #outOfBounds -> 0;
+        sk = s1_int_to_str(dst.raw) ++ ":" ++ s1_int_to_str(nid);
+        if !fsm.contains(sk) {
+          fsm' = fsm.insert(sk);
+          prev_fm: [int] = fm.get(dst.raw) else #notFound -> [];
+          fm' = fm.set(dst.raw, prev_fm.push(nid));
+          chg' = true;
+        };
+      };
+      (bi2, chg2) = match src_bi {
+        #none -> (bi, fstep.chg),
+        bsym -> {
+          old_b: SymId | #none = bi.get(dst.raw) else #notFound -> #none;
+          same_b = match old_b { #none -> false, s -> s.raw == bsym.raw };
+          if !same_b then (bi.set(dst.raw, bsym), true) else (bi, fstep.chg)
+        },
+      };
+      f' = fstep.fm;
+      fs' = fstep.fsm;
+      bi' = bi2;
+      if chg2 && !iq.contains(dst.raw) {
+        iq' = iq.insert(dst.raw);
+        q' = q.push(dst);
+      };
+    };
+    fa' = step.f;
+    ba' = step.bi;
+    fseen' = step.fs;
+    queue' = step.q;
+    inq' = step.iq;
+    head' = h_next;
+  };
+  b with { fn_aliases = prop.fa, builtin_aliases = prop.ba }
+}
+
+/// Resolves direct or aliased callable node IDs at call site `(call_eid, callee)`.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee]: Optional callee expression handle.
+///
+/// ## Returns
+/// Target callable node index array.
+cap_resolve_call_nodes(b: OrderCapBuilder, call_eid: ExprId, callee: ExprId | #none) -> [int] {
+  sel_hit: int | #none = match b.typed {
+    #none -> #none,
+    t -> match t.selected_calls.get(call_eid) {
+      #notFound -> #none,
+      did -> b.node_idx.get(cap_node_key_str(#defKey(did))) else #notFound -> #none,
+    },
+  };
+  match sel_hit {
+    #none -> {
+      target_eid = match callee { #none -> call_eid, c -> c };
+      is_lam = match (callee, arena_expr(b.ast, target_eid)) {
+        (#none, _) -> false,
+        (_, #lambda(_)) -> true,
+        _ -> false,
+      };
+      if is_lam {
+        match b.node_idx.get(cap_node_key_str(#lambdaKey(target_eid))) { #notFound -> [], nid -> [nid] }
+      } else {
+        match resolved_expr_lookup(b.resolved, target_eid) {
+          #resSingle(def_id) -> match b.node_idx.get(cap_node_key_str(#defKey(def_id))) {
+            #notFound -> b.fn_aliases.get(def_id.raw) else #notFound -> [],
+            nid -> if !cap_builder_node(b, nid).is_value_bind { [nid] } else {
+              b.fn_aliases.get(def_id.raw) else #notFound -> []
+            },
+          },
+          #resOverload(set_id) -> {
+            cands = resolved_overload_candidates(b.resolved, set_id.raw);
+            loop i {
+              initial .out: [int] = [];
+              while i < cands.len;
+              d = cands[i] else #outOfBounds -> DefId(raw: 0);
+              out' = match b.node_idx.get(cap_node_key_str(#defKey(d))) {
+                #notFound -> out,
+                nid -> out.push(nid),
+              };
+            }.out
+          },
+          _ -> [],
+        }
+      }
+    },
+    nid -> [nid],
+  }
+}
+
+/// Resolves method callable node IDs at `(call_eid, method)`.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [call_eid]: Method call expression handle.
+/// - [method]: Method symbol.
+///
+/// ## Returns
+/// Target callable node index array.
+cap_resolve_method_nodes(b: OrderCapBuilder, call_eid: ExprId, method: SymId) -> [int] {
+  sel_hit: int | #none = match b.typed {
+    #none -> #none,
+    t -> match t.selected_calls.get(call_eid) {
+      #notFound -> #none,
+      did -> b.node_idx.get(cap_node_key_str(#defKey(did))) else #notFound -> #none,
+    },
+  };
+  match sel_hit { #none -> b.method_defs.get(method.raw) else #notFound -> [], nid -> [nid] }
+}
+
+/// Records blocking and ambient capability effects of built-in symbol [sym].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [sym]: Built-in symbol.
+/// - [record_ambient]: `false` when receiver is a passed-in port parameter.
+/// - [span]: Call site span.
+/// - [nb]: Current nonblocking status.
+/// - [caps]: Current capability site list.
+///
+/// ## Returns
+/// `(next_nb, next_caps)` pair.
+record_builtin_sym_effects(
+  b: OrderCapBuilder,
+  sym: SymId,
+  record_ambient: bool,
+  span: Span,
+  nb: NonblockingStatus,
+  caps: [(Capability, Span)],
+) -> (NonblockingStatus, [(Capability, Span)]) = match interner_resolve(b.interner, sym) {
+  #none -> (nb, caps),
+  nm -> {
+    nb1 = if is_blocking_builtin_name(nm) {
+      nonblocking_join(nb, #blocking(#blockingPortOp(nm), span))
+    } else { nb };
+    c1 = if record_ambient {
+      match builtin_ambient_capability(nm) { #none -> caps, cap -> caps.push((cap, span)) }
+    } else { caps };
+    (nb1, c1)
+  },
+};
+
+/// Records effects of an aliased or direct built-in function expression [expr_id].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [expr_id]: Callee or argument expression handle.
+/// - [span]: Call site span.
+/// - [nb]: Current nonblocking status.
+/// - [caps]: Current capability site list.
+///
+/// ## Returns
+/// `(next_nb, next_caps)` pair.
+record_aliased_builtin_effects(
+  b: OrderCapBuilder,
+  expr_id: ExprId,
+  span: Span,
+  nb: NonblockingStatus,
+  caps: [(Capability, Span)],
+) -> (NonblockingStatus, [(Capability, Span)]) {
+  bsym: SymId | #none = match resolved_expr_lookup(b.resolved, expr_id) {
+    #resSingle(d) -> b.builtin_aliases.get(d.raw) else #notFound -> #none,
+    _ -> match arena_expr(b.ast, expr_id) {
+      #name(sym) -> if is_builtin_or_unresolved_callee(
+        resolved_expr_lookup(b.resolved, expr_id),
+        b.resolved.def_kinds,
+      ) { sym } else { #none },
+      _ -> #none,
+    },
+  };
+  match bsym { #none -> (nb, caps), sym -> record_builtin_sym_effects(b, sym, true, span, nb, caps) }
+}
+
+/// Builds reverse adjacency lists `rev[v] = [u | u -> v]` in `$O(V + E)`.
+///
+/// ## Params
+/// - [graph]: Call graph.
+/// - [n]: Node count.
+///
+/// ## Returns
+/// Reverse adjacency array.
+build_reverse_adj(graph: DiGraph, n: int) -> [[int]] {
+  r0 = loop i {
+    initial .r: [[int]] = [];
+    while i < n;
+    r' = r.push([]);
+  }.r;
+  loop u {
+    initial .r = r0;
+    while u < n;
+    succs = digraph_successors(graph, NodeId(raw: u));
+    r' = loop k {
+      initial .acc = r;
+      while k < succs.len;
+      s = (succs[k] else #outOfBounds -> NodeId(raw: -1)).raw;
+      if s >= 0 && s < n {
+        prev: [int] = acc[s] else #outOfBounds -> [];
+        acc' = acc.set(s, prev.push(u)) else #outOfBounds -> [];
+      };
+    }.acc;
+  }.r
+}
+
+/// Runs a multi-source reverse BFS from `(node_idx, span)` seeds returning `(next_hop, spans)`.
+///
+/// ## Params
+/// - [rev]: Reverse adjacency lists.
+/// - [n]: Node count.
+/// - [seeds]: Initial `(node_idx, span)` seed pairs.
+///
+/// ## Returns
+/// `(next_hop, spans)` arrays of length `n`.
+reverse_bfs_witness(rev: [[int]], n: int, seeds: [(int, Span)]) -> ([int | #none], [Span | #none]) {
+  init = loop i {
+    initial .nh: [int | #none] = [];
+    initial .sp: [Span | #none] = [];
+    initial .seen: [bool] = [];
+    while i < n;
+    nh' = nh.push(#none);
+    sp' = sp.push(#none);
+    seen' = seen.push(false);
+  };
+  s1 = loop i {
+    initial .sp = init.sp;
+    initial .seen = init.seen;
+    initial .q: [int] = [];
+    while i < seeds.len;
+    pr = seeds[i] else #outOfBounds -> (-1, span_synthetic());
+    src = pr[0];
+    if src >= 0 && src < n && !(seen[src] else #outOfBounds -> true) {
+      seen' = seen.set(src, true) else #outOfBounds -> [];
+      sp' = sp.set(src, pr[1]) else #outOfBounds -> [];
+      q' = q.push(src);
+    };
+  };
+  run = loop {
+    initial .nh = init.nh;
+    initial .sp = s1.sp;
+    initial seen = s1.seen;
+    initial queue = s1.q;
+    initial head = 0;
+    while head < queue.len;
+    cur = queue[head] else #outOfBounds -> 0;
+    h_next = head + 1;
+    csp: Span | #none = sp[cur] else #outOfBounds -> #none;
+    preds: [int] = rev[cur] else #outOfBounds -> [];
+    step = loop k {
+      initial .n_h = nh;
+      initial .s_p = sp;
+      initial .sn = seen;
+      initial .q = queue;
+      while k < preds.len;
+      p = preds[k] else #outOfBounds -> -1;
+      if p >= 0 && p < n && !(sn[p] else #outOfBounds -> true) {
+        sn' = sn.set(p, true) else #outOfBounds -> [];
+        n_h' = n_h.set(p, cur) else #outOfBounds -> [];
+        s_p' = s_p.set(p, csp) else #outOfBounds -> [];
+        q' = q.push(p);
+      };
+    };
+    nh' = step.n_h;
+    sp' = step.s_p;
+    seen' = step.sn;
+    queue' = step.q;
+    head' = h_next;
+  };
+  (run.nh, run.sp)
+}
+
+/// Reconstructs the shortest live call-chain of node names starting from [start].
+///
+/// ## Params
+/// - [start]: Starting node index.
+/// - [next_hop]: Reverse-BFS next-hop pointer array.
+/// - [nodes]: Callable node metadata array.
+///
+/// ## Returns
+/// Ordered list of callable names.
+trace_next_hop_chain(start: int, next_hop: [int | #none], nodes: [CapNodeMeta]) -> [Utf8String] = loop {
+  initial cur: int | #none = start;
+  initial steps = 0;
+  initial .chain: [Utf8String] = [];
+  while match cur { #none -> false, _ -> true } && steps <= nodes.len;
+  i = match cur { #none -> 0, x -> x };
+  nm = (nodes[i] else #outOfBounds -> sentinel_cap_node_meta()).name;
+  chain' = chain.push(nm);
+  cur' = next_hop[i] else #outOfBounds -> #none;
+  steps' = steps + 1;
+}.chain;
+
+/// Returns `true` iff [s] demands capability [cap] along live paths.
+///
+/// ## Params
+/// - [s]: Order/cap summary.
+/// - [cap]: Target capability.
+///
+/// ## Returns
+/// `capability_summary_has_capability(s.capabilities, cap)`.
+order_cap_summary_has_capability(
+  s: OrderCapSummary,
+  cap: Capability,
+) -> bool = capability_summary_has_capability(s.capabilities, cap);

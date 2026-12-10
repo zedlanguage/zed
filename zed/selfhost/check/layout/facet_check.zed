@@ -1,0 +1,130 @@
+//! `#hint layout(...)` semantic checking, `TensorShape` integration, `domains.injective` Entry 10 GF(2)
+//! cross-certification, zero-copy remap transpose validation, and semantic-invariance / `is_affine` guards
+//! (`R6-02a/layout-facet`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/layout/facet_check.rs
+
+import check.layout.ast_parse.{e_layout_hint_violation, e_layout_non_affine_pass, layout_error_to_diag};
+
+import check.layout.facet_check_a.{LayoutHintInfo, certify_checked_layout, check_layout_hint_registered};
+
+import check.shared_s1.facet_ops_a.{apply_without_checked};
+
+import diag.model.{DiagDoc, diag_error};
+
+import span.types.{Span};
+
+import types.facet.arg.{FacetArg};
+
+import types.facet.facet_set.{FacetSet};
+
+import types.facet.registry.{FacetRegistry};
+
+import zir.layout.core.{ZirLayout, zir_layout_is_affine};
+
+import zir.layout.product.{remap_transpose};
+
+/// Validates and executes a zero-copy remap transpose (`a as (r -> c -> x) into (c -> r -> x)`).
+///
+/// ## Params
+/// - [layout]: Input ZIR layout.
+/// - [perm]: Axis permutation.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LayoutHintInfo)` or `#err(DiagDoc)`.
+check_remap_transpose_zero_copy(layout: ZirLayout, perm: [int], span: Span) -> #ok(LayoutHintInfo)
+  | #err(DiagDoc) = match remap_transpose(layout, perm) {
+  #err(e) -> #err(layout_error_to_diag(e, span)),
+  transposed -> certify_checked_layout(transposed, #axisPermutation(perm), span),
+};
+
+/// Enforces `design/04-04` `#hint` staging discipline: runtime semantics MUST NEVER branch on `::layout`.
+///
+/// ## Params
+/// - [reads_layout_at_runtime]: `true` when runtime code reads `::layout`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+check_no_runtime_layout_branch(reads_layout_at_runtime: bool, span: Span) -> #ok
+  | #err(DiagDoc) = if reads_layout_at_runtime {
+  #err(
+    diag_error(
+      e_layout_hint_violation(),
+      span,
+      "cannot branch runtime semantics on `#hint layout(...)` (`layout` never alters logical behavior or"
+        ++ " equality)",
+    ),
+  )
+} else { #ok };
+
+/// Enforces `design/04-05 §8.4`: FFI/port wire serialization MUST declare an explicit wire layout.
+///
+/// ## Params
+/// - [has_explicit_wire_spec]: `true` when an explicit wire spec is attached.
+/// - [has_layout_hint]: `true` when `#hint layout(...)` is present.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+check_ffi_wire_layout_independent(has_explicit_wire_spec: bool, has_layout_hint: bool, span: Span) -> #ok
+  | #err(DiagDoc) = if !has_explicit_wire_spec {
+  msg = if has_layout_hint {
+    "`#hint layout(...)` is ignored for FFI/port wire serialization; declare an explicit wire codec/layout"
+  } else { "FFI/port boundary requires an explicit wire layout specification" };
+  #err(diag_error(e_layout_hint_violation(), span, msg))
+} else { #ok };
+
+/// Enforces that `without layout(...)` is normatively rejected against [reg] (`design/04-04 §2.3.5`).
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [set]: Current facet set.
+/// - [arg]: Candidate removal argument.
+/// - [on_type]: `true` when written on a type.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` (confirming rejection) or `#err(DiagDoc)`.
+check_layout_without_rejected(
+  reg: FacetRegistry,
+  set: FacetSet,
+  arg: FacetArg,
+  on_type: bool,
+  span: Span,
+) -> #ok | #err(DiagDoc) = match check_layout_hint_registered(reg, span) {
+  #err(d) -> #err(d),
+  #ok(fid) -> match apply_without_checked(reg, set, fid, arg, on_type, span) {
+    #ok(_) -> #err(
+      diag_error(
+        e_layout_hint_violation(),
+        span,
+        "`#hint layout(...)` must never be removable via `without`",
+      ),
+    ),
+    #err(_) -> #ok,
+  },
+};
+
+/// Enforces Entry 10 `is_affine == false` downstream guard (`design/03-03 §3.2`).
+///
+/// ## Params
+/// - [layout]: ZIR layout descriptor.
+/// - [pass_name]: Name of the linear stride-stepping pass.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+check_linear_stride_pass_allowed(layout: ZirLayout, pass_name: Utf8String, span: Span) -> #ok
+  | #err(DiagDoc) = if !zir_layout_is_affine(layout) {
+  #err(
+    diag_error(
+      e_layout_non_affine_pass(),
+      span,
+      "linear stride-stepping pass `"
+        ++ pass_name
+        ++ "` cannot assume affine strides on non-affine XOR-swizzled layout (`is_affine == false`)",
+    ),
+  )
+} else { #ok };

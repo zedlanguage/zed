@@ -1,0 +1,278 @@
+//! Strictly iterative, cycle-safe `StructField::Import` structural flattening and supplied-field slot helpers
+//! shared by `taint` and other facet/domain checker checkers (`design/04-01 §4.2`).
+//!
+//! Mirrors the struct flattening contract of `crates/zed-check/src/struct_import.rs` and
+//! `crates/zed-check/src/erased.rs::supplied_struct_fields`.
+
+import check.shared_s1.effects.{unwrap_decl_id};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.decl_item.{StructField, StructFieldImport};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+/// Flattened struct field preserving its declaring owner `DeclId` and import flag.
+///
+/// ## Fields
+/// - [owner_decl]: Canonical declaring `DeclId`.
+/// - [owner_struct]: Declaring struct name `SymId`.
+/// - [is_local]: `true` when field is `local`.
+/// - [name]: Field name `SymId`.
+/// - [ty]: Declared field `TypeId`.
+/// - [default_expr]: Optional default expression handle.
+/// - [span]: Field source span.
+/// - [from_import]: `true` when inherited via `import Base`.
+struct FlattenedStructField {
+  owner_decl: DeclId,
+  owner_struct: SymId,
+  is_local: bool,
+  name: SymId,
+  ty: TypeId,
+  default_expr: ExprId | #none,
+  span: Span,
+  from_import: bool,
+}
+
+/// Raw indexed struct entry stored in [UnitStructIndex].
+///
+/// ## Fields
+/// - [decl_id]: Canonical inner `DeclId`.
+/// - [name]: Struct name `SymId`.
+/// - [fields]: Raw declared `[StructField]` items.
+struct StructIndexEntry { decl_id: DeclId, name: SymId, fields: [StructField] }
+
+/// Unit-wide struct index supporting cycle-safe `StructField::Import` flattening.
+///
+/// ## Fields
+/// - [entries]: Map from inner `DeclId` to [StructIndexEntry].
+/// - [by_name]: Map from struct `SymId.raw` to canonical `DeclId`.
+/// - [decl_order]: Ordered list of discovered struct `DeclId`s.
+struct UnitStructIndex {
+  entries: Map(int, StructIndexEntry),
+  by_name: Map(int, DeclId),
+  decl_order: [DeclId],
+}
+
+/// Indexes all top-level struct declarations in [top_decls].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Unit top-level declaration handles.
+///
+/// ## Returns
+/// Populated [UnitStructIndex].
+unit_struct_index_from_unit(ast: AstArena, top_decls: [DeclId]) -> UnitStructIndex {
+  scan = loop i {
+    initial .entries: Map(int, StructIndexEntry) = Map();
+    initial .by_name: Map(int, DeclId) = Map();
+    initial .order: [DeclId] = [];
+    while i < top_decls.len;
+    raw = top_decls[i] else #outOfBounds -> 0;
+    inner = unwrap_decl_id(ast, raw);
+    (e1, bn1, o1) = match arena_decl(ast, inner) {
+      #struct(sd) -> (
+        entries.set(inner, StructIndexEntry(decl_id: inner, name: sd.name, fields: sd.fields)),
+        by_name.set(sd.name.raw, inner),
+        order.push(inner),
+      ),
+      _ -> (entries, by_name, order),
+    };
+    entries' = e1;
+    by_name' = bn1;
+    order' = o1;
+  };
+  UnitStructIndex(entries: scan.entries, by_name: scan.by_name, decl_order: scan.order)
+}
+
+/// Merges [ff] into [out] preserving first-seen slot order and overriding duplicate field names.
+///
+/// ## Params
+/// - [seen]: Map from `field.name.raw` to slot index in [out].
+/// - [out]: Accumulated flattened field array.
+/// - [ff]: Candidate field to append or override.
+///
+/// ## Returns
+/// `(next_seen, next_out)` pair.
+local merge_flat_field(seen: Map(int, int), out: [FlattenedStructField], ff: FlattenedStructField) -> (
+  Map(int, int),
+  [FlattenedStructField],
+) = match seen.get(ff.name.raw) {
+  #notFound -> (seen.set(ff.name.raw, out.len), out.push(ff)),
+  idx -> {
+    next = if idx >= 0 && idx < out.len { out.set(idx, ff) else #outOfBounds -> [] } else { out };
+    (seen, next)
+  },
+};
+
+/// Expands all direct and imported fields of [root_decl] iteratively with cycle protection.
+///
+/// ## Params
+/// - [tbl]: Unit struct index.
+/// - [root_decl]: Canonical struct `DeclId`.
+///
+/// ## Returns
+/// Flattened `[FlattenedStructField]` in canonical declaration order.
+unit_struct_index_expand(tbl: UnitStructIndex, root_decl: DeclId) -> [FlattenedStructField] {
+  res = loop {
+    initial work: [(DeclId, bool)] = [(root_decl, false)];
+    initial active: Set(int) = Set();
+    initial .memo: Map(int, [FlattenedStructField]) = Map();
+    while work.len > 0;
+    top = work[work.len - 1] else #outOfBounds -> (0, true);
+    w_rest = work.slice(0, work.len - 1);
+    did = top[0];
+    ready = top[1];
+    if memo.contains(did) {
+      work' = w_rest;
+    } else if !ready {
+      active' = active.insert(did);
+      w1 = w_rest.push((did, true));
+      w2 = match tbl.entries.get(did) {
+        #notFound -> w1,
+        entry -> {
+          def_f: StructField = #import(StructFieldImport(path: [], args: [], span: span_synthetic()));
+          loop j {
+            initial .acc = w1;
+            while j < entry.fields.len;
+            idx = entry.fields.len - 1 - j;
+            f = entry.fields[idx] else #outOfBounds -> def_f;
+            acc' = match f {
+              #import(imp) -> if imp.path.len == 1 {
+                imp_sym = imp.path[0] else #outOfBounds -> SymId(raw: 0);
+                match tbl.by_name.get(imp_sym.raw) {
+                  #notFound -> acc,
+                  imp_did -> if !memo.contains(imp_did) && !active.contains(imp_did) {
+                    acc.push((imp_did, false))
+                  } else { acc },
+                }
+              } else { acc },
+              #typed(_) -> acc,
+            };
+          }.acc
+        },
+      };
+      work' = w2;
+    } else {
+      active' = active.remove(did);
+      built = build_single_flat(tbl, did, memo);
+      memo' = memo.set(did, built);
+      work' = w_rest;
+    };
+  };
+  res.memo.get(root_decl) else #notFound -> []
+}
+
+/// Builds the flattened field list for one struct [did] using already-expanded [memo].
+///
+/// ## Params
+/// - [tbl]: Unit struct index.
+/// - [did]: Target struct `DeclId`.
+/// - [memo]: Expanded imports map.
+///
+/// ## Returns
+/// Flattened field list for [did].
+local build_single_flat(
+  tbl: UnitStructIndex,
+  did: DeclId,
+  memo: Map(int, [FlattenedStructField]),
+) -> [FlattenedStructField] = match tbl.entries.get(did) {
+  #notFound -> [],
+  entry -> {
+    def_f: StructField = #import(StructFieldImport(path: [], args: [], span: span_synthetic()));
+    loop i {
+      initial seen: Map(int, int) = Map();
+      initial .out: [FlattenedStructField] = [];
+      while i < entry.fields.len;
+      f = entry.fields[i] else #outOfBounds -> def_f;
+      (next_seen, next_out) = match f {
+        #typed(tf) -> merge_flat_field(
+          seen,
+          out,
+          FlattenedStructField(
+            owner_decl: did,
+            owner_struct: entry.name,
+            is_local: tf.is_local,
+            name: tf.name,
+            ty: tf.ty,
+            default_expr: tf.default,
+            span: tf.span,
+            from_import: false,
+          ),
+        ),
+        #import(imp) -> if imp.path.len == 1 {
+          imp_sym = imp.path[0] else #outOfBounds -> SymId(raw: 0);
+          match tbl.by_name.get(imp_sym.raw) {
+            #notFound -> (seen, out),
+            imp_did -> {
+              imp_fs: [FlattenedStructField] = memo.get(imp_did) else #notFound -> [];
+              sub = loop k {
+                initial .s = seen;
+                initial .o = out;
+                while k < imp_fs.len;
+                ff = imp_fs[k]
+                  else #outOfBounds -> FlattenedStructField(
+                    owner_decl: 0,
+                    owner_struct: SymId(raw: 0),
+                    is_local: false,
+                    name: SymId(raw: 0),
+                    ty: 0,
+                    default_expr: #none,
+                    span: span_synthetic(),
+                    from_import: true,
+                  );
+                (s2, o2) = merge_flat_field(s, o, ff with { from_import = true });
+                s' = s2;
+                o' = o2;
+              };
+              (sub.s, sub.o)
+            },
+          }
+        } else { (seen, out) },
+      };
+      seen' = next_seen;
+      out' = next_out;
+    }.out
+  },
+};
+
+/// Returns the set of `SymId.raw` struct field names supplied by [args] against [field_order].
+///
+/// ## Params
+/// - [field_order]: Ordered struct field symbols.
+/// - [args]: Constructor call arguments.
+///
+/// ## Returns
+/// `Set(int)` of supplied field `SymId.raw` values.
+supplied_struct_fields(field_order: [SymId], args: [CallArg]) -> Set(int) {
+  named = loop i {
+    initial .sup: Set(int) = Set();
+    initial .pos_cnt = 0;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    match a.label {
+      #none -> {
+        pos_cnt' = pos_cnt + 1;
+      },
+      lbl -> {
+        sup' = sup.insert(lbl.raw);
+      },
+    };
+  };
+  loop j {
+    initial .sup = named.sup;
+    initial rem = named.pos_cnt;
+    while j < field_order.len && rem > 0;
+    fname = field_order[j] else #outOfBounds -> SymId(raw: 0);
+    if !sup.contains(fname.raw) {
+      sup' = sup.insert(fname.raw);
+      rem' = rem - 1;
+    };
+  }.sup
+}

@@ -1,0 +1,417 @@
+//! Phase 2 of ordering/nonblocking/capability analysis: strictly `$O(V + E)` live-only Tarjan-SCC propagation
+//! of [NonblockingStatus] and `CapabilitySummary` with undo-logged local port scoping.
+//!
+//! Mirrors: crates/zed-check/src/order_facet/scc.rs
+
+import check.order_facet.alias_resolve.{
+  cap_resolve_call_nodes,
+  cap_resolve_method_nodes,
+  record_aliased_builtin_effects,
+  record_builtin_sym_effects,
+};
+
+import check.order_facet.alias_resolve_a.{CapNodeMeta, OrderCapBuilder, cap_node_key_str};
+
+import check.order_facet.capability.{direct_expr_capabilities, push_target_ambient_capability};
+
+import check.order_facet.nonblocking.{
+  NonblockingStatus,
+  direct_expr_blocking,
+  expr_declares_nonblocking_port,
+  extract_release_handler_expr,
+  nonblocking_join,
+};
+
+import check.shared_s1.effects.{effect_table_is_branch_dead, push_non_block_children, unwrap_decl_id};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
+
+import ds.id.{NodeId};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.manifest_model.{Capability};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Explicit work item for live body graph scanning with undo-logged port scope rollback.
+///
+/// ## Variants
+/// - [#wExpr(ExprId)]: Scan expression.
+/// - [#wStmt(StmtId)]: Scan statement push/emit caps and body exprs.
+/// - [#bindLocalPort(StmtId)]: Record local port binding into scope.
+/// - [#popScope(int)]: Rollback scope undo log to mark.
+type ScanWork = #wExpr(ExprId) | #wStmt(StmtId) | #bindLocalPort(StmtId) | #popScope(int);
+
+/// Undo-logged local port scope avoiding `$O(D^2)` set cloning on nested blocks.
+///
+/// ## Fields
+/// - [local_nb]: Nonblocking local port `SymId.raw` set.
+/// - [local_shadowed]: Shadowed parameter/local `SymId.raw` set.
+/// - [undo]: Undo trail `(sym_raw, was_nb, was_shadowed)`.
+local struct PortScopeState { local_nb: Set(int), local_shadowed: Set(int), undo: [(int, bool, bool)] }
+
+/// Initializes a [PortScopeState] shadowing formal [params].
+///
+/// ## Params
+/// - [params]: Formal parameter symbols.
+///
+/// ## Returns
+/// Initialized [PortScopeState].
+port_scope_new(params: [SymId]) -> PortScopeState {
+  sh = loop i {
+    initial .s: Set(int) = Set();
+    while i < params.len;
+    s' = s.insert((params[i] else #outOfBounds -> SymId(raw: 0)).raw);
+  }.s;
+  PortScopeState(local_nb: Set(), local_shadowed: sh, undo: [])
+}
+
+/// Binds [sym] in [sc] with nonblocking flag [is_nb], logging prior state for rollback.
+///
+/// ## Params
+/// - [sc]: Port scope state.
+/// - [sym]: Bound variable symbol.
+/// - [is_nb]: `true` when initializer declares a nonblocking port.
+///
+/// ## Returns
+/// Updated [PortScopeState].
+local port_scope_bind(sc: PortScopeState, sym: SymId, is_nb: bool) -> PortScopeState {
+  was_nb = sc.local_nb.contains(sym.raw);
+  was_sh = sc.local_shadowed.contains(sym.raw);
+  nb1 = if is_nb then sc.local_nb.insert(sym.raw) else sc.local_nb.remove(sym.raw);
+  PortScopeState(
+    local_nb: nb1,
+    local_shadowed: sc.local_shadowed.insert(sym.raw),
+    undo: sc.undo.push((sym.raw, was_nb, was_sh)),
+  )
+}
+
+/// Rolls [sc] back to undo mark [mark].
+///
+/// ## Params
+/// - [sc]: Port scope state.
+/// - [mark]: Saved undo trail length.
+///
+/// ## Returns
+/// Rolled-back [PortScopeState].
+port_scope_rollback(sc: PortScopeState, mark: int) -> PortScopeState = loop {
+  initial .cur = sc;
+  while cur.undo.len > mark;
+  top = cur.undo[cur.undo.len - 1] else #outOfBounds -> (0, false, false);
+  rest = cur.undo.slice(0, cur.undo.len - 1);
+  nb1 = if top[1] then cur.local_nb.insert(top[0]) else cur.local_nb.remove(top[0]);
+  sh1 = if top[2] then cur.local_shadowed.insert(top[0]) else cur.local_shadowed.remove(top[0]);
+  cur' = PortScopeState(local_nb: nb1, local_shadowed: sh1, undo: rest);
+}.cur;
+
+/// Updates [scope] after scanning a local binding statement [sid].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [sid]: Statement handle.
+/// - [scope]: Active port scope.
+///
+/// ## Returns
+/// Updated [PortScopeState].
+record_local_port_bind(b: OrderCapBuilder, sid: StmtId, scope: PortScopeState) -> PortScopeState {
+  pair: ([BindTarget], ExprId) | #none = match arena_stmt(b.ast, sid) {
+    #bind(bd) -> (bd.targets, bd.value),
+    #decl(did) -> match arena_decl(b.ast, unwrap_decl_id(b.ast, did)) {
+      #bind(bd) -> (bd.targets, bd.value),
+      _ -> #none,
+    },
+    _ -> #none,
+  };
+  match pair {
+    #none -> scope,
+    pr -> {
+      is_nb = expr_declares_nonblocking_port(b.ast, pr[1], b.interner);
+      loop i {
+        initial .sc = scope;
+        while i < pr[0].len;
+        t = pr[0][i] else #outOfBounds -> #wild;
+        sc' = match t { #name(sym) -> port_scope_bind(sc, sym, is_nb), #wild -> sc };
+      }.sc
+    },
+  }
+}
+
+/// Scans blocking status and ambient capability demands on a push/emit statement [sid].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [sid]: Statement handle.
+/// - [meta]: Enclosing callable metadata.
+/// - [scope]: Active port scope.
+/// - [nb]: Current nonblocking status.
+/// - [caps]: Current capability site list.
+///
+/// ## Returns
+/// `(next_nb, next_caps)` pair.
+scan_live_stmt_push_caps(
+  b: OrderCapBuilder,
+  sid: StmtId,
+  meta: CapNodeMeta,
+  scope: PortScopeState,
+  nb: NonblockingStatus,
+  caps: [(Capability, Span)],
+) -> (NonblockingStatus, [(Capability, Span)]) {
+  sp = match arena_stmt_span(b.ast, sid) { #none -> span_synthetic(), s -> s };
+  tgt_opt: PushTarget | #none = match arena_stmt(b.ast, sid) {
+    #push(p) -> p.target,
+    #emit(em) -> em.target,
+    #decl(did) -> match arena_decl(b.ast, unwrap_decl_id(b.ast, did)) { #push(p) -> p.target, _ -> #none },
+    _ -> #none,
+  };
+  match tgt_opt {
+    #none -> (nb, caps),
+    tgt -> {
+      no_port = match tgt.port { #none -> true, _ -> false };
+      is_primed = no_port
+        && tgt.path.len == 1
+        && match interner_resolve(b.interner, tgt.path[0] else #outOfBounds -> SymId(raw: 0)) {
+          #none -> false,
+          nm -> nm.byte_len > 0 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == 39,
+        };
+      if is_primed { (nb, caps) } else {
+        target_is_nb = no_port
+          && tgt.path.len == 1
+          && {
+            s0 = (tgt.path[0] else #outOfBounds -> SymId(raw: 0)).raw;
+            scope.local_nb.contains(s0)
+              || !scope.local_shadowed.contains(s0) && b.top_nb_port_names.contains(s0)
+          };
+        nb1 = if !target_is_nb {
+          psym = match tgt.port {
+            #none -> if tgt.path.len > 0 then (tgt.path[tgt.path.len - 1]
+              else #outOfBounds -> SymId(raw: 0)) else SymId(raw: 0),
+            ps -> ps,
+          };
+          pname = match interner_resolve(b.interner, psym) { #none -> "port", s -> s };
+          nonblocking_join(nb, #blocking(#blockingPortOp(pname), sp))
+        } else { nb };
+        c1 = match push_target_ambient_capability(tgt, meta.passed_port_names, b.interner) {
+          #none -> caps,
+          cap -> caps.push((cap, sp)),
+        };
+        (nb1, c1)
+      }
+    },
+  }
+}
+
+/// Resolves method callees and built-in UFCS effects.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [eid]: Method call expression handle.
+/// - [receiver]: Receiver expression handle.
+/// - [method]: Method symbol.
+/// - [args]: Method call arguments.
+/// - [meta]: Enclosing node metadata.
+/// - [sp]: Call span.
+/// - [nb]: Current nonblocking status.
+/// - [caps]: Current capability site list.
+///
+/// ## Returns
+/// `(callees, args, next_nb, next_caps)` tuple.
+local wire_method_call_effects(
+  b: OrderCapBuilder,
+  eid: ExprId,
+  receiver: ExprId,
+  method: SymId,
+  args: [CallArg],
+  meta: CapNodeMeta,
+  sp: Span,
+  nb: NonblockingStatus,
+  caps: [(Capability, Span)],
+) -> ([int], [CallArg], NonblockingStatus, [(Capability, Span)]) {
+  cs = cap_resolve_method_nodes(b, eid, method);
+  is_bi = match b.typed { #none -> cs.len == 0, t -> !t.selected_calls.contains(eid) };
+  if is_bi {
+    is_passed = match resolved_expr_lookup(b.resolved, receiver) {
+      #resSingle(d) -> meta.passed_port_defs.contains(d.raw),
+      _ -> false,
+    };
+    (n1, cp1) = record_builtin_sym_effects(b, method, !is_passed, sp, nb, caps);
+    (cs, args, n1, cp1)
+  } else { (cs, args, nb, caps) }
+}
+
+/// Wires call edges and records built-in/HOF blocking and capability effects for [expr].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [eid]: Expression handle.
+/// - [expr]: AST expression node.
+/// - [caller]: Caller graph node index.
+/// - [meta]: Enclosing node metadata.
+/// - [gb]: Call graph builder.
+/// - [nb]: Current nonblocking status.
+/// - [caps]: Current capability site list.
+///
+/// ## Returns
+/// `(next_gb, next_nb, next_caps)` triple.
+local wire_live_call_edges(
+  b: OrderCapBuilder,
+  eid: ExprId,
+  expr: Expr,
+  caller: int,
+  meta: CapNodeMeta,
+  gb: DiGraphBuilder,
+  nb: NonblockingStatus,
+  caps: [(Capability, Span)],
+) -> (DiGraphBuilder, NonblockingStatus, [(Capability, Span)]) {
+  sp = match arena_expr_span(b.ast, eid) { #none -> span_synthetic(), s -> s };
+  empty_is: [int] = [];
+  empty_args: [CallArg] = [];
+  (callees, args, nb1, caps1) = match expr {
+    #call(c) -> {
+      cs = cap_resolve_call_nodes(b, eid, c.callee);
+      (n1, cp1) = record_aliased_builtin_effects(b, c.callee, sp, nb, caps);
+      (cs, c.args, n1, cp1)
+    },
+    #methodCall(mc) -> wire_method_call_effects(b, eid, mc.receiver, mc.method, mc.args, meta, sp, nb, caps),
+    #mutMethodCall(mc) -> wire_method_call_effects(
+      b,
+      eid,
+      mc.receiver,
+      mc.method,
+      mc.args,
+      meta,
+      sp,
+      nb,
+      caps,
+    ),
+    #infixCall(_) -> (cap_resolve_call_nodes(b, eid, #none), empty_args, nb, caps),
+    _ -> (empty_is, empty_args, nb, caps),
+  };
+  g1 = loop i {
+    initial .g = gb;
+    while i < callees.len;
+    g' = digraph_builder_add_edge(g, NodeId(raw: caller), NodeId(raw: callees[i] else #outOfBounds -> -1));
+  }.g;
+  res = loop i {
+    initial .g = g1;
+    initial .n = nb1;
+    initial .cp = caps1;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: sp);
+    (g2, n2, cp2) = match a.value {
+      #none -> (g, n, cp),
+      v -> {
+        acs = cap_resolve_call_nodes(b, v, v);
+        gx2 = loop j {
+          initial .gx = g;
+          while j < acs.len;
+          gx' = digraph_builder_add_edge(
+            gx,
+            NodeId(raw: caller),
+            NodeId(raw: acs[j] else #outOfBounds -> -1),
+          );
+        }.gx;
+        (nx, cpx) = record_aliased_builtin_effects(b, v, a.span, n, cp);
+        (gx2, nx, cpx)
+      },
+    };
+    g' = g2;
+    n' = n2;
+    cp' = cp2;
+  };
+  (res.g, res.n, res.cp)
+}
+
+/// Steps one `#wExpr(eid)` work item inside `scan_live_body_graph`.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [nid]: Callable node index.
+/// - [meta]: Node metadata.
+/// - [eid]: Expression handle.
+/// - [scope]: Active port scope.
+/// - [rest]: Remaining work stack.
+/// - [g]: Call graph builder.
+/// - [nb]: Current nonblocking status.
+/// - [caps]: Current capability sites.
+///
+/// ## Returns
+/// 4-tuple `(next_g, next_nb, next_caps, next_stack)`.
+step_scan_expr(
+  b: OrderCapBuilder,
+  nid: int,
+  meta: CapNodeMeta,
+  eid: ExprId,
+  scope: PortScopeState,
+  rest: [ScanWork],
+  g: DiGraphBuilder,
+  nb: NonblockingStatus,
+  caps: [(Capability, Span)],
+) -> (DiGraphBuilder, NonblockingStatus, [(Capability, Span)], [ScanWork]) = if effect_table_is_branch_dead(
+  b.effects,
+  eid,
+) { (g, nb, caps, rest) } else {
+  nb_d = nonblocking_join(
+    nb,
+    direct_expr_blocking(b.ast, b.resolved, b.effects, b.nonblocking_ports, eid, b.interner),
+  );
+  c_d = direct_expr_capabilities(b.ast, b.resolved, meta.passed_port_defs, eid, b.interner, caps);
+  g_rel = match extract_release_handler_expr(b.ast, eid, b.interner) {
+    #none -> g,
+    re -> {
+      rcs = cap_resolve_call_nodes(b, re, re);
+      loop i {
+        initial .gx = g;
+        while i < rcs.len;
+        gx' = digraph_builder_add_edge(gx, NodeId(raw: nid), NodeId(raw: rcs[i] else #outOfBounds -> -1));
+      }.gx
+    },
+  };
+  match arena_expr(b.ast, eid) {
+    #none -> (g_rel, nb_d, c_d, rest),
+    #lambda(_) -> {
+      g1 = match b.node_idx.get(cap_node_key_str(#lambdaKey(eid))) {
+        #notFound -> g_rel,
+        ln -> digraph_builder_add_edge(g_rel, NodeId(raw: nid), NodeId(raw: ln)),
+      };
+      (g1, nb_d, c_d, rest)
+    },
+    expr -> {
+      (g2, nb2, c2) = wire_live_call_edges(b, eid, expr, nid, meta, g_rel, nb_d, c_d);
+      s2 = match expr {
+        #block(blk) -> {
+          s0 = rest.push(#popScope(scope.undo.len));
+          s1 = match blk.tail { #none -> s0, t -> s0.push(#wExpr(t)) };
+          loop i {
+            initial .st = s1;
+            while i < blk.stmts.len;
+            st' = st.push(#wStmt(blk.stmts[blk.stmts.len - 1 - i] else #outOfBounds -> 0));
+          }.st
+        },
+        _ -> {
+          kids = push_non_block_children(expr, []);
+          loop i {
+            initial .st = rest;
+            while i < kids.len;
+            st' = st.push(#wExpr(kids[kids.len - 1 - i] else #outOfBounds -> 0));
+          }.st
+        },
+      };
+      (g2, nb2, c2, s2)
+    },
+  }
+};

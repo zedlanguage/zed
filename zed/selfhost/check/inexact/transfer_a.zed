@@ -1,0 +1,436 @@
+//! Per-operator binary/unary transfer rules, exactness proof dispatch, argument-slot mapping, callee
+//! resolution, and map/comparison warning helpers for `inexact` (`design/04-05 §3.1–§3.2`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/transfer.rs
+
+import check.inexact.ast_parse.{expr_finite_rat_bounds, expr_int_interval};
+
+import check.inexact.ast_parse_a.{expr_exact_const_rat};
+
+import check.inexact.diag.{diag_inexact_map_key_warning};
+
+import check.inexact.lattice.{
+  ExactIntBinOp,
+  PrecisionTable,
+  is_exact_pow2_rat,
+  is_int_op_proved_exact,
+  is_pow2_scale_proved_exact,
+  is_sterbenz_exact,
+};
+
+import check.inexact.lattice_a.{
+  OriginId,
+  PrecisionLevel,
+  PrecisionOriginKind,
+  origin_arena_join,
+  origin_arena_push_site,
+  precision_is_inexact,
+  precision_join,
+};
+
+import check.shared_s1.arr.{s1_set_bool};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_expr_lookup};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+import types.float_domain.{FloatKind};
+
+/// Evaluated precision state of a single expression during iterative flow analysis.
+///
+/// ## Fields
+/// - [level]: Inferred `PrecisionLevel`.
+/// - [origin]: Optional provenance `OriginId`.
+/// - [rounded_from_inexact]: `true` when produced by rounding an inexact value.
+/// - [is_float]: `true` when value has a floating-point carrier.
+/// - [param_mask]: Bitmask of parameter slots (`0..59`) flowing into this value.
+struct ValInfo {
+  level: PrecisionLevel,
+  origin: OriginId | #none,
+  rounded_from_inexact: bool,
+  is_float: bool,
+  param_mask: int,
+}
+
+/// Constructs an exact [ValInfo] with carrier flag [is_float].
+///
+/// ## Params
+/// - [is_float]: `true` for float carrier.
+///
+/// ## Returns
+/// Clean `#exact` [ValInfo].
+val_info_exact(is_float: bool) -> ValInfo = ValInfo(
+  level: #exact,
+  origin: #none,
+  rounded_from_inexact: false,
+  is_float:,
+  param_mask: 0,
+);
+
+/// Joins two [ValInfo] values updating [table.origins] in $O(1)$.
+///
+/// ## Params
+/// - [a]: Left value info.
+/// - [b]: Right value info.
+/// - [table]: Precision table.
+///
+/// ## Returns
+/// Pair `(updated_table, joined_val)`.
+val_info_join(a: ValInfo, b: ValInfo, table: PrecisionTable) -> (PrecisionTable, ValInfo) {
+  (origs, oid) = origin_arena_join(table.origins, a.origin, b.origin);
+  v = ValInfo(
+    level: precision_join(a.level, b.level),
+    origin: oid,
+    rounded_from_inexact: a.rounded_from_inexact || b.rounded_from_inexact,
+    is_float: a.is_float || b.is_float,
+    param_mask: bitOr(a.param_mask, b.param_mask),
+  );
+  (table with { origins = origs }, v)
+}
+
+/// Evaluated call argument preserving optional label and original expression handle.
+///
+/// ## Fields
+/// - [label]: Optional named argument label.
+/// - [expr_id]: Optional argument expression handle.
+/// - [val]: Evaluated [ValInfo].
+struct CallArgEval { label: SymId | #none, expr_id: ExprId | #none, val: ValInfo }
+
+/// Shared read-only context passed into precision transfer and evaluation helpers.
+///
+/// ## Fields
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+/// - [quant_aliases]: Set of raw `SymId`s aliasing `Quant(...)`.
+/// - [fn_by_name]: Map from function `SymId.raw` to candidate `[DefId]`.
+/// - [def_by_name]: Map from binding `SymId.raw` to `DefId`.
+/// - [emit_diags]: `true` on final diagnostic pass, `false` during SCC fixpoint solving.
+struct TransferCtx {
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  quant_aliases: Set(int),
+  fn_by_name: Map(int, [DefId]),
+  def_by_name: Map(int, DefId),
+  emit_diags: bool,
+}
+
+/// Maps each call argument (labeled or unlabeled) to its formal parameter slot index.
+///
+/// ## Params
+/// - [param_names]: Formal parameter names in slot order.
+/// - [arg_labels]: Call argument labels.
+///
+/// ## Returns
+/// Array of `int | #none` slot indices parallel to [arg_labels].
+map_args_to_param_slots(param_names: [SymId | #none], arg_labels: [SymId | #none]) -> [int | #none] {
+  used0 = loop _i {
+    initial .bs: [bool] = [];
+    while _i < param_names.len;
+    bs' = bs.push(false);
+  }.bs;
+  labeled = loop i {
+    initial .mp: [int | #none] = [];
+    initial .used = used0;
+    while i < arg_labels.len;
+    lbl = arg_labels[i] else #outOfBounds -> #none;
+    match lbl {
+      #none -> {
+        mp' = mp.push(#none);
+      },
+      sym -> {
+        slot = loop j {
+          initial .hit = -1;
+          while j < param_names.len && hit < 0;
+          if !(used[j] else #outOfBounds -> true) {
+            pn = param_names[j] else #outOfBounds -> #none;
+            match pn {
+              #none -> {
+                hit' = -1;
+              },
+              ps -> if ps.raw == sym.raw {
+                hit' = j;
+              },
+            };
+          };
+        }.hit;
+        if slot >= 0 {
+          used' = s1_set_bool(used, slot, true);
+          mp' = mp.push(slot);
+        } else {
+          mp' = mp.push(#none);
+        };
+      },
+    };
+  };
+  loop i {
+    initial .out: [int | #none] = [];
+    initial .used = labeled.used;
+    initial .next_slot = 0;
+    while i < arg_labels.len;
+    lbl = arg_labels[i] else #outOfBounds -> #none;
+    cur_m = labeled.mp[i] else #outOfBounds -> #none;
+    match lbl {
+      #none -> {
+        ns = loop {
+          initial .s = next_slot;
+          while s < used.len && (used[s] else #outOfBounds -> true);
+          s' = s + 1;
+        }.s;
+        if ns < used.len {
+          used' = s1_set_bool(used, ns, true);
+          out' = out.push(ns);
+          next_slot' = ns + 1;
+        } else {
+          out' = out.push(#none);
+          next_slot' = ns;
+        };
+      },
+      _ -> {
+        out' = out.push(cur_m);
+      },
+    };
+  }.out
+}
+
+/// Resolves a direct `Expr::Call` target using `typed.selected_calls`, `resolved`, or unique name.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [expr_id]: Call expression handle.
+/// - [callee_id]: Callee expression handle.
+///
+/// ## Returns
+/// Resolved `DefId | #none`.
+resolve_call_def(ctx: TransferCtx, expr_id: ExprId, callee_id: ExprId) -> DefId
+  | #none = match ctx.typed.selected_calls.get(expr_id) {
+  #notFound -> match resolved_expr_lookup(ctx.resolved, callee_id) {
+    #resSingle(did) -> did,
+    _ -> match arena_expr(ctx.ast, callee_id) {
+      #name(sym) -> match ctx.fn_by_name.get(sym.raw) {
+        #notFound -> #none,
+        cands -> if cands.len == 1 { cands[0] else #outOfBounds -> #none } else { #none },
+      },
+      _ -> #none,
+    },
+  },
+  did -> did,
+};
+
+/// Resolves a method/infix call target via `typed.selected_calls` or unique unit function name.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [expr_id]: Call expression handle.
+/// - [name]: Method or infix symbol.
+///
+/// ## Returns
+/// Resolved `DefId | #none`.
+resolve_named_call_def(ctx: TransferCtx, expr_id: ExprId, name: SymId) -> DefId
+  | #none = match ctx.typed.selected_calls.get(expr_id) {
+  #notFound -> match ctx.fn_by_name.get(name.raw) {
+    #notFound -> #none,
+    cands -> if cands.len == 1 { cands[0] else #outOfBounds -> #none } else { #none },
+  },
+  did -> did,
+};
+
+/// Raises [val] to at least `#ieee` and pushes an origin node onto [table].
+///
+/// ## Params
+/// - [val]: Current value info.
+/// - [table]: Precision table.
+/// - [kind]: Origin category.
+/// - [span]: Site span.
+/// - [detail]: Operator/callee text.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_val)`.
+raise_to_ieee(
+  val: ValInfo,
+  table: PrecisionTable,
+  kind: PrecisionOriginKind,
+  span: Span,
+  detail: Utf8String,
+) -> (PrecisionTable, ValInfo) {
+  lvl = if precision_is_inexact(val.level) then val.level else #ieee;
+  (origs, oid) = origin_arena_push_site(table.origins, kind, span, lvl, detail, val.origin);
+  (table with { origins = origs }, val with { level = lvl, origin = oid })
+}
+
+/// Joins all evaluated call arguments into a single [ValInfo].
+///
+/// ## Params
+/// - [args]: Call arguments.
+/// - [table]: Precision table.
+///
+/// ## Returns
+/// Pair `(updated_table, joined_val)`.
+join_all_call_args(args: [CallArgEval], table: PrecisionTable) -> (PrecisionTable, ValInfo) {
+  def_a = CallArgEval(label: #none, expr_id: #none, val: val_info_exact(false));
+  res = loop i {
+    initial .t = table;
+    initial .acc = val_info_exact(false);
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    (t1, v1) = val_info_join(acc, a.val, t);
+    t' = t1;
+    acc' = v1;
+  };
+  (res.t, res.acc)
+}
+
+/// Emits `W_INEXACT_MAP_KEY` when an inexact float is used as a collection/map key (`§3.2`).
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [key]: Key value info.
+/// - [span]: Key span.
+///
+/// ## Returns
+/// Updated `PrecisionTable`.
+check_map_key_warning(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  key: ValInfo,
+  span: Span,
+) -> PrecisionTable = if ctx.emit_diags && key.is_float && precision_is_inexact(key.level) {
+  doc = diag_inexact_map_key_warning(span, key.level, table.origins, key.origin);
+  table with { warning_count = table.warning_count + 1, diagnostics = table.diagnostics.push(doc) }
+} else { table };
+
+/// Evaluates unary `-` (exact, `§3.1.2`) and `!` (non-numeric boundary -> `#exact`).
+///
+/// ## Params
+/// - [op]: Unary operator.
+/// - [val]: Operand value info.
+///
+/// ## Returns
+/// Resulting [ValInfo].
+transfer_unary(op: UnaryOp, val: ValInfo) -> ValInfo = match op {
+  #neg -> val,
+  #not -> val_info_exact(false),
+};
+
+/// Checks integer significand exactness or Sterbenz's lemma for `+`/`-`/`*`.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [op]: Binary op.
+/// - [lhs_id]: Left expr.
+/// - [rhs_id]: Right expr.
+/// - [kind]: Float kind.
+///
+/// ## Returns
+/// `true` when proved exact.
+local check_int_or_sterbenz_exact(
+  ctx: TransferCtx,
+  op: BinOp,
+  lhs_id: ExprId,
+  rhs_id: ExprId,
+  kind: FloatKind,
+) -> bool {
+  int_ok = match expr_int_interval(ctx.ast, ctx.typed, lhs_id, ctx.interner) {
+    #none -> false,
+    l_iv -> match expr_int_interval(ctx.ast, ctx.typed, rhs_id, ctx.interner) {
+      #none -> false,
+      r_iv -> {
+        iop: ExactIntBinOp = match op { #add -> #add, #sub -> #sub, _ -> #mul };
+        is_int_op_proved_exact(iop, l_iv, r_iv, kind)
+      },
+    },
+  };
+  if int_ok { true } else if op == #sub {
+    match expr_finite_rat_bounds(ctx.ast, ctx.typed, lhs_id, ctx.interner) {
+      #none -> false,
+      a -> match expr_finite_rat_bounds(ctx.ast, ctx.typed, rhs_id, ctx.interner) {
+        #none -> false,
+        b -> is_sterbenz_exact(a[0], a[1], b[0], b[1]),
+      },
+    }
+  } else { false }
+}
+
+/// Checks exact power-of-two scaling for float `*`.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [lhs_id]: Left expr.
+/// - [rhs_id]: Right expr.
+/// - [kind]: Float kind.
+///
+/// ## Returns
+/// `true` iff either side is $\pm 2^k$ keeping the product normal/zero.
+local check_pow2_mul_exact(ctx: TransferCtx, lhs_id: ExprId, rhs_id: ExprId, kind: FloatKind) -> bool {
+  r_ok = match expr_exact_const_rat(ctx.ast, rhs_id, ctx.interner) {
+    #none -> false,
+    r -> match is_exact_pow2_rat(r) {
+      #none -> false,
+      k -> match expr_finite_rat_bounds(ctx.ast, ctx.typed, lhs_id, ctx.interner) {
+        #none -> false,
+        a -> is_pow2_scale_proved_exact(a[0], a[1], k, false, kind),
+      },
+    },
+  };
+  if r_ok { true } else {
+    match expr_exact_const_rat(ctx.ast, lhs_id, ctx.interner) {
+      #none -> false,
+      r -> match is_exact_pow2_rat(r) {
+        #none -> false,
+        k -> match expr_finite_rat_bounds(ctx.ast, ctx.typed, rhs_id, ctx.interner) {
+          #none -> false,
+          b -> is_pow2_scale_proved_exact(b[0], b[1], k, false, kind),
+        },
+      },
+    }
+  }
+}
+
+/// Checks exactness proof catalog (`§3.1.2`) for a binary float operation.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [op]: Binary operator.
+/// - [lhs_id]: Left operand expression handle.
+/// - [rhs_id]: Right operand expression handle.
+/// - [kind]: Target float kind.
+///
+/// ## Returns
+/// `true` iff statically proved exact.
+is_float_binop_proved_exact(
+  ctx: TransferCtx,
+  op: BinOp,
+  lhs_id: ExprId,
+  rhs_id: ExprId,
+  kind: FloatKind,
+) -> bool = match op {
+  #add -> check_int_or_sterbenz_exact(ctx, op, lhs_id, rhs_id, kind),
+  #sub -> check_int_or_sterbenz_exact(ctx, op, lhs_id, rhs_id, kind),
+  #mul -> check_int_or_sterbenz_exact(ctx, op, lhs_id, rhs_id, kind)
+    || check_pow2_mul_exact(ctx, lhs_id, rhs_id, kind),
+  #div -> match expr_exact_const_rat(ctx.ast, rhs_id, ctx.interner) {
+    #none -> false,
+    r -> match is_exact_pow2_rat(r) {
+      #none -> false,
+      k -> match expr_finite_rat_bounds(ctx.ast, ctx.typed, lhs_id, ctx.interner) {
+        #none -> false,
+        b -> is_pow2_scale_proved_exact(b[0], b[1], k, true, kind),
+      },
+    },
+  },
+  _ -> false,
+};

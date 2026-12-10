@@ -1,0 +1,436 @@
+//! AST parsing helpers for `with inexact(...)`, `with precision(...)`, `@approx(...)`, transitive `Quant`
+//! type-alias recognition, exact float literal checks, and interval extraction for `inexact`.
+//!
+//! Mirrors: crates/zed-check/src/inexact/ast_parse.rs
+
+import check.inexact.lattice.{parse_decimal_rat_exact};
+
+import check.inexact.lattice_a.{
+  ApproxBounds,
+  PrecisionLevel,
+  approx_bounds_new,
+  approx_bounds_unbounded,
+  precision_from_inexact_flag,
+  precision_join,
+  precision_meet,
+};
+
+import check.shared_s1.effects.{unwrap_decl_id};
+
+import check.shared_s1.error_bounds_a.{parse_approx_annot};
+
+import check.shared_s1.lit.{parse_int_lexeme, parse_rat_lit};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.rat.{Rat, rat_from_int, rat_is_negative, rat_neg};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Separated producer seed level and upper-bound refusal cap parsed from type facets (`design/04-05 §3`).
+///
+/// ## Fields
+/// - [upper_bound]: Upper-bound cap (`inexact(false)` -> `#exact`, `precision(L)` -> `L`, `inexact(true)` ->
+///   `#none`).
+/// - [seed_level]: Minimum precision level carried by a value/parameter of this type.
+/// - [invalid_bounds]: Malformed `#approx(...)` bound errors collected while parsing.
+struct ParsedTypePrecision {
+  upper_bound: PrecisionLevel | #none,
+  seed_level: PrecisionLevel,
+  invalid_bounds: [(Span, Utf8String)],
+}
+
+/// Default empty [ParsedTypePrecision].
+///
+/// ## Returns
+/// Clean `#exact` default with no upper cap.
+parsed_type_precision_default() -> ParsedTypePrecision = ParsedTypePrecision(
+  upper_bound: #none,
+  seed_level: #exact,
+  invalid_bounds: [],
+);
+
+/// Parsed precision annotation or value-level `with precision(...)` result.
+///
+/// ## Fields
+/// - [level]: Optional parsed `PrecisionLevel`.
+/// - [invalid_bounds]: Invalid bound diagnostics.
+struct ParsedPrecisionAnnot { level: PrecisionLevel | #none, invalid_bounds: [(Span, Utf8String)] }
+
+/// Default empty [ParsedPrecisionAnnot].
+///
+/// ## Returns
+/// Empty annotation parse result.
+parsed_precision_annot_empty() -> ParsedPrecisionAnnot = ParsedPrecisionAnnot(
+  level: #none,
+  invalid_bounds: [],
+);
+
+/// Extracts a compile-time constant exact `Rat` from a literal or negated literal expression.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [eid]: Expression handle.
+/// - [interner]: AST string interner.
+///
+/// ## Returns
+/// Exact `Rat` or `#none`.
+expr_exact_const_rat(ast: AstArena, eid: ExprId, interner: StringInterner) -> Rat | #none = loop {
+  initial cur = eid;
+  initial neg = false;
+  initial done = false;
+  initial .res: Rat | #none = #none;
+  while !done;
+  match arena_expr(ast, cur) {
+    #int(sym) -> {
+      res' = match interner_resolve(interner, sym) {
+        #none -> #none,
+        s -> match parse_int_lexeme(s, neg) { #none -> #none, iv -> rat_from_int(iv) },
+      };
+      done' = true;
+    },
+    #rat(sym) -> {
+      res' = match interner_resolve(interner, sym) { #none -> #none, s -> parse_rat_lit(s, neg) };
+      done' = true;
+    },
+    #float(sym) -> {
+      res' = match interner_resolve(interner, sym) {
+        #none -> #none,
+        s -> match parse_decimal_rat_exact(s) { #none -> #none, r -> if neg then rat_neg(r) else r },
+      };
+      done' = true;
+    },
+    #unary(u) -> match u.op {
+      #neg -> {
+        neg' = !neg;
+        cur' = u.operand;
+      },
+      _ -> {
+        done' = true;
+      },
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.res;
+
+/// Parses labeled `relErr:` / `absErr:` arguments of `#approx(...)`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [args]: Argument list.
+///
+/// ## Returns
+/// `#ok(ApproxBounds)` or `#err((Span, Utf8String))`.
+local parse_approx_bounds_from_args(ast: AstArena, interner: StringInterner, args: [CallArg]) -> #ok(
+  ApproxBounds,
+)
+  | #err((Span, Utf8String)) {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  scan = loop i {
+    initial .acc: #ok((Rat | #none, Rat | #none)) | #err((Span, Utf8String)) = #ok((#none, #none));
+    while i < args.len && match acc { #ok(_) -> true, #err(_) -> false };
+    arg = args[i] else #outOfBounds -> def_a;
+    acc' = match acc {
+      #err(e) -> #err(e),
+      #ok(pair) -> match arg.label {
+        #none -> #err((arg.span, "`#approx(...)` arguments must be labeled `relErr:` or `absErr:`")),
+        lsym -> {
+          lbl = match interner_resolve(interner, lsym) { #none -> "", s -> s };
+          match arg.value {
+            #none -> #err((arg.span, "`#approx` argument `" ++ lbl ++ ":` is missing a constant bound")),
+            vid -> match expr_exact_const_rat(ast, vid, interner) {
+              #none -> #err(
+                (arg.span, "`#approx` `" ++ lbl ++ ":` bound must be a compile-time numeric constant"),
+              ),
+              r -> if rat_is_negative(r) {
+                #err((arg.span, "`#approx` `" ++ lbl ++ ":` bound must be non-negative"))
+              } else if lbl == "relErr" {
+                match pair[0] {
+                  #none -> #ok((r, pair[1])),
+                  _ -> #err((arg.span, "duplicate `#approx` parameter `relErr:`")),
+                }
+              } else if lbl == "absErr" {
+                match pair[1] {
+                  #none -> #ok((pair[0], r)),
+                  _ -> #err((arg.span, "duplicate `#approx` parameter `absErr:`")),
+                }
+              } else { #err((arg.span, "unknown `#approx` parameter `" ++ lbl ++ ":`")) },
+            },
+          }
+        },
+      },
+    };
+  }.acc;
+  match scan { #err(e) -> #err(e), #ok(p) -> #ok(approx_bounds_new(p[0], p[1])) }
+}
+
+/// Parses an expression argument inside `precision(...)` (`#exact`, `#ieee`, `#approx(...)`, `#quantized`).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [eid]: Argument expression handle.
+///
+/// ## Returns
+/// `#ok(PrecisionLevel | #none)` or `#err((Span, Utf8String))`.
+parse_precision_arg_expr(ast: AstArena, interner: StringInterner, eid: ExprId) -> #ok(PrecisionLevel | #none)
+  | #err((Span, Utf8String)) = match arena_expr(ast, eid) {
+  #atom(sym) -> match interner_resolve(interner, sym) {
+    "exact" -> #ok(#exact),
+    "ieee" -> #ok(#ieee),
+    "approx" -> #ok(#approx(approx_bounds_unbounded())),
+    "quantized" -> #ok(#quantized),
+    _ -> #ok(#none),
+  },
+  #call(c) -> match arena_expr(ast, c.callee) {
+    #atom(sym) -> if match interner_resolve(interner, sym) { #none -> "", s -> s } == "approx" {
+      match parse_approx_bounds_from_args(ast, interner, c.args) {
+        #ok(bs) -> #ok(#approx(bs)),
+        #err(e) -> #err(e),
+      }
+    } else { #ok(#none) },
+    _ -> #ok(#none),
+  },
+  _ -> #ok(#none),
+};
+
+/// Extracts separated `upper_bound` and `seed_level` from type-attached `inexact`/`precision` facets.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [ty_id]: Surface type handle.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// Populated [ParsedTypePrecision].
+extract_type_precision(
+  ast: AstArena,
+  ty_id: AstTypeId,
+  interner: StringInterner,
+) -> ParsedTypePrecision = match arena_type_facets(ast, ty_id) {
+  #none -> parsed_type_precision_default(),
+  facets -> {
+    def_f: TypeFacet = TypeFacet(facet: SymId(raw: 0), args: [], span: span_synthetic());
+    def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+    loop i {
+      initial .out = parsed_type_precision_default();
+      while i < facets.len;
+      f = facets[i] else #outOfBounds -> def_f;
+      fname = match interner_resolve(interner, f.facet) { #none -> "", s -> s };
+      out' = if fname == "inexact" {
+        flag = if f.args.len == 0 { true } else {
+          a0 = f.args[0] else #outOfBounds -> def_a;
+          match a0.value { #none -> true, vid -> match arena_expr(ast, vid) { #bool(b) -> b, _ -> true } }
+        };
+        if flag { out with { seed_level = precision_join(out.seed_level, #ieee) } } else {
+          next_cap = match out.upper_bound { #none -> #exact, prev -> precision_meet(prev, #exact) };
+          out with { upper_bound = next_cap }
+        }
+      } else if fname == "precision" {
+        a0_val: ExprId | #none = if f.args.len > 0 { (f.args[0] else #outOfBounds -> def_a).value } else {
+          #none
+        };
+        match a0_val {
+          #none -> out,
+          val -> match parse_precision_arg_expr(ast, interner, val) {
+            #ok(lvl_opt) -> match lvl_opt {
+              #none -> out,
+              lvl -> {
+                next_cap = match out.upper_bound { #none -> lvl, prev -> precision_meet(prev, lvl) };
+                out with { seed_level = precision_join(out.seed_level, lvl), upper_bound = next_cap }
+              },
+            },
+            #err(err) -> out with { invalid_bounds = out.invalid_bounds.push(err), upper_bound = #exact },
+          },
+        }
+      } else { out };
+    }.out
+  },
+};
+
+/// Parses `with inexact(...)` or `with precision(...)` on a value expression.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [facet]: Facet symbol.
+/// - [args]: Call arguments.
+///
+/// ## Returns
+/// Populated [ParsedPrecisionAnnot].
+parse_precision_facet_args(
+  ast: AstArena,
+  interner: StringInterner,
+  facet: SymId,
+  args: [CallArg],
+) -> ParsedPrecisionAnnot {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  name = match interner_resolve(interner, facet) { #none -> "", s -> s };
+  if name == "inexact" {
+    if args.len == 0 { ParsedPrecisionAnnot(level: #ieee, invalid_bounds: []) } else {
+      a0 = args[0] else #outOfBounds -> def_a;
+      lvl = match a0.value {
+        #none -> #ieee,
+        vid -> match arena_expr(ast, vid) { #bool(b) -> precision_from_inexact_flag(b), _ -> #ieee },
+      };
+      ParsedPrecisionAnnot(level: lvl, invalid_bounds: [])
+    }
+  } else if name == "precision" {
+    a0_val: ExprId | #none = if args.len > 0 { (args[0] else #outOfBounds -> def_a).value } else { #none };
+    match a0_val {
+      #none -> parsed_precision_annot_empty(),
+      val -> match parse_precision_arg_expr(ast, interner, val) {
+        #ok(lvl) -> ParsedPrecisionAnnot(level: lvl, invalid_bounds: []),
+        #err(err) -> ParsedPrecisionAnnot(level: #approx(approx_bounds_unbounded()), invalid_bounds: [err]),
+      },
+    }
+  } else { parsed_precision_annot_empty() }
+}
+
+/// Extracts `#approx(relErr, absErr)` or precision level from leading annotations.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [annots]: Annotation slice.
+///
+/// ## Returns
+/// Populated [ParsedPrecisionAnnot].
+precision_from_annots(ast: AstArena, interner: StringInterner, annots: [Annot]) -> ParsedPrecisionAnnot {
+  def_ann = Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+  loop i {
+    initial .out = parsed_precision_annot_empty();
+    while i < annots.len;
+    a = annots[i] else #outOfBounds -> def_ann;
+    nm = match interner_resolve(interner, a.name) { #none -> "", s -> s };
+    step = if nm == "approx" {
+      match parse_approx_annot(ast, interner, a) {
+        #ok(spec) -> {
+          neg_r = match spec.rel_err { #none -> false, r -> rat_is_negative(r) };
+          neg_a = match spec.abs_err { #none -> false, r -> rat_is_negative(r) };
+          if neg_r || neg_a {
+            ParsedPrecisionAnnot(
+              level: #approx(approx_bounds_unbounded()),
+              invalid_bounds: [(a.span, "`@approx` tolerance must be non-negative")],
+            )
+          } else {
+            ParsedPrecisionAnnot(
+              level: #approx(approx_bounds_new(spec.rel_err, spec.abs_err)),
+              invalid_bounds: [],
+            )
+          }
+        },
+        #err(_) -> ParsedPrecisionAnnot(
+          level: #approx(approx_bounds_unbounded()),
+          invalid_bounds: [(a.span, "`@approx` requires constant non-negative `relErr:`/`absErr:` bounds")],
+        ),
+      }
+    } else if nm == "inexact" || nm == "precision" {
+      parse_precision_facet_args(ast, interner, a.name, a.args)
+    } else { parsed_precision_annot_empty() };
+    next_lvl: PrecisionLevel | #none = match out.level {
+      #none -> step.level,
+      l1 -> match step.level { #none -> l1, l2 -> precision_join(l1, l2) },
+    };
+    step_ib: [(Span, Utf8String)] = step.invalid_bounds;
+    out' = ParsedPrecisionAnnot(level: next_lvl, invalid_bounds: out.invalid_bounds.concat(step_ib));
+  }.out
+}
+
+/// Returns `true` iff [ty_id] denotes `Quant(...)`, `[Quant(...)]`, or a known `Quant` alias.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [ty_id]: Surface type handle.
+/// - [interner]: AST interner.
+/// - [quant_aliases]: Set of raw `SymId`s known to alias `Quant(...)`.
+///
+/// ## Returns
+/// `true` when quantized type.
+ast_type_is_quant(
+  ast: AstArena,
+  ty_id: AstTypeId,
+  interner: StringInterner,
+  quant_aliases: Set(int),
+) -> bool = loop {
+  initial cur = ty_id;
+  initial done = false;
+  initial .res = false;
+  while !done;
+  match arena_ty(ast, cur) {
+    #array(elem) -> {
+      cur' = elem;
+    },
+    #range(r) -> {
+      cur' = r.base;
+    },
+    #apply(ap) -> {
+      p0 = ap.path[0] else #outOfBounds -> SymId(raw: 0);
+      res' = ap.path.len == 1 && match interner_resolve(interner, p0) { #none -> "", s -> s } == "Quant";
+      done' = true;
+    },
+    #name(path) -> {
+      p0 = path[0] else #outOfBounds -> SymId(raw: 0);
+      res' = path.len == 1 && quant_aliases.contains(p0.raw);
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.res;
+
+/// Collects all top-level type alias names resolving transitively to `Quant(...)`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declarations.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// Set of raw `SymId`s aliasing `Quant(...)`.
+collect_quant_type_aliases(ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> Set(int) {
+  aliases = loop i {
+    initial .out: [(SymId, AstTypeId)] = [];
+    while i < top_decls.len;
+    did = unwrap_decl_id(ast, top_decls[i] else #outOfBounds -> 0);
+    out' = match arena_decl(ast, did) { #typeAlias(ta) -> out.push((ta.name, ta.ty)), _ -> out };
+  }.out;
+  loop {
+    initial .qset: Set(int) = Set();
+    initial changed = true;
+    while changed;
+    pass = loop i {
+      initial .qs = qset;
+      initial .chg = false;
+      while i < aliases.len;
+      pair = aliases[i] else #outOfBounds -> (SymId(raw: 0), 0);
+      if !qs.contains(pair[0].raw) && ast_type_is_quant(ast, pair[1], interner, qs) {
+        qs' = qs.insert(pair[0].raw);
+        chg' = true;
+      };
+    };
+    qset' = pass.qs;
+    changed' = pass.chg;
+  }.qset
+}

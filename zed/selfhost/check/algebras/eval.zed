@@ -1,0 +1,400 @@
+//! Exact integer Cayley–Dickson division-algebra reference evaluator (`CdInt`) and exact flooring integer
+//! roots/logarithms (`exact_isqrt`, `exact_iroot`, `exact_ilog2`, `exact_ilog`, `design/04-05 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras/eval.rs
+
+import check.algebras.model.{DivisionAlgebraKind, div_alg_dimension, div_alg_max};
+
+/// Exact flooring base-2 integer logarithm ($2^r \le n < 2^{r+1}$) for $n \ge 1$.
+///
+/// ## Params
+/// - [n]: Positive integer.
+///
+/// ## Returns
+/// Exact floor $\lfloor \log_2 n \rfloor$.
+exact_ilog2(n: int) -> int = loop {
+  initial cur = n;
+  initial .acc = 0;
+  while cur >= 2;
+  cur' = cur div 2;
+  acc' = acc + 1;
+}.acc;
+
+/// Exact flooring base-[base] integer logarithm ($b^r \le n < b^{r+1}$) for $b \ge 2, n \ge 1$.
+///
+/// ## Params
+/// - [base]: Integer base $\ge 2$.
+/// - [n]: Positive integer.
+///
+/// ## Returns
+/// Exact floor $\lfloor \log_b n \rfloor$.
+exact_ilog(base: int, n: int) -> int = if base < 2 { 0 } else {
+  loop {
+    initial cur = n;
+    initial .acc = 0;
+    while cur >= base;
+    cur' = cur div base;
+    acc' = acc + 1;
+  }.acc
+};
+
+/// Exact flooring integer square root ($r^2 \le n < (r+1)^2$) for $n \ge 0$.
+///
+/// ## Params
+/// - [n]: Non-negative integer.
+///
+/// ## Returns
+/// Exact floor $\lfloor \sqrt{n} \rfloor$.
+exact_isqrt(n: int) -> int = if n <= 0 { 0 } else if n == 1 { 1 } else {
+  bits = exact_ilog2(n);
+  shift = bits div 2 + 1;
+  x0 = loop i {
+    initial .v = 1;
+    while i < shift;
+    v' = v * 2;
+  }.v;
+  loop {
+    initial .x = x0;
+    initial done = false;
+    while !done;
+    q = n div x else #divByZero -> 0;
+    nxt = (x + q) div 2;
+    if nxt >= x {
+      done' = true;
+    } else {
+      x' = nxt;
+    };
+  }.x
+};
+
+/// Returns `true` iff $\text{base}^{\text{exp}} > \text{limit}$ without overflow blowup.
+///
+/// ## Params
+/// - [base]: Positive integer base.
+/// - [exp]: Non-negative exponent.
+/// - [limit]: Target upper bound.
+///
+/// ## Returns
+/// `true` iff `base ^ exp > limit`.
+local int_pow_gt(base: int, exp: int, limit: int) -> bool = loop {
+  initial rem = exp;
+  initial acc = 1;
+  initial b = base;
+  initial .exceeded = false;
+  initial done = false;
+  while rem > 0 && !done;
+  if rem mod 2 == 1 {
+    n_acc = acc * b;
+    if n_acc > limit {
+      exceeded' = true;
+      done' = true;
+    } else if rem == 1 {
+      done' = true;
+    } else {
+      acc' = n_acc;
+      nb = b * b;
+      if nb > limit {
+        exceeded' = true;
+        done' = true;
+      } else {
+        b' = nb;
+        rem' = rem div 2;
+      };
+    };
+  } else {
+    nb = b * b;
+    if nb > limit {
+      exceeded' = true;
+      done' = true;
+    } else {
+      b' = nb;
+      rem' = rem div 2;
+    };
+  };
+}.exceeded;
+
+/// Exact flooring $k$-th integer root ($r^k \le n < (r+1)^k$) for $k \ge 1, n \ge 0$.
+///
+/// ## Params
+/// - [k]: Positive root degree.
+/// - [n]: Non-negative radicand.
+///
+/// ## Returns
+/// Exact floor $\lfloor n^{1/k} \rfloor$.
+exact_iroot(k: int, n: int) -> int = if n <= 0 { 0 } else if k <= 1 || n == 1 { n } else {
+  hi0 = loop {
+    initial .h = 2;
+    while !int_pow_gt(h, k, n);
+    h' = h * 2;
+  }.h;
+  loop {
+    initial .lo = 1;
+    initial hi = hi0;
+    while lo + 1 < hi;
+    mid = (lo + hi) div 2;
+    if int_pow_gt(mid, k, n) {
+      hi' = mid;
+    } else {
+      lo' = mid;
+    };
+  }.lo
+};
+
+/// Exact integer Cayley–Dickson division-algebra value (`int`, `complex(int)`, `quat(int)`, `oct(int)`).
+///
+/// ## Fields
+/// - [kind]: Hurwitz algebra kind.
+/// - [elems]: Component array of exact length `1`, `2`, `4`, or `8`.
+struct CdInt { kind: DivisionAlgebraKind, elems: [int] }
+
+/// Constructs a [CdInt] value normalized to `div_alg_dimension(kind)` components.
+///
+/// ## Params
+/// - [kind]: Division algebra kind.
+/// - [vals]: Component values (zero-padded or truncated to dimension).
+///
+/// ## Returns
+/// Canonical [CdInt].
+cd_int_new(kind: DivisionAlgebraKind, vals: [int]) -> CdInt {
+  dim = div_alg_dimension(kind);
+  elems = loop i {
+    initial .out: [int] = [];
+    while i < dim;
+    out' = out.push(vals[i] else #outOfBounds -> 0);
+  }.out;
+  CdInt(kind:, elems:)
+}
+
+/// Constructs the multiplicative identity `1` in [kind].
+///
+/// ## Params
+/// - [kind]: Division algebra kind.
+///
+/// ## Returns
+/// Identity [CdInt].
+cd_int_one(kind: DivisionAlgebraKind) -> CdInt = cd_int_new(kind, [1]);
+
+/// Embeds [x] upward into [target] (`target >= x.kind`).
+///
+/// ## Params
+/// - [x]: Input value.
+/// - [target]: Target division algebra kind.
+///
+/// ## Returns
+/// Embedded [CdInt].
+cd_int_embed(x: CdInt, target: DivisionAlgebraKind) -> CdInt = cd_int_new(target, x.elems);
+
+/// Cayley–Dickson conjugate $\overline{(a, b)} = (\overline{a}, -b)$.
+///
+/// ## Params
+/// - [x]: Input value.
+///
+/// ## Returns
+/// Conjugate [CdInt].
+cd_int_conj(x: CdInt) -> CdInt {
+  elems = loop i {
+    initial .out: [int] = [];
+    while i < x.elems.len;
+    v = x.elems[i] else #outOfBounds -> 0;
+    out' = out.push(if i == 0 then v else 0 - v);
+  }.out;
+  CdInt(kind: x.kind, elems:)
+}
+
+/// Exact squared norm $\sum c_i^2$.
+///
+/// ## Params
+/// - [x]: Input value.
+///
+/// ## Returns
+/// Exact non-negative squared norm.
+cd_int_norm_sq(x: CdInt) -> int = loop i {
+  initial .acc = 0;
+  while i < x.elems.len;
+  v = x.elems[i] else #outOfBounds -> 0;
+  acc' = acc + v * v;
+}.acc;
+
+/// Componentwise addition after upward embedding.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Sum [CdInt].
+cd_int_add(a: CdInt, b: CdInt) -> CdInt {
+  k = div_alg_max(a.kind, b.kind);
+  ea = cd_int_embed(a, k);
+  eb = cd_int_embed(b, k);
+  elems = loop i {
+    initial .out: [int] = [];
+    while i < ea.elems.len;
+    out' = out.push((ea.elems[i] else #outOfBounds -> 0) + (eb.elems[i] else #outOfBounds -> 0));
+  }.out;
+  CdInt(kind: k, elems:)
+}
+
+/// Componentwise subtraction after upward embedding.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Difference [CdInt].
+cd_int_sub(a: CdInt, b: CdInt) -> CdInt {
+  k = div_alg_max(a.kind, b.kind);
+  ea = cd_int_embed(a, k);
+  eb = cd_int_embed(b, k);
+  elems = loop i {
+    initial .out: [int] = [];
+    while i < ea.elems.len;
+    out' = out.push((ea.elems[i] else #outOfBounds -> 0) - (eb.elems[i] else #outOfBounds -> 0));
+  }.out;
+  CdInt(kind: k, elems:)
+}
+
+/// Complex multiplication `(x0, x1) * (y0, y1)`.
+///
+/// ## Params
+/// - [x]: 2-element array.
+/// - [y]: 2-element array.
+///
+/// ## Returns
+/// 2-element product array.
+local cd_mul2_int(x: [int], y: [int]) -> [int] {
+  x0 = x[0] else #outOfBounds -> 0;
+  x1 = x[1] else #outOfBounds -> 0;
+  y0 = y[0] else #outOfBounds -> 0;
+  y1 = y[1] else #outOfBounds -> 0;
+  [x0 * y0 - x1 * y1, x0 * y1 + x1 * y0]
+}
+
+/// Quaternion multiplication via Cayley–Dickson doubling.
+///
+/// ## Params
+/// - [x]: 4-element array.
+/// - [y]: 4-element array.
+///
+/// ## Returns
+/// 4-element product array.
+local cd_mul4_int(x: [int], y: [int]) -> [int] {
+  a = [x[0] else #outOfBounds -> 0, x[1] else #outOfBounds -> 0];
+  b = [x[2] else #outOfBounds -> 0, x[3] else #outOfBounds -> 0];
+  c = [y[0] else #outOfBounds -> 0, y[1] else #outOfBounds -> 0];
+  d = [y[2] else #outOfBounds -> 0, y[3] else #outOfBounds -> 0];
+  cd = [d[0], 0 - d[1]];
+  cc = [c[0], 0 - c[1]];
+  ac = cd_mul2_int(a, c);
+  cdb = cd_mul2_int(cd, b);
+  da = cd_mul2_int(d, a);
+  bcc = cd_mul2_int(b, cc);
+  [
+    (ac[0] else #outOfBounds -> 0) - (cdb[0] else #outOfBounds -> 0),
+    (ac[1] else #outOfBounds -> 0) - (cdb[1] else #outOfBounds -> 0),
+    (da[0] else #outOfBounds -> 0) + (bcc[0] else #outOfBounds -> 0),
+    (da[1] else #outOfBounds -> 0) + (bcc[1] else #outOfBounds -> 0),
+  ]
+}
+
+/// Octonion multiplication via Cayley–Dickson doubling.
+///
+/// ## Params
+/// - [x]: 8-element array.
+/// - [y]: 8-element array.
+///
+/// ## Returns
+/// 8-element product array.
+local cd_mul8_int(x: [int], y: [int]) -> [int] {
+  a = x.slice(0, 4);
+  b = x.slice(4, 8);
+  c = y.slice(0, 4);
+  d = y.slice(4, 8);
+  cd = [
+    d[0] else #outOfBounds -> 0,
+    0 - (d[1] else #outOfBounds -> 0),
+    0 - (d[2] else #outOfBounds -> 0),
+    0 - (d[3] else #outOfBounds -> 0),
+  ];
+  cc = [
+    c[0] else #outOfBounds -> 0,
+    0 - (c[1] else #outOfBounds -> 0),
+    0 - (c[2] else #outOfBounds -> 0),
+    0 - (c[3] else #outOfBounds -> 0),
+  ];
+  ac = cd_mul4_int(a, c);
+  cdb = cd_mul4_int(cd, b);
+  da = cd_mul4_int(d, a);
+  bcc = cd_mul4_int(b, cc);
+  lo = loop i {
+    initial .out: [int] = [];
+    while i < 4;
+    out' = out.push((ac[i] else #outOfBounds -> 0) - (cdb[i] else #outOfBounds -> 0));
+  }.out;
+  loop i {
+    initial .out = lo;
+    while i < 4;
+    out' = out.push((da[i] else #outOfBounds -> 0) + (bcc[i] else #outOfBounds -> 0));
+  }.out
+}
+
+/// Exact Cayley–Dickson product $(a, b) \cdot (c, d) = (a c - \overline{d} b, d a + b \overline{c})$.
+///
+/// ## Params
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// Product [CdInt].
+cd_int_mul(lhs: CdInt, rhs: CdInt) -> CdInt {
+  k = div_alg_max(lhs.kind, rhs.kind);
+  a = cd_int_embed(lhs, k);
+  b = cd_int_embed(rhs, k);
+  elems = match k {
+    #real -> [(a.elems[0] else #outOfBounds -> 0) * (b.elems[0] else #outOfBounds -> 0)],
+    #complex -> cd_mul2_int(a.elems, b.elems),
+    #quat -> cd_mul4_int(a.elems, b.elems),
+    #oct -> cd_mul8_int(a.elems, b.elems),
+  };
+  CdInt(kind: k, elems:)
+}
+
+/// Power-associative non-negative integer exponentiation $x^n$.
+///
+/// ## Params
+/// - [x]: Base [CdInt].
+/// - [exp]: Non-negative integer exponent.
+///
+/// ## Returns
+/// Exact power [CdInt].
+cd_int_pow(x: CdInt, exp: int) -> CdInt = loop {
+  initial rem = exp;
+  initial .acc = cd_int_one(x.kind);
+  initial base = x;
+  while rem > 0;
+  if rem mod 2 == 1 {
+    acc' = cd_int_mul(acc, base);
+  };
+  next_rem = rem div 2;
+  if next_rem > 0 {
+    base' = cd_int_mul(base, base);
+  };
+  rem' = next_rem;
+}.acc;
+
+/// Structural equality of two [CdInt] values.
+///
+/// ## Params
+/// - [a]: Left value.
+/// - [b]: Right value.
+///
+/// ## Returns
+/// `true` iff kinds and all components match.
+cd_int_eq(a: CdInt, b: CdInt) -> bool = if a.kind != b.kind || a.elems.len != b.elems.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.elems.len && ok;
+    ok' = (a.elems[i] else #outOfBounds -> 0) == (b.elems[i] else #outOfBounds -> 0);
+  }.ok
+};

@@ -1,0 +1,414 @@
+//! Exhaustive iterative AST entry, linalg type lowering, and statement worklist dispatch for
+//! `linalg.ast_eval` (zero native call-stack recursion, every function `<= 80` LOC).
+//!
+//! Mirrors: crates/zed-check/src/linalg/ast_enter.rs
+
+import check.linalg.ast_enter_a.{
+  AstLinalgCheckReport,
+  AstLinalgType,
+  EvalStep,
+  LinalgEvalCtx,
+  ast_linalg_dense,
+  extract_scalar_carrier,
+  extract_unit_facet,
+  linalg_ctx_bind_scoped,
+  lower_unsized_linalg_type,
+};
+
+import check.shared_s1.effects.{unwrap_decl_id};
+
+import check.tensor.lower.{lower_shape_dims};
+
+import check.tensor.lower_a.{SizeVarScope};
+
+import check.tensor.units_a.{LevelUnitMap, TensorType};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import domains.shapes.shape_type.{shape_rank};
+
+import domains.shapes.unify.{ShapeUnifier};
+
+import domains.units.ext_intern as unit_it_m;
+
+import domains.units.types.{unit_one};
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_ty};
+
+import syntax.ast.decl.{Stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{CallArg, FieldUpdate, Param, RecordField};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.side.{arena_array_type_dims};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Lowers a surface type annotation into an `AstLinalgType | #none`.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [tid]: Surface type handle.
+/// - [ast_it]: AST interner.
+/// - [unifier]: Shape unifier.
+/// - [scope]: Size variable scope.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// 6-tuple `(env, unit_it, unifier, scope, AstLinalgType | #none, report)`.
+lower_ast_linalg_type(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  tid: AstTypeId,
+  ast_it: AstInterner,
+  unifier: ShapeUnifier,
+  scope: SizeVarScope,
+  report: AstLinalgCheckReport,
+) -> (UnitCheckEnv, UnitInterner, ShapeUnifier, SizeVarScope, AstLinalgType | #none, AstLinalgCheckReport) {
+  (e1, ui1, outer_u, r1) = extract_unit_facet(env, unit_it, ast, tid, ast_it, report);
+  match arena_array_type_dims(ast, tid) {
+    #none -> lower_unsized_linalg_type(e1, ui1, outer_u, r1, ast, tid, ast_it, unifier, scope),
+    dims -> match arena_ty(ast, tid) {
+      #array(elem_tid) -> {
+        (e2, ui2, c_opt, r2) = extract_scalar_carrier(e1, ui1, ast, elem_tid, ast_it, r1);
+        match c_opt {
+          #none -> (e2, ui2, unifier, scope, #none, r2),
+          pair -> match lower_shape_dims(dims, ast, ast_it, unifier, scope) {
+            #err(ds) -> (e2, ui2, unifier, scope, #none, r2 with { diagnostics = r2.diagnostics.concat(ds) }),
+            #ok(lr) -> {
+              lu_eff = match outer_u { #none -> match pair[1] { #none -> unit_one(), u -> u }, u -> u };
+              rk = shape_rank(lr[2]);
+              lmaps = loop _i {
+                initial .out: [LevelUnitMap | #none] = [];
+                while _i < rk;
+                out' = out.push(#none);
+              }.out;
+              t = TensorType(carrier: pair[0], shape: lr[2], leaf_unit: lu_eff, level_units: lmaps);
+              (e2, ui2, lr[0], lr[1], ast_linalg_dense(t), r2)
+            },
+          },
+        }
+      },
+      _ -> (e1, ui1, unifier, scope, #none, r1),
+    },
+  }
+}
+
+/// Pushes `#enter` for [kids] in reverse with a `#finishDiscard` barrier.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [kids]: Discarded child expression handles.
+///
+/// ## Returns
+/// Updated [LinalgEvalCtx].
+local enter_discard(ctx: LinalgEvalCtx, kids: [ExprId]) -> LinalgEvalCtx {
+  w = loop {
+    initial i = kids.len - 1;
+    initial .out = ctx.work.push(#finishDiscard(kids.len, #none));
+    while i >= 0;
+    out' = out.push(#enter(kids[i] else #outOfBounds -> 0));
+    i' = i - 1;
+  }.out;
+  ctx with { work = w }
+}
+
+/// Binds parameter annotations and pushes default expressions onto [ctx].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [params]: Parameter declarations.
+///
+/// ## Returns
+/// Updated [LinalgEvalCtx].
+bind_params_and_defaults(
+  ctx: LinalgEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  params: [Param],
+) -> LinalgEvalCtx {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .c = ctx;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    c1 = match p.ty {
+      #none -> c,
+      tid -> {
+        r = lower_ast_linalg_type(c.env, c.unit_it, ast, tid, ast_it, c.unifier, c.scope, c.report);
+        c0 = c with { env = r[0], unit_it = r[1], unifier = r[2], scope = r[3], report = r[5] };
+        match r[4] { #none -> c0, lty -> linalg_ctx_bind_scoped(c0, p.name, lty) }
+      },
+    };
+    c' = match p.default { #none -> c1, de -> c1 with { work = c1.work.push(#dropValue).push(#enter(de)) } };
+  }.c
+}
+
+/// Pushes a binding statement/decl onto [ctx.work].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [targets]: Binding targets.
+/// - [ty]: Optional declared type.
+/// - [value]: Initializer expression.
+///
+/// ## Returns
+/// Updated [LinalgEvalCtx].
+local push_bind(
+  ctx: LinalgEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  targets: [BindTarget],
+  ty: AstTypeId | #none,
+  value: ExprId,
+) -> LinalgEvalCtx {
+  (c1, ann) = match ty {
+    #none -> (ctx, #none),
+    tid -> {
+      r = lower_ast_linalg_type(ctx.env, ctx.unit_it, ast, tid, ast_it, ctx.unifier, ctx.scope, ctx.report);
+      (ctx with { env = r[0], unit_it = r[1], unifier = r[2], scope = r[3], report = r[5] }, r[4])
+    },
+  };
+  t0_opt: BindTarget | #none = targets[0] else #outOfBounds -> #none;
+  step: EvalStep = match t0_opt { #name(sym) -> #bindLocal(sym, ann), _ -> #dropValue };
+  c1 with { work = c1.work.push(step).push(#enter(value)) }
+}
+
+/// Pushes one statement onto [ctx.work].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [stmt]: Surface AST statement.
+///
+/// ## Returns
+/// Updated [LinalgEvalCtx].
+push_stmt(ctx: LinalgEvalCtx, ast: AstArena, ast_it: AstInterner, stmt: Stmt) -> LinalgEvalCtx = match stmt {
+  #bind(b) -> push_bind(ctx, ast, ast_it, b.targets, b.ty, b.value),
+  #initial(ini) -> match ini.target {
+    #typed(it) -> {
+      r = lower_ast_linalg_type(ctx.env, ctx.unit_it, ast, it.ty, ast_it, ctx.unifier, ctx.scope, ctx.report);
+      c1 = ctx with { env = r[0], unit_it = r[1], unifier = r[2], scope = r[3], report = r[5] };
+      c1 with { work = c1.work.push(#bindLocal(it.name, r[4])).push(#enter(ini.value)) }
+    },
+    #names(ns) -> if ns.len == 1 {
+      n0 = ns[0] else #outOfBounds -> SymId(raw: 0);
+      ctx with { work = ctx.work.push(#bindLocal(n0, #none)).push(#enter(ini.value)) }
+    } else { ctx with { work = ctx.work.push(#dropValue).push(#enter(ini.value)) } },
+    _ -> ctx with { work = ctx.work.push(#dropValue).push(#enter(ini.value)) },
+  },
+  #decl(did) -> ctx with { work = ctx.work.push(#enterDecl(did)) },
+  #while(e) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(e)) },
+  #until(e) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(e)) },
+  #expr(e) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(e)) },
+  #push(p) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(p.value)) },
+  #emit(em) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(em.value)) },
+  #indexedDef(ix) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(ix.value)) },
+  #return(es) -> {
+    w = loop {
+      initial i = es.len - 1;
+      initial .out = ctx.work;
+      while i >= 0;
+      out' = out.push(#dropValue).push(#enter(es[i] else #outOfBounds -> 0));
+      i' = i - 1;
+    }.out;
+    ctx with { work = w }
+  },
+  _ -> ctx,
+};
+
+/// Enters a nested block-local declaration [raw_id].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [raw_id]: Local declaration handle.
+///
+/// ## Returns
+/// Updated [LinalgEvalCtx].
+enter_decl(ctx: LinalgEvalCtx, ast: AstArena, ast_it: AstInterner, raw_id: DeclId) -> LinalgEvalCtx {
+  id = unwrap_decl_id(ast, raw_id);
+  match arena_decl(ast, id) {
+    #function(f) -> {
+      ul = ctx.scope_undo.len;
+      c1 = ctx with { work = ctx.work.push(#restoreScope(ul)).push(#dropValue).push(#enter(f.body)) };
+      bind_params_and_defaults(c1, ast, ast_it, f.params)
+    },
+    #method(m) -> {
+      ul = ctx.scope_undo.len;
+      c1 = ctx with { work = ctx.work.push(#restoreScope(ul)).push(#dropValue).push(#enter(m.body)) };
+      bind_params_and_defaults(c1, ast, ast_it, m.params)
+    },
+    #bind(b) -> push_bind(ctx, ast, ast_it, b.targets, b.ty, b.value),
+    #expr(e) -> ctx with { work = ctx.work.push(#dropValue).push(#enter(e)) },
+    _ -> ctx,
+  }
+}
+
+/// Collects `(arg_exprs, arg_names)` from call arguments [args].
+///
+/// ## Params
+/// - [args]: Call arguments.
+/// - [ast_it]: AST interner.
+///
+/// ## Returns
+/// Pair `([ExprId], [Utf8String | #none])`.
+collect_call_args(args: [CallArg], ast_it: AstInterner) -> ([ExprId], [Utf8String | #none]) {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  res = loop i {
+    initial .es: [ExprId] = [];
+    initial .ls: [Utf8String | #none] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    v_opt = a.value;
+    if v_opt is not #none {
+      lbl: Utf8String | #none = match a.label { #none -> #none, s -> interner_resolve(ast_it, s) };
+      es' = es.push(v_opt);
+      ls' = ls.push(lbl);
+    };
+  };
+  (res.es, res.ls)
+}
+
+/// Enters discard-only compound expression forms onto [ctx].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast_it]: AST interner.
+/// - [expr]: Compound AST expression node.
+///
+/// ## Returns
+/// Updated [LinalgEvalCtx].
+enter_expr_discard_forms(ctx: LinalgEvalCtx, ast_it: AstInterner, expr: Expr) -> LinalgEvalCtx = match expr {
+  #field(f) -> enter_discard(ctx, [f.receiver]),
+  #safeField(f) -> enter_discard(ctx, [f.receiver]),
+  #readFacet(f) -> enter_discard(ctx, [f.receiver]),
+  #loop(l) -> enter_discard(ctx, [l.body]),
+  #annotated(a) -> enter_discard(ctx, [a.expr]),
+  #is(ix) -> enter_discard(ctx, [ix.expr]),
+  #infixCall(ic) -> enter_discard(ctx, [ic.lhs, ic.rhs]),
+  #index(ix) -> enter_discard(ctx, [ix.receiver, ix.index]),
+  #range(r) -> enter_discard(ctx, match r.end { #none -> [r.start], e -> [r.start, e] }),
+  #mutMethodCall(mc) -> enter_discard(ctx, [mc.receiver].concat(collect_call_args(mc.args, ast_it)[0])),
+  #withFacet(wf) -> enter_discard(ctx, [wf.base].concat(collect_call_args(wf.args, ast_it)[0])),
+  #without(wo) -> {
+    empty_es: [ExprId] = [];
+    xs = match wo.args { #none -> empty_es, a -> collect_call_args(a, ast_it)[0] };
+    enter_discard(ctx, [wo.base].concat(xs))
+  },
+  #tuple(xs) -> enter_discard(ctx, xs),
+  #parBool(pb) -> enter_discard(ctx, pb.operands),
+  #record(fs) -> {
+    def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    ks = loop i {
+      initial .out: [ExprId] = [];
+      while i < fs.len;
+      f = fs[i] else #outOfBounds -> def_rf;
+      out' = match f.value { #none -> out, v -> out.push(v) };
+    }.out;
+    enter_discard(ctx, ks)
+  },
+  #display(d) -> match d {
+    #empty -> ctx with { vals = ctx.vals.push(#none) },
+    #set(xs) -> enter_discard(ctx, xs),
+    #map(ps) -> {
+      ks = loop i {
+        initial .out: [ExprId] = [];
+        while i < ps.len;
+        p = ps[i] else #outOfBounds -> (0, 0);
+        out' = out.push(p[0]).push(p[1]);
+      }.out;
+      enter_discard(ctx, ks)
+    },
+  },
+  #stringInterp(si) -> {
+    ks = loop i {
+      initial .out: [ExprId] = [];
+      while i < si.parts.len;
+      p = si.parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+      out' = match p { #hole(h) -> out.push(h), #literal(_) -> out };
+    }.out;
+    enter_discard(ctx, ks)
+  },
+  #with(wx) -> {
+    def_fu = FieldUpdate(path: [], value: 0, span: span_synthetic());
+    ks = loop i {
+      initial .out: [ExprId] = [wx.base];
+      while i < wx.updates.len;
+      u = wx.updates[i] else #outOfBounds -> def_fu;
+      out' = out.push(u.value);
+    }.out;
+    enter_discard(ctx, ks)
+  },
+  #for(fx) -> {
+    def_fg = ForGen(binders: [], iter: 0, span: span_synthetic());
+    k1 = loop i {
+      initial .out: [ExprId] = [];
+      while i < fx.gens.len;
+      g = fx.gens[i] else #outOfBounds -> def_fg;
+      out' = out.push(g.iter);
+    }.out;
+    k2 = match fx.guard { #none -> k1, g -> k1.push(g) };
+    enter_discard(ctx, k2.push(fx.body))
+  },
+  _ -> ctx with { vals = ctx.vals.push(#none) },
+};
+
+/// Schedules a call or method-call expression onto [ctx].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Call expression handle.
+/// - [cname]: Resolved callee name.
+/// - [aes]: Argument expression handles.
+/// - [ans]: Optional argument labels.
+/// - [sp]: Call span.
+///
+/// ## Returns
+/// Updated [LinalgEvalCtx].
+enter_call_args(
+  ctx: LinalgEvalCtx,
+  eid: ExprId,
+  cname: Utf8String,
+  aes: [ExprId],
+  ans: [Utf8String | #none],
+  sp: Span,
+) -> LinalgEvalCtx {
+  w0 = loop {
+    initial i = aes.len - 1;
+    initial .out = ctx.work.push(#finishCall(eid, cname, aes, ans, sp));
+    while i >= 0;
+    out' = out.push(#enter(aes[i] else #outOfBounds -> 0));
+    i' = i - 1;
+  }.out;
+  ctx with { work = w0 }
+}

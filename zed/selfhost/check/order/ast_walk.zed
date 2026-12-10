@@ -1,0 +1,331 @@
+//! Exhaustive iterative AST traversal helpers for static sequence order soundness, plus unit-wide
+//! `OrderTable`, `SeqOrderPlan`, and [OrderCheckEnv] state (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/ast_walk.rs
+
+import check.order.ast_walk_a.{
+  OrderCheckEnv,
+  OrderCheckInputs,
+  push_arg_vals,
+  push_expr_children,
+  push_stmt_non_return_exprs,
+};
+
+import check.order.lattice_a.{SeqOrderFact};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, resolved_expr_lookup};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{ExprBlock};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{type_id_eq};
+
+import types.atoms.{extract_atoms};
+
+/// Returns `true` iff [key_expr] is a lambda whose body contains any sub-expression carrying atoms.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [ast]: Surface AST arena.
+/// - [key_expr]: Callback expression handle.
+///
+/// ## Returns
+/// `(next_env, bool)` pair.
+callback_body_has_atoms(env: OrderCheckEnv, ast: AstArena, key_expr: ExprId) -> (
+  OrderCheckEnv,
+  bool,
+) = match arena_expr(ast, key_expr) {
+  #lambda(lam) -> {
+    run = loop {
+      initial .ar = env.arena;
+      initial stack: [ExprId] = [lam.body];
+      initial .found = false;
+      while stack.len > 0 && !found;
+      eid = stack[stack.len - 1] else #outOfBounds -> 0;
+      rest = stack.slice(0, stack.len - 1);
+      (ar1, hit) = match env.expr_types.get(eid) {
+        #notFound -> (ar, false),
+        ty -> {
+          res = extract_atoms(ar, ty);
+          (res.arena, !type_id_eq(res.id, res.arena.never))
+        },
+      };
+      ar' = ar1;
+      if hit {
+        found' = true;
+        stack' = rest;
+      } else {
+        stack' = match arena_expr(ast, eid) {
+          #none -> rest,
+          #block(blk) -> {
+            s0 = match blk.tail { #none -> rest, t -> rest.push(t) };
+            loop i {
+              initial .st = s0;
+              while i < blk.stmts.len;
+              sid = blk.stmts[i] else #outOfBounds -> 0;
+              st' = match arena_stmt(ast, sid) {
+                #none -> st,
+                #return(es) -> st.concat(es),
+                stmt -> push_stmt_non_return_exprs(stmt, st),
+              };
+            }.st
+          },
+          expr -> push_expr_children(expr, rest),
+        };
+      };
+    };
+    (env with { arena = run.ar }, run.found)
+  },
+  _ -> (env, false),
+};
+
+/// Returns `true` iff `root` may reference `(param_sym, param_def)`.
+///
+/// Steps a block expression while searching for references to `param_sym` in [expr_uses_param].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [blk]: Block expression node.
+/// - [rest]: Remaining worklist stack.
+///
+/// ## Returns
+/// `(hit_decl, next_stack)` pair.
+local step_block_param_search(ast: AstArena, blk: ExprBlock, rest: [ExprId]) -> (bool, [ExprId]) {
+  s0 = match blk.tail { #none -> rest, t -> rest.push(t) };
+  step = loop i {
+    initial .st = s0;
+    initial .hit = false;
+    while i < blk.stmts.len && !hit;
+    sid = blk.stmts[i] else #outOfBounds -> 0;
+    (st2, h2) = match arena_stmt(ast, sid) {
+      #none -> (st, hit),
+      #decl(_) -> (st, true),
+      #return(es) -> (st.concat(es), hit),
+      stmt -> (push_stmt_non_return_exprs(stmt, st), hit),
+    };
+    st' = st2;
+    hit' = h2;
+  };
+  (step.hit, if step.hit then rest else step.st)
+}
+
+/// Returns `true` iff any argument in [args] is a pun matching [sym].
+///
+/// ## Params
+/// - [args]: Call argument list.
+/// - [sym]: Parameter symbol.
+///
+/// ## Returns
+/// `true` when punned [sym] appears.
+local args_have_pun(args: [CallArg], sym: SymId) -> bool = loop i {
+  initial .hit = false;
+  while i < args.len && !hit;
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  hit' = match (a.value, a.label) { (#none, l) -> l.raw == sym.raw, _ -> false };
+}.hit;
+
+/// Checks whether [root] references parameter ([param_sym], [param_def]).
+///
+/// ## Params
+/// - [inputs]: Check inputs.
+/// - [root]: Expression handle.
+/// - [param_sym]: Parameter name symbol.
+/// - [param_def]: Optional parameter `DefId`.
+///
+/// ## Returns
+/// `true` when parameter may be referenced.
+expr_uses_param(
+  inputs: OrderCheckInputs,
+  root: ExprId,
+  param_sym: SymId,
+  param_def: DefId | #none,
+) -> bool = loop {
+  initial stack: [ExprId] = [root];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  eid = stack[stack.len - 1] else #outOfBounds -> 0;
+  rest = stack.slice(0, stack.len - 1);
+  match arena_expr(inputs.ast, eid) {
+    #none -> {
+      stack' = rest;
+    },
+    #name(sym) -> {
+      hit = match (param_def, resolved_expr_lookup(inputs.resolved, eid)) {
+        (pd, #resSingle(ed)) -> pd.raw == ed.raw,
+        _ -> sym.raw == param_sym.raw,
+      };
+      if hit {
+        found' = true;
+      };
+      stack' = rest;
+    },
+    #lambda(lam) -> {
+      has_pd = match param_def { #none -> false, _ -> true };
+      def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+      shadowed = !has_pd
+        && loop i {
+          initial .h = false;
+          while i < lam.params.len && !h;
+          if (lam.params[i] else #outOfBounds -> def_p).name.raw == param_sym.raw {
+            h' = true;
+          };
+        }.h;
+      stack' = if !shadowed then rest.push(lam.body) else rest;
+    },
+    #block(blk) -> {
+      (hit, next_st) = step_block_param_search(inputs.ast, blk, rest);
+      if hit {
+        found' = true;
+      };
+      stack' = next_st;
+    },
+    #call(c) -> if args_have_pun(c.args, param_sym) {
+      found' = true;
+      stack' = rest;
+    } else {
+      stack' = push_arg_vals(rest.push(c.callee), c.args);
+    },
+    #methodCall(mc) -> if args_have_pun(mc.args, param_sym) {
+      found' = true;
+      stack' = rest;
+    } else {
+      stack' = push_arg_vals(rest.push(mc.receiver), mc.args);
+    },
+    #mutMethodCall(mc) -> if args_have_pun(mc.args, param_sym) {
+      found' = true;
+      stack' = rest;
+    } else {
+      stack' = push_arg_vals(rest.push(mc.receiver), mc.args);
+    },
+    expr -> {
+      stack' = push_expr_children(expr, rest);
+    },
+  };
+}.found;
+
+/// Parses a non-negative base-10 integer string into `int | #none`.
+///
+/// ## Params
+/// - [s]: Digits string.
+///
+/// ## Returns
+/// Parsed integer or `#none`.
+local parse_nonneg_dec(s: Utf8String) -> int | #none = if s.byte_len == 0 { #none } else {
+  scan = loop i {
+    initial .acc = 0;
+    initial .ok = true;
+    while i < s.byte_len && ok;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if b >= 48 && b <= 57 {
+      acc' = acc * 10 + (b - 48);
+    } else {
+      ok' = false;
+    };
+  };
+  if scan.ok then scan.acc else #none
+};
+
+/// Splits a comma-separated tuple key string at parenthesis depth 0.
+///
+/// ## Params
+/// - [inner]: Tuple key body.
+/// - [stack]: Output stack.
+///
+/// ## Returns
+/// Extended stack.
+local push_top_level_tuple_parts(inner: Utf8String, stack: [Utf8String]) -> [Utf8String] {
+  res = loop idx {
+    initial depth = 0;
+    initial .start = 0;
+    initial .st = stack;
+    while idx < inner.byte_len;
+    b = inner.byte_at(idx) else #outOfBounds -> 0;
+    if b == 40 {
+      depth' = depth + 1;
+    } else if b == 41 {
+      depth' = if depth > 0 then depth - 1 else 0;
+    } else if b == 44 && depth == 0 {
+      st' = st.push(inner.slice(start, idx));
+      start' = idx + 1;
+    };
+  };
+  if res.start < inner.byte_len then res.st.push(inner.slice(res.start, inner.byte_len)) else res.st
+}
+
+/// Checks whether a `fn:name#raw` key references a closed top-level/prelude callable.
+///
+/// ## Params
+/// - [resolved]: Resolved unit context.
+/// - [rest]: Substring after `"fn:"`.
+///
+/// ## Returns
+/// `true` when closed and exportable.
+local is_closed_fn_key(resolved: ResolvedUnitCtx, rest: Utf8String) -> bool {
+  hash_pos = loop i {
+    initial .hit = -1;
+    while i < rest.byte_len;
+    if (rest.byte_at(i) else #outOfBounds -> 0) == 35 {
+      hit' = i;
+    };
+  }.hit;
+  if hash_pos < 0 { false } else {
+    match parse_nonneg_dec(rest.slice(hash_pos + 1, rest.byte_len)) {
+      #none -> false,
+      raw -> match resolved.def_kinds.get(raw) {
+        #notFound -> false,
+        #dkFunc -> true,
+        #dkMethod(_) -> true,
+        #dkImport(_) -> true,
+        #dkPrelude(_) -> true,
+        _ -> false,
+      },
+    }
+  }
+}
+
+/// Returns `true` iff [fact] may be soundly exported as a callable return order summary.
+///
+/// ## Params
+/// - [resolved]: Resolved unit context.
+/// - [fact]: Candidate return order fact.
+///
+/// ## Returns
+/// `true` when closed and exportable.
+is_exportable_order_fact(resolved: ResolvedUnitCtx, fact: SeqOrderFact) -> bool = match fact {
+  #trivial -> true,
+  #unknown -> false,
+  #ordered(rel) -> loop {
+    initial stack: [Utf8String] = [rel.key_id.canonical];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    key = stack[stack.len - 1] else #outOfBounds -> "";
+    rest = stack.slice(0, stack.len - 1);
+    n = key.byte_len;
+    if n >= 7 && key.slice(0, 7) == "lambda:" || n >= 5 && key.slice(0, 5) == "expr:" {
+      ok' = false;
+      stack' = rest;
+    } else if n >= 3 && key.slice(0, 3) == "fn:" {
+      if !is_closed_fn_key(resolved, key.slice(3, n)) {
+        ok' = false;
+      };
+      stack' = rest;
+    } else if n > 7 && key.slice(0, 6) == "chunk(" && (key.byte_at(n - 1) else #outOfBounds -> 0) == 41 {
+      stack' = rest.push(key.slice(6, n - 1));
+    } else if n > 8 && key.slice(0, 7) == "tuple:(" && (key.byte_at(n - 1) else #outOfBounds -> 0) == 41 {
+      stack' = push_top_level_tuple_parts(key.slice(7, n - 1), rest);
+    } else {
+      stack' = rest;
+    };
+  }.ok,
+};

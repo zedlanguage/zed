@@ -1,0 +1,426 @@
+//! Matrix operator checking (`transpose`, `trace`, `det`, `cholesky`, `solve`, `inv`) combining dependent
+//! squareness unification, physical unit algebra, scalar carrier validation, and structured matrix dispatch
+//! (`R6-02a/linalg-ops`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/linalg/matrix_ops.rs
+
+import check.linalg.contraction_a.{CheckedLinalgResult};
+
+import check.linalg.dispatch.{plan_dispatch};
+
+import check.linalg.structure.{
+  StructuredMatrixKind,
+  e_linalg_carrier_error,
+  e_linalg_shape_mismatch,
+  e_linalg_unit_mismatch,
+};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.tensor.ops_a.{shape_error_to_diag};
+
+import check.tensor.units_a.{
+  LevelUnitMap,
+  TensorType,
+  eval_unit_op,
+  static_usize,
+  tensor_carrier_as_str,
+  tensor_validate_level_units,
+  unit_mul,
+};
+
+import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, shape_new, shape_rank, shape_scalar};
+
+import domains.shapes.size_expr.{size_as_const, size_eq, size_from_int};
+
+import domains.shapes.unify.{ShapeUnifier, unifier_unify_size};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.ext_rat.{rat_from_int};
+
+import domains.units.ops_rules.{opt_rat_some};
+
+import domains.units.types.{Unit, unit_eq, unit_one};
+
+import span.types.{Span};
+
+/// Unifies rank-2 squareness `axes[0] == axes[1]` on [mat].
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [mat]: Matrix tensor type.
+/// - [op_name]: Operation name for diagnostics.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, TensorShape))` or `#err(DiagDoc)`.
+unify_square_rank2(unifier: ShapeUnifier, mat: TensorType, op_name: Utf8String, span: Span) -> #ok(
+  (ShapeUnifier, TensorShape),
+)
+  | #err(DiagDoc) = if shape_rank(mat.shape) != 2 {
+  #err(
+    diag_error(
+      e_linalg_shape_mismatch(),
+      span,
+      "`"
+        ++ op_name
+        ++ "` requires a square rank-2 matrix, found rank `"
+        ++ s1_int_to_str(shape_rank(mat.shape))
+        ++ "`",
+    ),
+  )
+} else {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  a0 = mat.shape.axes[0] else #outOfBounds -> def_ax;
+  a1 = mat.shape.axes[1] else #outOfBounds -> def_ax;
+  u_res = if !size_eq(a0.extent, a1.extent) {
+    match unifier_unify_size(unifier, 0, a0.extent, a1.extent) {
+      #ok(u1) -> #ok(u1),
+      #err(err) -> #err(shape_error_to_diag(err, span)),
+    }
+  } else { #ok(unifier) };
+  match u_res {
+    #err(d) -> #err(d),
+    #ok(u1) -> {
+      ext = match size_as_const(a0.extent) { #none -> a1.extent, _ -> a0.extent };
+      axes = [ShapeAxis(name: a0.name, extent: ext), ShapeAxis(name: a1.name, extent: ext)];
+      match shape_new(axes) { #err(err) -> #err(shape_error_to_diag(err, span)), #ok(sq) -> #ok((u1, sq)) }
+    },
+  }
+};
+
+/// Checks matrix transpose `transpose([T; b..., m, n]) -> [T; b..., n, m]`.
+///
+/// ## Params
+/// - [mat]: Input tensor (rank >= 2).
+/// - [mat_struct]: Input matrix structure.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedLinalgResult)` or `#err(DiagDoc)`.
+check_transpose(mat: TensorType, mat_struct: StructuredMatrixKind, span: Span) -> #ok(CheckedLinalgResult)
+  | #err(DiagDoc) = match tensor_validate_level_units(mat, span) {
+  #err(d) -> #err(d),
+  #ok -> {
+    rank = shape_rank(mat.shape);
+    if rank < 2 {
+      #err(
+        diag_error(
+          e_linalg_shape_mismatch(),
+          span,
+          "`transpose` requires a tensor of rank >= 2, found rank `" ++ s1_int_to_str(rank) ++ "`",
+        ),
+      )
+    } else {
+      def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+      prefix_ax = mat.shape.axes.slice(0, rank - 2);
+      ax_m = mat.shape.axes[rank - 2] else #outOfBounds -> def_ax;
+      ax_n = mat.shape.axes[rank - 1] else #outOfBounds -> def_ax;
+      axes = prefix_ax.push(ax_n).push(ax_m);
+      prefix_lu = mat.level_units.slice(0, rank - 2);
+      lu_m = mat.level_units[rank - 2] else #outOfBounds -> #none;
+      lu_n = mat.level_units[rank - 1] else #outOfBounds -> #none;
+      lu = prefix_lu.push(lu_n).push(lu_m);
+      match shape_new(axes) {
+        #err(err) -> #err(shape_error_to_diag(err, span)),
+        #ok(shape) -> #ok(
+          CheckedLinalgResult(
+            tensor: TensorType(carrier: mat.carrier, shape:, leaf_unit: mat.leaf_unit, level_units: lu),
+            dispatch: plan_dispatch(#transpose, mat_struct, #none, true),
+          ),
+        ),
+      }
+    }
+  },
+};
+
+/// Checks uniform diagonal entry units for `trace` on a single mapped axis.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [leaf]: Matrix leaf unit.
+/// - [map]: Mapped axis units.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Unit)` or `#err(DiagDoc)`.
+local uniform_diag_single(
+  env: UnitCheckEnv,
+  leaf: Unit,
+  map: LevelUnitMap,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(Unit) | #err(DiagDoc) {
+  first = map.key_units[0] else #outOfBounds -> unit_one();
+  chk = loop k {
+    initial .res: #ok | #err(DiagDoc) = #ok;
+    while k + 1 < map.key_units.len && match res { #ok -> true, #err(_) -> false };
+    i = k + 1;
+    cur = map.key_units[i] else #outOfBounds -> first;
+    if !unit_eq(cur, first) {
+      res' = #err(
+        diag_error(
+          e_linalg_unit_mismatch(),
+          span,
+          "`trace` diagonal entry "
+            ++ s1_int_to_str(i)
+            ++ " has unit `"
+            ++ unit_env_format_diag(env, cur, interner)
+            ++ "`, expected `"
+            ++ unit_env_format_diag(env, first, interner)
+            ++ "`",
+        ),
+      );
+    };
+  }.res;
+  match chk { #err(d) -> #err(d), #ok -> unit_mul(env, leaf, first, span) }
+}
+
+/// Checks matrix trace `trace([T; n, n]) -> T`.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [mat]: Matrix tensor type.
+/// - [mat_struct]: Matrix structure.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_trace(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  mat: TensorType,
+  mat_struct: StructuredMatrixKind,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = match tensor_validate_level_units(mat, span) {
+  #err(d) -> #err(d),
+  #ok -> match unify_square_rank2(unifier, mat, "trace", span) {
+    #err(d) -> #err(d),
+    #ok(sq) -> {
+      l0 = mat.level_units[0] else #outOfBounds -> #none;
+      l1 = mat.level_units[1] else #outOfBounds -> #none;
+      du_res = match l0 {
+        #none -> match l1 {
+          #none -> #ok(mat.leaf_unit),
+          c -> uniform_diag_single(env, mat.leaf_unit, c, interner, span),
+        },
+        r -> match l1 {
+          #none -> uniform_diag_single(env, mat.leaf_unit, r, interner, span),
+          c -> {
+            r0 = r.key_units[0] else #outOfBounds -> unit_one();
+            c0 = c.key_units[0] else #outOfBounds -> unit_one();
+            match unit_mul(env, r0, c0, span) {
+              #err(d) -> #err(d),
+              #ok(first) -> {
+                chk = loop k {
+                  initial .res: #ok | #err(DiagDoc) = #ok;
+                  while k + 1 < r.key_units.len && match res { #ok -> true, #err(_) -> false };
+                  i = k + 1;
+                  ri = r.key_units[i] else #outOfBounds -> unit_one();
+                  ci = c.key_units[i] else #outOfBounds -> unit_one();
+                  res' = match unit_mul(env, ri, ci, span) {
+                    #err(d) -> #err(d),
+                    #ok(cur) -> if !unit_eq(cur, first) {
+                      #err(
+                        diag_error(
+                          e_linalg_unit_mismatch(),
+                          span,
+                          "`trace` diagonal entry "
+                            ++ s1_int_to_str(i)
+                            ++ " has unit `"
+                            ++ unit_env_format_diag(env, cur, interner)
+                            ++ "`, expected `"
+                            ++ unit_env_format_diag(env, first, interner)
+                            ++ "`",
+                        ),
+                      )
+                    } else { #ok },
+                  };
+                }.res;
+                match chk { #err(d) -> #err(d), #ok -> unit_mul(env, mat.leaf_unit, first, span) }
+              },
+            }
+          },
+        },
+      };
+      match du_res {
+        #err(d) -> #err(d),
+        #ok(diag_unit) -> #ok(
+          (
+            sq[0],
+            CheckedLinalgResult(
+              tensor: TensorType(
+                carrier: mat.carrier,
+                shape: shape_scalar(),
+                leaf_unit: diag_unit,
+                level_units: [],
+              ),
+              dispatch: plan_dispatch(#trace, mat_struct, #none, true),
+            ),
+          ),
+        ),
+      }
+    },
+  },
+};
+
+/// Multiplies all per-level key units of [mat] onto starting determinant unit [start_u].
+///
+/// ## Params
+/// - [env], [mat], [start_u], [span].
+///
+/// ## Returns
+/// `#ok(Unit)` or `#err(DiagDoc)`.
+local det_level_units_product(env: UnitCheckEnv, mat: TensorType, start_u: Unit, span: Span) -> #ok(Unit)
+  | #err(DiagDoc) {
+  one = unit_one();
+  loop a {
+    initial .acc: #ok(Unit) | #err(DiagDoc) = #ok(start_u);
+    while a < mat.level_units.len && match acc { #ok(_) -> true, #err(_) -> false };
+    m_opt = mat.level_units[a] else #outOfBounds -> #none;
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(cur) -> match m_opt {
+        #none -> #ok(cur),
+        m -> loop j {
+          initial .inner: #ok(Unit) | #err(DiagDoc) = #ok(cur);
+          while j < m.key_units.len && match inner { #ok(_) -> true, #err(_) -> false };
+          ku = m.key_units[j] else #outOfBounds -> one;
+          inner' = match inner { #err(d) -> #err(d), #ok(cu) -> unit_mul(env, cu, ku, span) };
+        }.inner,
+      },
+    };
+  }.acc
+}
+
+/// Checks matrix determinant `det([T; n, n]) -> T`.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [mat]: Matrix tensor type.
+/// - [mat_struct]: Matrix structure.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_det(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  mat: TensorType,
+  mat_struct: StructuredMatrixKind,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = match tensor_validate_level_units(mat, span) {
+  #err(d) -> #err(d),
+  #ok -> if mat.carrier == #oct || mat.carrier == #quat {
+    #err(
+      diag_error(
+        e_linalg_carrier_error(),
+        span,
+        "`det` requires a commutative scalar carrier, found `" ++ tensor_carrier_as_str(mat.carrier) ++ "`",
+      ),
+    )
+  } else {
+    match unify_square_rank2(unifier, mat, "det", span) {
+      #err(d) -> #err(d),
+      #ok(sq_pair) -> {
+        (u1, sq) = sq_pair;
+        one = unit_one();
+        def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+        du0 = if unit_eq(mat.leaf_unit, one) { #ok(one) } else {
+          match static_usize((sq.axes[0] else #outOfBounds -> def_ax).extent) {
+            #none -> #err(
+              diag_error(
+                e_linalg_unit_mismatch(),
+                span,
+                "`det` on a non-dimensionless matrix requires a compile-time static extent `n` to compute"
+                  ++ " `unit^n`",
+              ),
+            ),
+            n -> eval_unit_op(
+              env,
+              #pow(const_exp: opt_rat_some(rat_from_int(n))),
+              [mat.leaf_unit, one],
+              span,
+            ),
+          }
+        };
+        du_done = match du0 {
+          #err(d) -> #err(d),
+          #ok(start_u) -> det_level_units_product(env, mat, start_u, span),
+        };
+        match du_done {
+          #err(d) -> #err(d),
+          #ok(det_unit) -> #ok(
+            (
+              u1,
+              CheckedLinalgResult(
+                tensor: TensorType(
+                  carrier: mat.carrier,
+                  shape: shape_scalar(),
+                  leaf_unit: det_unit,
+                  level_units: [],
+                ),
+                dispatch: plan_dispatch(#det, mat_struct, #none, true),
+              ),
+            ),
+          ),
+        }
+      },
+    }
+  },
+};
+
+/// Compares two [LevelUnitMap] values for exact key-unit equality.
+///
+/// ## Params
+/// - [a]: Left level unit map.
+/// - [b]: Right level unit map.
+///
+/// ## Returns
+/// `true` iff lengths and every key unit match.
+local level_map_units_eq(a: LevelUnitMap, b: LevelUnitMap) -> bool = if a.key_units.len != b.key_units.len {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while i < a.key_units.len && ok;
+    ua = a.key_units[i] else #outOfBounds -> unit_one();
+    ub = b.key_units[i] else #outOfBounds -> unit_one();
+    ok' = unit_eq(ua, ub);
+  }.ok
+};
+
+/// Validates symmetric row/column level unit maps for `cholesky(A)`.
+///
+/// ## Params
+/// - [mat]: Matrix tensor.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok([LevelUnitMap | #none])` or `#err(DiagDoc)`.
+cholesky_level_units(mat: TensorType, span: Span) -> #ok([LevelUnitMap | #none]) | #err(DiagDoc) {
+  l0 = mat.level_units[0] else #outOfBounds -> #none;
+  l1 = mat.level_units[1] else #outOfBounds -> #none;
+  err_d = diag_error(
+    e_linalg_unit_mismatch(),
+    span,
+    "`cholesky` requires symmetric row/column level unit maps `L * L^T`",
+  );
+  match l0 {
+    #none -> match l1 { #none -> #ok([#none, #none]), _ -> #err(err_d) },
+    r -> match l1 {
+      #none -> #err(err_d),
+      c -> if level_map_units_eq(r, c) then #ok([r, #none]) else #err(err_d),
+    },
+  }
+}

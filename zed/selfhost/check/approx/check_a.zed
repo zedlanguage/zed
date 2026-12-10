@@ -1,0 +1,403 @@
+//! Strictly iterative unit walker for `@approx` checking (`O(V + E)`): tracks lexical `@cryptosafe` scopes,
+//! enclosing function owners, dead-branch exclusion, and enclosing branch conditions for secret-control
+//! checks (`design/04-05 §4`).
+//!
+//! Mirrors: crates/zed-check/src/approx/check.rs
+
+import check.approx.check_site.{process_approx_site};
+
+import check.approx.check_site_a.{ApproxChecker, ApproxCtx, ApproxOwner, CtrlCond, approx_checker_push_site};
+
+import check.approx.compat_a.{push_expr_children};
+
+import check.approx.spec_a.{ApproxSiteKind, e_approx_duplicate_param, e_approx_non_numeric};
+
+import check.shared_s1.typed_ctx.{resolved_decl_def};
+
+import diag.bag.{diag_bag_push};
+
+import diag.model.{diag_error, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{repair_single};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+/// Explicit work item for iterative unit traversal.
+///
+/// ## Variants
+/// - [#wDecl(DeclId, ApproxCtx)]: Visit declaration.
+/// - [#wExpr(ExprId, ApproxCtx)]: Visit expression.
+/// - [#pushCtrl(CtrlCond)]: Push enclosing control condition.
+/// - [#popCtrl]: Pop enclosing control condition.
+type ApproxWork = #wDecl(DeclId, ApproxCtx) | #wExpr(ExprId, ApproxCtx) | #pushCtrl(CtrlCond) | #popCtrl;
+
+/// Processes a list of `@approx` annotations on one target (reporting duplicates).
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [kind]: Site location.
+/// - [annots]: Filtered `@approx` annotations on the target.
+/// - [ctx]: Active context.
+/// - [target]: Target expression handle.
+///
+/// ## Returns
+/// Updated [ApproxChecker].
+process_annot_list(
+  c: ApproxChecker,
+  kind: ApproxSiteKind,
+  annots: [Annot],
+  ctx: ApproxCtx,
+  target: ExprId,
+) -> ApproxChecker = if annots.len == 0 { c } else {
+  first = annots[0]
+    else #outOfBounds -> Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+  d1 = loop i {
+    initial .bag = c.report.diags;
+    while i < annots.len;
+    if i >= 1 {
+      dup = annots[i] else #outOfBounds -> first;
+      bag' = diag_bag_push(
+        bag,
+        diag_with_repair(
+          diag_with_secondary_label(
+            diag_error(
+              e_approx_duplicate_param(),
+              dup.span,
+              "duplicate `@approx` annotation on the same target",
+            ),
+            first.span,
+            "first `@approx` annotation here",
+          ),
+          repair_single(dup.span, "", "remove the duplicate `@approx`"),
+        ),
+      );
+    };
+  }.bag;
+  process_approx_site(
+    c with { report = c.report with { diags = d1 } },
+    kind,
+    first,
+    ctx,
+    target,
+    annots.len > 1,
+  )
+};
+
+/// Pushes index-key expressions onto [stack] in reverse order.
+///
+/// ## Params
+/// - [keys]: Index keys.
+/// - [ctx]: Active context.
+/// - [stack]: Work stack.
+///
+/// ## Returns
+/// Extended work stack.
+push_keys(keys: [IndexKey], ctx: ApproxCtx, stack: [ApproxWork]) -> [ApproxWork] = loop i {
+  initial .st = stack;
+  while i < keys.len;
+  k = keys[keys.len - 1 - i] else #outOfBounds -> #expr(IndexKeyExpr(expr: 0, span: span_synthetic()));
+  st' = match k { #bound(b) -> st.push(#wExpr(b.iter, ctx)), #expr(e) -> st.push(#wExpr(e.expr, ctx)) };
+}.st;
+
+/// Pushes indexed-definition keys, value, and boundaries onto [stack].
+///
+/// ## Params
+/// - [keys]: Primary index keys.
+/// - [val]: Element value expression.
+/// - [bounds]: Boundary items.
+/// - [ctx]: Active context.
+/// - [stack]: Work stack.
+///
+/// ## Returns
+/// Extended work stack.
+push_indexed(
+  keys: [IndexKey],
+  val: ExprId,
+  bounds: [BoundaryItem],
+  ctx: ApproxCtx,
+  stack: [ApproxWork],
+) -> [ApproxWork] {
+  s1 = loop i {
+    initial .st = stack;
+    while i < bounds.len;
+    b = bounds[bounds.len - 1 - i]
+      else #outOfBounds -> BoundaryItem(name: SymId(raw: 0), keys: [], value: 0, span: span_synthetic());
+    st' = push_keys(b.keys, ctx, st.push(#wExpr(b.value, ctx)));
+  }.st;
+  push_keys(keys, ctx, s1.push(#wExpr(val, ctx)))
+}
+
+/// Ensures an enclosing owner record exists for top-level value declarations.
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [outer]: Outer declaration handle.
+/// - [did]: Inner declaration handle.
+/// - [value]: Value expression handle.
+/// - [ret_ty]: Optional declared type handle.
+/// - [ctx]: Current context.
+///
+/// ## Returns
+/// `(next_c, next_ctx)` pair.
+local top_owner_ctx(
+  c: ApproxChecker,
+  outer: DeclId,
+  did: DeclId,
+  value: ExprId,
+  ret_ty: TypeId | #none,
+  ctx: ApproxCtx,
+) -> (ApproxChecker, ApproxCtx) = match ctx.owner {
+  #none -> {
+    idx = c.owners.len;
+    o = ApproxOwner(
+      name: "<top>",
+      decl: outer,
+      is_method: false,
+      is_callable: false,
+      params: [],
+      ret_ty:,
+      body: value,
+      def: resolved_decl_def(c.resolved, did),
+      decl_span: match arena_decl_span(c.ast, outer) { #none -> span_synthetic(), s -> s },
+    );
+    (c with { owners = c.owners.push(o) }, ApproxCtx(in_cs: ctx.in_cs, owner: idx))
+  },
+  _ -> (c, ctx),
+};
+
+/// Rejects `@approx` placed on an unsupported declaration form (e.g. `struct` or `type`).
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [kind]: Site location.
+/// - [annots]: `@approx` annotations to reject.
+/// - [ctx]: Active context.
+///
+/// ## Returns
+/// Updated [ApproxChecker].
+local reject_target_annots(
+  c: ApproxChecker,
+  kind: ApproxSiteKind,
+  annots: [Annot],
+  ctx: ApproxCtx,
+) -> ApproxChecker = loop i {
+  initial .cur = c;
+  while i < annots.len;
+  a = annots[i]
+    else #outOfBounds -> Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+  c1 = cur with {
+    report = cur.report with {
+      diags = diag_bag_push(
+        cur.report.diags,
+        diag_error(
+          e_approx_non_numeric(),
+          a.span,
+          "`@approx` applies only to numeric functions, bindings, and expressions",
+        ),
+      ),
+    },
+  };
+  cur' = approx_checker_push_site(c1, kind, #none, #none, ctx, #notChecked, false);
+}.cur;
+
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [annots]: Annotation list.
+/// - [acc]: Initial `@approx` annotations.
+/// - [cs0]: Initial `@cryptosafe` flag.
+///
+/// ## Returns
+/// `(approx_annots, in_cs)` pair.
+scan_approx_cs_annots(interner: StringInterner, annots: [Annot], acc: [Annot], cs0: bool) -> ([Annot], bool) {
+  res = loop i {
+    initial .ap = acc;
+    initial .ics = cs0;
+    while i < annots.len;
+    an = annots[i]
+      else #outOfBounds -> Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+    nm = match interner_resolve(interner, an.name) { #none -> "", s -> s };
+    if nm == "approx" {
+      ap' = ap.push(an);
+    } else if nm == "cryptosafe" {
+      ics' = true;
+    };
+  };
+  (res.ap, res.ics)
+}
+
+/// Visits a function or method declaration, registering its owner and pushing body + defaults.
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [outer]: Outer `DeclId`.
+/// - [did]: Inner `DeclId`.
+/// - [name]: Callable name symbol.
+/// - [params]: Formal parameter list.
+/// - [ret_ty]: Optional return type.
+/// - [body]: Body expression handle.
+/// - [is_method]: `true` for `Decl::Method`.
+/// - [approx]: Attached `@approx` annotations.
+/// - [cs]: Active `@cryptosafe` flag.
+/// - [stack]: Work stack.
+///
+/// ## Returns
+/// `(next_c, next_stack)` pair.
+local visit_callable_decl(
+  c: ApproxChecker,
+  outer: DeclId,
+  did: DeclId,
+  name: SymId,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  body: ExprId,
+  is_method: bool,
+  approx: [Annot],
+  cs: bool,
+  stack: [ApproxWork],
+) -> (ApproxChecker, [ApproxWork]) {
+  idx = c.owners.len;
+  o = ApproxOwner(
+    name: match interner_resolve(c.interner, name) { #none -> "fn", s -> s },
+    decl: outer,
+    is_method:,
+    is_callable: true,
+    params:,
+    ret_ty:,
+    body:,
+    def: resolved_decl_def(c.resolved, did),
+    decl_span: match arena_decl_span(c.ast, outer) { #none -> span_synthetic(), s -> s },
+  );
+  fctx = ApproxCtx(in_cs: cs, owner: idx);
+  c1 = process_annot_list(c with { owners = c.owners.push(o) }, #declSite(outer), approx, fctx, body);
+  s1 = loop i {
+    initial .st = stack.push(#wExpr(body, fctx));
+    while i < params.len;
+    p = params[params.len - 1 - i]
+      else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+    st' = match p.default { #none -> st, d -> st.push(#wExpr(d, fctx)) };
+  }.st;
+  (c1, s1)
+}
+
+/// Visits one declaration [outer], checking attached `@approx` annotations and queuing children.
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [outer]: Possibly-annotated declaration handle.
+/// - [ctx]: Active context.
+/// - [stack]: Work stack.
+///
+/// ## Returns
+/// `(next_c, next_stack)` pair. Extracts `@approx` annotations and `@cryptosafe` flag from `annots`.
+visit_decl(c: ApproxChecker, outer: DeclId, ctx: ApproxCtx, stack: [ApproxWork]) -> (
+  ApproxChecker,
+  [ApproxWork],
+) {
+  peel = loop {
+    initial .did = outer;
+    initial .approx: [Annot] = [];
+    initial .cs = ctx.in_cs;
+    initial done = false;
+    while !done;
+    match arena_decl(c.ast, did) {
+      #annotated(a) -> {
+        (ap2, cs2) = scan_approx_cs_annots(c.interner, a.annots, approx, cs);
+        approx' = ap2;
+        cs' = cs2;
+        did' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  ctx1 = ctx with { in_cs = peel.cs };
+  kind: ApproxSiteKind = #declSite(outer);
+  match arena_decl(c.ast, peel.did) {
+    #function(f) -> visit_callable_decl(
+      c,
+      outer,
+      peel.did,
+      f.name,
+      f.params,
+      f.ret_ty,
+      f.body,
+      false,
+      peel.approx,
+      peel.cs,
+      stack,
+    ),
+    #method(m) -> visit_callable_decl(
+      c,
+      outer,
+      peel.did,
+      m.name,
+      m.params,
+      m.ret_ty,
+      m.body,
+      true,
+      peel.approx,
+      peel.cs,
+      stack,
+    ),
+    #bind(bd) -> {
+      (c1, dctx) = top_owner_ctx(c, outer, peel.did, bd.value, bd.ty, ctx1);
+      (process_annot_list(c1, kind, peel.approx, dctx, bd.value), stack.push(#wExpr(bd.value, dctx)))
+    },
+    #expr(v) -> {
+      (c1, dctx) = top_owner_ctx(c, outer, peel.did, v, #none, ctx1);
+      (process_annot_list(c1, kind, peel.approx, dctx, v), stack.push(#wExpr(v, dctx)))
+    },
+    #indexedDef(ix) -> {
+      (c1, dctx) = top_owner_ctx(c, outer, peel.did, ix.value, #none, ctx1);
+      (
+        process_annot_list(c1, kind, peel.approx, dctx, ix.value),
+        push_indexed(ix.keys, ix.value, ix.boundaries, dctx, stack),
+      )
+    },
+    #push(p) -> {
+      (c1, dctx) = top_owner_ctx(c, outer, peel.did, p.value, #none, ctx1);
+      s1 = loop i {
+        initial .st = stack.push(#wExpr(p.value, dctx));
+        while i < p.target.keys.len;
+        st' = st.push(#wExpr(p.target.keys[i] else #outOfBounds -> 0, dctx));
+      }.st;
+      (process_annot_list(c1, kind, peel.approx, dctx, p.value), s1)
+    },
+    _ -> (reject_target_annots(c, kind, peel.approx, ctx1), stack),
+  }
+}
+
+/// Pushes all children of [expr] as `#wExpr` work items under [child].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [expr]: AST expression node.
+/// - [child]: Child context.
+/// - [stack]: Work stack.
+///
+/// ## Returns
+/// Extended work stack.
+push_expr_kids_work(ast: AstArena, expr: Expr, child: ApproxCtx, stack: [ApproxWork]) -> [ApproxWork] {
+  kids = push_expr_children(ast, expr, []);
+  loop i {
+    initial .st = stack;
+    while i < kids.len;
+    st' = st.push(#wExpr(kids[i] else #outOfBounds -> 0, child));
+  }.st
+}

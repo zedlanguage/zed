@@ -1,0 +1,86 @@
+//! Canonical `DeclId`-keyed struct declaration collection, `$O(F)` sibling-field default node interning,
+//! call-graph edge wiring, and constructor slot mapping (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/struct_defaults.rs
+
+import check.taint.closure_env_map.{ClosureEnvMap, cenv_get_expr_or_def};
+
+import check.taint.env_arena_a.{MappedArgSlot};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_val.{resolve_pun_def};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Maps constructor call arguments [args] onto canonical struct field names in [order].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Constructor call expression handle.
+/// - [order]: Flattened field order.
+/// - [args]: Constructor call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [closure_envs]: Active closure environment map.
+///
+/// ## Returns
+/// Map from field `SymId.raw` to [MappedArgSlot].
+map_ctor_arg_slots(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  order: [SymId],
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  closure_envs: ClosureEnvMap,
+) -> Map(int, MappedArgSlot) {
+  labeled_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < args.len;
+    a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    s' = match a.label { #none -> s, lbl -> s.insert(lbl.raw) };
+  }.s;
+  loop pos {
+    initial next_pos = 0;
+    initial .out: Map(int, MappedArgSlot) = Map();
+    while pos < args.len;
+    arg = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    (fname_opt, np_next) = match arg.label {
+      #none -> {
+        np = loop {
+          initial .p = next_pos;
+          while p < order.len && labeled_set.contains((order[p] else #outOfBounds -> SymId(raw: 0)).raw);
+          p' = p + 1;
+        }.p;
+        if np < order.len { (order[np] else #outOfBounds -> #none, np + 1) } else { (#none, np) }
+      },
+      lbl -> (lbl, next_pos),
+    };
+    next_pos' = np_next;
+    out' = match fname_opt {
+      #none -> out,
+      fname -> {
+        tv = arg_vals[pos] else #outOfBounds -> taint_val_clean();
+        pun_def = resolve_pun_def(b.resolved, call_eid, pos, arg);
+        ce = cenv_get_expr_or_def(
+          closure_envs,
+          arg.value,
+          pun_def,
+          b.value_bind_nodes,
+          b.node_ret_closure_env,
+        );
+        out.set(
+          fname.raw,
+          MappedArgSlot(expr: arg.value, pun_def:, src_path: [], val: tv, span: arg.span, carried_env: ce),
+        )
+      },
+    };
+  }.out
+}

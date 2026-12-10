@@ -1,0 +1,205 @@
+//! Generalized `@approx(relErr:, absErr:, prefer:, strategy:)` annotation parsing, validation, composition
+//! checking, static error-budget bridging, and deterministic reference-oracle verdicts
+//! (`design/04-05 §1, §3, §4, §5, §6`).
+//!
+//! Mirrors: crates/zed-check/src/approx.rs
+
+import check.approx.check.{check_unit_approx, check_unit_approx_with_config};
+
+import check.approx.oracle.{
+  ApproxOracleVerdict,
+  OracleFailure,
+  OracleValue,
+  approx_oracle_verdict_is_pass,
+  check_approx_oracle,
+  oracle_value_from_f32_bits,
+  oracle_value_from_f64_bits,
+  oracle_value_from_rat,
+  parse_canonical_float_token,
+  total_order_key_f32,
+  total_order_key_f64,
+};
+
+import check.approx.spec.{parse_approx_args};
+
+import check.approx.spec_a.{
+  ApproxAnnotSpec,
+  ApproxConfig,
+  ApproxPreferHint,
+  ApproxReport,
+  ApproxSite,
+  ApproxSiteKind,
+  ApproxStrategy,
+  BudgetVerdict,
+  ToleranceValue,
+  approx_config_default,
+  approx_prefer_from_atom,
+  approx_prefer_is_float_format,
+  approx_prefer_is_quantized,
+  approx_prefer_precision_bits,
+  approx_report_has_errors,
+  approx_spec_allowed_error,
+  approx_spec_bounds,
+  approx_spec_precision,
+  approx_strategy_from_atom,
+  e_approx_below_roundoff,
+  e_approx_cryptosafe,
+  e_approx_duplicate_param,
+  e_approx_impure,
+  e_approx_missing_tolerance,
+  e_approx_negative_tolerance,
+  e_approx_non_numeric,
+  e_approx_nonconst_tolerance,
+  e_approx_nonfinite_tolerance,
+  e_approx_positional_arg,
+  e_approx_secret_dependent,
+  e_approx_strategy_mismatch,
+  e_approx_strict_conflict,
+  e_approx_target_conflict,
+  e_approx_unknown_param,
+  e_approx_unknown_prefer,
+  e_approx_unknown_strategy,
+  e_approx_unverified_budget,
+  e_approx_zero_tolerance,
+  w_approx_budget_unverified,
+  w_approx_prefer_unsatisfiable,
+};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
+
+import diag.model.{DiagDoc, diag_code_as_str, diag_error};
+
+import intern.interner.{StringInterner};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// `$O(1)` lookup of an expression-level `@approx` site in [rep].
+///
+/// ## Params
+/// - [rep]: Unit `@approx` report.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// [ApproxSite] or `#none`.
+approx_report_site_for_expr(rep: ApproxReport, expr: ExprId) -> ApproxSite | #none = match rep.by_expr.get(
+  expr,
+) {
+  #notFound -> #none,
+  idx -> if idx >= 0 && idx < rep.sites.len then (rep.sites[idx] else #outOfBounds -> #none) else #none,
+};
+
+/// `$O(1)` lookup of a declaration-level `@approx` site in [rep].
+///
+/// ## Params
+/// - [rep]: Unit `@approx` report.
+/// - [decl]: Outermost annotated `DeclId`.
+///
+/// ## Returns
+/// [ApproxSite] or `#none`.
+approx_report_site_for_decl(rep: ApproxReport, decl: DeclId) -> ApproxSite | #none = match rep.by_decl.get(
+  decl,
+) {
+  #notFound -> #none,
+  idx -> if idx >= 0 && idx < rep.sites.len then (rep.sites[idx] else #outOfBounds -> #none) else #none,
+};
+
+/// Returns the number of accepted `@approx` sites in [rep].
+///
+/// ## Params
+/// - [rep]: Unit `@approx` report.
+///
+/// ## Returns
+/// Count of accepted sites.
+approx_report_accepted_count(rep: ApproxReport) -> int = loop i {
+  initial .cnt = 0;
+  while i < rep.sites.len;
+  s = rep.sites[i]
+    else #outOfBounds -> ApproxSite(
+      kind: #exprSite(0),
+      owner: "",
+      spec: #none,
+      carrier: #none,
+      in_cryptosafe: false,
+      budget: #notChecked,
+      accepted: false,
+    );
+  if s.accepted {
+    cnt' = cnt + 1;
+  };
+}.cnt;
+
+/// Returns `true` iff [rep] emitted any diagnostic carrying [code].
+///
+/// ## Params
+/// - [rep]: Unit `@approx` report.
+/// - [code]: Diagnostic code string.
+///
+/// ## Returns
+/// `true` when [code] appears in `rep.diags.items`.
+approx_report_has_code(rep: ApproxReport, code: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < rep.diags.items.len && !hit;
+  d = rep.diags.items[i] else #outOfBounds -> diag_error("", span_synthetic(), "");
+  if diag_code_as_str(d.code) == code {
+    hit' = true;
+  };
+}.hit;
+
+/// Checks every live `@approx` site in a unit with default config (facade entry point).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Checked typed unit context.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Populated [ApproxReport].
+approx_check_unit(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+) -> ApproxReport = check_unit_approx(ast, top_decls, resolved, typed, interner);
+
+/// Checks every live `@approx` site in a unit with explicit [config] (facade entry point).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Checked typed unit context.
+/// - [interner]: String interner.
+/// - [config]: Explicit [ApproxConfig].
+///
+/// ## Returns
+/// Populated [ApproxReport].
+approx_check_unit_with_config(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  config: ApproxConfig,
+) -> ApproxReport = check_unit_approx_with_config(ast, top_decls, resolved, typed, interner, config);
+
+/// Re-exports `@approx` argument parser for facade callers.
+approx_parse_args(ast: AstArena, interner: StringInterner, annot: Annot) -> (
+  ApproxAnnotSpec | #none,
+  [DiagDoc],
+) = parse_approx_args(ast, interner, annot);
+
+/// Re-exports exact rational oracle check for facade callers.
+approx_oracle_check(
+  approx: OracleValue,
+  exact: OracleValue,
+  spec: ApproxAnnotSpec,
+) -> ApproxOracleVerdict = check_approx_oracle(approx, exact, spec);

@@ -1,0 +1,394 @@
+//! Isolated $O(\text{rank})$ per-call shape unification plus single-pass end-of-body $O((V + E) \log V)$
+//! cross-call constraint tracking for `linalg.ast_eval`.
+//!
+//! Mirrors: crates/zed-check/src/linalg/ast_unify.rs
+
+import check.tensor.ops_a.{shape_error_to_diag};
+
+import check.tensor.units_a.{TensorType};
+
+import diag.model.{DiagDoc};
+
+import domains.shapes.expr.{AffineTerm, SizeVarId, aff_const, aff_new};
+
+import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, shape_rank};
+
+import domains.shapes.size_expr.{SizeExpr, size_display, size_eq, size_from_int, size_var};
+
+import domains.shapes.unify.{
+  ShapeSolution,
+  ShapeUnifier,
+  sol_resolved_const,
+  unifier_fresh_var,
+  unifier_new,
+  unifier_solve,
+  unifier_unify_size,
+};
+
+import span.types.{Span};
+
+/// Isolated $O(\text{rank})$ per-call shape unifier preventing $O(n^2)$ constraint re-solving.
+///
+/// ## Fields
+/// - [local_u]: Local call-scoped `ShapeUnifier`.
+/// - [to_local]: Map from original `SizeVarId.raw` to local `SizeVarId`.
+/// - [to_orig]: Dense array mapping local index to original `SizeVarId`.
+struct CallUnifierMap { local_u: ShapeUnifier, to_local: Map(int, SizeVarId), to_orig: [SizeVarId] }
+
+/// Creates a fresh empty [CallUnifierMap].
+///
+/// ## Returns
+/// Fresh [CallUnifierMap].
+call_unifier_map_new() -> CallUnifierMap = CallUnifierMap(
+  local_u: unifier_new(),
+  to_local: Map(),
+  to_orig: [],
+);
+
+/// Looks up or allocates the local `SizeVarId` corresponding to [orig].
+///
+/// ## Params
+/// - [m]: Current map.
+/// - [orig]: Original declaration-scoped variable id.
+///
+/// ## Returns
+/// Pair `(updated_map, local_var)`.
+local intern_local(m: CallUnifierMap, orig: SizeVarId) -> (CallUnifierMap, SizeVarId) = match m.to_local.get(
+  orig.raw,
+) {
+  #notFound -> {
+    (u1, loc) = unifier_fresh_var(m.local_u);
+    (CallUnifierMap(local_u: u1, to_local: m.to_local.set(orig.raw, loc), to_orig: m.to_orig.push(orig)), loc)
+  },
+  loc -> (m, loc),
+};
+
+/// Remaps one `SizeExpr` into [m]'s local variable namespace substituting [resolved] constants.
+///
+/// ## Params
+/// - [m]: Current map.
+/// - [expr]: Input size expression.
+/// - [resolved]: Known resolved constants (`SizeVarId.raw -> int`).
+///
+/// ## Returns
+/// Pair `(updated_map, remapped_expr)`.
+call_unifier_remap_expr(m: CallUnifierMap, expr: SizeExpr, resolved: Map(int, int)) -> (
+  CallUnifierMap,
+  SizeExpr,
+) = match expr {
+  #affine(aff) -> {
+    def_t = AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    scan = loop i {
+      initial .cm = m;
+      initial .c = aff.constant;
+      initial .terms: [AffineTerm] = [];
+      while i < aff.terms.len;
+      t = aff.terms[i] else #outOfBounds -> def_t;
+      match resolved.get(t.var.raw) {
+        #notFound -> {
+          (cm1, loc) = intern_local(cm, t.var);
+          cm' = cm1;
+          terms' = terms.push(AffineTerm(var: loc, coeff: t.coeff));
+        },
+        val -> {
+          c' = c + t.coeff * val;
+        },
+      };
+    };
+    (scan.cm, #affine(aff: aff_new(scan.c, scan.terms)))
+  },
+  #wildcard(var) -> match resolved.get(var.raw) {
+    #notFound -> {
+      (m1, loc) = intern_local(m, var);
+      (m1, #wildcard(var: loc))
+    },
+    val -> (m, #affine(aff: aff_const(val))),
+  },
+  #nonLinear(nl) -> (m, #nonLinear(nl:)),
+};
+
+/// Remaps all axes of [t] into [m]'s local variable namespace.
+///
+/// ## Params
+/// - [m]: Current map.
+/// - [t]: Input tensor type.
+/// - [resolved]: Known resolved constants.
+///
+/// ## Returns
+/// Pair `(updated_map, remapped_tensor)`.
+call_unifier_remap_tensor(m: CallUnifierMap, t: TensorType, resolved: Map(int, int)) -> (
+  CallUnifierMap,
+  TensorType,
+) {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  scan = loop i {
+    initial .cm = m;
+    initial .axes: [ShapeAxis] = [];
+    while i < t.shape.axes.len;
+    a = t.shape.axes[i] else #outOfBounds -> def_ax;
+    (cm1, ex) = call_unifier_remap_expr(cm, a.extent, resolved);
+    cm' = cm1;
+    axes' = axes.push(ShapeAxis(name: a.name, extent: ex));
+  };
+  (scan.cm, t with { shape = TensorShape(axes: scan.axes) })
+}
+
+/// Unmaps a local `SizeExpr` back into the declaration's original variable namespace.
+///
+/// ## Params
+/// - [expr]: Local size expression.
+/// - [to_orig]: Local-to-original variable array.
+/// - [resolved]: Known resolved constants.
+///
+/// ## Returns
+/// Unmapped `SizeExpr`.
+local unmap_expr(expr: SizeExpr, to_orig: [SizeVarId], resolved: Map(int, int)) -> SizeExpr = match expr {
+  #affine(aff) -> {
+    def_t = AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    scan = loop i {
+      initial .c = aff.constant;
+      initial .terms: [AffineTerm] = [];
+      while i < aff.terms.len;
+      t = aff.terms[i] else #outOfBounds -> def_t;
+      orig = to_orig[t.var.raw] else #outOfBounds -> t.var;
+      match resolved.get(orig.raw) {
+        #notFound -> {
+          terms' = terms.push(AffineTerm(var: orig, coeff: t.coeff));
+        },
+        val -> {
+          c' = c + t.coeff * val;
+        },
+      };
+    };
+    #affine(aff: aff_new(scan.c, scan.terms))
+  },
+  #wildcard(var) -> {
+    orig = to_orig[var.raw] else #outOfBounds -> var;
+    match resolved.get(orig.raw) { #notFound -> #wildcard(var: orig), val -> #affine(aff: aff_const(val)) }
+  },
+  #nonLinear(nl) -> #nonLinear(nl:),
+};
+
+/// Commits solved local constants from [sol] into [resolved] and unmaps [out].
+///
+/// ## Params
+/// - [m]: Call unifier map.
+/// - [sol]: Solved local `ShapeSolution`.
+/// - [out]: Result tensor type in local coordinates.
+/// - [resolved]: Declaration-scoped resolved constants map.
+///
+/// ## Returns
+/// Pair `(unmapped_tensor, updated_resolved)`.
+call_unifier_commit_solution(
+  m: CallUnifierMap,
+  sol: ShapeSolution,
+  out: TensorType,
+  resolved: Map(int, int),
+) -> (TensorType, Map(int, int)) {
+  res1 = loop idx {
+    initial .rm = resolved;
+    while idx < m.to_orig.len;
+    orig = m.to_orig[idx] else #outOfBounds -> SizeVarId(raw: 0);
+    rm' = match sol_resolved_const(sol, size_var(SizeVarId(raw: idx))) {
+      #none -> rm,
+      val -> rm.set(orig.raw, val),
+    };
+  }.rm;
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  axes = loop i {
+    initial .xs: [ShapeAxis] = [];
+    while i < out.shape.axes.len;
+    a = out.shape.axes[i] else #outOfBounds -> def_ax;
+    xs' = xs.push(ShapeAxis(name: a.name, extent: unmap_expr(a.extent, m.to_orig, res1)));
+  }.xs;
+  (out with { shape = TensorShape(axes:) }, res1)
+}
+
+/// Solves local call constraints in [m], commits resolved constants, and unmaps [out].
+///
+/// ## Params
+/// - [m]: Call unifier map.
+/// - [out]: Result tensor type in local coordinates.
+/// - [resolved]: Declaration-scoped resolved constants map.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((TensorType, Map(int, int)))` or `#err(DiagDoc)`.
+call_unifier_commit_and_unmap(m: CallUnifierMap, out: TensorType, resolved: Map(int, int), span: Span) -> #ok(
+  (TensorType, Map(int, int)),
+)
+  | #err(DiagDoc) = if m.to_orig.len == 0 { #ok((out, resolved)) } else {
+  match unifier_solve(m.local_u) {
+    #err(err) -> #err(shape_error_to_diag(err, span)),
+    #ok(sol) -> #ok(call_unifier_commit_solution(m, sol, out, resolved)),
+  }
+};
+
+/// Deduplicated cross-call symbolic constraint recorder solved once at end of each declaration.
+///
+/// ## Fields
+/// - [resolved_consts]: Known constant assignments (`SizeVarId.raw -> int`).
+/// - [seen_eqs]: Deduplication set keyed by `"lhs==rhs"` display strings.
+/// - [last_span]: Span of most recent recorded equality.
+struct ConstraintTracker {
+  resolved_consts: Map(int, int),
+  seen_eqs: Set(Utf8String),
+  last_span: Span | #none,
+}
+
+/// Creates an empty [ConstraintTracker].
+///
+/// ## Returns
+/// Fresh empty tracker.
+constraint_tracker_new() -> ConstraintTracker = ConstraintTracker(
+  resolved_consts: Map(),
+  seen_eqs: Set(),
+  last_span: #none,
+);
+
+/// Records symbolic equality `lhs == rhs` into [unifier] when not already recorded.
+///
+/// ## Params
+/// - [tr]: Current tracker.
+/// - [unifier]: Declaration-wide shape unifier.
+/// - [lhs]: Left extent.
+/// - [rhs]: Right extent.
+/// - [span]: Call site span.
+///
+/// ## Returns
+/// Pair `(updated_tracker, updated_unifier)`.
+tracker_record_eq(tr: ConstraintTracker, unifier: ShapeUnifier, lhs: SizeExpr, rhs: SizeExpr, span: Span) -> (
+  ConstraintTracker,
+  ShapeUnifier,
+) = if size_eq(lhs, rhs) { (tr, unifier) } else {
+  key = size_display(lhs) ++ "==" ++ size_display(rhs);
+  if tr.seen_eqs.contains(key) { (tr, unifier) } else {
+    u1 = match unifier_unify_size(unifier, 0, lhs, rhs) { #ok(nu) -> nu, #err(_) -> unifier };
+    (tr with { seen_eqs = tr.seen_eqs.insert(key), last_span = span }, u1)
+  }
+};
+
+/// Records entrywise equality constraints across all axes of [lhs] and [rhs].
+///
+/// ## Params
+/// - [tr]: Tracker.
+/// - [unifier]: Declaration unifier.
+/// - [lhs]: Left tensor.
+/// - [rhs]: Right tensor.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// Pair `(updated_tracker, updated_unifier)`.
+tracker_record_entrywise_eqs(
+  tr: ConstraintTracker,
+  unifier: ShapeUnifier,
+  lhs: TensorType,
+  rhs: TensorType,
+  span: Span,
+) -> (ConstraintTracker, ShapeUnifier) {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  n = min(lhs.shape.axes.len, rhs.shape.axes.len);
+  res = loop i {
+    initial .t = tr;
+    initial .u = unifier;
+    while i < n;
+    la = lhs.shape.axes[i] else #outOfBounds -> def_ax;
+    ra = rhs.shape.axes[i] else #outOfBounds -> def_ax;
+    (t1, u1) = tracker_record_eq(t, u, la.extent, ra.extent, span);
+    t' = t1;
+    u' = u1;
+  };
+  (res.t, res.u)
+}
+
+/// Records cross-call constraints for binary linear-algebra operations.
+///
+/// ## Params
+/// - [tr]: Tracker.
+/// - [unifier]: Declaration unifier.
+/// - [name]: Operation name.
+/// - [a]: Left tensor.
+/// - [b]: Right tensor.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// Pair `(updated_tracker, updated_unifier)`.
+tracker_record_binary_eqs(
+  tr: ConstraintTracker,
+  unifier: ShapeUnifier,
+  name: Utf8String,
+  a: TensorType,
+  b: TensorType,
+  span: Span,
+) -> (ConstraintTracker, ShapeUnifier) {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  ar = shape_rank(a.shape);
+  br = shape_rank(b.shape);
+  if name == "matmul" && ar >= 1 && br >= 1 {
+    tracker_record_eq(
+      tr,
+      unifier,
+      (a.shape.axes[ar - 1] else #outOfBounds -> def_ax).extent,
+      (b.shape.axes[0] else #outOfBounds -> def_ax).extent,
+      span,
+    )
+  } else if name == "matvec" && ar >= 2 && br + 1 == ar {
+    p1 = loop i {
+      initial .t = tr;
+      initial .u = unifier;
+      while i < ar - 2;
+      (t1, u1) = tracker_record_eq(
+        t,
+        u,
+        (a.shape.axes[i] else #outOfBounds -> def_ax).extent,
+        (b.shape.axes[i] else #outOfBounds -> def_ax).extent,
+        span,
+      );
+      t' = t1;
+      u' = u1;
+    };
+    tracker_record_eq(
+      p1.t,
+      p1.u,
+      (a.shape.axes[ar - 1] else #outOfBounds -> def_ax).extent,
+      (b.shape.axes[br - 1] else #outOfBounds -> def_ax).extent,
+      span,
+    )
+  } else if name == "dot" && ar == br { tracker_record_entrywise_eqs(tr, unifier, a, b, span) } else if name
+    == "cross"
+    && ar == 1
+    && br == 1 {
+    tracker_record_eq(
+      tr,
+      unifier,
+      (a.shape.axes[0] else #outOfBounds -> def_ax).extent,
+      (b.shape.axes[0] else #outOfBounds -> def_ax).extent,
+      span,
+    )
+  } else if (name == "cross3" || name == "cross7") && ar == 1 && br == 1 {
+    dim = size_from_int(if name == "cross7" then 7 else 3);
+    (t1, u1) = tracker_record_eq(
+      tr,
+      unifier,
+      (a.shape.axes[0] else #outOfBounds -> def_ax).extent,
+      dim,
+      span,
+    );
+    tracker_record_eq(t1, u1, (b.shape.axes[0] else #outOfBounds -> def_ax).extent, dim, span)
+  } else if name == "solve" && ar >= 2 && ar mod 2 == 0 && br >= ar div 2 {
+    half = ar div 2;
+    p = loop i {
+      initial .t = tr;
+      initial .u = unifier;
+      while i < half;
+      ai = (a.shape.axes[i] else #outOfBounds -> def_ax).extent;
+      ah = (a.shape.axes[i + half] else #outOfBounds -> def_ax).extent;
+      bi = (b.shape.axes[i] else #outOfBounds -> def_ax).extent;
+      (t1, u1) = tracker_record_eq(t, u, ai, ah, span);
+      (t2, u2) = tracker_record_eq(t1, u1, ai, bi, span);
+      t' = t2;
+      u' = u2;
+    };
+    (p.t, p.u)
+  } else { (tr, unifier) }
+}

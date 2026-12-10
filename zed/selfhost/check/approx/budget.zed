@@ -1,0 +1,246 @@
+//! Indexed symbolic Taylor budget bridge to `verify.fptaylor` with strictly iterative expression lowering for
+//! declaration-level and expression-level `@approx(...)` sites (`design/04-05 §4.3`).
+//!
+//! Mirrors: crates/zed-check/src/approx/budget.rs
+
+import check.approx.budget_a.{
+  LowerState,
+  LowerStep,
+  classify_refusal,
+  param_bound_iv,
+  spec_to_error_budget,
+  step_lower_call,
+  step_lower_name,
+  step_lower_op,
+};
+
+import check.approx.spec_a.{ApproxAnnotSpec, ApproxReport, BudgetVerdict, approx_report_record_verified};
+
+import check.approx.spec_b.{classify_tolerance};
+
+import check.shared_s1.error_bounds.{check_lowered_dag};
+
+import check.shared_s1.error_bounds_a.{ErrorBoundRefusal, NumericCarrier, carrier_to_fp_format};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, typed_def_ty};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node as ty_node;
+
+import types.arena_node.{arena_get};
+
+import verify.fptaylor.{FpFormat, FpTaylorDag, fp_node_new, fp_taylor_dag_new, fp_taylor_dag_push};
+
+import verify.fptaylor.model.{FpInputOp};
+
+/// Local alias for semantic `TypeId`.
+local type SemTypeId = ty_node.TypeId;
+
+/// Lowers one `#eval(eid)` expression step onto [st].
+///
+/// ## Params
+/// - [st]: Current lowering state.
+/// - [eid]: Expression handle.
+/// - [rest]: Remaining stack.
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: String interner.
+/// - [recv_ty]: Optional method receiver type.
+/// - [pmap]: Parameter slot map.
+/// - [fmt]: Target rounding format.
+///
+/// ## Returns
+/// Updated [LowerState].
+local step_lower_eval(
+  st: LowerState,
+  eid: ExprId,
+  rest: [LowerStep],
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  recv_ty: SemTypeId | #none,
+  pmap: Map(int, (int, SemTypeId, Span)),
+  fmt: FpFormat,
+) -> LowerState {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  push_const = () -> match classify_tolerance(ast, interner, eid) {
+    #finite(r) -> {
+      res = fp_taylor_dag_push(st.dag, fp_node_new(#opConst(r), fmt));
+      st with { dag = res.dag, vals = st.vals.push(res.id), stack = rest }
+    },
+    _ -> st with { err = #unsupportedExpr(sp, "non-finite constant") },
+  };
+  match arena_expr(ast, eid) {
+    #none -> st with { err = #unsupportedExpr(sp, "missing expression node") },
+    #int(_) -> push_const(),
+    #float(_) -> push_const(),
+    #rat(_) -> push_const(),
+    #this -> match st.this_node {
+      #none -> match recv_ty {
+        #none -> st with { err = #unsupportedExpr(sp, "receiver outside method") },
+        rt -> match param_bound_iv(typed, rt, "this", sp) {
+          #err(e) -> st with { err = e },
+          #ok(dom) -> {
+            res = fp_taylor_dag_push(st.dag, fp_node_new(#opInput(FpInputOp(index: 0, domain: dom)), fmt));
+            st with { dag = res.dag, this_node = res.id, vals = st.vals.push(res.id), stack = rest }
+          },
+        },
+      },
+      cached -> st with { vals = st.vals.push(cached), stack = rest },
+    },
+    #name(sym) -> step_lower_name(st, eid, sym, sp, rest, resolved, typed, interner, pmap, fmt),
+    #unary(u) -> st with { stack = rest.push(#un(u.op)).push(#eval(u.operand)) },
+    #binary(bn) -> st with { stack = rest.push(#bin(bn.op)).push(#eval(bn.rhs)).push(#eval(bn.lhs)) },
+    #call(c) -> step_lower_call(st, c.callee, c.args, sp, rest, ast, resolved, interner),
+    _ -> st with { err = #unsupportedExpr(sp, "non-arithmetic expression form") },
+  }
+}
+
+/// Iteratively lowers pure arithmetic expression [root] into an [FpTaylorDag].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: String interner.
+/// - [is_method]: `true` for method owners.
+/// - [params]: Formal parameter AST list.
+/// - [param_tys]: Resolved parameter semantic types.
+/// - [root]: Target expression handle.
+/// - [fmt]: Target `FpFormat`.
+/// - [span]: `@approx` annotation span.
+///
+/// ## Returns
+/// `#ok(FpTaylorDag)` or `#err(ErrorBoundRefusal)`.
+local lower_expr_dag(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  is_method: bool,
+  params: [Param],
+  param_tys: [SemTypeId],
+  root: ExprId,
+  fmt: FpFormat,
+  span: Span,
+) -> #ok(FpTaylorDag) | #err(ErrorBoundRefusal) {
+  offset = if is_method then 1 else 0;
+  recv_ty: SemTypeId | #none = if is_method && param_tys.len > 0 {
+    param_tys[0] else #outOfBounds -> #none
+  } else { #none };
+  pmap = loop i {
+    initial .m: Map(int, (int, SemTypeId, Span)) = Map();
+    while i < params.len && i + offset < param_tys.len;
+    p = params[i] else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span:);
+    tid = param_tys[i + offset] else #outOfBounds -> typed.arena.never;
+    m' = m.set(p.name.raw, (i + offset, tid, p.span));
+  }.m;
+  init = LowerState(
+    dag: fp_taylor_dag_new(),
+    stack: [#eval(root)],
+    vals: [],
+    env: Map(),
+    this_node: #none,
+    next_idx: params.len + offset,
+    err: #none,
+  );
+  fin = loop {
+    initial .st = init;
+    while st.stack.len > 0 && match st.err { #none -> true, _ -> false };
+    step = st.stack[st.stack.len - 1] else #outOfBounds -> #un(#not);
+    rest = st.stack.slice(0, st.stack.len - 1);
+    st' = match step {
+      #eval(eid) -> step_lower_eval(st, eid, rest, ast, resolved, typed, interner, recv_ty, pmap, fmt),
+      _ -> step_lower_op(st, step, rest, fmt, span),
+    };
+  }.st;
+  match fin.err { #none -> #ok(fin.dag), e -> #err(e) }
+}
+
+/// Lowers one expression directly against its enclosing function's bounded parameters and verifies it with
+/// `verify.fptaylor` via [check_lowered_dag].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: String interner.
+/// - [owner_def]: Optional enclosing callable `DefId`.
+/// - [is_method]: `true` for method owners.
+/// - [params]: Formal parameter AST list.
+/// - [target]: Target expression handle.
+/// - [carrier]: Detected numeric carrier.
+/// - [spec]: Validated `@approx` contract.
+/// - [report]: Current [ApproxReport].
+///
+/// ## Returns
+/// `(next_report, BudgetVerdict)` pair.
+verify_expr_direct(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  owner_def: DefId | #none,
+  is_method: bool,
+  params: [Param],
+  target: ExprId,
+  carrier: NumericCarrier,
+  spec: ApproxAnnotSpec,
+  report: ApproxReport,
+) -> (ApproxReport, BudgetVerdict) {
+  ptys_opt: [SemTypeId] | #none = if params.len == 0 && !is_method { [] } else {
+    match owner_def {
+      #none -> #none,
+      d -> match typed_def_ty(typed, d) {
+        #none -> #none,
+        tid -> match arena_get(typed.arena, tid) { #fnTy(pts, _) -> pts, _ -> #none },
+      },
+    }
+  };
+  match ptys_opt {
+    #none -> (report, #notChecked),
+    param_tys -> match spec_to_error_budget(spec) {
+      #none -> (report, #notChecked),
+      budget -> {
+        fmt = carrier_to_fp_format(carrier);
+        match lower_expr_dag(
+          ast,
+          resolved,
+          typed,
+          interner,
+          is_method,
+          params,
+          param_tys,
+          target,
+          fmt,
+          spec.span,
+        ) {
+          #err(refusal) -> {
+            (verdict, d2) = classify_refusal(refusal, report.diags);
+            (report with { diags = d2 }, verdict)
+          },
+          #ok(dag) -> match check_lowered_dag(dag, budget, spec.span) {
+            #ok(site) -> approx_report_record_verified(report, site),
+            #err(refusal) -> {
+              (verdict, d2) = classify_refusal(refusal, report.diags);
+              (report with { diags = d2 }, verdict)
+            },
+          },
+        }
+      },
+    },
+  }
+}

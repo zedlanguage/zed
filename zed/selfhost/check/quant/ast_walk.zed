@@ -1,0 +1,73 @@
+//! Strictly iterative worklist reducer enforcing static `storageOnly`, CDNA3 `fnuz` non-aliasing, typed
+//! local/return checks, and `#stochastic(seed:)` guards (`design/04-05 §5–§6`).
+//!
+//! Mirrors: crates/zed-check/src/quant/ast_walk.rs
+
+import check.quant.ast_call_a.{QuantWalkCtx};
+
+import check.quant.ast_walk_a.{run_q_step};
+
+import check.quant.ast_walk_sched_a.{QWalkState};
+
+import check.quant.guard_a.{QuantCheckReport};
+
+import check.quant.parse_ty.{QuantCarrierType};
+
+import check.shared_s1.effects.{DeadBranchTable};
+
+import intern.interner.{SymId};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Checks a full expression tree [root] iteratively under [init_env] and [ret_carrier].
+///
+/// ## Params
+/// - [ctx]: Walk context.
+/// - [dead]: Dead branch table.
+/// - [init_env]: Initial carrier environment.
+/// - [init_keys]: Known keys in [init_env].
+/// - [ret_carrier]: Expected return carrier.
+/// - [root]: Root expression handle.
+/// - [pending_decls]: Discovered nested declarations.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// Triple `(QuantCarrierType | #none, [DeclId], QuantCheckReport)`.
+check_quant_expr_tree(
+  ctx: QuantWalkCtx,
+  dead: DeadBranchTable,
+  init_env: Map(int, QuantCarrierType),
+  init_keys: [SymId],
+  ret_carrier: QuantCarrierType | #none,
+  root: ExprId,
+  pending_decls: [DeclId],
+  report: QuantCheckReport,
+) -> (QuantCarrierType | #none, [DeclId], QuantCheckReport) {
+  init_st = QWalkState(
+    env: init_env,
+    env_keys: init_keys,
+    undo: [],
+    ret_stack: [ret_carrier],
+    stack: [#eval(root)],
+    vals: [],
+  );
+  done = loop {
+    initial .st = init_st;
+    initial .pend = pending_decls;
+    initial .rep = report;
+    while st.stack.len > 0;
+    match st.stack.pop() {
+      #empty -> {
+        st' = st with { stack = [] };
+      },
+      pair -> {
+        (s1, p1, r1) = run_q_step(ctx, dead, st with { stack = pair[0] }, pair[1], pend, rep);
+        st' = s1;
+        pend' = p1;
+        rep' = r1;
+      },
+    };
+  };
+  (_, res) = match done.st.vals.pop() { #empty -> ([], #none), p -> p };
+  (res, done.pend, done.rep)
+}

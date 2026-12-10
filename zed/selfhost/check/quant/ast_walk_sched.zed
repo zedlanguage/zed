@@ -1,0 +1,165 @@
+//! Worklist types (`QStep`, `QWalkState`) and expression/statement scheduling helpers for `quant`.
+//!
+//! Mirrors: crates/zed-check/src/quant/ast_walk_sched.rs
+
+import check.quant.ast_call_a.{QuantWalkCtx};
+
+import check.quant.ast_walk_sched_a.{
+  QWalkState,
+  collect_arg_labels,
+  push_q_call_args,
+  sched_q_block,
+  sched_q_expr_composite,
+};
+
+import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId};
+
+/// Schedules `if`, `match`, or `else` live branches onto [st.stack].
+///
+/// ## Params
+/// - [dead]: Dead branch table.
+/// - [st]: Walker state.
+/// - [expr]: Control-flow expression node.
+///
+/// ## Returns
+/// Updated [QWalkState].
+local sched_q_ctrl(dead: DeadBranchTable, st: QWalkState, expr: Expr) -> QWalkState = match expr {
+  #if(ix) -> {
+    l0: [ExprId] = [];
+    l1 = if !dead_branch_is_dead(dead, ix.then_branch) then l0.push(ix.then_branch) else l0;
+    live = match ix.else_branch {
+      #none -> l1,
+      eb -> if !dead_branch_is_dead(dead, eb) then l1.push(eb) else l1,
+    };
+    s1 = loop {
+      initial i = live.len - 1;
+      initial .out = st.stack.push(#finishJoin(live.len));
+      while i >= 0;
+      out' = out.push(#eval(live[i] else #outOfBounds -> 0));
+      i' = i - 1;
+    }.out;
+    st with { stack = s1.push(#discard).push(#eval(ix.cond)) }
+  },
+  #match(mx) -> {
+    def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    live = loop i {
+      initial .out: [(ExprId | #none, ExprId)] = [];
+      while i < mx.arms.len;
+      a = mx.arms[i] else #outOfBounds -> def_ma;
+      if !dead_branch_is_dead(dead, a.body) {
+        g_opt: ExprId | #none = match a.guard {
+          #none -> #none,
+          g -> if dead_branch_is_dead(dead, g) then #none else g,
+        };
+        out' = out.push((g_opt, a.body));
+      };
+    }.out;
+    s1 = loop {
+      initial i = live.len - 1;
+      initial .out = st.stack.push(#finishJoin(live.len));
+      while i >= 0;
+      pair = live[i] else #outOfBounds -> (#none, 0);
+      o1 = out.push(#eval(pair[1]));
+      out' = match pair[0] { #none -> o1, g -> o1.push(#discard).push(#eval(g)) };
+      i' = i - 1;
+    }.out;
+    st with { stack = s1.push(#discard).push(#eval(mx.scrutinee)) }
+  },
+  #else(ex) -> {
+    def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
+    live = loop i {
+      initial .out: [ExprId] = [ex.expr];
+      while i < ex.arms.len;
+      a = ex.arms[i] else #outOfBounds -> def_ea;
+      if !dead_branch_is_dead(dead, a.body) {
+        out' = out.push(a.body);
+      };
+    }.out;
+    st with {
+      stack = loop {
+        initial i = live.len - 1;
+        initial .out = st.stack.push(#finishJoin(live.len));
+        while i >= 0;
+        out' = out.push(#eval(live[i] else #outOfBounds -> 0));
+        i' = i - 1;
+      }.out,
+    }
+  },
+  _ -> st,
+};
+
+/// Schedules one AST expression [eid] onto [st.stack], excluding dead branches per [dead].
+///
+/// ## Params
+/// - [ctx]: Walk context.
+/// - [dead]: Dead branch table.
+/// - [st]: Walker state.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Updated [QWalkState].
+sched_q_expr(
+  ctx: QuantWalkCtx,
+  dead: DeadBranchTable,
+  st: QWalkState,
+  eid: ExprId,
+) -> QWalkState = if dead_branch_is_dead(dead, eid) { st with { vals = st.vals.push(#none) } } else {
+  match arena_expr(ctx.ast, eid) {
+    #none -> st with { vals = st.vals.push(#none) },
+    #name(sym) -> st with { vals = st.vals.push(st.env.get(sym.raw) else #notFound -> #none) },
+    #this -> st with { vals = st.vals.push(ctx.this_carrier) },
+    #unary(u) -> st with { stack = st.stack.push(#finishUnary(eid, u.op)).push(#eval(u.operand)) },
+    #binary(b) -> st with {
+      stack = st.stack.push(#finishBinary(eid, b.op)).push(#eval(b.rhs)).push(#eval(b.lhs)),
+    },
+    #call(c) -> {
+      st1 = push_q_call_args(
+        st with { stack = st.stack.push(#finishCall(eid, c.callee, collect_arg_labels(c.args))) },
+        eid,
+        c.args,
+      );
+      walk_c = match arena_expr(ctx.ast, c.callee) { #name(_) -> false, #atom(_) -> false, _ -> true };
+      if walk_c then st1 with { stack = st1.stack.push(#discard).push(#eval(c.callee)) } else st1
+    },
+    #infixCall(ic) -> st with {
+      stack = st.stack.push(#finishInfix(eid, ic.op)).push(#eval(ic.rhs)).push(#eval(ic.lhs)),
+    },
+    #methodCall(mc) -> {
+      st1 = push_q_call_args(
+        st with { stack = st.stack.push(#finishMethod(eid, mc.method, collect_arg_labels(mc.args))) },
+        eid,
+        mc.args,
+      );
+      st1 with { stack = st1.stack.push(#eval(mc.receiver)) }
+    },
+    #mutMethodCall(mc) -> {
+      st1 = push_q_call_args(
+        st with { stack = st.stack.push(#finishMethod(eid, mc.method, collect_arg_labels(mc.args))) },
+        eid,
+        mc.args,
+      );
+      st1 with { stack = st1.stack.push(#eval(mc.receiver)) }
+    },
+    #index(ix) -> st with {
+      stack = st.stack.push(#finishIndex).push(#eval(ix.index)).push(#eval(ix.receiver)),
+    },
+    #if(ix) -> sched_q_ctrl(dead, st, #if(ix)),
+    #match(mx) -> sched_q_ctrl(dead, st, #match(mx)),
+    #else(ex) -> sched_q_ctrl(dead, st, #else(ex)),
+    #block(blk) -> {
+      sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
+      sched_q_block(ctx, st, blk.stmts, blk.tail, sp)
+    },
+    other -> sched_q_expr_composite(dead, st, eid, other),
+  }
+};

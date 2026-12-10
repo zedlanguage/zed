@@ -1,0 +1,152 @@
+//! Static linear-algebra contraction checking (`matmul`, batched `matmul`, `matvec`, `dot`, `outer`,
+//! `einsum`, Hurwitz `cross`), matrix operator typing (`transpose`, `trace`, `det`, `cholesky`, `solve`,
+//! `inv`), structured matrix algebraic closure & dispatch planning, and iterative AST auditing
+//! (`R6-02a/linalg-ops`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/linalg.rs
+
+import check.linalg.ast_check as lac;
+
+import check.linalg.ast_enter_a as lae_a;
+
+import check.linalg.contraction_a as lcn_a;
+
+import check.linalg.dispatch as ldp;
+
+import check.linalg.einsum_a as lei_a;
+
+import check.linalg.matrix_ops_a as lmo_a;
+
+import check.linalg.structure as lst;
+
+import check.tensor.units_a.{TensorType};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc};
+
+import domains.units.ext_intern as unit_it_m;
+
+import intern.interner as ast_it_m;
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Re-exported structured matrix kind (`lst.StructuredMatrixKind`).
+type StructuredMatrixKind = lst.StructuredMatrixKind;
+
+/// Re-exported linalg op kind (`ldp.LinalgOpKind`).
+type LinalgOpKind = ldp.LinalgOpKind;
+
+/// Re-exported linalg algorithm (`ldp.LinalgAlgorithm`).
+type LinalgAlgorithm = ldp.LinalgAlgorithm;
+
+/// Re-exported complexity class (`ldp.ComplexityClass`).
+type ComplexityClass = ldp.ComplexityClass;
+
+/// Re-exported failure atom set (`ldp.FailureAtomSet`).
+type FailureAtomSet = ldp.FailureAtomSet;
+
+/// Re-exported dispatch plan (`ldp.LinalgDispatchPlan`).
+type LinalgDispatchPlan = ldp.LinalgDispatchPlan;
+
+/// Re-exported checked linalg result (`lcn_a.CheckedLinalgResult`).
+type CheckedLinalgResult = lcn_a.CheckedLinalgResult;
+
+/// Re-exported einsum specification (`lei_a.EinsumSpec`).
+type EinsumSpec = lei_a.EinsumSpec;
+
+/// Re-exported AST linalg type (`lae_a.AstLinalgType`).
+type AstLinalgType = lae_a.AstLinalgType;
+
+/// Re-exported AST linalg report (`lae_a.AstLinalgCheckReport`).
+type AstLinalgCheckReport = lae_a.AstLinalgCheckReport;
+
+/// Facade entry planning structured matrix dispatch in $O(1)$.
+///
+/// ## Params
+/// - [op]: Linalg op kind.
+/// - [lhs]: Left structure.
+/// - [rhs]: Optional right structure.
+/// - [dims_verified]: `true` when shapes verified statically.
+///
+/// ## Returns
+/// [LinalgDispatchPlan].
+linalg_plan_dispatch(
+  op: LinalgOpKind,
+  lhs: StructuredMatrixKind,
+  rhs: StructuredMatrixKind | #none,
+  dims_verified: bool,
+) -> LinalgDispatchPlan = ldp.plan_dispatch(op, lhs, rhs, dims_verified);
+
+/// Facade entry parsing an `einsum` contraction specification.
+///
+/// ## Params
+/// - [notation]: Notation string (e.g. `"bij,bjk->bik"`).
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(EinsumSpec)` or `#err(DiagDoc)`.
+linalg_parse_einsum(notation: Utf8String, span: Span) -> #ok(EinsumSpec)
+  | #err(DiagDoc) = lei_a.einsum_spec_parse(notation, span);
+
+/// Facade entry running iterative AST linear-algebra checking over a parsed module.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declarations.
+/// - [ast_it]: AST interner.
+/// - [unit_it]: Domains unit interner.
+///
+/// ## Returns
+/// Triple `(env, unit_it, AstLinalgCheckReport)`.
+linalg_check_ast(
+  env: UnitCheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  ast_it: AstInterner,
+  unit_it: UnitInterner,
+) -> (UnitCheckEnv, UnitInterner, AstLinalgCheckReport) = lac.check_ast_linalg(
+  env,
+  ast,
+  top_decls,
+  ast_it,
+  unit_it,
+);
+
+/// Facade entry computing structured-matrix `matmul` closure in $O(1)$.
+///
+/// ## Params
+/// - [lhs]: Left structure.
+/// - [rhs]: Right structure.
+///
+/// ## Returns
+/// Output [StructuredMatrixKind].
+linalg_closure_matmul(
+  lhs: StructuredMatrixKind,
+  rhs: StructuredMatrixKind,
+) -> StructuredMatrixKind = lst.closure_matmul(lhs, rhs);
+
+/// Facade entry checking matrix transpose (`lmo_a.check_transpose`).
+///
+/// ## Params
+/// - [mat]: Matrix tensor type.
+/// - [mat_struct]: Matrix structure.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedLinalgResult)` or `#err(DiagDoc)`.
+linalg_check_transpose(mat: TensorType, mat_struct: StructuredMatrixKind, span: Span) -> #ok(
+  CheckedLinalgResult,
+)
+  | #err(DiagDoc) = lmo_a.check_transpose(mat, mat_struct, span);

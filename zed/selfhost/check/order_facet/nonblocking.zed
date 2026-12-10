@@ -1,0 +1,457 @@
+//! `@nonblocking` / `f::blocking` monotone lattice, FFI `Assumed(site)` grading, implicit `with release(f)`
+//! blocking inheritance, and port descriptor validation (`design/03-06 §6.7`).
+//!
+//! Mirrors: crates/zed-check/src/order_facet/nonblocking.rs
+
+import check.order_facet.order_rules_a.{e_nonblocking_assumed_strict, e_nonblocking_violation};
+
+import check.shared_s1.arr.{s1_join_strs};
+
+import check.shared_s1.effects.{
+  EffectTable,
+  effect_table_expr_effects,
+  effects_is_pure,
+  is_builtin_or_unresolved_callee,
+};
+
+import check.shared_s1.ports.{PortSpec, check_port_descriptor};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, resolved_expr_lookup};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_secondary_label};
+
+import hash.hasher.{Hasher};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Specific reason a live expression or callable may block (`design/03-06 §6.7`).
+///
+/// ## Variants
+/// - [#blockingPortOp(Utf8String)]: Blocking port read, write, push, or stream op.
+/// - [#unannotatedForeign(Utf8String)]: `@foreign` declaration lacking `@nonblocking` / `@stateless`.
+/// - [#blockingReleaseHandler(Utf8String)]: Implicit last-use `with release(f)` whose handler blocks.
+/// - [#blockingCallee(Utf8String)]: Transitive live call to a blocking Zed function.
+type BlockingReason = #blockingPortOp(Utf8String)
+  | #unannotatedForeign(Utf8String)
+  | #blockingReleaseHandler(Utf8String)
+  | #blockingCallee(Utf8String);
+
+/// Formats a concise diagnostic description of [r].
+///
+/// ## Params
+/// - [r]: Blocking reason.
+///
+/// ## Returns
+/// Human-readable description.
+blocking_reason_describe(r: BlockingReason) -> Utf8String = match r {
+  #blockingPortOp(p) -> "blocking port operation `" ++ p ++ "`",
+  #unannotatedForeign(f) -> "`@foreign` function `" ++ f ++ "` lacks `@nonblocking` / `@stateless`",
+  #blockingReleaseHandler(h) -> "implicit last-use release handler `" ++ h ++ "` may block",
+  #blockingCallee(c) -> "blocking callee `" ++ c ++ "`",
+};
+
+/// Writes a canonical interner-independent representation of [r] into [h].
+///
+/// ## Params
+/// - [r]: Blocking reason.
+/// - [h]: Framed BLAKE3 hasher.
+///
+/// ## Returns
+/// Updated [Hasher].
+local blocking_reason_write_hash(r: BlockingReason, h: Hasher) -> Hasher = match r {
+  #blockingPortOp(s) -> h.write_tag(1).write_str(s),
+  #unannotatedForeign(s) -> h.write_tag(2).write_str(s),
+  #blockingReleaseHandler(s) -> h.write_tag(3).write_str(s),
+  #blockingCallee(s) -> h.write_tag(4).write_str(s),
+};
+
+/// Three-level monotone `@nonblocking` verification lattice (`Nonblocking < AssumedNonblocking < Blocking`).
+///
+/// ## Variants
+/// - [#nonblocking]: Statically verified nonblocking along every live path.
+/// - [#assumedNonblocking(Utf8String, Span)]: `(foreign_name, span)` assumed FFI `@nonblocking`.
+/// - [#blocking(BlockingReason, Span)]: `(reason, span)` reaches a blocking operation.
+type NonblockingStatus = #nonblocking
+  | #assumedNonblocking(Utf8String, Span)
+  | #blocking(BlockingReason, Span);
+
+/// Returns `true` iff [s] is `#blocking`.
+///
+/// ## Params
+/// - [s]: Nonblocking status.
+///
+/// ## Returns
+/// `true` when blocking.
+nonblocking_is_blocking(s: NonblockingStatus) -> bool = match s { #blocking(_, _) -> true, _ -> false };
+
+/// Returns `true` iff [s] is `#assumedNonblocking`.
+///
+/// ## Params
+/// - [s]: Nonblocking status.
+///
+/// ## Returns
+/// `true` when assumed nonblocking.
+nonblocking_is_assumed(s: NonblockingStatus) -> bool = match s {
+  #assumedNonblocking(_, _) -> true,
+  _ -> false,
+};
+
+/// Lattice join (`#nonblocking < #assumedNonblocking < #blocking`).
+///
+/// ## Params
+/// - [a]: First status.
+/// - [b]: Second status.
+///
+/// ## Returns
+/// Higher-ranked [NonblockingStatus].
+nonblocking_join(a: NonblockingStatus, b: NonblockingStatus) -> NonblockingStatus = match (a, b) {
+  (#blocking(_, _), _) -> a,
+  (_, #blocking(_, _)) -> b,
+  (#assumedNonblocking(_, _), _) -> a,
+  (_, #assumedNonblocking(_, _)) -> b,
+  (#nonblocking, #nonblocking) -> #nonblocking,
+};
+
+/// Writes a canonical interner-independent representation of [s] into [h].
+///
+/// ## Params
+/// - [s]: Nonblocking status.
+/// - [h]: Framed BLAKE3 hasher.
+///
+/// ## Returns
+/// Updated [Hasher].
+nonblocking_write_hash(s: NonblockingStatus, h: Hasher) -> Hasher = match s {
+  #nonblocking -> h.write_tag(0),
+  #assumedNonblocking(fnm, _) -> h.write_tag(1).write_str(fnm),
+  #blocking(reason, _) -> blocking_reason_write_hash(reason, h.write_tag(2)),
+};
+
+/// Structured `@nonblocking` violation emitted with live call-chain witness.
+///
+/// ## Fields
+/// - [fn_name]: Enclosing `@nonblocking` function name.
+/// - [fn_span]: Declaration span.
+/// - [call_chain]: Live call chain to the blocking site.
+/// - [status]: Observed blocking or assumed status.
+/// - [diag]: Formatted compiler diagnostic.
+struct NonblockingViolation {
+  fn_name: Utf8String,
+  fn_span: Span,
+  call_chain: [Utf8String],
+  status: NonblockingStatus,
+  diag: DiagDoc,
+}
+
+/// Validates a port descriptor's `@nonblocking` and overflow contract via `shared_s1.ports`.
+///
+/// ## Params
+/// - [port]: Port descriptor.
+/// - [in_nonblocking_fn]: `true` when used inside a `@nonblocking` function.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// List of contract violation diagnostics (empty when valid).
+check_nonblocking_port_policy(
+  port: PortSpec,
+  in_nonblocking_fn: bool,
+  interner: StringInterner,
+) -> [DiagDoc] {
+  eff_port = if in_nonblocking_fn then port with { nonblocking = true } else port;
+  match check_port_descriptor(eff_port, interner) { #ok -> [], #err(ds) -> ds }
+}
+
+/// Extracted `@nonblocking` / `@stateless` / `@foreign` flags on a declaration.
+///
+/// ## Fields
+/// - [declared_nonblocking]: `true` when `@nonblocking` or `@stateless` present.
+/// - [is_foreign]: `true` when `@foreign` present.
+struct DeclNonblockingFlags { declared_nonblocking: bool, is_foreign: bool }
+
+/// Extracts `@nonblocking`, `@stateless`, and `@foreign` flags from [annots].
+///
+/// ## Params
+/// - [annots]: Declaration annotations.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Populated [DeclNonblockingFlags].
+extract_decl_nonblocking_flags(annots: [Annot], interner: StringInterner) -> DeclNonblockingFlags {
+  scan = loop i {
+    initial .nb = false;
+    initial .is_f = false;
+    while i < annots.len;
+    a = annots[i]
+      else #outOfBounds -> Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+    nm = match interner_resolve(interner, a.name) { #none -> "", s -> s };
+    if nm == "nonblocking" || nm == "stateless" {
+      nb' = true;
+    } else if nm == "foreign" {
+      is_f' = true;
+    };
+  };
+  DeclNonblockingFlags(declared_nonblocking: scan.nb, is_foreign: scan.is_f)
+}
+
+/// Returns `true` when [root] declares a `@nonblocking` port with non-blocking overflow policy.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [root]: Port initializer expression handle.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `true` iff both `nonblocking` and `#full`/`#dropOldest`/`#dropNewest` are attached.
+expr_declares_nonblocking_port(ast: AstArena, root: ExprId, interner: StringInterner) -> bool {
+  walk = loop {
+    initial cur = root;
+    initial .has_nb = false;
+    initial .has_ov = false;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #withFacet(wf) -> {
+        nm = match interner_resolve(interner, wf.facet) { #none -> "", s -> s };
+        if nm == "nonblocking" {
+          has_nb' = true;
+        } else if nm == "overflow" || nm == "bound" {
+          ov = loop i {
+            initial .hit = false;
+            while i < wf.args.len && !hit;
+            ag = wf.args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+            hit' = match ag.value {
+              #none -> false,
+              v -> match arena_expr(ast, v) {
+                #atom(s) -> match interner_resolve(interner, s) {
+                  "full" -> true,
+                  "dropOldest" -> true,
+                  "dropNewest" -> true,
+                  _ -> false,
+                },
+                #name(s) -> match interner_resolve(interner, s) {
+                  "full" -> true,
+                  "dropOldest" -> true,
+                  "dropNewest" -> true,
+                  _ -> false,
+                },
+                _ -> false,
+              },
+            };
+          }.hit;
+          if ov {
+            has_ov' = true;
+          };
+        };
+        cur' = wf.base;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  walk.has_nb && walk.has_ov
+}
+
+/// Extracts an explicit `with release(handler)` target expression if present.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [root]: Expression handle.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Handler `ExprId` or `#none`.
+extract_release_handler_expr(ast: AstArena, root: ExprId, interner: StringInterner) -> ExprId | #none = loop {
+  initial cur = root;
+  initial .found: ExprId | #none = #none;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #withFacet(wf) -> {
+      nm = match interner_resolve(interner, wf.facet) { #none -> "", s -> s };
+      if nm == "release" {
+        found' = if wf.args.len > 0 {
+          (wf.args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic())).value
+        } else { #none };
+        done' = true;
+      } else {
+        cur' = wf.base;
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;
+
+/// Returns `true` for recognized blocking built-in I/O / OS / store / clock / entropy functions.
+///
+/// ## Params
+/// - [name]: Callee identifier text.
+///
+/// ## Returns
+/// `true` iff potentially blocking.
+is_blocking_builtin_name(name: Utf8String) -> bool = match name {
+  "print" -> true,
+  "println" -> true,
+  "eprint" -> true,
+  "eprintln" -> true,
+  "readLine" -> true,
+  "readFile" -> true,
+  "writeFile" -> true,
+  "deleteFile" -> true,
+  "removeFile" -> true,
+  "mkdir" -> true,
+  "rmdir" -> true,
+  "readDir" -> true,
+  "connect" -> true,
+  "listen" -> true,
+  "spawn" -> true,
+  "run" -> true,
+  "osSpawn" -> true,
+  "sleep" -> true,
+  "storeRead" -> true,
+  "storeGet" -> true,
+  "storeWrite" -> true,
+  "storeDelete" -> true,
+  "storeCommit" -> true,
+  "storeRollback" -> true,
+  "now" -> true,
+  "wallTime" -> true,
+  "systemZone" -> true,
+  "clock" -> true,
+  "randomBytes" -> true,
+  _ -> false,
+};
+
+/// Classifies direct blocking operations on a single live AST expression [eid].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [effects]: Unit external-effect table.
+/// - [nonblocking_ports]: Set of nonblocking port `DefId.raw` handles.
+/// - [eid]: Expression handle.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Direct [NonblockingStatus].
+direct_expr_blocking(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  effects: EffectTable,
+  nonblocking_ports: Set(int),
+  eid: ExprId,
+  interner: StringInterner,
+) -> NonblockingStatus {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  eff = effect_table_expr_effects(effects, eid);
+  match arena_expr(ast, eid) {
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(sym) -> if is_builtin_or_unresolved_callee(
+        resolved_expr_lookup(resolved, c.callee),
+        resolved.def_kinds,
+      ) {
+        nm = match interner_resolve(interner, sym) { #none -> "", s -> s };
+        if is_blocking_builtin_name(nm) then #blocking(#blockingPortOp(nm), sp) else #nonblocking
+      } else { #nonblocking },
+      _ -> #nonblocking,
+    },
+    #field(f) -> {
+      fnm = match interner_resolve(interner, f.field) { #none -> "", s -> s };
+      if eff.reads_external && (fnm == "stdin" || fnm == "files" || fnm == "dir" || fnm == "signals") {
+        #blocking(#blockingPortOp(fnm), sp)
+      } else { #nonblocking }
+    },
+    #safeField(f) -> {
+      fnm = match interner_resolve(interner, f.field) { #none -> "", s -> s };
+      if eff.reads_external && (fnm == "stdin" || fnm == "files" || fnm == "dir" || fnm == "signals") {
+        #blocking(#blockingPortOp(fnm), sp)
+      } else { #nonblocking }
+    },
+    #readFacet(rf) -> {
+      fnm = match interner_resolve(interner, rf.facet) { #none -> "", s -> s };
+      if eff.reads_external && (fnm == "files" || fnm == "dir" || fnm == "stdin" || fnm == "bytes") {
+        #blocking(#blockingPortOp("::" ++ fnm), sp)
+      } else { #nonblocking }
+    },
+    #name(sym) -> match resolved_expr_lookup(resolved, eid) {
+      #resSingle(d) -> if !nonblocking_ports.contains(d.raw) && !effects_is_pure(eff) {
+        nm = match interner_resolve(interner, sym) { #none -> "port", s -> s };
+        #blocking(#blockingPortOp(nm), sp)
+      } else { #nonblocking },
+      _ -> #nonblocking,
+    },
+    _ -> #nonblocking,
+  }
+}
+
+/// Builds a structured [NonblockingViolation] with live call-chain witness.
+///
+/// ## Params
+/// - [fn_name]: Enclosing `@nonblocking` function name.
+/// - [fn_span]: Function declaration span.
+/// - [call_chain]: Live call chain.
+/// - [status]: Observed blocking or assumed status.
+///
+/// ## Returns
+/// Populated [NonblockingViolation].
+make_nonblocking_violation(
+  fn_name: Utf8String,
+  fn_span: Span,
+  call_chain: [Utf8String],
+  status: NonblockingStatus,
+) -> NonblockingViolation {
+  chain_txt = s1_join_strs(call_chain, " -> ");
+  diag = match status {
+    #assumedNonblocking(fnm, sp) -> diag_with_note(
+      diag_with_secondary_label(
+        diag_error(
+          e_nonblocking_assumed_strict(),
+          sp,
+          "`@nonblocking` function `"
+            ++ fn_name
+            ++ "` relies on unverified `Assumed` FFI `@nonblocking` claim on `"
+            ++ fnm
+            ++ "` under `--strict` via `"
+            ++ chain_txt
+            ++ "`",
+        ),
+        fn_span,
+        "`" ++ fn_name ++ "` declared `@nonblocking` here",
+      ),
+      "under `--strict`, replace assumed foreign `@nonblocking` calls with verified Zed code or disable"
+        ++ " strict assumed refusal",
+    ),
+    #blocking(reason, sp) -> diag_with_note(
+      diag_with_secondary_label(
+        diag_error(
+          e_nonblocking_violation(),
+          sp,
+          "`@nonblocking` function `"
+            ++ fn_name
+            ++ "` reaches "
+            ++ blocking_reason_describe(reason)
+            ++ " via `"
+            ++ chain_txt
+            ++ "`",
+        ),
+        fn_span,
+        "`" ++ fn_name ++ "` declared `@nonblocking` here",
+      ),
+      "use a `@nonblocking` port with non-blocking overflow (`#full`/`#dropOldest`/`#dropNewest`), mark"
+        ++ " pure FFI `@stateless`, or remove `@nonblocking`",
+    ),
+    #nonblocking -> diag_error(e_nonblocking_violation(), fn_span, "`@nonblocking` violation"),
+  };
+  NonblockingViolation(fn_name:, fn_span:, call_chain:, status:, diag:)
+}

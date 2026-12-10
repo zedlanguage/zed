@@ -1,0 +1,399 @@
+//! `@approx(...)` argument parsing, closed parameter/hint/strategy vocabularies, exact constant tolerance
+//! classification, and core report data model (`design/04-05 §4.1`).
+//!
+//! Mirrors: crates/zed-check/src/approx/spec.rs
+
+import check.inexact.lattice_a.{ApproxBounds, PrecisionLevel, approx_bounds_new};
+
+import check.shared_s1.error_bounds_a.{CheckedApproxSite, NumericCarrier};
+
+import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_new};
+
+import num.rat.{Rat, rat_abs, rat_add, rat_mul, rat_zero};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Unknown named `@approx` parameter (only `relErr`, `absErr`, `prefer`, `strategy`).
+e_approx_unknown_param() -> Utf8String = "E_APPROX_UNKNOWN_PARAM";
+
+/// Duplicate named `@approx` parameter.
+e_approx_duplicate_param() -> Utf8String = "E_APPROX_DUPLICATE_PARAM";
+
+/// Positional or value-less `@approx` argument.
+e_approx_positional_arg() -> Utf8String = "E_APPROX_POSITIONAL_ARG";
+
+/// Tolerance that is not a compile-time numeric constant.
+e_approx_nonconst_tolerance() -> Utf8String = "E_APPROX_NONCONST_TOLERANCE";
+
+/// Negative tolerance.
+e_approx_negative_tolerance() -> Utf8String = "E_APPROX_NEGATIVE_TOLERANCE";
+
+/// NaN or infinite tolerance.
+e_approx_nonfinite_tolerance() -> Utf8String = "E_APPROX_NONFINITE_TOLERANCE";
+
+/// Zero tolerance without a strictly positive companion tolerance.
+e_approx_zero_tolerance() -> Utf8String = "E_APPROX_ZERO_TOLERANCE";
+
+/// Missing `relErr:`/`absErr:` (or `prefer: #fixed` without `absErr:`).
+e_approx_missing_tolerance() -> Utf8String = "E_APPROX_MISSING_TOLERANCE";
+
+/// Positive tolerance below carrier unit roundoff or underflow floor.
+e_approx_below_roundoff() -> Utf8String = "E_APPROX_BELOW_ROUNDOFF";
+
+/// Unknown `prefer:` atom.
+e_approx_unknown_prefer() -> Utf8String = "E_APPROX_UNKNOWN_PREFER";
+
+/// Unknown `strategy:` atom.
+e_approx_unknown_strategy() -> Utf8String = "E_APPROX_UNKNOWN_STRATEGY";
+
+/// Inapplicable `strategy:` for operations or carrier.
+e_approx_strategy_mismatch() -> Utf8String = "E_APPROX_STRATEGY_MISMATCH";
+
+/// `prefer:` conflicts with declared `Fixed`/`Quant` target.
+e_approx_target_conflict() -> Utf8String = "E_APPROX_TARGET_CONFLICT";
+
+/// `@approx` inside `@cryptosafe` scope.
+e_approx_cryptosafe() -> Utf8String = "E_APPROX_CRYPTOSAFE";
+
+/// `@approx` depending on `#secret` data.
+e_approx_secret_dependent() -> Utf8String = "E_APPROX_SECRET_DEPENDENT";
+
+/// `@approx` on non-numeric expression or unsupported declaration.
+e_approx_non_numeric() -> Utf8String = "E_APPROX_NON_NUMERIC";
+
+/// `@approx` on expression with external effects.
+e_approx_impure() -> Utf8String = "E_APPROX_IMPURE";
+
+/// `@approx` function declaring strict `#exact`/`#ieee`/`inexact(false)` return.
+e_approx_strict_conflict() -> Utf8String = "E_APPROX_STRICT_CONFLICT";
+
+/// `@approx` budget could not be statically verified while `verify_budgets` is enabled.
+e_approx_unverified_budget() -> Utf8String = "E_APPROX_UNVERIFIED_BUDGET";
+
+/// `prefer:` format cannot meet stated budget (warning).
+w_approx_prefer_unsatisfiable() -> Utf8String = "W_APPROX_PREFER_UNSATISFIABLE";
+
+/// Declaration-level budget could not be lowered for static verification (warning).
+w_approx_budget_unverified() -> Utf8String = "W_APPROX_BUDGET_UNVERIFIED";
+
+/// Closed `prefer:` vocabulary (`design/04-05 §4, §5, §6`).
+///
+/// ## Variants
+/// - [#fixed], [#f32], [#f16], [#bf16], [#fp8], [#i8], [#i4], [#t1_58], [#speed], [#area], [#fast].
+type ApproxPreferHint = #fixed | #f32 | #f16 | #bf16 | #fp8 | #i8 | #i4 | #t1_58 | #speed | #area | #fast;
+
+/// Parses a `prefer:` atom name (without leading `#`).
+///
+/// ## Params
+/// - [name]: Atom text.
+///
+/// ## Returns
+/// [ApproxPreferHint] or `#none`.
+approx_prefer_from_atom(name: Utf8String) -> ApproxPreferHint | #none = match name {
+  "fixed" -> #fixed,
+  "f32" -> #f32,
+  "f16" -> #f16,
+  "bf16" -> #bf16,
+  "fp8" -> #fp8,
+  "i8" -> #i8,
+  "i4" -> #i4,
+  "t1_58" -> #t1_58,
+  "speed" -> #speed,
+  "area" -> #area,
+  "fast" -> #fast,
+  _ -> #none,
+};
+
+/// Relative step `2^-p` precision bits of [hint] (`#none` for non-format hints).
+///
+/// ## Params
+/// - [hint]: Preferred format hint.
+///
+/// ## Returns
+/// Precision bit count or `#none`.
+approx_prefer_precision_bits(hint: ApproxPreferHint) -> int | #none = match hint {
+  #f32 -> 24,
+  #f16 -> 11,
+  #bf16 -> 8,
+  #fp8 -> 4,
+  #i8 -> 7,
+  #i4 -> 3,
+  #t1_58 -> 1,
+  _ -> #none,
+};
+
+/// Returns `true` for quantized formats (`#fp8`, `#i8`, `#i4`, `#t1_58`).
+///
+/// ## Params
+/// - [hint]: Preferred format hint.
+///
+/// ## Returns
+/// `true` iff quantized.
+approx_prefer_is_quantized(hint: ApproxPreferHint) -> bool = match hint {
+  #fp8 -> true,
+  #i8 -> true,
+  #i4 -> true,
+  #t1_58 -> true,
+  _ -> false,
+};
+
+/// Returns `true` for floating-point compute formats (`#f32`, `#f16`, `#bf16`, `#fp8`).
+///
+/// ## Params
+/// - [hint]: Preferred format hint.
+///
+/// ## Returns
+/// `true` iff float format.
+approx_prefer_is_float_format(hint: ApproxPreferHint) -> bool = match hint {
+  #f32 -> true,
+  #f16 -> true,
+  #bf16 -> true,
+  #fp8 -> true,
+  _ -> false,
+};
+
+/// Closed `strategy:` vocabulary (`design/04-05 §4.2, §7, §8.4`).
+///
+/// ## Variants
+/// - [#auto], [#poly], [#lut], [#newton], [#cordic], [#strassen], [#quantize], [#ozaki2], [#tf32], [#pwl],
+///   [#schraudolph].
+type ApproxStrategy = #auto
+  | #poly
+  | #lut
+  | #newton
+  | #cordic
+  | #strassen
+  | #quantize
+  | #ozaki2
+  | #tf32
+  | #pwl
+  | #schraudolph;
+
+/// Parses a `strategy:` atom name (without leading `#`).
+///
+/// ## Params
+/// - [name]: Atom text.
+///
+/// ## Returns
+/// [ApproxStrategy] or `#none`.
+approx_strategy_from_atom(name: Utf8String) -> ApproxStrategy | #none = match name {
+  "auto" -> #auto,
+  "poly" -> #poly,
+  "remez" -> #poly,
+  "lut" -> #lut,
+  "newton" -> #newton,
+  "goldschmidt" -> #newton,
+  "cordic" -> #cordic,
+  "strassen" -> #strassen,
+  "quantize" -> #quantize,
+  "ozaki2" -> #ozaki2,
+  "tf32" -> #tf32,
+  "pwl" -> #pwl,
+  "schraudolph" -> #schraudolph,
+  _ -> #none,
+};
+
+/// Validated `@approx(...)` contract.
+///
+/// ## Fields
+/// - [rel_err]: Optional strictly positive relative error budget.
+/// - [abs_err]: Optional strictly positive absolute error budget.
+/// - [prefer]: Optional lowering preference.
+/// - [strategy]: Optional lowering strategy.
+/// - [span]: Annotation source span.
+struct ApproxAnnotSpec {
+  rel_err: Rat | #none,
+  abs_err: Rat | #none,
+  prefer: ApproxPreferHint | #none,
+  strategy: ApproxStrategy | #none,
+  span: Span,
+}
+
+/// `#approx(relErr, absErr)` bounds carried into the `inexact` lattice.
+///
+/// ## Params
+/// - [spec]: Validated contract.
+///
+/// ## Returns
+/// [ApproxBounds] record.
+approx_spec_bounds(spec: ApproxAnnotSpec) -> ApproxBounds = approx_bounds_new(spec.rel_err, spec.abs_err);
+
+/// Precision level produced by [spec].
+///
+/// ## Params
+/// - [spec]: Validated contract.
+///
+/// ## Returns
+/// `#approx(bounds)` [PrecisionLevel].
+approx_spec_precision(spec: ApproxAnnotSpec) -> PrecisionLevel = #approx(approx_spec_bounds(spec));
+
+/// Allowed pointwise error `absErr + relErr * |exact|` for exact reference [exact].
+///
+/// ## Params
+/// - [spec]: Validated contract.
+/// - [exact]: Exact rational reference value.
+///
+/// ## Returns
+/// Allowed absolute error `Rat`.
+approx_spec_allowed_error(spec: ApproxAnnotSpec, exact: Rat) -> Rat {
+  abs_v = match spec.abs_err { #none -> rat_zero(), a -> a };
+  rel_v = match spec.rel_err { #none -> rat_zero(), r -> rat_mul(r, rat_abs(exact)) };
+  rat_add(abs_v, rel_v)
+}
+
+/// Location of an `@approx` site.
+///
+/// ## Variants
+/// - [#declSite]: Declaration-level `@approx`.
+/// - [#exprSite]: Expression-level `@approx`.
+type ApproxSiteKind = #declSite(DeclId) | #exprSite(ExprId);
+
+/// Static budget verification verdict for one site.
+///
+/// ## Variants
+/// - [#verified]: Proved total absolute error bound.
+/// - [#refused]: Refusal diagnostic code.
+/// - [#notChecked]: Not statically lowered.
+type BudgetVerdict = #verified(Rat) | #refused(Utf8String) | #notChecked;
+
+/// One checked `@approx` site.
+///
+/// ## Fields
+/// - [kind]: Site location.
+/// - [owner]: Enclosing declaration name.
+/// - [spec]: Validated contract or `#none`.
+/// - [carrier]: Numeric carrier or `#none`.
+/// - [in_cryptosafe]: `true` when inside `@cryptosafe`.
+/// - [budget]: Static budget verdict.
+/// - [accepted]: `true` when no error diagnostics were raised for this site.
+struct ApproxSite {
+  kind: ApproxSiteKind,
+  owner: Utf8String,
+  spec: ApproxAnnotSpec | #none,
+  carrier: NumericCarrier | #none,
+  in_cryptosafe: bool,
+  budget: BudgetVerdict,
+  accepted: bool,
+}
+
+/// Checker configuration for `@approx` analysis.
+///
+/// ## Fields
+/// - [verify_budgets]: Enable symbolic Taylor verification bridge.
+/// - [check_secret_flows]: Reject `@approx` on `#secret`-dependent values.
+struct ApproxConfig { verify_budgets: bool, check_secret_flows: bool }
+
+/// Default [ApproxConfig] (`verify_budgets: true, check_secret_flows: true`).
+///
+/// ## Returns
+/// Default `ApproxConfig`.
+approx_config_default() -> ApproxConfig = ApproxConfig(verify_budgets: true, check_secret_flows: true);
+
+/// Unit-wide `@approx` report with `$O(1)` site lookups.
+///
+/// ## Fields
+/// - [sites]: All live sites in walk order.
+/// - [verified]: Discharged symbolic Taylor sites.
+/// - [diags]: Accumulated diagnostic bag.
+/// - [by_expr]: Map from `ExprId` to `sites` index.
+/// - [by_decl]: Map from `DeclId` to `sites` index.
+struct ApproxReport {
+  sites: [ApproxSite],
+  verified: [CheckedApproxSite],
+  diags: DiagBag,
+  by_expr: Map(int, int),
+  by_decl: Map(int, int),
+}
+
+/// Empty [ApproxReport].
+///
+/// ## Returns
+/// Fresh empty `ApproxReport`.
+approx_report_empty() -> ApproxReport = ApproxReport(
+  sites: [],
+  verified: [],
+  diags: diag_bag_new(),
+  by_expr: Map(),
+  by_decl: Map(),
+);
+
+/// Records a discharged [CheckedApproxSite] into [rep], returning `(next_rep, BudgetVerdict)`.
+///
+/// ## Params
+/// - [rep]: Current report.
+/// - [site]: Verified site summary.
+///
+/// ## Returns
+/// `(next_rep, #verified(total_abs_error))` pair.
+approx_report_record_verified(rep: ApproxReport, site: CheckedApproxSite) -> (ApproxReport, BudgetVerdict) = (
+  rep with { verified = rep.verified.push(site) },
+  #verified(site.total_abs_error),
+);
+
+/// Appends [site] to [rep] and indexes it by `ExprId` or `DeclId`.
+///
+/// ## Params
+/// - [rep]: Current report.
+/// - [site]: Site record.
+///
+/// ## Returns
+/// Updated [ApproxReport].
+approx_report_push_site(rep: ApproxReport, site: ApproxSite) -> ApproxReport {
+  idx = rep.sites.len;
+  match site.kind {
+    #exprSite(e) -> rep with { sites = rep.sites.push(site), by_expr = rep.by_expr.set(e, idx) },
+    #declSite(d) -> rep with { sites = rep.sites.push(site), by_decl = rep.by_decl.set(d, idx) },
+  }
+}
+
+/// Returns `true` iff any error diagnostic was emitted in [rep].
+///
+/// ## Params
+/// - [rep]: Report.
+///
+/// ## Returns
+/// `diag_bag_error_count(rep.diags) > 0`.
+approx_report_has_errors(rep: ApproxReport) -> bool = diag_bag_error_count(rep.diags) > 0;
+
+/// Exact classification of a constant tolerance expression.
+///
+/// ## Variants
+/// - [#finite(Rat)]: Finite rational within `[-f64::MAX, f64::MAX]`.
+/// - [#underflow(bool)]: Non-zero decimal below `10^-2000` (`negative`).
+/// - [#infinite(bool)]: Signed infinity (`negative`).
+/// - [#nan]: Not-a-number.
+/// - [#nonConst]: Not a compile-time numeric constant.
+type ToleranceValue = #finite(Rat) | #underflow(bool) | #infinite(bool) | #nan | #nonConst;
+
+/// Maximum decimal exponent Magnitude accepted before exact overflow/underflow classification (`2000`).
+///
+/// ## Returns
+/// `2000`.
+max_decimal_exp() -> int = 2000;
+
+/// Strips leading `#` from [s] if present.
+///
+/// ## Params
+/// - [s]: Atom text.
+///
+/// ## Returns
+/// Text without leading `#`.
+strip_leading_hash(s: Utf8String) -> Utf8String = if s.byte_len > 0
+  && (s.byte_at(0) else #outOfBounds -> 0) == 35 { s.slice(1, s.len) } else { s };
+
+/// Maps a known `@approx` parameter name to slot index `0..=3` (or `-1` if unknown).
+///
+/// ## Params
+/// - [lbl]: Parameter name.
+///
+/// ## Returns
+/// Slot index or `-1`.
+param_slot(lbl: Utf8String) -> int = match lbl {
+  "relErr" -> 0,
+  "absErr" -> 1,
+  "prefer" -> 2,
+  "strategy" -> 3,
+  _ -> -1,
+};

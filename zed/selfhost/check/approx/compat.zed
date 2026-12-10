@@ -1,0 +1,342 @@
+//! Carrier detection, operation-family scanning, and `prefer:` / `strategy:` / declared-target compatibility
+//! rules for `@approx` sites (`design/04-05 §4.2, §5, §6, §7, §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/approx/compat.rs
+
+import check.approx.compat_a.{DeclaredTarget, OpFamilies, TargetAliases};
+
+import check.approx.spec_a.{
+  ApproxAnnotSpec,
+  ApproxPreferHint,
+  ApproxStrategy,
+  approx_prefer_is_float_format,
+  approx_prefer_is_quantized,
+  approx_prefer_precision_bits,
+  approx_spec_precision,
+};
+
+import check.approx.spec_b.{classify_tolerance};
+
+import check.inexact.lattice_a.{PrecisionLevel, approx_bounds_new, precision_le};
+
+import check.quant.parse_ty.{parse_ast_quant_or_fixed_type};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.error_bounds_a.{
+  NumericCarrier,
+  carrier_abs_floor,
+  carrier_label,
+  carrier_unit_roundoff,
+  rat_inv_pow2,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.rat.{Rat, rat_cmp, rat_to_string};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{TypeId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+/// Returns a reason string when [strategy] names an inapplicable lowering family.
+///
+/// ## Params
+/// - [strategy]: Requested strategy.
+/// - [ops]: Scanned operation families.
+/// - [carrier]: Detected numeric carrier.
+/// - [prefer]: Optional preference hint.
+/// - [target]: Enclosing declared target kind.
+///
+/// ## Returns
+/// Error detail or `#none`.
+strategy_mismatch(
+  strategy: ApproxStrategy,
+  ops: OpFamilies,
+  carrier: NumericCarrier | #none,
+  prefer: ApproxPreferHint | #none,
+  target: DeclaredTarget,
+) -> Utf8String | #none {
+  is_float = match carrier { #f16 -> true, #bf16 -> true, #f32 -> true, #f64 -> true, _ -> false };
+  is_f64 = match carrier { #f64 -> true, _ -> false };
+  is_f32 = match carrier { #f32 -> true, _ -> false };
+  is_pref_fixed = match prefer { #fixed -> true, _ -> false };
+  is_pref_quant = match prefer { #none -> false, p -> approx_prefer_is_quantized(p) };
+  is_tgt_quant = match target { #quantTarget -> true, _ -> false };
+  elementary = ops.transcendental || ops.div_sqrt;
+  match strategy {
+    #auto -> #none,
+    #strassen -> if !(ops.matmul && is_float) {
+      "`#strassen` applies only to float `matmul`/`dot`/`solve` calls"
+    } else { #none },
+    #ozaki2 -> if !(ops.matmul && is_f64 && !is_pref_fixed) {
+      "`#ozaki2` emulates `f64` matrix products and requires an `f64` `matmul`"
+    } else { #none },
+    #tf32 -> if !(ops.matmul && is_f32 && !is_pref_fixed) {
+      "`#tf32` applies only to `f32` `matmul` calls"
+    } else { #none },
+    #cordic -> if !ops.transcendental then "this strategy lowers transcendental functions only" else #none,
+    #schraudolph -> if !ops.transcendental { "this strategy lowers transcendental functions only" } else {
+      #none
+    },
+    #newton -> if !ops.div_sqrt {
+      "`#newton` refines reciprocal, division, and square-root estimates only"
+    } else { #none },
+    #poly -> if !elementary {
+      "polynomial/table/piecewise lowerings require an elementary function or division"
+    } else { #none },
+    #lut -> if !elementary {
+      "polynomial/table/piecewise lowerings require an elementary function or division"
+    } else { #none },
+    #pwl -> if !elementary {
+      "polynomial/table/piecewise lowerings require an elementary function or division"
+    } else { #none },
+    #quantize -> if !(is_pref_quant || is_tgt_quant) {
+      "`#quantize` requires a quantized `prefer:` format or a `Quant(...)` result"
+    } else { #none },
+  }
+}
+
+/// Returns a warning reason when `prefer:` cannot satisfy a relative-only budget.
+///
+/// ## Params
+/// - [spec]: Validated contract.
+///
+/// ## Returns
+/// Warning message or `#none`.
+prefer_unsatisfiable(spec: ApproxAnnotSpec) -> Utf8String | #none = match (
+  spec.prefer,
+  spec.rel_err,
+  spec.abs_err,
+) {
+  (#none, _, _) -> #none,
+  (_, #none, _) -> #none,
+  (p, rel, #none) -> match approx_prefer_precision_bits(p) {
+    #none -> #none,
+    bits -> {
+      step = rat_inv_pow2(bits);
+      match rat_cmp(rel, step) {
+        #lt -> "preferred format resolves only 2^-"
+          ++ s1_int_to_str(bits)
+          ++ " ("
+          ++ rat_to_string(step)
+          ++ ") relative steps; relErr "
+          ++ rat_to_string(rel)
+          ++ " falls back to the strict carrier",
+        _ -> #none,
+      }
+    },
+  },
+  _ -> #none,
+};
+
+/// Classifies the declared AST return type [ret_ty] against [aliases].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [ret_ty]: Optional return type handle.
+/// - [aliases]: Collected `Fixed`/`Quant` aliases.
+///
+/// ## Returns
+/// [DeclaredTarget].
+declared_target(
+  ast: AstArena,
+  interner: StringInterner,
+  ret_ty: TypeId | #none,
+  aliases: TargetAliases,
+) -> DeclaredTarget = match ret_ty {
+  #none -> #noneTarget,
+  tid -> match parse_ast_quant_or_fixed_type(ast, tid, interner, aliases.fixed, aliases.quant) {
+    #ok(#fixed(_)) -> #fixedTarget,
+    #ok(#quant(_)) -> #quantTarget,
+    #ok(#quantTensor(_)) -> #quantTarget,
+    _ -> #noneTarget,
+  },
+};
+
+/// Returns an error reason when [prefer] conflicts with declared [target].
+///
+/// ## Params
+/// - [prefer]: Optional preference hint.
+/// - [target]: Declared return target kind.
+///
+/// ## Returns
+/// Error detail or `#none`.
+target_conflict(prefer: ApproxPreferHint | #none, target: DeclaredTarget) -> Utf8String
+  | #none = match prefer {
+  #none -> #none,
+  p -> match target {
+    #fixedTarget -> if approx_prefer_is_float_format(p) || approx_prefer_is_quantized(p) {
+      "a `Fixed(m, n)` result is an exact integer carrier and cannot prefer a float or quantized format"
+    } else { #none },
+    #quantTarget -> match p {
+      #fixed -> "a `Quant(...)` result cannot be auto-integerized with `prefer: #fixed`",
+      _ -> #none,
+    },
+    #noneTarget -> #none,
+  },
+};
+
+/// Parses a single return-type precision facet into its upper-bound [PrecisionLevel].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [f]: AST type facet.
+///
+/// ## Returns
+/// [PrecisionLevel] or `#none`.
+local parse_return_upper_bound(ast: AstArena, interner: StringInterner, f: TypeFacet) -> PrecisionLevel
+  | #none = if f.args.len == 0 { #none } else {
+  arg0 = f.args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  match (arg0.value, interner_resolve(interner, f.facet)) {
+    (#none, _) -> #none,
+    (_, #none) -> #none,
+    (first, "inexact") -> match arena_expr(ast, first) { #bool(false) -> #exact, _ -> #none },
+    (first, "precision") -> match arena_expr(ast, first) {
+      #atom(s) -> match interner_resolve(interner, s) {
+        "exact" -> #exact,
+        "#exact" -> #exact,
+        "ieee" -> #ieee,
+        "#ieee" -> #ieee,
+        _ -> #none,
+      },
+      #name(s) -> match interner_resolve(interner, s) { "exact" -> #exact, "ieee" -> #ieee, _ -> #none },
+      #call(c) -> {
+        cname = match arena_expr(ast, c.callee) {
+          #atom(s) -> match interner_resolve(interner, s) { #none -> "", t -> t },
+          #name(s) -> match interner_resolve(interner, s) { #none -> "", t -> t },
+          _ -> "",
+        };
+        if cname != "approx" && cname != "#approx" { #none } else {
+          scan = loop i {
+            initial .rel: Rat | #none = #none;
+            initial .abs_e: Rat | #none = #none;
+            while i < c.args.len;
+            ag = c.args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+            lbl = match ag.label {
+              #none -> "",
+              l -> match interner_resolve(interner, l) { #none -> "", t -> t },
+            };
+            (nr, na) = match ag.value {
+              #none -> (rel, abs_e),
+              v -> match classify_tolerance(ast, interner, v) {
+                #finite(r) -> if lbl == "relErr" { (r, abs_e) } else if lbl == "absErr" { (rel, r) } else {
+                  (rel, abs_e)
+                },
+                _ -> (rel, abs_e),
+              },
+            };
+            rel' = nr;
+            abs_e' = na;
+          };
+          #approx(approx_bounds_new(scan.rel, scan.abs_e))
+        }
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  }
+};
+
+/// Returns `true` when [ret_ty] demands a stricter precision upper bound than [spec].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [ret_ty]: Optional return type handle.
+/// - [spec]: Validated `@approx` contract.
+///
+/// ## Returns
+/// `true` iff return precision rejects [spec].
+return_precision_conflict(
+  ast: AstArena,
+  interner: StringInterner,
+  ret_ty: TypeId | #none,
+  spec: ApproxAnnotSpec,
+) -> bool = match ret_ty {
+  #none -> false,
+  root -> {
+    actual = approx_spec_precision(spec);
+    loop {
+      initial stack: [TypeId] = [root];
+      initial .hit = false;
+      while stack.len > 0 && !hit;
+      tid = stack[stack.len - 1] else #outOfBounds -> 0;
+      rest = stack.slice(0, stack.len - 1);
+      facets = arena_type_facets(ast, tid);
+      fhit = loop i {
+        initial .h = false;
+        while i < facets.len && !h;
+        f = facets[i] else #outOfBounds -> TypeFacet(facet: SymId(raw: 0), args: [], span: span_synthetic());
+        h' = match parse_return_upper_bound(ast, interner, f) {
+          #none -> false,
+          upper -> !precision_le(actual, upper),
+        };
+      }.h;
+      if fhit {
+        hit' = true;
+        stack' = rest;
+      } else {
+        stack' = match arena_ty(ast, tid) {
+          #array(inner) -> rest.push(inner),
+          #range(r) -> rest.push(r.base),
+          _ -> rest,
+        };
+      };
+    }.hit
+  },
+};
+
+/// Returns an error message when [spec] lies below [carrier]'s unit roundoff or underflow floor.
+///
+/// ## Params
+/// - [spec]: Validated contract.
+/// - [carrier]: Detected numeric carrier.
+///
+/// ## Returns
+/// Violation reason or `#none`.
+below_roundoff(spec: ApproxAnnotSpec, carrier: NumericCarrier) -> Utf8String | #none {
+  rel_bad: Utf8String | #none = match spec.rel_err {
+    #none -> #none,
+    rel -> {
+      u = carrier_unit_roundoff(carrier);
+      match rat_cmp(rel, u) {
+        #lt -> "relErr "
+          ++ rat_to_string(rel)
+          ++ " is below the `"
+          ++ carrier_label(carrier)
+          ++ "` unit roundoff "
+          ++ rat_to_string(u),
+        _ -> #none,
+      }
+    },
+  };
+  match rel_bad {
+    #none -> match spec.abs_err {
+      #none -> #none,
+      abs_e -> {
+        fl = carrier_abs_floor(carrier);
+        match rat_cmp(abs_e, fl) {
+          #lt -> "absErr "
+            ++ rat_to_string(abs_e)
+            ++ " is below the `"
+            ++ carrier_label(carrier)
+            ++ "` underflow floor "
+            ++ rat_to_string(fl),
+          _ -> #none,
+        }
+      },
+    },
+    msg -> msg,
+  }
+}

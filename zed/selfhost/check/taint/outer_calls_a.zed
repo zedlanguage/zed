@@ -1,0 +1,459 @@
+//! Outer-captured higher-order parameter calls (`OuterParamFnCall`), closure capture reading, and outer
+//! argument instantiation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/outer_calls.rs
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import check.taint.call_chains.{
+  CallChainMap,
+  ParamCallChain,
+  build_param_call_args,
+  param_arg_to_outer,
+  seed_call_chain,
+};
+
+import check.taint.closure_env_map.{
+  OuterParamFnCall,
+  OuterParamFnCallArg,
+  ParamFnCall,
+  same_outer_call_shape,
+};
+
+import check.taint.field_flow_a.{extract_param_field_access};
+
+import check.taint.lattice_a.{taint_set_clean, taint_set_join};
+
+import check.taint.param_flow.{ParamFnCallArg};
+
+import check.taint.param_flow_a.{ParamFlowRef, ParamPathBind};
+
+import check.taint.param_mask.{
+  OuterCaptureEntry,
+  ParamMask,
+  outer_captures_empty,
+  param_mask_bits,
+  param_mask_empty,
+  param_mask_is_empty,
+  param_mask_single,
+  param_mask_union,
+};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node, taint_builder_param_owner};
+
+import check.taint.sink_nested.{eval_expr_flow_in};
+
+import check.taint.sink_val.{push_param_fn_call, record_param_fn_call};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Joins taints of [incoming] into [existing] outer-call argument arrays pairwise.
+///
+/// ## Params
+/// - [existing]: Existing argument list.
+/// - [incoming]: Incoming argument list of identical shape.
+///
+/// ## Returns
+/// Joined `[OuterParamFnCallArg]` list.
+local join_outer_arg_taints(
+  existing: [OuterParamFnCallArg],
+  incoming: [OuterParamFnCallArg],
+) -> [OuterParamFnCallArg] = loop i {
+  initial .out: [OuterParamFnCallArg] = [];
+  while i < existing.len;
+  ea = existing[i]
+    else #outOfBounds -> OuterParamFnCallArg(
+      label: #none,
+      param_mask: param_mask_empty(),
+      outer: outer_captures_empty(),
+      taint: taint_set_clean(),
+    );
+  na = incoming[i] else #outOfBounds -> ea;
+  out' = out.push(ea with { taint = taint_set_join(ea.taint, na.taint) });
+}.out;
+
+/// Deduplicating push of [call] into `b.node_outer_param_fn_calls[nid]`, joining taints on shape match.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Target callable node index.
+/// - [call]: Outer parameter call record.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+push_outer_param_fn_call(b: TaintBuilder, nid: int, call: OuterParamFnCall) -> TaintBuilder = if nid < 0
+  || nid >= b.node_outer_param_fn_calls.len { b } else {
+  list: [OuterParamFnCall] = b.node_outer_param_fn_calls[nid] else #outOfBounds -> [];
+  hit = loop i {
+    initial .idx = -1;
+    while i < list.len && idx < 0;
+    c = list[i] else #outOfBounds -> call;
+    if same_outer_call_shape(c, call) {
+      idx' = i;
+    };
+  }.idx;
+  next_list = if hit < 0 { list.push(call) } else {
+    ex = list[hit] else #outOfBounds -> call;
+    merged_args = join_outer_arg_taints(ex.args, call.args);
+    merged_chain = loop j {
+      initial .ch: [[OuterParamFnCallArg]] = [];
+      while j < ex.chained_args.len;
+      es: [OuterParamFnCallArg] = ex.chained_args[j] else #outOfBounds -> [];
+      ns: [OuterParamFnCallArg] = call.chained_args[j] else #outOfBounds -> [];
+      ch' = ch.push(join_outer_arg_taints(es, ns));
+    }.ch;
+    upd = ex with { args = merged_args, chained_args = merged_chain };
+    if hit < list.len then (list.set(hit, upd) else #outOfBounds -> []) else list
+  };
+  all_next = b.node_outer_param_fn_calls.set(nid, next_list) else #outOfBounds -> [];
+  b with { node_outer_param_fn_calls = all_next }
+};
+
+/// Returns `true` iff [expr] directly names a formal parameter of node [nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callable node index.
+/// - [expr]: Optional expression handle.
+///
+/// ## Returns
+/// `true` when [expr] is a direct parameter name of [nid].
+local is_direct_node_param(b: TaintBuilder, nid: int, expr: ExprId | #none) -> bool = match expr {
+  #none -> false,
+  e -> match arena_expr(b.ast, e) {
+    #name(_) -> match resolved_expr_lookup(b.resolved, e) {
+      #resSingle(d) -> match b.flows.param_def_owner.get(d.raw) { #notFound -> false, op -> op[0] == nid },
+      _ -> false,
+    },
+    _ -> false,
+  },
+};
+
+/// Records an inner call to captured outer parameter `(owner_nid, fn_param, field_path)`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [owner_nid]: Captured owner node index.
+/// - [fn_param]: Owner's parameter index.
+/// - [field_path]: Field path inside parameter.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [chained_args]: Chained follow-up call arguments.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+record_outer_param_fn_call(
+  b: TaintBuilder,
+  owner_nid: int,
+  fn_param: int,
+  field_path: [SymId],
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  chained_args: [[OuterParamFnCallArg]],
+) -> TaintBuilder = if !b.record_flows { b } else {
+  match b.cur_eval_nid {
+    #none -> b,
+    cur_nid -> {
+      is_lam = match taint_builder_node(b, cur_nid).key { #lambdaKey(_) -> true, _ -> false };
+      call_args = loop pos {
+        initial .out: [OuterParamFnCallArg] = [];
+        while pos < args.len;
+        arg = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+        av = arg_vals[pos] else #outOfBounds -> taint_val_clean();
+        lam_p = is_lam && is_direct_node_param(b, cur_nid, arg.value);
+        out' = out.push(
+          OuterParamFnCallArg(
+            label: #none,
+            param_mask: av.param_mask,
+            outer: av.outer,
+            taint: if lam_p then taint_set_clean() else taint_val_effective(av),
+          ),
+        );
+      }.out;
+      push_outer_param_fn_call(
+        b,
+        cur_nid,
+        OuterParamFnCall(owner_nid:, fn_param:, field_path:, args: call_args, chained_args:),
+      )
+    },
+  }
+};
+
+/// Converts `[ParamFnCallArg]` into `[OuterParamFnCallArg]`.
+///
+/// ## Params
+/// - [step]: Local parameter call argument list.
+///
+/// ## Returns
+/// Converted `[OuterParamFnCallArg]`.
+local param_step_to_outer(step: [ParamFnCallArg]) -> [OuterParamFnCallArg] {
+  def_a = ParamFnCallArg(label: #none, param_mask: param_mask_empty(), taint: taint_set_clean());
+  loop j {
+    initial .oa: [OuterParamFnCallArg] = [];
+    while j < step.len;
+    oa' = oa.push(param_arg_to_outer(step[j] else #outOfBounds -> def_a));
+  }.oa
+}
+
+/// Extends a prior [ParamCallChain] with one more call step and records local or outer param-fn calls.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [chain]: Prior call chain.
+/// - [args]: Current call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [call_chains]: Active call-chain map.
+///
+/// ## Returns
+/// `(next_b, next_call_chains, ret_param_mask)` triple.
+local extend_and_record_call_chain(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  chain: ParamCallChain,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  call_chains: CallChainMap,
+) -> (TaintBuilder, CallChainMap, ParamMask) {
+  next_step = build_param_call_args(args.len, arg_vals);
+  first_step: [ParamFnCallArg] = if chain.prior_steps.len > 0 then (chain.prior_steps[0]
+    else #outOfBounds -> []) else [];
+  chained_base: [[ParamFnCallArg]] = if chain.prior_steps.len > 1 {
+    chain.prior_steps.slice(1, chain.prior_steps.len)
+  } else { [] };
+  chained_args = chained_base.push(next_step);
+  b1 = if b.record_flows {
+    match b.cur_eval_nid {
+      #none -> b,
+      cur_nid -> {
+        bits = param_mask_bits(chain.fn_param_mask);
+        loop i {
+          initial .cur = b;
+          while i < bits.len;
+          fn_param = bits[i] else #outOfBounds -> 0;
+          cur' = match chain.owner_nid {
+            #none -> push_param_fn_call(
+              cur,
+              cur_nid,
+              ParamFnCall(fn_param:, field_path: chain.field_path, args: first_step, chained_args:),
+            ),
+            owner -> {
+              o_first = param_step_to_outer(first_step);
+              o_chain = loop k {
+                initial .oc: [[OuterParamFnCallArg]] = [];
+                while k < chained_args.len;
+                st_k: [ParamFnCallArg] = chained_args[k] else #outOfBounds -> [];
+                oc' = oc.push(param_step_to_outer(st_k));
+              }.oc;
+              push_outer_param_fn_call(
+                cur,
+                cur_nid,
+                OuterParamFnCall(
+                  owner_nid: owner,
+                  fn_param:,
+                  field_path: chain.field_path,
+                  args: o_first,
+                  chained_args: o_chain,
+                ),
+              )
+            },
+          };
+        }.cur
+      },
+    }
+  } else { b };
+  ret_mask = match chain.owner_nid { #none -> chain.fn_param_mask, _ -> param_mask_empty() };
+  next_chain = chain with { prior_steps = chain.prior_steps.push(next_step) };
+  cc2 = call_chains with { expr_chain = call_chains.expr_chain.set(call_eid, next_chain) };
+  (b1, cc2, ret_mask)
+}
+
+/// Records parameter calls extracted from `flow.param_refs` on a callee expression.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [effective_owner]: Effective owner callable node index.
+/// - [param_refs]: Parameter flow references.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [call_chains]: Active call-chain map.
+///
+/// ## Returns
+/// `(next_b, next_call_chains, extra_pmask)` triple.
+local record_flow_param_refs(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  effective_owner: int,
+  param_refs: [ParamFlowRef],
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  call_chains: CallChainMap,
+) -> (TaintBuilder, CallChainMap, ParamMask) {
+  def_pfr: ParamFlowRef = ParamFlowRef(owner_nid: -1, param_idx: 0, src_path: [], excluded_paths: []);
+  scan = loop i {
+    initial .cur = b;
+    initial .extra = param_mask_empty();
+    initial .loc_mask = param_mask_empty();
+    initial .loc_path: [SymId] | #none = #none;
+    initial .outer_ch: (int, int, [SymId]) | #none = #none;
+    while i < param_refs.len;
+    r = param_refs[i] else #outOfBounds -> def_pfr;
+    if r.owner_nid == effective_owner {
+      bit = param_mask_single(r.param_idx);
+      extra' = param_mask_union(extra, bit);
+      loc_mask' = param_mask_union(loc_mask, bit);
+      loc_path' = match loc_path { #none -> r.src_path, lp -> lp };
+      cur' = record_param_fn_call(cur, bit, r.src_path, args, arg_vals);
+    } else {
+      outer_ch' = match outer_ch { #none -> (r.owner_nid, r.param_idx, r.src_path), oc -> oc };
+      cur' = record_outer_param_fn_call(cur, r.owner_nid, r.param_idx, r.src_path, args, arg_vals, []);
+    };
+  };
+  cc1 = if !param_mask_is_empty(scan.loc_mask) {
+    p: [SymId] = match scan.loc_path { #none -> [], lp -> lp };
+    seed_call_chain(call_chains, call_eid, #none, scan.loc_mask, p, args.len, arg_vals)
+  } else {
+    match scan.outer_ch {
+      #none -> call_chains,
+      oc -> seed_call_chain(
+        call_chains,
+        call_eid,
+        oc[0],
+        param_mask_single(oc[1]),
+        oc[2],
+        args.len,
+        arg_vals,
+      ),
+    }
+  };
+  (scan.cur, cc1, scan.extra)
+}
+
+/// Fallback parameter call recorder handling local field paths and outer-capture calls.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee]: Callee expression handle.
+/// - [callee_val]: Evaluated callee taint value.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_paths]: Local parameter-path map.
+/// - [call_chains]: Active call-chain map.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// `(next_b, next_call_chains, extra_pmask)` triple.
+local record_fallback_param_calls(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee: ExprId,
+  callee_val: TaintVal,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_paths: Map(int, ParamPathBind),
+  call_chains: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+) -> (TaintBuilder, CallChainMap, ParamMask) = match extract_param_field_access(
+  b,
+  callee,
+  param_paths,
+  expr_vals,
+) {
+  #none -> {
+    b1 = loop i {
+      initial .cur = b;
+      while i < callee_val.outer.entries.len;
+      ent = callee_val.outer.entries[i]
+        else #outOfBounds -> OuterCaptureEntry(owner: -1, mask: param_mask_empty());
+      bits = param_mask_bits(ent.mask);
+      cur' = loop j {
+        initial .c = cur;
+        while j < bits.len;
+        p = bits[j] else #outOfBounds -> 0;
+        c' = record_outer_param_fn_call(c, ent.owner, p, [], args, arg_vals, []);
+      }.c;
+    }.cur;
+    cc1 = if callee_val.outer.entries.len > 0 {
+      first = callee_val.outer.entries[0]
+        else #outOfBounds -> OuterCaptureEntry(owner: -1, mask: param_mask_empty());
+      seed_call_chain(call_chains, call_eid, first.owner, first.mask, [], args.len, arg_vals)
+    } else { call_chains };
+    (b1, cc1, param_mask_empty())
+  },
+  acc -> {
+    pmask = acc[0];
+    fpath = acc[1];
+    b1 = record_param_fn_call(b, pmask, fpath, args, arg_vals);
+    cc1 = seed_call_chain(call_chains, call_eid, #none, pmask, fpath, args.len, arg_vals);
+    (b1, cc1, pmask)
+  },
+};
+
+/// Records direct, chained-return, or outer-captured parameter calls for [callee].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee]: Callee expression handle.
+/// - [callee_val]: Evaluated callee taint value.
+/// - [targets_empty]: `true` when direct call resolution yielded no targets.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_paths]: Local parameter-path bindings.
+/// - [call_chains]: Active call-chain map.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// `(next_b, next_call_chains, extra_pmask)` triple.
+record_callee_param_calls(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee: ExprId,
+  callee_val: TaintVal,
+  targets_empty: bool,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_paths: Map(int, ParamPathBind),
+  call_chains: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+) -> (TaintBuilder, CallChainMap, ParamMask) = match call_chains.expr_chain.get(callee) {
+  #notFound -> if !targets_empty
+    && param_mask_is_empty(callee_val.param_mask)
+    && callee_val.outer.entries.len == 0 { (b, call_chains, param_mask_empty()) } else {
+    match b.cur_eval_nid {
+      #none -> (b, call_chains, param_mask_empty()),
+      cur_nid -> {
+        eff_owner = taint_builder_param_owner(b, cur_nid);
+        flow = eval_expr_flow_in(b, callee, eff_owner);
+        if flow.param_refs.len > 0 {
+          record_flow_param_refs(b, call_eid, eff_owner, flow.param_refs, args, arg_vals, call_chains)
+        } else if !targets_empty { (b, call_chains, param_mask_empty()) } else {
+          record_fallback_param_calls(
+            b,
+            call_eid,
+            callee,
+            callee_val,
+            args,
+            arg_vals,
+            param_paths,
+            call_chains,
+            expr_vals,
+          )
+        }
+      },
+    }
+  },
+  prev_chain -> extend_and_record_call_chain(b, call_eid, prev_chain, args, arg_vals, call_chains),
+};

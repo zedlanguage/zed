@@ -1,0 +1,63 @@
+//! Top-level and local `Bind` / `IndexedDef` taint collection, alias tracking, and statement-level local
+//! binding evaluation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/bind_helpers.rs
+
+import check.taint.bind_helpers_a.{record_local_capture_flow};
+
+import check.taint.bind_helpers_b.{BindLocalState, insert_local_taint};
+
+import check.taint.closure_env_map.{cenv_copy_expr_to_local};
+
+import check.taint.sink_flow_a.{binder_def_key};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean};
+
+import span.types.{Span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId};
+
+/// Binds local taint, capture flows, and closure environments for a `for` generator clause.
+///
+/// ## Params
+/// - [st]: Current local state.
+/// - [binders]: Generator binding targets.
+/// - [iter]: Source collection expression.
+/// - [span]: Generator span.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// Updated [BindLocalState].
+bind_for_gen_locals(
+  st: BindLocalState,
+  binders: [BindTarget],
+  iter: ExprId,
+  span: Span,
+  expr_vals: Map(int, TaintVal),
+) -> BindLocalState {
+  tv = expr_vals.get(iter) else #notFound -> taint_val_clean();
+  loop i {
+    initial .cur = st;
+    while i < binders.len;
+    b_t = binders[i] else #outOfBounds -> #wild;
+    cur' = match b_t {
+      #wild -> cur,
+      #name(sym) -> match cur.b.binder_defs.get(binder_def_key(sym, span)) {
+        #notFound -> cur,
+        d -> {
+          (loc1, lbn1) = insert_local_taint(cur.b, d, tv, false, cur.locals, cur.local_by_name);
+          b1 = record_local_capture_flow(cur.b, d, tv);
+          (ce1, ar1) = cenv_copy_expr_to_local(cur.closure_envs, b1.env_arena, iter, d);
+          cur with {
+            b = b1 with { env_arena = ar1 },
+            locals = loc1,
+            local_by_name = lbn1,
+            closure_envs = ce1,
+          }
+        },
+      },
+    };
+  }.cur
+}

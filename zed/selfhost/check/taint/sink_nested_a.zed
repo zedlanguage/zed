@@ -1,0 +1,453 @@
+//! Strictly iterative path-based sink/callable value-flow evaluator across nested structs, records, `with`
+//! updates, lambdas, method/curried returns, and imported struct defaults (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/sink_nested.rs
+
+import check.shared_s1.arr.{s1_push_unique_str};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import check.taint.field_flow.{flow_for_def_deps_in};
+
+import check.taint.field_flow_a.{FlowReadDeps, peel_tail_expr};
+
+import check.taint.param_flow_a.{
+  ExprFlowVal,
+  expr_flow_val_empty,
+  expr_flow_val_is_empty,
+  expr_flow_val_merge,
+};
+
+import check.taint.param_flow_b.{apply_param_ret_flows, expr_flow_val_attach_under_path};
+
+import check.taint.path_map.{path_int_map_merge};
+
+import check.taint.path_map_a.{merge_ints, merge_strings, path_str_map_merge};
+
+import check.taint.sink_demand_a.{map_call_arg_param_indices};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{CallableMeta, ParamTaintInfo, sentinel_param_taint_info, struct_field_key};
+
+import check.taint.sink_val.{expr_may_name_direct_sink};
+
+import check.taint.sinks_a.{taint_config_find_sink};
+
+import check.taint.struct_defaults_a.{resolve_struct_ctor_decl};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Collects constant return sink/callable flows across candidate callee node IDs [cnids].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [cnids]: Candidate callable node indices.
+///
+/// ## Returns
+/// Joined [ExprFlowVal].
+flow_from_fn_returns(b: TaintBuilder, cnids: [int]) -> ExprFlowVal = loop i {
+  initial .out = expr_flow_val_empty();
+  while i < cnids.len;
+  cnid = cnids[i] else #outOfBounds -> -1;
+  s1 = match b.flows.fn_ret_sinks.get(cnid) { #notFound -> out.sinks, sv -> merge_strings(out.sinks, sv)[0] };
+  f1 = match b.flows.fn_ret_fns.get(cnid) { #notFound -> out.fns, fv -> merge_ints(out.fns, fv)[0] };
+  fs1 = match b.flows.fn_ret_field_sinks.get(cnid) {
+    #notFound -> out.field_sinks,
+    fs -> path_str_map_merge(out.field_sinks, fs)[0],
+  };
+  ff1 = match b.flows.fn_ret_field_fns.get(cnid) {
+    #notFound -> out.field_fns,
+    ff -> path_int_map_merge(out.field_fns, ff)[0],
+  };
+  out' = out with { sinks = s1, fns = f1, field_sinks = fs1, field_fns = ff1 };
+}.out;
+
+/// Returns `true` iff any callee in [cnids] has polymorphic `fn_ret_param_flows`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [cnids]: Callee node IDs.
+///
+/// ## Returns
+/// `true` when any callee has parameter return flows.
+any_fn_has_param_ret_flows(b: TaintBuilder, cnids: [int]) -> bool = loop i {
+  initial .hit = false;
+  while i < cnids.len && !hit;
+  cnid = cnids[i] else #outOfBounds -> -1;
+  pfs = b.flows.fn_ret_param_flows.get(cnid) else #notFound -> [];
+  if pfs.len > 0 {
+    hit' = true;
+  };
+}.hit;
+
+/// Pushes flow-propagating child expressions of [expr] onto [out].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [expr]: AST expression node.
+/// - [out]: Existing expression list.
+///
+/// ## Returns
+/// Extended expression list.
+push_flow_children(b: TaintBuilder, expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
+  #if(ix) -> {
+    o1 = out.push(ix.then_branch);
+    match ix.else_branch { #none -> o1, el -> o1.push(el) }
+  },
+  #match(mx) -> loop i {
+    initial .acc = out;
+    while i < mx.arms.len;
+    a = mx.arms[i] else #outOfBounds -> MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    acc' = acc.push(a.body);
+  }.acc,
+  #else(ex) -> loop i {
+    initial .acc = out.push(ex.expr);
+    while i < ex.arms.len;
+    a = ex.arms[i] else #outOfBounds -> ElseArm(pat: #none, body: 0, span: span_synthetic());
+    acc' = acc.push(a.body);
+  }.acc,
+  #block(blk) -> {
+    o1 = match blk.tail { #none -> out, t -> out.push(t) };
+    loop i {
+      initial .acc = o1;
+      while i < blk.stmts.len;
+      sid = blk.stmts[i] else #outOfBounds -> 0;
+      acc' = match arena_stmt(b.ast, sid) { #return(es) -> acc.concat(es), _ -> acc };
+    }.acc
+  },
+  #annotated(a) -> out.push(a.expr),
+  #withFacet(wf) -> out.push(wf.base),
+  #without(wo) -> out.push(wo.base),
+  #index(ix) -> out.push(ix.receiver),
+  #array(xs) -> out.concat(xs),
+  #tuple(xs) -> out.concat(xs),
+  #display(d) -> match d {
+    #set(xs) -> out.concat(xs),
+    #map(ps) -> loop i {
+      initial .acc = out;
+      while i < ps.len;
+      p = ps[i] else #outOfBounds -> (0, 0);
+      acc' = acc.push(p[0]).push(p[1]);
+    }.acc,
+    #empty -> out,
+  },
+  #for(fx) -> out.push(fx.body),
+  _ -> out,
+};
+
+/// Returns `true` iff [eid] evaluates directly to a structured literal or struct constructor.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `true` for structured values.
+is_structured_value_expr(b: TaintBuilder, eid: ExprId) -> bool {
+  peeled = peel_tail_expr(b, eid);
+  match arena_expr(b.ast, peeled) {
+    #record(_) -> true,
+    #with(_) -> true,
+    #loop(_) -> true,
+    #block(blk) -> match blk.tail { #none -> true, _ -> false },
+    #call(c) -> match resolve_struct_ctor_decl(b, c.callee) {
+      #none -> false,
+      did -> b.flows.struct_field_order.contains(did),
+    },
+    _ -> false,
+  }
+}
+
+/// Evaluates `Expr::Name` flow summary with optional direct sink matching.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Name expression handle.
+/// - [sym]: Identifier symbol.
+/// - [cur_owner]: Optional active owner node id.
+/// - [deps]: Optional dependency tracker.
+///
+/// ## Returns
+/// `(ExprFlowVal, next_deps)` pair.
+flow_for_name(
+  b: TaintBuilder,
+  eid: ExprId,
+  sym: SymId,
+  cur_owner: int | #none,
+  deps: FlowReadDeps | #none,
+) -> (ExprFlowVal, FlowReadDeps | #none) {
+  owner_ctx = match cur_owner { #none -> b.cur_eval_nid, o -> o };
+  (v0, d1) = match resolved_expr_lookup(b.resolved, eid) {
+    #resSingle(d) -> flow_for_def_deps_in(b, d, owner_ctx, deps),
+    _ -> (expr_flow_val_empty(), deps),
+  };
+  v1 = if expr_may_name_direct_sink(b.resolved, eid) {
+    match interner_resolve(b.interner, sym) {
+      #none -> v0,
+      nm -> match taint_config_find_sink(b.config, nm, false) {
+        #none -> v0,
+        _ -> v0 with { sinks = s1_push_unique_str(v0.sinks, nm) },
+      },
+    }
+  } else { v0 };
+  (v1, d1)
+}
+
+/// Fills omitted parameter defaults for [build_callee_flow_slots].
+///
+/// ## Params
+/// - [b], [meta], [sup], [sfs0], [sc], [dp0].
+///
+/// ## Returns
+/// `(slot_flows, next_deps)` pair.
+local fill_default_flow_slots(
+  b: TaintBuilder,
+  meta: CallableMeta,
+  sup: [bool],
+  sfs0: [ExprFlowVal],
+  sc: int,
+  dp0: FlowReadDeps | #none,
+) -> ([ExprFlowVal], FlowReadDeps | #none) {
+  step3 = loop pidx {
+    initial .sfs = sfs0;
+    initial .d = dp0;
+    while pidx < min(meta.params.len, sc);
+    if !(sup[pidx] else #outOfBounds -> true) {
+      pinfo = meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+      (sfs2, d2) = match pinfo.default_nid {
+        #none -> (sfs, d),
+        dnid -> {
+          dx: FlowReadDeps | #none = match d { #none -> #none, dd -> dd with { fns = dd.fns.push(dnid) } };
+          df0 = flow_from_fn_returns(b, [dnid]);
+          dpf = b.flows.fn_ret_param_flows.get(dnid) else #notFound -> [];
+          df = if dpf.len > 0 then apply_param_ret_flows(dpf, sfs.slice(0, pidx), df0) else df0;
+          cur = sfs[pidx] else #outOfBounds -> expr_flow_val_empty();
+          sf_next = if pidx < sfs.len then (sfs.set(pidx, expr_flow_val_merge(cur, df))
+            else #outOfBounds -> []) else sfs;
+          (sf_next, dx)
+        },
+      };
+      sfs' = sfs2;
+      d' = d2;
+    };
+  };
+  (step3.sfs, step3.d)
+}
+
+/// Builds per-parameter argument flows (including omitted defaults) for one callee [cnid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [cnid]: Callee node index.
+/// - [call_args]: Call AST arguments.
+/// - [arg_flows]: Evaluated argument flows.
+/// - [arg_count]: Argument count.
+/// - [param_offset]: Receiver offset.
+/// - [dp0]: Optional dependency collector.
+///
+/// ## Returns
+/// `(slot_flows, next_deps)` pair.
+local build_callee_flow_slots(
+  b: TaintBuilder,
+  cnid: int,
+  call_args: [CallArg],
+  arg_flows: [ExprFlowVal],
+  arg_count: int,
+  param_offset: int,
+  dp0: FlowReadDeps | #none,
+) -> ([ExprFlowVal], FlowReadDeps | #none) {
+  meta = taint_builder_node(b, cnid);
+  pidxs = if call_args.len == 0 && arg_count > param_offset {
+    loop k {
+      initial .ix: [int] = [];
+      while k < arg_count - param_offset;
+      ix' = ix.push(param_offset + k);
+    }.ix
+  } else { map_call_arg_param_indices(meta, call_args, param_offset) };
+  max_idx = loop k {
+    initial .mx = 0;
+    while k < pidxs.len;
+    p = pidxs[k] else #outOfBounds -> 0;
+    if p + 1 > mx {
+      mx' = p + 1;
+    };
+  }.mx;
+  sc = max(max(meta.params.len, arg_count), max_idx);
+  init_sf = loop _k {
+    initial .sup: [bool] = [];
+    initial .sfs: [ExprFlowVal] = [];
+    while _k < sc;
+    sup' = sup.push(false);
+    sfs' = sfs.push(expr_flow_val_empty());
+  };
+  step1 = loop idx {
+    initial .sup = init_sf.sup;
+    initial .sfs = init_sf.sfs;
+    while idx < min(param_offset, arg_flows.len);
+    af = arg_flows[idx] else #outOfBounds -> expr_flow_val_empty();
+    cur = sfs[idx] else #outOfBounds -> expr_flow_val_empty();
+    sup' = if idx < sup.len then (sup.set(idx, true) else #outOfBounds -> []) else sup;
+    sfs' = if idx < sfs.len then (sfs.set(idx, expr_flow_val_merge(cur, af))
+      else #outOfBounds -> []) else sfs;
+  };
+  step2 = loop pos {
+    initial .sup = step1.sup;
+    initial .sfs = step1.sfs;
+    while pos < pidxs.len;
+    pidx = pidxs[pos] else #outOfBounds -> -1;
+    if pidx >= 0 && pidx < sc && pos + param_offset < arg_flows.len {
+      af = arg_flows[pos + param_offset] else #outOfBounds -> expr_flow_val_empty();
+      cur = sfs[pidx] else #outOfBounds -> expr_flow_val_empty();
+      sup' = if pidx < sup.len then (sup.set(pidx, true) else #outOfBounds -> []) else sup;
+      sfs' = if pidx < sfs.len then (sfs.set(pidx, expr_flow_val_merge(cur, af))
+        else #outOfBounds -> []) else sfs;
+    };
+  };
+  fill_default_flow_slots(b, meta, step2.sup, step2.sfs, sc, dp0)
+}
+
+/// Applies return parameter flows across resolved callees [cnids] at [call_eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [cnids]: Resolved callee node indices.
+/// - [arg_count]: Number of pushed argument flows.
+/// - [param_offset]: Receiver offset.
+/// - [vals]: Value stack.
+/// - [deps]: Optional dependency collector.
+///
+/// ## Returns
+/// `(next_vals, next_deps)` pair.
+finish_flow_call_args(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  cnids: [int],
+  arg_count: int,
+  param_offset: int,
+  vals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([ExprFlowVal], FlowReadDeps | #none) {
+  start = if vals.len >= arg_count then vals.len - arg_count else 0;
+  arg_flows = vals.slice(start, vals.len);
+  base_vals = vals.slice(0, start);
+  call_args: [CallArg] = match arena_expr(b.ast, call_eid) {
+    #call(c) -> c.args,
+    #methodCall(mc) -> mc.args,
+    #mutMethodCall(mc) -> mc.args,
+    _ -> [],
+  };
+  run = loop i {
+    initial .out = flow_from_fn_returns(b, cnids);
+    initial .dp = deps;
+    while i < cnids.len;
+    cnid = cnids[i] else #outOfBounds -> -1;
+    pflows = b.flows.fn_ret_param_flows.get(cnid) else #notFound -> [];
+    if pflows.len > 0 {
+      (sfs, dp2) = build_callee_flow_slots(b, cnid, call_args, arg_flows, arg_count, param_offset, dp);
+      out' = apply_param_ret_flows(pflows, sfs, out);
+      dp' = dp2;
+    };
+  };
+  (base_vals.push(run.out), run.dp)
+}
+
+/// Finalizes struct constructor flows combining explicit args and omitted field defaults.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [struct_decl]: Struct `DeclId`.
+/// - [fields]: Supplied field symbols.
+/// - [omitted]: Omitted field symbols.
+/// - [vals]: Value stack.
+/// - [deps]: Optional dependency collector.
+///
+/// ## Returns
+/// `(next_vals, next_deps)` pair.
+finish_flow_ctor(
+  b: TaintBuilder,
+  struct_decl: DeclId,
+  fields: [SymId],
+  omitted: [SymId],
+  vals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([ExprFlowVal], FlowReadDeps | #none) {
+  start = if vals.len >= fields.len then vals.len - fields.len else 0;
+  drained = vals.slice(start, vals.len);
+  base_vals = vals.slice(0, start);
+  sup = loop i {
+    initial .out = expr_flow_val_empty();
+    initial .ff: Map(int, ExprFlowVal) = Map();
+    while i < fields.len;
+    fname = fields[i] else #outOfBounds -> SymId(raw: 0);
+    child = drained[i] else #outOfBounds -> expr_flow_val_empty();
+    prev = ff.get(fname.raw) else #notFound -> expr_flow_val_empty();
+    out' = expr_flow_val_attach_under_path(out, [fname], child);
+    ff' = ff.set(fname.raw, expr_flow_val_merge(prev, child));
+  };
+  om = loop j {
+    initial .out = sup.out;
+    initial .ff = sup.ff;
+    initial .dp = deps;
+    while j < omitted.len;
+    fname = omitted[j] else #outOfBounds -> SymId(raw: 0);
+    orig = b.flows.struct_field_origin.get(struct_field_key(struct_decl, fname))
+      else #notFound -> (struct_decl, fname);
+    ok = struct_field_key(orig[0], orig[1]);
+    d1: FlowReadDeps | #none = match dp {
+      #none -> #none,
+      dd -> dd with { struct_defaults = dd.struct_defaults.push(ok) },
+    };
+    dc0 = ExprFlowVal(
+      sinks: b.flows.struct_default_sinks.get(ok) else #notFound -> [],
+      fns: b.flows.struct_default_fns.get(ok) else #notFound -> [],
+      field_sinks: b.flows.struct_default_field_sinks.get(ok)
+        else #notFound -> expr_flow_val_empty().field_sinks,
+      field_fns: b.flows.struct_default_field_fns.get(ok) else #notFound -> expr_flow_val_empty().field_fns,
+      param_refs: [],
+      field_param_refs: expr_flow_val_empty().field_param_refs,
+    );
+    (dc1, d2) = match b.flows.struct_default_nodes.get(ok) {
+      #notFound -> (dc0, d1),
+      dnid -> {
+        dx: FlowReadDeps | #none = match d1 { #none -> #none, dd -> dd with { fns = dd.fns.push(dnid) } };
+        pflows = b.flows.fn_ret_param_flows.get(dnid) else #notFound -> [];
+        dcx = if pflows.len > 0 {
+          match b.struct_default_owner.get(dnid) {
+            #notFound -> dc0,
+            sp -> {
+              metas: [ParamTaintInfo] = b.struct_fields_meta.get(sp[0]) else #notFound -> [];
+              lim = min(sp[1], metas.len);
+              prev_slots = loop k {
+                initial .ps: [ExprFlowVal] = [];
+                while k < lim;
+                p = metas[k] else #outOfBounds -> sentinel_param_taint_info();
+                ps' = ps.push(ff.get(p.name.raw) else #notFound -> expr_flow_val_empty());
+              }.ps;
+              apply_param_ret_flows(pflows, prev_slots, dc0)
+            },
+          }
+        } else { dc0 };
+        (dcx, dx)
+      },
+    };
+    dp' = d2;
+    if !expr_flow_val_is_empty(dc1) {
+      prev = ff.get(fname.raw) else #notFound -> expr_flow_val_empty();
+      out' = expr_flow_val_attach_under_path(out, [fname], dc1);
+      ff' = ff.set(fname.raw, expr_flow_val_merge(prev, dc1));
+    };
+  };
+  (base_vals.push(om.out), om.dp)
+}

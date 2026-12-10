@@ -1,0 +1,418 @@
+//! Core taint summary, unit table, builder state (`TaintSummary`, `TaintTable`, `TaintNodeKey`,
+//! `ParamTaintInfo`, `CallableMeta`, `SinkFlowState`, `TaintBuilder`), and BLAKE3 summary digests.
+//!
+//! Mirrors: crates/zed-check/src/taint/sink_flow.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.taint.lattice.{taint_lattice_write_canonical_set};
+
+import check.taint.lattice_a.{
+  TaintLabelId,
+  TaintLattice,
+  TaintSet,
+  taint_lattice_singleton,
+  taint_set_clean,
+  taint_set_is_clean,
+  taint_set_join,
+  taint_set_le,
+};
+
+import check.taint.param_flow_a.{FnParamRetFlow, ParamFlowRef, PatFlowBind, PathParamMap};
+
+import check.taint.param_mask.{param_mask_to_u64_saturated};
+
+import check.taint.path_map_a.{PathIntMap, PathStrMap};
+
+import check.taint.sinks_a.{SanitizerAuditEntry, TaintViolation, taint_summary_hash_tag};
+
+import check.taint.transfer_a.{TaintVal};
+
+import diag.bag.{DiagBag};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Quiescent, dead-branch-excluded taint summary published per definition, expression, or lambda.
+///
+/// ## Fields
+/// - [value_taint]: Direct value taint produced along live paths.
+/// - [domain_taint]: Collection/control domain taint from live predicates.
+/// - [secret_taint]: Secret labels preserved across `@sanitizer` inside `@cryptosafe`.
+/// - [param_to_return_mask]: 64-bit mask of parameter indices flowing to return.
+/// - [param_sink_mask]: 64-bit mask of parameter indices reaching a clean-only sink.
+/// - [is_sanitizer]: `true` iff this definition is an auditable `@sanitizer` boundary.
+/// - [in_cryptosafe]: `true` iff this node resides inside a `@cryptosafe` scope.
+/// - [declared_return_taint]: Optional explicit declared return taint bound.
+/// - [digest]: Interner-independent framed BLAKE3 digest for quiescent early cutoff.
+struct TaintSummary {
+  value_taint: TaintSet,
+  domain_taint: TaintSet,
+  secret_taint: TaintSet,
+  param_to_return_mask: int,
+  param_sink_mask: int,
+  is_sanitizer: bool,
+  in_cryptosafe: bool,
+  declared_return_taint: TaintSet | #none,
+  digest: Digest,
+}
+
+/// Returns the clean bottom [TaintSummary].
+///
+/// ## Returns
+/// Clean bottom `TaintSummary`.
+taint_summary_clean() -> TaintSummary = TaintSummary(
+  value_taint: taint_set_clean(),
+  domain_taint: taint_set_clean(),
+  secret_taint: taint_set_clean(),
+  param_to_return_mask: 0,
+  param_sink_mask: 0,
+  is_sanitizer: false,
+  in_cryptosafe: false,
+  declared_return_taint: #none,
+  digest: digest_zero(),
+);
+
+/// Returns the joined effective taint (`value_taint | domain_taint`) of [s] in `$O(1)$`.
+///
+/// ## Params
+/// - [s]: Taint summary.
+///
+/// ## Returns
+/// Effective [TaintSet].
+taint_summary_effective(s: TaintSummary) -> TaintSet = taint_set_join(s.value_taint, s.domain_taint);
+
+/// Returns `true` in `$O(1)$` iff both value and domain taints of [s] are `#clean`.
+///
+/// ## Params
+/// - [s]: Taint summary.
+///
+/// ## Returns
+/// `true` when `#clean`.
+taint_summary_is_clean(s: TaintSummary) -> bool = taint_set_is_clean(taint_summary_effective(s));
+
+/// Returns `true` in `$O(1)$` iff [label] is present in [s]'s effective taint set.
+///
+/// ## Params
+/// - [s]: Taint summary.
+/// - [lattice]: Active taint lattice.
+/// - [label]: Target taint label id.
+///
+/// ## Returns
+/// `true` when [label] is contained.
+taint_summary_has_label(s: TaintSummary, lattice: TaintLattice, label: TaintLabelId) -> bool = taint_set_le(
+  taint_lattice_singleton(lattice, label),
+  taint_summary_effective(s),
+);
+
+/// Computes an interner-independent framed BLAKE3 digest for [summary] bit-for-bit identical to Rust.
+///
+/// ## Params
+/// - [summary]: Quiescent taint summary.
+/// - [lattice]: Active taint lattice.
+///
+/// ## Returns
+/// 256-bit framed BLAKE3 `Digest`.
+compute_taint_summary_digest(summary: TaintSummary, lattice: TaintLattice) -> Digest {
+  h0 = hasher_new(#zir).write_str(taint_summary_hash_tag());
+  h1 = taint_lattice_write_canonical_set(lattice, h0, summary.value_taint);
+  h2 = taint_lattice_write_canonical_set(lattice, h1, summary.domain_taint);
+  h3 = taint_lattice_write_canonical_set(lattice, h2, summary.secret_taint);
+  h4 = h3
+    .write_u64(summary.param_to_return_mask)
+    .write_u64(summary.param_sink_mask)
+    .write_bool(summary.is_sanitizer)
+    .write_bool(summary.in_cryptosafe);
+  h5 = match summary.declared_return_taint {
+    #none -> h4.write_option(false, h -> h),
+    t -> h4.write_option(true, h -> taint_lattice_write_canonical_set(lattice, h, t)),
+  };
+  h5.finish
+}
+
+/// Converts a live [TaintVal] into a digested [TaintSummary].
+///
+/// ## Params
+/// - [tv]: Evaluated taint value.
+/// - [lattice]: Active taint lattice.
+///
+/// ## Returns
+/// Digested [TaintSummary].
+tv_to_summary(tv: TaintVal, lattice: TaintLattice) -> TaintSummary {
+  base = TaintSummary(
+    value_taint: tv.val,
+    domain_taint: tv.domain,
+    secret_taint: tv.secret,
+    param_to_return_mask: param_mask_to_u64_saturated(tv.param_mask),
+    param_sink_mask: 0,
+    is_sanitizer: false,
+    in_cryptosafe: false,
+    declared_return_taint: #none,
+    digest: digest_zero(),
+  );
+  base with { digest = compute_taint_summary_digest(base, lattice) }
+}
+
+/// Dense unit-wide table of quiescent [TaintSummary] facts, auditable `@sanitizer` trust points, and taint
+/// diagnostics (`O(1)` queries).
+///
+/// ## Fields
+/// - [lattice]: Populated taint lattice.
+/// - [def_summaries]: Map from `DefId.raw` to [TaintSummary].
+/// - [expr_summaries]: Map from `ExprId` to [TaintSummary].
+/// - [lambda_summaries]: Map from lambda `ExprId` to [TaintSummary].
+/// - [def_summary_keys]: Ordered `DefId` keys stored in `def_summaries`.
+/// - [sanitizers]: Auditable `@sanitizer` trust-point inventory.
+/// - [violations]: Structured taint violations.
+/// - [diags]: Diagnostic bag.
+struct TaintTable {
+  lattice: TaintLattice,
+  def_summaries: Map(int, TaintSummary),
+  expr_summaries: Map(int, TaintSummary),
+  lambda_summaries: Map(int, TaintSummary),
+  def_summary_keys: [DefId],
+  sanitizers: [SanitizerAuditEntry],
+  violations: [TaintViolation],
+  diags: DiagBag,
+}
+
+/// Unique key identifying a callable/default node inside `TaintBuilder`.
+///
+/// ## Variants
+/// - [#defKey]: Named definition `DefId`.
+/// - [#lambdaKey]: Lambda expression handle.
+/// - [#topDeclKey]: Top-level expression/push declaration.
+/// - [#paramDefaultKey]: Parameter default expression handle.
+/// - [#structFieldDefaultKey]: `(DeclId, SymId)` struct field default.
+type TaintNodeKey = #defKey(DefId)
+  | #lambdaKey(ExprId)
+  | #topDeclKey(DeclId)
+  | #paramDefaultKey(ExprId)
+  | #structFieldDefaultKey(DeclId, SymId);
+
+/// Canonical string key for indexing [TaintNodeKey] in `Map(Utf8String, int)`.
+///
+/// ## Params
+/// - [key]: Callable node key.
+///
+/// ## Returns
+/// Deterministic injective map key string.
+taint_node_key_str(key: TaintNodeKey) -> Utf8String = match key {
+  #defKey(d) -> "d:" ++ s1_int_to_str(d.raw),
+  #lambdaKey(e) -> "l:" ++ s1_int_to_str(e),
+  #topDeclKey(did) -> "t:" ++ s1_int_to_str(did),
+  #paramDefaultKey(e) -> "p:" ++ s1_int_to_str(e),
+  #structFieldDefaultKey(did, sym) -> "s:" ++ s1_int_to_str(did) ++ ":" ++ s1_int_to_str(sym.raw),
+};
+
+/// Canonical string key for `(DeclId, SymId)` struct-field maps.
+///
+/// ## Params
+/// - [did]: Struct declaration handle.
+/// - [sym]: Field symbol.
+///
+/// ## Returns
+/// Injective string key.
+struct_field_key(did: DeclId, sym: SymId) -> Utf8String = s1_int_to_str(did) ++ ":" ++ s1_int_to_str(sym.raw);
+
+/// Canonical string key for `(SymId, Span)` binder lookups.
+///
+/// ## Params
+/// - [sym]: Binder symbol.
+/// - [span]: Binder span.
+///
+/// ## Returns
+/// Injective string key.
+binder_def_key(sym: SymId, span: Span) -> Utf8String = s1_int_to_str(sym.raw)
+  ++ ":"
+  ++ s1_int_to_str(span.file.raw)
+  ++ ":"
+  ++ s1_int_to_str(span.start.raw)
+  ++ ":"
+  ++ s1_int_to_str(span.end.raw);
+
+/// Metadata for a single formal parameter or struct field in [CallableMeta].
+///
+/// ## Fields
+/// - [name]: Parameter symbol.
+/// - [def_id]: Optional resolved `DefId`.
+/// - [declared_taint]: Optional declared parameter taint bound.
+/// - [default_expr]: Optional default expression handle.
+/// - [default_nid]: Optional synthetic default node index.
+/// - [span]: Parameter declaration span.
+struct ParamTaintInfo {
+  name: SymId,
+  def_id: DefId | #none,
+  declared_taint: TaintSet | #none,
+  default_expr: ExprId | #none,
+  default_nid: int | #none,
+  span: Span,
+}
+
+/// Sentinel [ParamTaintInfo] for unreachable `#outOfBounds` fallbacks.
+///
+/// ## Returns
+/// Empty sentinel [ParamTaintInfo].
+sentinel_param_taint_info() -> ParamTaintInfo = ParamTaintInfo(
+  name: SymId(raw: 0),
+  def_id: #none,
+  declared_taint: #none,
+  default_expr: #none,
+  default_nid: #none,
+  span: span_synthetic(),
+);
+
+/// Metadata for one callable, lambda, top-level value, or default node in the taint call graph.
+///
+/// ## Fields
+/// - [key]: Unique [TaintNodeKey].
+/// - [name]: Human-readable callable name.
+/// - [span]: Declaration span.
+/// - [body]: Optional body expression handle.
+/// - [extra_exprs]: Extra expressions evaluated under this node.
+/// - [params]: Formal parameter descriptors.
+/// - [param_name_to_idx]: Map from parameter `SymId.raw` to slot index.
+/// - [is_value_bind]: `true` for top-level `x = e` value bindings.
+/// - [is_sanitizer]: `true` when `@sanitizer`.
+/// - [in_cryptosafe]: `true` when inside `@cryptosafe`.
+/// - [is_foreign_source]: `true` when non-pure `@foreign`.
+/// - [declared_annot_taint]: Optional `@taint`/`@secret` declaration taint.
+/// - [declared_ret_taint]: Optional declared return taint bound.
+/// - [ret_span]: Return type annotation span.
+struct CallableMeta {
+  key: TaintNodeKey,
+  name: Utf8String,
+  span: Span,
+  body: ExprId | #none,
+  extra_exprs: [ExprId],
+  params: [ParamTaintInfo],
+  param_name_to_idx: Map(int, int),
+  is_value_bind: bool,
+  is_sanitizer: bool,
+  in_cryptosafe: bool,
+  is_foreign_source: bool,
+  declared_annot_taint: TaintSet | #none,
+  declared_ret_taint: TaintSet | #none,
+  ret_span: Span,
+}
+
+/// Sentinel [CallableMeta] for unreachable `#outOfBounds` fallbacks.
+///
+/// ## Returns
+/// Empty sentinel [CallableMeta].
+sentinel_callable_meta() -> CallableMeta = CallableMeta(
+  key: #topDeclKey(0),
+  name: "",
+  span: span_synthetic(),
+  body: #none,
+  extra_exprs: [],
+  params: [],
+  param_name_to_idx: Map(),
+  is_value_bind: false,
+  is_sanitizer: false,
+  in_cryptosafe: false,
+  is_foreign_source: false,
+  declared_annot_taint: #none,
+  declared_ret_taint: #none,
+  ret_span: span_synthetic(),
+);
+
+/// Entry recording one struct field default expression to process in the Phase-1 flow worklist.
+///
+/// ## Fields
+/// - [decl_id]: Canonical struct `DeclId`.
+/// - [field]: Field symbol.
+/// - [def_expr]: Default expression handle.
+/// - [dnid]: Synthetic default node id.
+struct StructDefaultExprRec { decl_id: DeclId, field: SymId, def_expr: ExprId, dnid: int }
+
+/// Compact container for Phase-1 sink/callable value-flow tables keyed by canonical struct `DeclId`.
+///
+/// ## Fields
+/// - [local_sink_aliases]: Map from `DefId.raw` to sink names.
+/// - [struct_decl_by_def]: Map from struct `DefId.raw` to canonical `DeclId`.
+/// - [struct_decl_by_unique_sym]: Map from struct `SymId.raw` to unique `DeclId | #none`.
+/// - [struct_field_order]: Map from struct `DeclId` to ordered `[SymId]`.
+/// - [struct_field_origin]: Map from `struct_field_key(did, f)` to `(owner_did, owner_f)`.
+/// - [struct_default_nodes]: Map from `struct_field_key(did, f)` to default node index.
+/// - [struct_default_exprs]: Collected struct field default records.
+/// - [struct_default_sinks]: Map from `struct_field_key` to direct sink names.
+/// - [struct_default_fns]: Map from `struct_field_key` to direct callable node IDs.
+/// - [struct_default_field_sinks]: Map from `struct_field_key` to nested [PathStrMap].
+/// - [struct_default_field_fns]: Map from `struct_field_key` to nested [PathIntMap].
+/// - [local_field_sinks]: Map from `DefId.raw` to nested [PathStrMap].
+/// - [local_field_fns]: Map from `DefId.raw` to nested [PathIntMap].
+/// - [param_def_owner]: Map from parameter `DefId.raw` to `(owner_nid, param_idx)`.
+/// - [local_param_refs]: Map from `DefId.raw` to direct `[ParamFlowRef]`.
+/// - [local_field_param_refs]: Map from `DefId.raw` to nested [PathParamMap].
+/// - [fn_ret_sinks]: Map from `fn_nid` to returned sink names.
+/// - [fn_ret_fns]: Map from `fn_nid` to returned callable node IDs.
+/// - [fn_ret_field_sinks]: Map from `fn_nid` to returned nested [PathStrMap].
+/// - [fn_ret_field_fns]: Map from `fn_nid` to returned nested [PathIntMap].
+/// - [fn_ret_param_flows]: Map from `fn_nid` to polymorphic `[FnParamRetFlow]`.
+/// - [pat_flow_binds]: Pattern/comprehension flow bindings.
+/// - [sink_decl_meta_by_name]: Map from sink name to declared callable node id.
+struct SinkFlowState {
+  local_sink_aliases: Map(int, [Utf8String]),
+  struct_decl_by_def: Map(int, DeclId),
+  struct_decl_by_unique_sym: Map(int, DeclId | #none),
+  struct_field_order: Map(int, [SymId]),
+  struct_field_origin: Map(Utf8String, (DeclId, SymId)),
+  struct_default_nodes: Map(Utf8String, int),
+  struct_default_exprs: [StructDefaultExprRec],
+  struct_default_sinks: Map(Utf8String, [Utf8String]),
+  struct_default_fns: Map(Utf8String, [int]),
+  struct_default_field_sinks: Map(Utf8String, PathStrMap),
+  struct_default_field_fns: Map(Utf8String, PathIntMap),
+  local_field_sinks: Map(int, PathStrMap),
+  local_field_fns: Map(int, PathIntMap),
+  param_def_owner: Map(int, (int, int)),
+  local_param_refs: Map(int, [ParamFlowRef]),
+  local_field_param_refs: Map(int, PathParamMap),
+  fn_ret_sinks: Map(int, [Utf8String]),
+  fn_ret_fns: Map(int, [int]),
+  fn_ret_field_sinks: Map(int, PathStrMap),
+  fn_ret_field_fns: Map(int, PathIntMap),
+  fn_ret_param_flows: Map(int, [FnParamRetFlow]),
+  pat_flow_binds: [PatFlowBind],
+  sink_decl_meta_by_name: Map(Utf8String, int),
+}
+
+/// Initializes an empty [SinkFlowState].
+///
+/// ## Returns
+/// Empty `SinkFlowState`.
+sink_flow_state_empty() -> SinkFlowState = SinkFlowState(
+  local_sink_aliases: Map(),
+  struct_decl_by_def: Map(),
+  struct_decl_by_unique_sym: Map(),
+  struct_field_order: Map(),
+  struct_field_origin: Map(),
+  struct_default_nodes: Map(),
+  struct_default_exprs: [],
+  struct_default_sinks: Map(),
+  struct_default_fns: Map(),
+  struct_default_field_sinks: Map(),
+  struct_default_field_fns: Map(),
+  local_field_sinks: Map(),
+  local_field_fns: Map(),
+  param_def_owner: Map(),
+  local_param_refs: Map(),
+  local_field_param_refs: Map(),
+  fn_ret_sinks: Map(),
+  fn_ret_fns: Map(),
+  fn_ret_field_sinks: Map(),
+  fn_ret_field_fns: Map(),
+  fn_ret_param_flows: Map(),
+  pat_flow_binds: [],
+  sink_decl_meta_by_name: Map(),
+);

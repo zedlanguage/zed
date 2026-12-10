@@ -1,0 +1,229 @@
+//! Shared fail-closed `Fixed`/`UFixed` site verification, parameter-bound collection, and iterative
+//! nested-declaration discovery (`design/04-05 §5`).
+//!
+//! Mirrors: crates/zed-check/src/quant/fixed_site.rs
+
+import check.quant.fixed_check.{
+  check_fixed_overflow,
+  float_domain_to_fixed_bounds,
+  int_interval_to_fixed_bounds,
+};
+
+import check.quant.fixed_witness.{FixedExpr};
+
+import check.quant.guard_a.{QuantCheckReport, e_fixed_unverified};
+
+import check.quant.parse_ty.{QuantCarrierType};
+
+import check.shared_s1.effects.{push_non_block_children, push_stmt_body_exprs, unwrap_decl_id};
+
+import check.shared_s1.typed_ctx.{TypedUnitCtx};
+
+import diag.model.{diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import domains.core_rat.{Rat};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.quant.fixed.{FixedSpec, fixed_spec_display, fixed_spec_max_rat, fixed_spec_min_rat};
+
+/// Statically bounded input descriptor used by `quant.fixed_lower`.
+///
+/// ## Fields
+/// - [name]: Parameter or binding name.
+/// - [lo]: Exact rational lower bound.
+/// - [hi]: Exact rational upper bound.
+/// - [spec]: Optional source `FixedSpec`.
+struct ParamBound { name: Utf8String, lo: Rat, hi: Rat, spec: FixedSpec | #none }
+
+/// Verifies a lowered `Fixed`/`UFixed` DAG or emits `E_FIXED_UNVERIFIED` fail-closed.
+///
+/// ## Params
+/// - [nodes_opt]: Compacted `[FixedExpr]` DAG or `#none`.
+/// - [target]: Declared target `FixedSpec`.
+/// - [span]: Diagnostic span.
+/// - [report]: Current `QuantCheckReport`.
+///
+/// ## Returns
+/// Updated `QuantCheckReport`.
+check_fixed_site(
+  nodes_opt: [FixedExpr] | #none,
+  target: FixedSpec,
+  span: Span,
+  report: QuantCheckReport,
+) -> QuantCheckReport {
+  rep1 = report with { checked_fixed_sites = report.checked_fixed_sites + 1 };
+  match nodes_opt {
+    #none -> {
+      d = diag_with_repair(
+        diag_with_note(
+          diag_error(
+            e_fixed_unverified(),
+            span,
+            "cannot statically verify overflow bounds for `" ++ fixed_spec_display(target) ++ "` expression",
+          ),
+          "`Fixed`/`UFixed` expressions must lower to bounded arithmetic over statically bounded inputs"
+            ++ " (`design/04-05 §5`)",
+        ),
+        RepairOption(
+          description: "constrain input ranges or factor subexpressions into typed `Fixed` helpers",
+          edits: [TextEdit(span:, replacement: "/* bind bounded inputs or extract a typed Fixed helper */")],
+          safety: #apiChanging,
+        ),
+      );
+      rep1 with { diagnostics = rep1.diagnostics.push(d) }
+    },
+    dag -> match check_fixed_overflow(dag, target, span) {
+      #ok(_) -> rep1,
+      #err(d) -> rep1 with { diagnostics = rep1.diagnostics.push(d) },
+    },
+  }
+}
+
+/// Peels leading `#annotated` wrappers iteratively to reach the inner declaration handle.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [did]: Starting declaration handle.
+///
+/// ## Returns
+/// Innermost unwrapped `DeclId`.
+unwrap_annots(ast: AstArena, did: DeclId) -> DeclId = unwrap_decl_id(ast, did);
+
+/// Iteratively collects [top_decls] plus every nested `Stmt::Decl` inside bodies.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+///
+/// ## Returns
+/// All top-level and nested declaration handles.
+collect_unit_and_nested_decls(ast: AstArena, top_decls: [DeclId]) -> [DeclId] = loop {
+  initial .out = top_decls;
+  initial scan_idx = 0;
+  initial work: [ExprId] = [];
+  while scan_idx < out.len || work.len > 0;
+  if scan_idx < out.len {
+    did = unwrap_annots(ast, out[scan_idx] else #outOfBounds -> 0);
+    scan_idx' = scan_idx + 1;
+    work' = match arena_decl(ast, did) {
+      #function(f) -> work.push(f.body),
+      #method(m) -> work.push(m.body),
+      #bind(b) -> work.push(b.value),
+      #expr(e) -> work.push(e),
+      #indexedDef(ix) -> work.push(ix.value),
+      #push(p) -> work.push(p.value).concat(p.target.keys),
+      _ -> work,
+    };
+  } else {
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      pair -> {
+        w1 = pair[0];
+        eid = pair[1];
+        match arena_expr(ast, eid) {
+          #none -> {
+            work' = w1;
+          },
+          #block(blk) -> {
+            w2 = match blk.tail { #none -> w1, t -> w1.push(t) };
+            blk_r = loop j {
+              initial .o = out;
+              initial .w = w2;
+              while j < blk.stmts.len;
+              sid = blk.stmts[j] else #outOfBounds -> 0;
+              match arena_stmt(ast, sid) {
+                #decl(nested) -> {
+                  o' = o.push(nested);
+                },
+                _ -> {
+                  w' = push_stmt_body_exprs(ast, sid, w);
+                },
+              };
+            };
+            out' = blk_r.o;
+            work' = blk_r.w;
+          },
+          expr -> {
+            work' = push_non_block_children(expr, w1);
+          },
+        };
+      },
+    };
+  };
+}.out;
+
+/// Collects statically known rational intervals for `Fixed` bindings and bounded parameters.
+///
+/// ## Params
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+/// - [params]: Callable parameter declarations.
+/// - [param_tys]: Lowered semantic parameter types.
+/// - [env_keys]: Known binding keys in [env].
+/// - [env]: Active carrier environment (`SymId.raw -> QuantCarrierType`).
+///
+/// ## Returns
+/// Map `SymId.raw -> ParamBound`.
+collect_param_bounds(
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  params: [Param],
+  param_tys: [TypeId],
+  env_keys: [SymId],
+  env: Map(int, QuantCarrierType),
+) -> Map(int, ParamBound) {
+  m0 = loop i {
+    initial .out: Map(int, ParamBound) = Map();
+    while i < env_keys.len;
+    sym = env_keys[i] else #outOfBounds -> SymId(raw: 0);
+    out' = match env.get(sym.raw) {
+      #notFound -> out,
+      #fixed(fs) -> {
+        nm = match interner_resolve(interner, sym) { #none -> "v", s -> s };
+        pb = ParamBound(name: nm, lo: fixed_spec_min_rat(fs), hi: fixed_spec_max_rat(fs), spec: fs);
+        out.set(sym.raw, pb)
+      },
+      _ -> out,
+    };
+  }.out;
+  offset = if param_tys.len >= params.len then param_tys.len - params.len else 0;
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .out = m0;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    if !out.contains(p.name.raw) {
+      pt_opt: TypeId | #none = param_tys[i + offset] else #outOfBounds -> #none;
+      b_opt: (Rat, Rat) | #none = match pt_opt {
+        #none -> #none,
+        tid -> match arena_get(typed.arena, tid) {
+          #int(id) -> int_interval_to_fixed_bounds(id.interval),
+          #float(fd) -> float_domain_to_fixed_bounds(fd),
+          _ -> #none,
+        },
+      };
+      out' = match b_opt {
+        #none -> out,
+        pair -> {
+          nm = match interner_resolve(interner, p.name) { #none -> "p", s -> s };
+          out.set(p.name.raw, ParamBound(name: nm, lo: pair[0], hi: pair[1], spec: #none))
+        },
+      };
+    };
+  }.out
+}

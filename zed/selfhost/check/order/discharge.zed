@@ -1,0 +1,382 @@
+//! Static sort-pruning discharge (`#elideNoOp` / `#reverseOnly` / `#stableSort`) with deterministic witness
+//! rationales and framed BLAKE3 digests (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/discharge.rs
+
+import check.order.lattice.{write_order_fact, write_order_key};
+
+import check.order.lattice_a.{
+  OrderDir,
+  OrderKeyId,
+  OrderRelation,
+  SeqOrderFact,
+  order_dir_as_str,
+  order_dir_flip,
+  order_dir_hash_tag,
+  order_key_eq,
+  order_rel_describe,
+  seq_order_is_trivial,
+};
+
+import check.order.mono_alg.{Monotonicity, monotonicity_hash_tag};
+
+import hash.digest.{ContentAddress, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+/// Framed BLAKE3 domain tag for sort-pruning plans.
+local sort_plan_tag() -> Utf8String = "zed.order.sort_pruning.v1";
+
+/// Static sort-pruning decision discharged for `xs.sort(...)` / `xs.sortBy(...)`.
+///
+/// ## Variants
+/// - [#elideNoOp]: Input is already compatibly ordered (or `len <= 1`): `$O(1)` no-op.
+/// - [#reverseOnly]: Input is strictly oppositely ordered (or stability unneeded): `$O(n)` reverse.
+/// - [#stableSort]: Full deterministic stable sort required.
+type SortPruningDecision = #elideNoOp | #reverseOnly | #stableSort;
+
+/// Returns the stable hash tag (`1`, `2`, `3`) for [d].
+///
+/// ## Params
+/// - [d]: Sort pruning decision.
+///
+/// ## Returns
+/// Tag byte.
+sort_decision_hash_tag(d: SortPruningDecision) -> int = match d {
+  #elideNoOp -> 1,
+  #reverseOnly -> 2,
+  #stableSort -> 3,
+};
+
+/// Parameters describing a sort operation to discharge against a known [SeqOrderFact].
+///
+/// ## Fields
+/// - [key_id]: Requested canonical sort key.
+/// - [dir]: Requested ordering direction.
+/// - [require_stable]: Whether equal-key tie order must be preserved.
+/// - [derived_from]: Optional `(base_key, monotonicity)` derivation.
+struct SortRequest {
+  key_id: OrderKeyId,
+  dir: OrderDir,
+  require_stable: bool,
+  derived_from: (OrderKeyId, Monotonicity) | #none,
+}
+
+/// Builds a standard stable [SortRequest] (`require_stable = true`).
+///
+/// ## Params
+/// - [key_id]: Requested sort key.
+/// - [dir]: Requested direction.
+///
+/// ## Returns
+/// Stable [SortRequest].
+sort_request_stable(key_id: OrderKeyId, dir: OrderDir) -> SortRequest = SortRequest(
+  key_id:,
+  dir:,
+  require_stable: true,
+  derived_from: #none,
+);
+
+/// Content-addressed static sort-pruning plan with deterministic witness rationale.
+///
+/// ## Fields
+/// - [decision]: Discharged execution strategy.
+/// - [input_order]: Observed input order fact.
+/// - [output_order]: Guaranteed output order fact.
+/// - [requested_key]: Requested sort key.
+/// - [requested_dir]: Requested sort direction.
+/// - [require_stable]: Whether equal-key stability was required.
+/// - [monotonicity_witness]: Optional monotonicity witness.
+/// - [rationale]: Human-readable justification.
+/// - [digest]: Framed BLAKE3-256 plan digest (`Domain::Cert`).
+struct SortPruningPlan {
+  decision: SortPruningDecision,
+  input_order: SeqOrderFact,
+  output_order: SeqOrderFact,
+  requested_key: OrderKeyId,
+  requested_dir: OrderDir,
+  require_stable: bool,
+  monotonicity_witness: Monotonicity | #none,
+  rationale: Utf8String,
+  digest: ContentAddress,
+}
+
+/// Computes the framed BLAKE3-256 digest of a [SortPruningPlan] matching Rust bit-for-bit.
+///
+/// ## Params
+/// - [decision]: Pruning decision.
+/// - [input]: Input order fact.
+/// - [output]: Output order fact.
+/// - [req_key]: Requested sort key.
+/// - [req_dir]: Requested sort direction.
+/// - [require_stable]: Stability flag.
+/// - [mono]: Optional monotonicity witness.
+///
+/// ## Returns
+/// 256-bit `ContentAddress`.
+local hash_sort_plan(
+  decision: SortPruningDecision,
+  input: SeqOrderFact,
+  output: SeqOrderFact,
+  req_key: OrderKeyId,
+  req_dir: OrderDir,
+  require_stable: bool,
+  mono: Monotonicity | #none,
+) -> ContentAddress {
+  h0 = hasher_new(#cert).write_str(sort_plan_tag()).write_u8(sort_decision_hash_tag(decision));
+  h1 = write_order_fact(h0, input);
+  h2 = write_order_fact(h1, output);
+  h3 = write_order_key(h2, req_key)
+    .write_u8(order_dir_hash_tag(req_dir))
+    .write_u8(if require_stable then 1 else 0)
+    .write_u8(match mono { #none -> 0, m -> monotonicity_hash_tag(m) });
+  h3.finish
+}
+
+/// Recomputes and verifies `plan.digest` against all semantic fields.
+///
+/// ## Params
+/// - [plan]: Sort pruning plan.
+///
+/// ## Returns
+/// `true` iff digest matches.
+sort_plan_verify_digest(plan: SortPruningPlan) -> bool = digest_eq(
+  hash_sort_plan(
+    plan.decision,
+    plan.input_order,
+    plan.output_order,
+    plan.requested_key,
+    plan.requested_dir,
+    plan.require_stable,
+    plan.monotonicity_witness,
+  ),
+  plan.digest,
+);
+
+/// Builds a forced `#stableSort` plan preserving ordered output (for failure-atom callbacks).
+///
+/// ## Params
+/// - [input_order]: Observed input order fact.
+/// - [req]: Sort request.
+/// - [rationale]: Justification text.
+///
+/// ## Returns
+/// Digested [SortPruningPlan].
+force_stable_sort_plan(
+  input_order: SeqOrderFact,
+  req: SortRequest,
+  rationale: Utf8String,
+) -> SortPruningPlan {
+  out = if seq_order_is_trivial(input_order) { #trivial } else {
+    #ordered(OrderRelation(key_id: req.key_id, dir: req.dir, strict: false, stable: true))
+  };
+  digest = hash_sort_plan(#stableSort, input_order, out, req.key_id, req.dir, req.require_stable, #none);
+  SortPruningPlan(
+    decision: #stableSort,
+    input_order:,
+    output_order: out,
+    requested_key: req.key_id,
+    requested_dir: req.dir,
+    require_stable: req.require_stable,
+    monotonicity_witness: #none,
+    rationale:,
+    digest:,
+  )
+}
+
+/// Builds a forced `#stableSort` plan yielding `#unknown` output order (for position-dependent 2-arg).
+///
+/// ## Params
+/// - [input_order]: Observed input order fact.
+/// - [req]: Sort request.
+/// - [rationale]: Justification text.
+///
+/// ## Returns
+/// Digested [SortPruningPlan].
+force_stable_sort_unknown_order(
+  input_order: SeqOrderFact,
+  req: SortRequest,
+  rationale: Utf8String,
+) -> SortPruningPlan {
+  out = if seq_order_is_trivial(input_order) then #trivial else #unknown;
+  digest = hash_sort_plan(#stableSort, input_order, out, req.key_id, req.dir, req.require_stable, #none);
+  SortPruningPlan(
+    decision: #stableSort,
+    input_order:,
+    output_order: out,
+    requested_key: req.key_id,
+    requested_dir: req.dir,
+    require_stable: req.require_stable,
+    monotonicity_witness: #none,
+    rationale:,
+    digest:,
+  )
+}
+
+/// Resolves effective `(dir, strict, mono_witness)` of [rel] under [req].
+///
+/// ## Params
+/// - [rel]: Input order relation.
+/// - [req]: Sort request.
+///
+/// ## Returns
+/// `(OrderDir, bool, Monotonicity | #none)` or `#none`.
+local resolve_effective_sort_order(rel: OrderRelation, req: SortRequest) -> (
+  OrderDir,
+  bool,
+  Monotonicity | #none,
+)
+  | #none = if order_key_eq(rel.key_id, req.key_id) { (rel.dir, rel.strict, #none) } else {
+  match req.derived_from {
+    #none -> #none,
+    df -> if !order_key_eq(df[0], rel.key_id) { #none } else {
+      match df[1] {
+        #strictIncreasing -> (rel.dir, rel.strict, #strictIncreasing),
+        #weakIncreasing -> (rel.dir, false, #weakIncreasing),
+        #strictDecreasing -> (order_dir_flip(rel.dir), rel.strict, #strictDecreasing),
+        #weakDecreasing -> (order_dir_flip(rel.dir), false, #weakDecreasing),
+        #constant -> #none,
+        #nonMonotone -> #none,
+      }
+    },
+  }
+};
+
+/// Resolves sort-pruning outcome when the input sequence is `#ordered(rel)`.
+///
+/// ## Params
+/// - [rel]: Input order relation.
+/// - [req]: Requested sort parameters.
+///
+/// ## Returns
+/// 4-tuple `(decision, output_order, mono_witness, rationale)`.
+local discharge_ordered_sort(rel: OrderRelation, req: SortRequest) -> (
+  SortPruningDecision,
+  SeqOrderFact,
+  Monotonicity | #none,
+  Utf8String,
+) = match resolve_effective_sort_order(rel, req) {
+  #none -> (
+    #stableSort,
+    #ordered(OrderRelation(key_id: req.key_id, dir: req.dir, strict: false, stable: true)),
+    #none,
+    "input order (`"
+      ++ order_rel_describe(rel)
+      ++ "`) does not match requested sort key `"
+      ++ req.key_id.canonical
+      ++ "`; executing stable "
+      ++ order_dir_as_str(req.dir)
+      ++ " sort",
+  ),
+  eff -> {
+    (eff_dir, eff_strict, mw) = eff;
+    if eff_dir == req.dir {
+      out = if order_key_eq(rel.key_id, req.key_id) { #ordered(rel) } else {
+        #ordered(OrderRelation(key_id: req.key_id, dir: req.dir, strict: eff_strict, stable: rel.stable))
+      };
+      (
+        #elideNoOp,
+        out,
+        mw,
+        "input is already "
+          ++ order_dir_as_str(req.dir)
+          ++ " under `"
+          ++ req.key_id.canonical
+          ++ "` (from `"
+          ++ order_rel_describe(rel)
+          ++ "`); redundant sort elided to O(1) no-op",
+      )
+    } else if eff_strict || !req.require_stable {
+      out = #ordered(OrderRelation(key_id: req.key_id, dir: req.dir, strict: eff_strict, stable: eff_strict));
+      reason = if eff_strict {
+        "input is strictly "
+          ++ order_dir_as_str(eff_dir)
+          ++ " under `"
+          ++ req.key_id.canonical
+          ++ "` (no equal-key ties); sort discharged to O(n) reverse"
+      } else {
+        "input is "
+          ++ order_dir_as_str(eff_dir)
+          ++ " under `"
+          ++ req.key_id.canonical
+          ++ "` and stability is not required; sort discharged to O(n) reverse"
+      };
+      (#reverseOnly, out, mw, reason)
+    } else {
+      (
+        #stableSort,
+        #ordered(OrderRelation(key_id: req.key_id, dir: req.dir, strict: false, stable: true)),
+        mw,
+        "input is non-strictly "
+          ++ order_dir_as_str(eff_dir)
+          ++ " under `"
+          ++ req.key_id.canonical
+          ++ "`; reversing would invert equal-key ties, so stable "
+          ++ order_dir_as_str(req.dir)
+          ++ " sort is required",
+      )
+    }
+  },
+};
+
+/// Discharges static sort pruning for [req] given [input_order].
+///
+/// ## Params
+/// - [input_order]: Observed input sequence order fact.
+/// - [req]: Requested sort parameters.
+///
+/// ## Returns
+/// Content-addressed [SortPruningPlan].
+discharge_sort_pruning(input_order: SeqOrderFact, req: SortRequest) -> SortPruningPlan {
+  is_const_key = match req.derived_from {
+    #none -> false,
+    df -> match df[1] { #constant -> true, _ -> false },
+  };
+  (decision, output_order, mono_w, rationale) = match input_order {
+    #trivial -> (#elideNoOp, #trivial, #none, "input has static length <= 1; sort elided to O(1) no-op"),
+    _ -> if is_const_key {
+      (
+        #elideNoOp,
+        #ordered(OrderRelation(key_id: req.key_id, dir: req.dir, strict: false, stable: true)),
+        #constant,
+        "constant sort key `"
+          ++ req.key_id.canonical
+          ++ "` places all elements in one tie class; stable sort elided to O(1) no-op",
+      )
+    } else {
+      match input_order {
+        #ordered(rel) -> discharge_ordered_sort(rel, req),
+        _ -> (
+          #stableSort,
+          #ordered(OrderRelation(key_id: req.key_id, dir: req.dir, strict: false, stable: true)),
+          #none,
+          "input order is unknown; executing deterministic stable "
+            ++ order_dir_as_str(req.dir)
+            ++ " sort by `"
+            ++ req.key_id.canonical
+            ++ "`",
+        ),
+      }
+    },
+  };
+  digest = hash_sort_plan(
+    decision,
+    input_order,
+    output_order,
+    req.key_id,
+    req.dir,
+    req.require_stable,
+    mono_w,
+  );
+  SortPruningPlan(
+    decision:,
+    input_order:,
+    output_order:,
+    requested_key: req.key_id,
+    requested_dir: req.dir,
+    require_stable: req.require_stable,
+    monotonicity_witness: mono_w,
+    rationale:,
+    digest:,
+  )
+}

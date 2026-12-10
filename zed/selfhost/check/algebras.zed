@@ -1,0 +1,177 @@
+//! Hurwitz normed division algebras (`T`, `complex(T)`, `quat(T)`, `oct(T)`), exact algebraic property flags
+//! (`AlgebraFlags`), same-carrier upward embedding, non-commutative division and non-associative reduction
+//! guards, whole-algebra physical unit grading, real-vs-complex elementary function separation, exact integer
+//! domain checking, and Cayley–Dickson exact reference evaluation (`R6-02a/div-alg`, `design/04-05 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras.rs
+
+import check.algebras.ast_check as aac;
+
+import check.algebras.ast_check_walk_a as aaw_a;
+
+import check.algebras.elem_ops_a as aeo_a;
+
+import check.algebras.eval as aev;
+
+import check.algebras.eval_rat as aer;
+
+import check.algebras.int_ops as aio;
+
+import check.algebras.laws as alw;
+
+import check.algebras.model as amd;
+
+import check.algebras.ops_a as aop_a;
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc};
+
+import domains.units.ext_intern.{StringInterner};
+
+import intern.interner as ast_it_m;
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Re-exported scalar carrier (`amd.ScalarCarrier`).
+type ScalarCarrier = amd.ScalarCarrier;
+
+/// Re-exported division algebra kind (`amd.DivisionAlgebraKind`).
+type DivisionAlgebraKind = amd.DivisionAlgebraKind;
+
+/// Re-exported algebra type (`amd.AlgebraType`).
+type AlgebraType = amd.AlgebraType;
+
+/// Re-exported algebraic property flags (`amd.AlgebraFlags`).
+type AlgebraFlags = amd.AlgebraFlags;
+
+/// Re-exported binary op (`amd.AlgebraBinOp`).
+type AlgebraBinOp = amd.AlgebraBinOp;
+
+/// Re-exported unary op (`amd.AlgebraUnaryOp`).
+type AlgebraUnaryOp = amd.AlgebraUnaryOp;
+
+/// Re-exported reduction kind (`amd.ReductionKind`).
+type ReductionKind = amd.ReductionKind;
+
+/// Re-exported reduction op (`amd.ReductionOp`).
+type ReductionOp = amd.ReductionOp;
+
+/// Re-exported reduction decision (`amd.ReductionDecision`).
+type ReductionDecision = amd.ReductionDecision;
+
+/// Re-exported exact integer Cayley–Dickson value (`aev.CdInt`).
+type CdInt = aev.CdInt;
+
+/// Re-exported exact rational Cayley–Dickson value (`aer.CdRat`).
+type CdRat = aer.CdRat;
+
+/// Re-exported Hurwitz check result (`aer.HurwitzCheck`).
+type HurwitzCheck = aer.HurwitzCheck;
+
+/// Re-exported elementary function enum (`aeo_a.ElementaryFn`).
+type ElementaryFn = aeo_a.ElementaryFn;
+
+/// Re-exported exact integer op enum (`aio.ExactIntOp`).
+type ExactIntOp = aio.ExactIntOp;
+
+/// Re-exported AST binding type (`aaw_a.AstBindingType`).
+type AstBindingType = aaw_a.AstBindingType;
+
+/// Re-exported AST algebra check report (`aaw_a.AstAlgebraCheckReport`).
+type AstAlgebraCheckReport = aaw_a.AstAlgebraCheckReport;
+
+/// Facade entry computing exact [AlgebraFlags] for `(kind, carrier)`.
+///
+/// ## Params
+/// - [kind]: Hurwitz division algebra kind.
+/// - [carrier]: Scalar carrier.
+///
+/// ## Returns
+/// Exact [AlgebraFlags].
+alg_flags(kind: DivisionAlgebraKind, carrier: ScalarCarrier) -> AlgebraFlags = amd.algebra_flags(
+  kind,
+  carrier,
+);
+
+/// Facade entry checking binary operations on division algebras.
+///
+/// ## Params
+/// - [op]: Binary operator.
+/// - [lhs]: Left algebra type.
+/// - [rhs]: Right algebra type.
+/// - [env]: Unit checking environment.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(AlgebraType)` or `#err(DiagDoc)`.
+alg_check_binary(
+  op: AlgebraBinOp,
+  lhs: AlgebraType,
+  rhs: AlgebraType,
+  env: UnitCheckEnv,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(AlgebraType) | #err(DiagDoc) = aop_a.check_algebra_binary(op, lhs, rhs, env, interner, span);
+
+/// Facade entry checking reduction ordering laws.
+///
+/// ## Params
+/// - [ty]: Element algebra type.
+/// - [rk]: Reduction kind.
+/// - [op]: Combiner op.
+/// - [opt_in_reals]: Whether `laws: #reals` is active.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(ReductionDecision)` or `#err(DiagDoc)`.
+alg_check_reduction(
+  ty: AlgebraType,
+  rk: ReductionKind,
+  op: ReductionOp,
+  opt_in_reals: bool,
+  span: Span,
+) -> #ok(ReductionDecision) | #err(DiagDoc) = alw.check_reduction_op(ty, rk, op, opt_in_reals, span);
+
+/// Facade entry verifying Hurwitz identities over `CdInt`.
+///
+/// ## Params
+/// - [x]: Left `CdInt`.
+/// - [y]: Right `CdInt`.
+///
+/// ## Returns
+/// [HurwitzCheck].
+alg_verify_hurwitz_int(x: CdInt, y: CdInt) -> HurwitzCheck = aer.verify_hurwitz_int(x, y);
+
+/// Facade entry running iterative AST algebra checking over a parsed module.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declarations.
+/// - [ast_it]: AST interner.
+/// - [unit_it]: Domains unit interner.
+///
+/// ## Returns
+/// Triple `(env, unit_it, AstAlgebraCheckReport)`.
+alg_check_ast(
+  env: UnitCheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  ast_it: AstInterner,
+  unit_it: StringInterner,
+) -> (UnitCheckEnv, StringInterner, AstAlgebraCheckReport) = aac.check_ast_algebras(
+  env,
+  ast,
+  top_decls,
+  ast_it,
+  unit_it,
+);

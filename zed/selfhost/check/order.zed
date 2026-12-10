@@ -1,0 +1,230 @@
+//! Static sequence order-relation lattice, monotone order propagation, `chunkBy` order-certificate synthesis,
+//! static sort-pruning discharge, and range-slice key-order checking (`R3-02b2/seq-order`).
+//!
+//! Mirrors: crates/zed-check/src/order.rs
+
+import check.order.ast_walk_a.{
+  OrderCheckEnv,
+  OrderCheckInputs,
+  OrderTable,
+  SeqOrderPlan,
+  contains_control_or_discarded_stmt,
+  order_check_env_new,
+  order_table_bind_def_from_expr,
+  order_table_expr_fact,
+  order_table_new,
+  push_expr_children,
+};
+
+import check.order.check.{try_check_order_method};
+
+import check.order.check_a.{try_check_order_field};
+
+import check.order.check_helpers.{expected_builtin_method_param_types, extract_order_coll_shape};
+
+import check.order.chunk.{
+  ChunkByCertificate,
+  ChunkByGrouping,
+  chunk_by_cert_is_global_unique,
+  chunk_by_cert_verify_digest,
+  synthesize_chunk_by_cert,
+};
+
+import check.order.discharge.{
+  SortPruningDecision,
+  SortPruningPlan,
+  SortRequest,
+  discharge_sort_pruning,
+  sort_plan_verify_digest,
+  sort_request_stable,
+};
+
+import check.order.field_alg.{array_len_bounds, preserve_array_len_type};
+
+import check.order.field_alg_a.{canonicalize_key_expr};
+
+import check.order.lattice.{
+  seq_order_describe,
+  seq_order_digest,
+  seq_order_join,
+  seq_order_meet,
+  seq_order_refine_trivial,
+  seq_order_reverse,
+};
+
+import check.order.lattice_a.{
+  OrderDir,
+  OrderKeyId,
+  OrderRelation,
+  SeqOrderFact,
+  order_dir_as_str,
+  order_dir_flip,
+  order_key_as_field_path,
+  order_key_chunk,
+  order_key_eq,
+  order_key_field_path,
+  order_key_from_canonical,
+  order_key_identity,
+  order_key_is_identity,
+  order_key_named_fn,
+  order_key_surface_lambda_hint,
+  order_key_tuple_composite,
+  order_key_tuple_index,
+  order_key_verify_digest,
+  order_rel_describe,
+  order_rel_eq,
+  order_rel_le,
+  order_rel_reversed,
+  order_rel_stable_asc,
+  order_rel_stable_desc,
+  order_rel_strict_asc,
+  order_rel_strict_desc,
+  seq_order_eq,
+  seq_order_is_trivial,
+  seq_order_is_unknown,
+  seq_order_le,
+  seq_order_relation,
+};
+
+import check.order.mono_alg.{
+  Monotonicity,
+  monotonicity_as_str,
+  monotonicity_compose,
+  monotonicity_is_monotone,
+  monotonicity_is_strict,
+  propagate_monotone_order,
+};
+
+import check.order.monotone.{classify_key_expr_monotonicity, classify_witness_monotonicity};
+
+import check.order.monotone_a.{classify_piecewise_monotonicity};
+
+import check.order.propagate.{propagate_expr_order, record_callable_return_order};
+
+import check.order.slice_diag.{
+  RangeSliceKind,
+  RangeSlicePlan,
+  SliceByKeyCheck,
+  SliceByKeyDiagCtx,
+  check_slice_by_key_requirement,
+  e_unproved_key_order,
+  range_slice_plan_positional,
+  range_slice_plan_verify_digest,
+  range_slice_plan_with_flags,
+};
+
+import resolve.model.{DefId};
+
+import syntax.ast.ids.{ExprId};
+
+/// Looks up the inferred [SeqOrderFact] for [expr] in [tbl] (`#unknown` when absent).
+///
+/// ## Params
+/// - [tbl]: Unit order table.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// [SeqOrderFact].
+order_expr_fact(tbl: OrderTable, expr: ExprId) -> SeqOrderFact = order_table_expr_fact(tbl, expr);
+
+/// Looks up the inferred [SeqOrderFact] for definition [def] in [tbl] (`#unknown` when absent).
+///
+/// ## Params
+/// - [tbl]: Unit order table.
+/// - [def]: Definition handle.
+///
+/// ## Returns
+/// [SeqOrderFact].
+order_def_fact(tbl: OrderTable, def: DefId) -> SeqOrderFact = tbl.def_facts.get(def.raw)
+  else #notFound -> #unknown;
+
+/// Looks up the recorded [SeqOrderPlan] for [expr] in [tbl].
+///
+/// ## Params
+/// - [tbl]: Unit order table.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// [SeqOrderPlan] or `#none`.
+order_plan_for_expr(tbl: OrderTable, expr: ExprId) -> SeqOrderPlan | #none = tbl.plans.get(expr)
+  else #notFound -> #none;
+
+/// Returns the synthesized [ChunkByCertificate] for `chunkBy` expression [expr], if any.
+///
+/// ## Params
+/// - [tbl]: Unit order table.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// [ChunkByCertificate] or `#none`.
+order_chunk_by_cert(tbl: OrderTable, expr: ExprId) -> ChunkByCertificate | #none = match order_plan_for_expr(
+  tbl,
+  expr,
+) {
+  #chunkByPlan(c) -> c,
+  _ -> #none,
+};
+
+/// Returns the discharged [SortPruningPlan] for `sort`/`sortBy` expression [expr], if any.
+///
+/// ## Params
+/// - [tbl]: Unit order table.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// [SortPruningPlan] or `#none`.
+order_sort_pruning_plan(tbl: OrderTable, expr: ExprId) -> SortPruningPlan | #none = match order_plan_for_expr(
+  tbl,
+  expr,
+) {
+  #sortPlan(p) -> p,
+  _ -> #none,
+};
+
+/// Returns the discharged [SortPruningDecision] for `sort`/`sortBy` expression [expr], if any.
+///
+/// ## Params
+/// - [tbl]: Unit order table.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// [SortPruningDecision] or `#none`.
+order_sort_pruning_decision(tbl: OrderTable, expr: ExprId) -> SortPruningDecision
+  | #none = match order_sort_pruning_plan(tbl, expr) { #none -> #none, p -> p.decision };
+
+/// Returns the checked [RangeSlicePlan] for `slice`/`sliceByKey`/`take`/`drop` expression [expr].
+///
+/// ## Params
+/// - [tbl]: Unit order table.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// [RangeSlicePlan] or `#none`.
+order_range_slice_plan(tbl: OrderTable, expr: ExprId) -> RangeSlicePlan | #none = match order_plan_for_expr(
+  tbl,
+  expr,
+) {
+  #rangeSlicePlan(p) -> p,
+  _ -> #none,
+};
+
+/// Re-exports `discharge_sort_pruning` for facade callers.
+order_discharge_sort(input_order: SeqOrderFact, req: SortRequest) -> SortPruningPlan = discharge_sort_pruning(
+  input_order,
+  req,
+);
+
+/// Re-exports `synthesize_chunk_by_cert` for facade callers.
+order_synthesize_chunk_by(
+  input_order: SeqOrderFact,
+  req_key: OrderKeyId,
+  derived_from: (OrderKeyId, Monotonicity) | #none,
+) -> ChunkByCertificate = synthesize_chunk_by_cert(input_order, req_key, derived_from);
+
+/// Re-exports `check_slice_by_key_requirement` for facade callers.
+order_check_slice_by_key(
+  input_order: SeqOrderFact,
+  required_key: OrderKeyId | #none,
+  output_trivial: bool,
+  ctx: SliceByKeyDiagCtx,
+) -> SliceByKeyCheck = check_slice_by_key_requirement(input_order, required_key, output_trivial, ctx);

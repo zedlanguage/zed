@@ -1,0 +1,122 @@
+//! Sensitive taint sinks (SQL query text, command executables, markup templates, regex patterns), auditable
+//! `@sanitizer` trust-point reporting, `without taint` rejection, and diagnostic synthesis
+//! (`design/04-04 §2.3.5 & §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/sinks.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.taint.lattice.{taint_lattice_format_set};
+
+import check.taint.lattice_a.{TaintLattice, TaintSet};
+
+import check.taint.sinks_a.{TaintViolation, e_taint_param_violation, e_taint_return_violation};
+
+import diag.model.{diag_error, diag_with_note, diag_with_secondary_label};
+
+import span.types.{Span};
+
+/// Builds a [TaintViolation] for a declared return-taint violation.
+///
+/// ## Params
+/// - [fn_name]: Enclosing function name.
+/// - [actual]: Live body taint.
+/// - [expected_max]: Declared return taint bound.
+/// - [body_span]: Body expression span.
+/// - [decl_span]: Return type annotation span.
+/// - [lattice]: Active taint lattice.
+///
+/// ## Returns
+/// Populated [TaintViolation].
+make_return_violation(
+  fn_name: Utf8String,
+  actual: TaintSet,
+  expected_max: TaintSet,
+  body_span: Span,
+  decl_span: Span,
+  lattice: TaintLattice,
+) -> TaintViolation {
+  actual_str = taint_lattice_format_set(lattice, actual);
+  exp_str = taint_lattice_format_set(lattice, expected_max);
+  diag = diag_with_note(
+    diag_with_secondary_label(
+      diag_error(
+        e_taint_return_violation(),
+        body_span,
+        "function `"
+          ++ fn_name
+          ++ "` declares return `taint("
+          ++ exp_str
+          ++ ")`, but live return expression carries `taint("
+          ++ actual_str
+          ++ ")`",
+      ),
+      decl_span,
+      "`" ++ fn_name ++ "` return taint declared here",
+    ),
+    "only a `@sanitizer` function may lower taint; wrap tainted values with `sanitize(...)` or annotate"
+      ++ " the boundary `@sanitizer`",
+  );
+  TaintViolation(
+    kind: #returnBound(fn_name),
+    actual:,
+    expected_max:,
+    span: body_span,
+    boundary_span: decl_span,
+    diag:,
+  )
+}
+
+/// Builds a [TaintViolation] for a declared parameter-taint violation.
+///
+/// ## Params
+/// - [callee_name]: Callee name.
+/// - [param_idx]: Parameter index.
+/// - [actual]: Argument taint.
+/// - [expected_max]: Declared parameter taint bound.
+/// - [arg_span]: Argument span.
+/// - [param_span]: Parameter declaration span.
+/// - [lattice]: Active taint lattice.
+///
+/// ## Returns
+/// Populated [TaintViolation].
+make_param_violation(
+  callee_name: Utf8String,
+  param_idx: int,
+  actual: TaintSet,
+  expected_max: TaintSet,
+  arg_span: Span,
+  param_span: Span,
+  lattice: TaintLattice,
+) -> TaintViolation {
+  actual_str = taint_lattice_format_set(lattice, actual);
+  exp_str = taint_lattice_format_set(lattice, expected_max);
+  diag = diag_with_note(
+    diag_with_secondary_label(
+      diag_error(
+        e_taint_param_violation(),
+        arg_span,
+        "call to `"
+          ++ callee_name
+          ++ "` parameter "
+          ++ s1_int_to_str(param_idx)
+          ++ " expects `taint("
+          ++ exp_str
+          ++ ")`, but argument carries `taint("
+          ++ actual_str
+          ++ ")`",
+      ),
+      param_span,
+      "parameter taint bound declared here",
+    ),
+    "sanitize the argument through a `@sanitizer` function before passing it",
+  );
+  TaintViolation(
+    kind: #paramBound(callee_name, param_idx),
+    actual:,
+    expected_max:,
+    span: arg_span,
+    boundary_span: param_span,
+    diag:,
+  )
+}

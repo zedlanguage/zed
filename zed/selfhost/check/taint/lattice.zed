@@ -1,0 +1,81 @@
+//! Monotone finite taint lattice (`#clean < #untrusted` plus user-extensible custom labels) using Birkhoff
+//! downward-closed 128-bit ideals (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/lattice.rs
+//!
+//! Packs the 128 non-`#clean` ideal bits across three unboxed 60-bit words (`w0`: `0..<60`, `w1`: `60..<120`,
+//! `w2`: `120..<128`) so `le`, `join`, `meet`, `is_clean`, and `ideal_size` execute in `$O(1)$` time with
+//! zero `BigInt` allocations.
+
+import check.shared_s1.arr.{s1_join_strs};
+
+import check.taint.lattice_a.{
+  TaintLattice,
+  TaintSet,
+  taint_lattice_minimal_upper_names,
+  taint_set_eq,
+  taint_set_top,
+};
+
+import hash.hasher.{Hasher};
+
+import types.facet.lattice.{FiniteLattice, lattice_new, lattice_trivial};
+
+/// Formats [set] canonically for diagnostics (`#clean`, `#untrusted`, `#pii | #user`).
+///
+/// ## Params
+/// - [lat]: Taint lattice.
+/// - [set]: Taint set.
+///
+/// ## Returns
+/// Canonical display string.
+taint_lattice_format_set(lat: TaintLattice, set: TaintSet) -> Utf8String {
+  names = taint_lattice_minimal_upper_names(lat, set);
+  if names.len == 0 { "#clean" } else {
+    prefixed = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < names.len;
+      nm = names[i] else #outOfBounds -> "";
+      acc' = acc.push("#" ++ nm);
+    }.acc;
+    s1_join_strs(prefixed, " | ")
+  }
+}
+
+/// Writes [set] into [h] by sorted canonical label names so digests are independent of registration order.
+///
+/// ## Params
+/// - [lat]: Taint lattice.
+/// - [h]: Framed BLAKE3 hasher.
+/// - [set]: Taint set.
+///
+/// ## Returns
+/// Updated [Hasher].
+taint_lattice_write_canonical_set(lat: TaintLattice, h: Hasher, set: TaintSet) -> Hasher {
+  names = taint_lattice_minimal_upper_names(lat, set);
+  h0 = h.write_u64(names.len);
+  h1 = loop i {
+    initial .cur = h0;
+    while i < names.len;
+    nm = names[i] else #outOfBounds -> "";
+    cur' = cur.write_str(nm);
+  }.cur;
+  if lat.overflowed && taint_set_eq(set, taint_set_top()) { h1.write_str("<overflow>") } else { h1 }
+}
+
+/// Builds the prelude 2-element [FiniteLattice] (`#clean < #untrusted`).
+///
+/// ## Returns
+/// Prelude taint `FiniteLattice`.
+taint_lattice_prelude_finite() -> FiniteLattice = match lattice_new(
+  ["clean", "untrusted"],
+  1,
+  [true, true, false, true],
+  [0, 1, 1, 1],
+  #some([#elem(0), #elem(0), #elem(0), #elem(1)]),
+  #none,
+  #none,
+) {
+  #ok(lat) -> lat,
+  #err(_) -> lattice_trivial("untrusted"),
+};

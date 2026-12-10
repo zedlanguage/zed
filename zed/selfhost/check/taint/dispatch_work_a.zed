@@ -1,0 +1,454 @@
+//! Strictly iterative higher-order parameter-call, outer-captured closure, and chained-return callable
+//! dispatcher with cycle/DAG memoization and zero arbitrary depth cutoffs (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/dispatch_work.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.taint.call_chains.{CallChainMap};
+
+import check.taint.closure_env.{maybe_forward_slot_call};
+
+import check.taint.closure_env_map.{
+  ClosureEnvMap,
+  OuterParamFnCall,
+  OuterParamFnCallArg,
+  ParamFnCall,
+  cenv_get_expr_or_def,
+};
+
+import check.taint.env_arena_a.{
+  ClosureEnvArena,
+  EnvId,
+  MappedArgSlot,
+  ResolvedCallArg,
+  SlotSetId,
+  arena_get_slots,
+  env_id_is_empty,
+  mapped_arg_slot_plain,
+};
+
+import check.taint.env_arena_b.{arena_project};
+
+import check.taint.hof_carry_a.{gather_call_arg};
+
+import check.taint.lattice_a.{taint_set_clean};
+
+import check.taint.outer_calls.{instantiate_outer_arg};
+
+import check.taint.param_flow.{ParamFnCallArg};
+
+import check.taint.param_flow_a.{ParamPathBind};
+
+import check.taint.param_mask.{outer_captures_empty, param_mask_empty};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{TaintSummary};
+
+import check.taint.sink_nested.{collect_slot_fn_targets, collect_slot_path_flows, collect_slot_sinks};
+
+import check.taint.sink_unresolved_a.{check_hof_sink_call};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+/// Immutable dispatch context shared across one iterative worklist run.
+///
+/// ## Fields
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged callable summaries.
+/// - [param_paths]: Local parameter-path map.
+/// - [call_chains]: Active call-chain map.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [closure_envs]: Active closure environment map.
+struct DispatchCtx {
+  in_cs: bool,
+  summaries: [TaintSummary],
+  param_paths: Map(int, ParamPathBind),
+  call_chains: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+  closure_envs: ClosureEnvMap,
+}
+
+/// Payload for `#paramCall` dispatch task.
+///
+/// ## Fields
+/// - [call]: Recorded parameter call.
+/// - [slots]: Mapped caller slot-set handle.
+/// - [flows_ret]: `true` when result flows to caller return.
+struct DispatchParamCallTask { call: ParamFnCall, slots: SlotSetId, flows_ret: bool }
+
+/// Payload for `#outerCalls` dispatch task.
+///
+/// ## Fields
+/// - [callee_nid]: Target callable node index.
+/// - [env]: Optional captured closure env.
+/// - [callee_slots]: Callee argument slot-set handle.
+/// - [callee_span]: Call site span.
+/// - [flows_ret]: `true` when result flows to caller return.
+struct DispatchOuterCallsTask {
+  callee_nid: int,
+  env: EnvId | #none,
+  callee_slots: SlotSetId,
+  callee_span: Span,
+  flows_ret: bool,
+}
+
+/// Payload for `#target` dispatch task.
+///
+/// ## Fields
+/// - [tid]: Concrete target callable node index.
+/// - [fn_slot]: Originating mapped callable slot.
+/// - [slot_env_proj]: Projected closure env handle.
+/// - [resolved_args]: Call arguments for this step.
+/// - [remaining_chain]: Chained follow-up call steps.
+/// - [flows_ret]: `true` when result flows to caller return.
+struct DispatchTargetTask {
+  tid: int,
+  fn_slot: MappedArgSlot,
+  slot_env_proj: EnvId | #none,
+  resolved_args: [ResolvedCallArg],
+  remaining_chain: [[ResolvedCallArg]],
+  flows_ret: bool,
+}
+
+/// Explicit stack frame for iterative HOF/closure call dispatch.
+///
+/// ## Variants
+/// - [#paramCall]: Dispatch one [ParamFnCall].
+/// - [#outerCalls]: Dispatch all [OuterParamFnCall]s of a callee.
+/// - [#target]: Check and descend into one concrete callable target.
+type DispatchTask = #paramCall(DispatchParamCallTask)
+  | #outerCalls(DispatchOuterCallsTask)
+  | #target(DispatchTargetTask);
+
+/// Builds a compact memoization key for an `#outerCalls` visit.
+///
+/// ## Params
+/// - [t]: Outer calls task payload.
+///
+/// ## Returns
+/// Deterministic memoization key string.
+outer_visit_key(t: DispatchOuterCallsTask) -> Utf8String {
+  es = match t.env { #none -> "n", e -> s1_int_to_str(e.raw) };
+  s1_int_to_str(t.callee_nid)
+    ++ ":"
+    ++ es
+    ++ ":"
+    ++ s1_int_to_str(t.callee_slots.raw)
+    ++ ":"
+    ++ (if t.flows_ret then "1" else "0")
+}
+
+/// Builds a compact memoization key for a `#target` visit.
+///
+/// ## Params
+/// - [t]: Target task payload.
+///
+/// ## Returns
+/// Deterministic memoization key string.
+target_visit_key(t: DispatchTargetTask) -> Utf8String {
+  es = match t.slot_env_proj { #none -> "n", e -> s1_int_to_str(e.raw) };
+  ex = match t.fn_slot.expr { #none -> "n", e -> s1_int_to_str(e) };
+  pd = match t.fn_slot.pun_def { #none -> "n", d -> s1_int_to_str(d.raw) };
+  s1_int_to_str(t.tid)
+    ++ ":"
+    ++ es
+    ++ ":"
+    ++ ex
+    ++ ":"
+    ++ pd
+    ++ ":"
+    ++ s1_int_to_str(t.resolved_args.len)
+    ++ ":"
+    ++ s1_int_to_str(t.remaining_chain.len)
+    ++ ":"
+    ++ (if t.flows_ret then "1" else "0")
+}
+
+/// Builds a list of [n] `#none` labels.
+///
+/// ## Params
+/// - [n]: Length.
+///
+/// ## Returns
+/// `[SymId | #none]` of `#none`s.
+none_labels(n: int) -> [SymId | #none] = loop i {
+  initial .out: [SymId | #none] = [];
+  while i < n;
+  out' = out.push(#none);
+}.out;
+
+/// Queues non-sink callable targets from [fn_nodes] as `#target` dispatch tasks.
+///
+/// ## Params
+/// - [b2]: Taint builder.
+/// - [fn_nodes]: Candidate target node indices.
+/// - [sink_names]: Sink names already checked directly.
+/// - [fn_slot]: Source argument slot.
+/// - [slot_env_proj]: Projected closure env.
+/// - [resolved_args]: First-step arguments.
+/// - [remaining_chain]: Remaining chained calls.
+/// - [flows_ret]: Return-flow flag.
+/// - [work]: Work stack.
+///
+/// ## Returns
+/// Extended work stack.
+push_non_sink_target_tasks(
+  b2: TaintBuilder,
+  fn_nodes: [int],
+  sink_names: [Utf8String],
+  fn_slot: MappedArgSlot,
+  slot_env_proj: EnvId | #none,
+  resolved_args: [ResolvedCallArg],
+  remaining_chain: [[ResolvedCallArg]],
+  flows_ret: bool,
+  work: [DispatchTask],
+) -> [DispatchTask] = loop i {
+  initial .w = work;
+  while i < fn_nodes.len;
+  tid = fn_nodes[i] else #outOfBounds -> -1;
+  tmeta = taint_builder_node(b2, tid);
+  dup_sink = loop k {
+    initial .hit = false;
+    while k < sink_names.len && !hit;
+    if (sink_names[k] else #outOfBounds -> "") == tmeta.name {
+      hit' = true;
+    };
+  }.hit;
+  if !dup_sink {
+    w' = w.push(
+      #target(
+        DispatchTargetTask(tid:, fn_slot:, slot_env_proj:, resolved_args:, remaining_chain:, flows_ret:),
+      ),
+    );
+  };
+}.w;
+
+/// Resolves sink targets and callable targets on [fn_slot] at [field_path] and queues dispatch tasks.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [field_path]: Field projection path.
+/// - [fn_slot]: Mapped argument slot.
+/// - [resolved_args]: Call arguments.
+/// - [remaining_chain]: Chained follow-up calls.
+/// - [flows_ret]: Return-flow flag.
+/// - [ctx]: Dispatch context.
+/// - [work]: Work stack.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_work, next_violations)` triple.
+enqueue_resolved_slot(
+  b: TaintBuilder,
+  field_path: [SymId],
+  fn_slot: MappedArgSlot,
+  resolved_args: [ResolvedCallArg],
+  remaining_chain: [[ResolvedCallArg]],
+  flows_ret: bool,
+  ctx: DispatchCtx,
+  work: [DispatchTask],
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [DispatchTask], [TaintViolation] | #none) {
+  labels = none_labels(resolved_args.len);
+  (sink_names, fn_nodes) = if field_path.len == 0 && fn_slot.src_path.len == 0 {
+    (collect_slot_sinks(b, fn_slot, []), collect_slot_fn_targets(b, fn_slot, []))
+  } else { collect_slot_path_flows(b, fn_slot, field_path, [], []) };
+  s_step = loop i {
+    initial .cur = b;
+    initial .vs = violations;
+    while i < sink_names.len;
+    sname = sink_names[i] else #outOfBounds -> "";
+    (c2, v2) = check_hof_sink_call(
+      cur,
+      sname,
+      labels,
+      resolved_args,
+      fn_slot.span,
+      ctx.summaries,
+      ctx.expr_vals,
+      vs,
+    );
+    cur' = c2;
+    vs' = v2;
+  };
+  b1 = if s_step.cur.record_flows {
+    maybe_forward_slot_call(
+      s_step.cur,
+      fn_slot,
+      field_path,
+      resolved_args,
+      remaining_chain,
+      ctx.param_paths,
+      ctx.call_chains,
+      ctx.expr_vals,
+    )
+  } else { s_step.cur };
+  ce_base = match fn_slot.carried_env {
+    #none -> cenv_get_expr_or_def(
+      ctx.closure_envs,
+      fn_slot.expr,
+      fn_slot.pun_def,
+      b1.value_bind_nodes,
+      b1.node_ret_closure_env,
+    ),
+    ce -> ce,
+  };
+  (b2, slot_env_proj) = match ce_base {
+    #none -> (b1, #none),
+    ce -> {
+      (ar2, proj) = arena_project(b1.env_arena, ce, fn_slot.src_path.concat(field_path));
+      (b1 with { env_arena = ar2 }, if env_id_is_empty(proj) then #none else proj)
+    },
+  };
+  w_next = push_non_sink_target_tasks(
+    b2,
+    fn_nodes,
+    sink_names,
+    fn_slot,
+    slot_env_proj,
+    resolved_args,
+    remaining_chain,
+    flows_ret,
+    work,
+  );
+  (b2, w_next, s_step.vs)
+}
+
+/// Processes one `#paramCall` task.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [t]: Parameter call task payload.
+/// - [ctx]: Dispatch context.
+/// - [work]: Work stack.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_work, next_violations)` triple.
+step_param_call_task(
+  b: TaintBuilder,
+  t: DispatchParamCallTask,
+  ctx: DispatchCtx,
+  work: [DispatchTask],
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [DispatchTask], [TaintViolation] | #none) {
+  slots = arena_get_slots(b.env_arena, t.slots);
+  if t.call.fn_param < 0 || t.call.fn_param >= slots.len { (b, work, violations) } else {
+    fn_slot = slots[t.call.fn_param]
+      else #outOfBounds -> mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic());
+    r_args = loop i {
+      initial .ra: [ResolvedCallArg] = [];
+      while i < t.call.args.len;
+      a = t.call.args[i]
+        else #outOfBounds -> ParamFnCallArg(
+          label: #none,
+          param_mask: param_mask_empty(),
+          taint: taint_set_clean(),
+        );
+      ra' = ra.push(gather_call_arg(a, slots, fn_slot.span));
+    }.ra;
+    rem_chain = loop j {
+      initial .rc: [[ResolvedCallArg]] = [];
+      while j < t.call.chained_args.len;
+      st: [ParamFnCallArg] = t.call.chained_args[j] else #outOfBounds -> [];
+      rs = loop k {
+        initial .ra: [ResolvedCallArg] = [];
+        while k < st.len;
+        a = st[k]
+          else #outOfBounds -> ParamFnCallArg(
+            label: #none,
+            param_mask: param_mask_empty(),
+            taint: taint_set_clean(),
+          );
+        ra' = ra.push(gather_call_arg(a, slots, fn_slot.span));
+      }.ra;
+      rc' = rc.push(rs);
+    }.rc;
+    enqueue_resolved_slot(
+      b,
+      t.call.field_path,
+      fn_slot,
+      r_args,
+      rem_chain,
+      t.flows_ret,
+      ctx,
+      work,
+      violations,
+    )
+  }
+}
+
+/// Instantiates primary and chained outer-parameter arguments for one [OuterParamFnCall].
+///
+/// ## Params
+/// - [ar0]: Env arena.
+/// - [oc]: Outer parameter call record.
+/// - [callee_slots]: Callee slot set.
+/// - [env]: Optional outer closure env.
+/// - [cur_nid]: Active evaluation node.
+/// - [callee_span]: Callee span.
+///
+/// ## Returns
+/// Triple `(next_arena, resolved_args, resolved_chain)`.
+instantiate_outer_call_args(
+  ar0: ClosureEnvArena,
+  oc: OuterParamFnCall,
+  callee_slots: SlotSetId,
+  env: EnvId | #none,
+  cur_nid: int | #none,
+  callee_span: Span,
+) -> (ClosureEnvArena, [ResolvedCallArg], [[ResolvedCallArg]]) {
+  def_oa = OuterParamFnCallArg(
+    label: #none,
+    param_mask: param_mask_empty(),
+    outer: outer_captures_empty(),
+    taint: taint_set_clean(),
+  );
+  inst1 = loop j {
+    initial .ar = ar0;
+    initial .ra: [ResolvedCallArg] = [];
+    while j < oc.args.len;
+    (ar2, r) = instantiate_outer_arg(
+      ar,
+      oc.args[j] else #outOfBounds -> def_oa,
+      callee_slots,
+      env,
+      cur_nid,
+      callee_span,
+    );
+    ar' = ar2;
+    ra' = ra.push(r);
+  };
+  inst2 = loop j {
+    initial .ar = inst1.ar;
+    initial .rc: [[ResolvedCallArg]] = [];
+    while j < oc.chained_args.len;
+    st: [OuterParamFnCallArg] = oc.chained_args[j] else #outOfBounds -> [];
+    sub = loop k {
+      initial .a = ar;
+      initial .rs: [ResolvedCallArg] = [];
+      while k < st.len;
+      (a2, r) = instantiate_outer_arg(
+        a,
+        st[k] else #outOfBounds -> def_oa,
+        callee_slots,
+        env,
+        cur_nid,
+        callee_span,
+      );
+      a' = a2;
+      rs' = rs.push(r);
+    };
+    ar' = sub.a;
+    rc' = rc.push(sub.rs);
+  };
+  (inst2.ar, inst1.ra, inst2.rc)
+}

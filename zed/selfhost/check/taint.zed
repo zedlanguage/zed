@@ -1,0 +1,444 @@
+//! Monotone taint lattice (`#clean < #untrusted` plus user-extensible finite security labels), `@sanitizer`
+//! boundary verification and audit reporting, SQL/command/markup/regex sink checking, dead-branch exclusion,
+//! and quiescent [TaintSummary] publication (`design/04-04 §6.1`, `design/05-02 §2.5 & §2.10`).
+//!
+//! Mirrors: crates/zed-check/src/taint.rs
+
+import check.shared_s1.arr.{s1_sort_dedup_ints};
+
+import check.shared_s1.effects.{
+  EffectTable,
+  FactSummary,
+  effect_table_def_facts,
+  fact_summary_empty,
+  fact_summary_join,
+};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
+
+import check.taint.analyze.{analyze_unit_taint, analyze_unit_taint_with_config};
+
+import check.taint.hof_carry_a.{param_bit};
+
+import check.taint.lattice.{taint_lattice_format_set, taint_lattice_prelude_finite};
+
+import check.taint.lattice_a.{
+  TaintLabelId,
+  TaintLattice,
+  TaintLatticeError,
+  TaintSet,
+  max_taint_labels,
+  taint_label_clean,
+  taint_label_is_clean,
+  taint_label_untrusted,
+  taint_lattice_add_order,
+  taint_lattice_label_name,
+  taint_lattice_label_set_or_top,
+  taint_lattice_lookup_name,
+  taint_lattice_minimal_upper_names,
+  taint_lattice_register_label,
+  taint_lattice_singleton,
+  taint_lattice_standard,
+  taint_set_clean,
+  taint_set_eq,
+  taint_set_ideal_size,
+  taint_set_is_clean,
+  taint_set_join,
+  taint_set_le,
+  taint_set_meet,
+  taint_set_top,
+  taint_set_untrusted,
+};
+
+import check.taint.sink_flow_a.{
+  TaintSummary,
+  TaintTable,
+  compute_taint_summary_digest,
+  taint_summary_clean,
+  taint_summary_effective,
+  taint_summary_has_label,
+  taint_summary_is_clean,
+};
+
+import check.taint.sinks_a.{
+  SanitizerAuditEntry,
+  TaintConfig,
+  TaintSinkKind,
+  TaintSinkRule,
+  TaintViolation,
+  TaintViolationKind,
+  check_taint_without_rejected,
+  e_taint_invalid_facet,
+  e_taint_not_removable,
+  e_taint_param_violation,
+  e_taint_return_violation,
+  e_taint_sink_violation,
+  taint_config_find_sink,
+  taint_config_is_prelude_sanitizer,
+  taint_config_standard,
+  taint_config_with_lattice,
+  taint_config_with_sink,
+  taint_sink_kind_label,
+  taint_sink_rule_demands_clean_arg,
+  taint_summary_hash_tag,
+};
+
+import check.taint.transfer.{direct_external_source_taint};
+
+import diag.bag.{diag_bag_has_errors};
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Returns `true` in `$O(1)$` iff parameter [idx] flows to [s]'s return.
+///
+/// ## Params
+/// - [s]: Quiescent taint summary.
+/// - [idx]: Parameter index.
+///
+/// ## Returns
+/// `true` when bit `min(idx, 63)` is set in `s.param_to_return_mask`.
+taint_summary_param_flows_to_return(s: TaintSummary, idx: int) -> bool = bitAnd(
+  s.param_to_return_mask,
+  param_bit(idx),
+)
+  != 0;
+
+/// Evaluates call-site output taint when calling a function carrying [s] with [arg_taints].
+///
+/// ## Params
+/// - [s]: Callee taint summary.
+/// - [arg_taints]: Argument taint sets.
+///
+/// ## Returns
+/// Output [TaintSet].
+taint_summary_apply_to_args(s: TaintSummary, arg_taints: [TaintSet]) -> TaintSet = if s.is_sanitizer {
+  match s.declared_return_taint { #none -> taint_set_clean(), t -> t }
+} else {
+  loop idx {
+    initial .out = taint_summary_effective(s);
+    while idx < arg_taints.len;
+    if taint_summary_param_flows_to_return(s, idx) {
+      out' = taint_set_join(out, arg_taints[idx] else #outOfBounds -> taint_set_clean());
+    };
+  }.out
+};
+
+/// Merges canonical maximal taint labels of [s] into [dst] [FactSummary] (`design/05-02 §2.10`).
+///
+/// ## Params
+/// - [s]: Quiescent taint summary.
+/// - [lattice]: Active taint lattice.
+/// - [interner]: String interner.
+/// - [dst]: Existing [FactSummary].
+///
+/// ## Returns
+/// `(next_interner, merged_fact_summary)` pair.
+taint_summary_merge_into_fact_summary(
+  s: TaintSummary,
+  lattice: TaintLattice,
+  interner: StringInterner,
+  dst: FactSummary,
+) -> (StringInterner, FactSummary) {
+  names = taint_lattice_minimal_upper_names(
+    lattice,
+    taint_set_join(taint_summary_effective(s), s.secret_taint),
+  );
+  res = loop i {
+    initial .inter = interner;
+    initial .syms: [int] = [];
+    while i < names.len;
+    nm = names[i] else #outOfBounds -> "";
+    (inter2, sym) = interner_intern(inter, nm);
+    inter' = inter2;
+    syms' = syms.push(sym.raw);
+  };
+  delta = fact_summary_empty() with { taints = s1_sort_dedup_ints(res.syms) };
+  (res.inter, fact_summary_join(dst, delta))
+}
+
+/// Lifts live taint symbols from [facts] into a digested [TaintSummary].
+///
+/// ## Params
+/// - [facts]: Fact summary carrying `taints` symbol IDs.
+/// - [lattice]: Active taint lattice.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `(next_lattice, TaintSummary)` pair.
+taint_summary_from_fact_summary(facts: FactSummary, lattice: TaintLattice, interner: StringInterner) -> (
+  TaintLattice,
+  TaintSummary,
+) {
+  run = loop i {
+    initial .lat = lattice;
+    initial .set = taint_set_clean();
+    while i < facts.taints.len;
+    raw_sym = facts.taints[i] else #outOfBounds -> 0;
+    (lat2, s2) = match interner_resolve(interner, SymId(raw: raw_sym)) {
+      #none -> (lat, set),
+      nm -> {
+        (lx, elem) = taint_lattice_label_set_or_top(lat, nm);
+        (lx, taint_set_join(set, elem))
+      },
+    };
+    lat' = lat2;
+    set' = s2;
+  };
+  base = TaintSummary(
+    value_taint: run.set,
+    domain_taint: taint_set_clean(),
+    secret_taint: taint_set_clean(),
+    param_to_return_mask: 0,
+    param_sink_mask: 0,
+    is_sanitizer: false,
+    in_cryptosafe: false,
+    declared_return_taint: #none,
+    digest: digest_zero(),
+  );
+  (run.lat, base with { digest = compute_taint_summary_digest(base, run.lat) })
+}
+
+/// Returns the quiescent [TaintSummary] for definition [def] in `$O(1)$`.
+///
+/// ## Params
+/// - [tbl]: Unit taint table.
+/// - [def]: Definition handle.
+///
+/// ## Returns
+/// Stored [TaintSummary] or `taint_summary_clean()`.
+taint_table_def_summary(tbl: TaintTable, def: DefId) -> TaintSummary = tbl.def_summaries.get(def.raw)
+  else #notFound -> taint_summary_clean();
+
+/// Returns the quiescent [TaintSummary] for expression [expr] in `$O(1)$`.
+///
+/// ## Params
+/// - [tbl]: Unit taint table.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// Stored [TaintSummary] or `taint_summary_clean()`.
+taint_table_expr_summary(tbl: TaintTable, expr: ExprId) -> TaintSummary = tbl.expr_summaries.get(expr)
+  else #notFound -> taint_summary_clean();
+
+/// Returns the quiescent invocation [TaintSummary] for lambda [expr] in `$O(1)$`.
+///
+/// ## Params
+/// - [tbl]: Unit taint table.
+/// - [expr]: Lambda expression handle.
+///
+/// ## Returns
+/// Stored [TaintSummary] or `taint_summary_clean()`.
+taint_table_lambda_summary(tbl: TaintTable, expr: ExprId) -> TaintSummary = tbl.lambda_summaries.get(expr)
+  else #notFound -> taint_summary_clean();
+
+/// Returns `true` in `$O(1)$` iff definition [def] is `#clean`.
+///
+/// ## Params
+/// - [tbl]: Unit taint table.
+/// - [def]: Definition handle.
+///
+/// ## Returns
+/// `true` when `#clean`.
+taint_table_def_is_clean(tbl: TaintTable, def: DefId) -> bool = taint_summary_is_clean(
+  taint_table_def_summary(tbl, def),
+);
+
+/// Returns `true` in `$O(1)$` iff expression [expr] is `#clean`.
+///
+/// ## Params
+/// - [tbl]: Unit taint table.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// `true` when `#clean`.
+taint_table_expr_is_clean(tbl: TaintTable, expr: ExprId) -> bool = taint_summary_is_clean(
+  taint_table_expr_summary(tbl, expr),
+);
+
+/// Returns `true` in `$O(1)$` iff definition [def] carries [label].
+///
+/// ## Params
+/// - [tbl]: Unit taint table.
+/// - [def]: Definition handle.
+/// - [label]: Target taint label id.
+///
+/// ## Returns
+/// `true` when [label] is present.
+taint_table_def_has_label(tbl: TaintTable, def: DefId, label: TaintLabelId) -> bool = taint_summary_has_label(
+  taint_table_def_summary(tbl, def),
+  tbl.lattice,
+  label,
+);
+
+/// Returns `true` in `$O(1)$` iff expression [expr] carries [label].
+///
+/// ## Params
+/// - [tbl]: Unit taint table.
+/// - [expr]: Expression handle.
+/// - [label]: Target taint label id.
+///
+/// ## Returns
+/// `true` when [label] is present.
+taint_table_expr_has_label(
+  tbl: TaintTable,
+  expr: ExprId,
+  label: TaintLabelId,
+) -> bool = taint_summary_has_label(taint_table_expr_summary(tbl, expr), tbl.lattice, label);
+
+/// Returns the precomputed canonical BLAKE3 digest for [def] in `$O(1)$`.
+///
+/// ## Params
+/// - [tbl]: Unit taint table.
+/// - [def]: Definition handle.
+///
+/// ## Returns
+/// 256-bit `Digest`.
+taint_table_def_digest(tbl: TaintTable, def: DefId) -> Digest = taint_table_def_summary(tbl, def).digest;
+
+/// Returns `true` iff any error-severity taint violation was emitted in [tbl].
+///
+/// ## Params
+/// - [tbl]: Unit taint table.
+///
+/// ## Returns
+/// `true` when diagnostics contain errors.
+taint_table_has_errors(tbl: TaintTable) -> bool = diag_bag_has_errors(tbl.diags);
+
+/// Returns total live sanitizer call sites counted across [tbl]'s audit table.
+///
+/// ## Params
+/// - [tbl]: Unit taint table.
+///
+/// ## Returns
+/// Total sanitizer invocation count.
+taint_table_total_sanitizer_calls(tbl: TaintTable) -> int = loop i {
+  initial .tot = 0;
+  while i < tbl.sanitizers.len;
+  s = tbl.sanitizers[i]
+    else #outOfBounds -> SanitizerAuditEntry(
+      def_id: #none,
+      name: "",
+      span: span_synthetic(),
+      observed_input_taint: taint_set_clean(),
+      output_taint: taint_set_clean(),
+      call_count: 0,
+      is_prelude: false,
+    );
+  tot' = tot + s.call_count;
+}.tot;
+
+/// Convenience entry point running dead-branch-excluded taint analysis directly on a [TypedUnitCtx].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Checked typed unit context.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Populated [TaintTable].
+check_typed_unit_taint(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+) -> TaintTable = analyze_unit_taint(ast, top_decls, resolved, typed.selected_calls, typed.effects, interner);
+
+/// Publishes quiescent taint summaries from [table] into `effects.def_facts` in canonical `DefId` order.
+///
+/// ## Params
+/// - [table]: Unit taint table.
+/// - [effects]: Effect table to update.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `(next_effects, next_interner)` pair.
+publish_taint_summaries_into_effects(table: TaintTable, effects: EffectTable, interner: StringInterner) -> (
+  EffectTable,
+  StringInterner,
+) {
+  raw_ids = loop i {
+    initial .ids: [int] = [];
+    while i < table.def_summary_keys.len;
+    ids' = ids.push((table.def_summary_keys[i] else #outOfBounds -> DefId(raw: 0)).raw);
+  }.ids;
+  sorted_ids = s1_sort_dedup_ints(raw_ids);
+  run = loop i {
+    initial .eff = effects;
+    initial .inter = interner;
+    while i < sorted_ids.len;
+    def = DefId(raw: sorted_ids[i] else #outOfBounds -> 0);
+    sum = taint_table_def_summary(table, def);
+    if !taint_summary_is_clean(sum) || !taint_set_is_clean(sum.secret_taint) {
+      cur_facts = effect_table_def_facts(eff, def);
+      (inter2, merged) = taint_summary_merge_into_fact_summary(sum, table.lattice, inter, cur_facts);
+      eff' = eff with { def_facts = eff.def_facts.set(def.raw, merged) };
+      inter' = inter2;
+    };
+  };
+  (run.eff, run.inter)
+}
+
+/// Re-exports standard taint analysis entry point for facade callers.
+taint_analyze_unit(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  selected_calls: Map(int, DefId) | #none,
+  effects: EffectTable,
+  interner: StringInterner,
+) -> TaintTable = analyze_unit_taint(ast, top_decls, resolved, selected_calls, effects, interner);
+
+/// Re-exports configured taint analysis entry point for facade callers.
+taint_analyze_unit_with_config(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  selected_calls: Map(int, DefId) | #none,
+  effects: EffectTable,
+  interner: StringInterner,
+  config: TaintConfig,
+) -> TaintTable = analyze_unit_taint_with_config(
+  ast,
+  top_decls,
+  resolved,
+  selected_calls,
+  effects,
+  interner,
+  config,
+);
+
+/// Re-exports external source taint classifier for facade callers.
+taint_direct_external_source(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  effects: EffectTable,
+  port_defs: Set(int),
+  eid: ExprId,
+  interner: StringInterner,
+) -> TaintSet = direct_external_source_taint(ast, resolved, effects, port_defs, eid, interner);
+
+/// Re-exports `without taint(...)` rejection helper for facade callers.
+taint_check_without_rejected(
+  label_name: Utf8String,
+  on_type: bool,
+  span: Span,
+) = check_taint_without_rejected(label_name, on_type, span);
+
+/// Re-exports standard lattice constructor for facade callers.
+taint_standard_lattice() -> TaintLattice = taint_lattice_standard();
+
+/// Re-exports standard config constructor for facade callers.
+taint_standard_config() -> TaintConfig = taint_config_standard();

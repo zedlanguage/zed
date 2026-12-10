@@ -1,0 +1,417 @@
+//! Lattice algebra for `#exact < #ieee < #approx(relErr, absErr) < #quantized`, `inexact(b)` view, `without`
+//! rejection, provenance origin DAG arena, and `domains` exactness proofs (`design/04-05 §3.1`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/lattice.rs
+
+import check.inexact.lattice_a.{
+  OriginArena,
+  OriginId,
+  PrecisionLevel,
+  e_precision_non_removable,
+  ord_is_le,
+  origin_arena_new,
+};
+
+import check.shared_s1.error_bounds_a.{NumericCarrier, is_exact_const_in_carrier, pow2_int};
+
+import check.shared_s1.facet_ops_a.{apply_without_checked};
+
+import check.shared_s1.lit.{parse_rat_lit};
+
+import check.shared_s1.rat_fmt.{nrat_or_zero};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import domains.interval.{Interval, iv_add, iv_hi, iv_lo, iv_mul, iv_sub};
+
+import domains.units.parse_num_utf8.{str_starts_with};
+
+import intern.interner.{SymId};
+
+import num.int.{Int, int_abs, int_bit_len, int_cmp, int_eq, int_from_zed, int_mul, int_neg, int_one, int_sub};
+
+import num.rat.{
+  Rat,
+  rat_abs,
+  rat_cmp,
+  rat_from_int,
+  rat_is_negative,
+  rat_is_positive,
+  rat_is_zero,
+  rat_mul,
+  rat_neg,
+  rat_new,
+  rat_zero,
+};
+
+import span.types.{Span};
+
+import types.facet.arg.{FacetArg};
+
+import types.facet.facet_set.{facet_set_new};
+
+import types.facet.registry.{FacetRegistry, facet_registry_get_by_name};
+
+import types.float_domain.{FloatKind};
+
+/// Quiescent per-function precision summary propagated across live call-graph SCCs.
+///
+/// ## Fields
+/// - [return_level]: Baseline precision returned independently of caller arguments.
+/// - [return_origin]: Optional origin handle.
+/// - [returns_float]: `true` when callable returns a float carrier.
+/// - [param_names]: Formal parameter names in slot order (`#none` for receiver `this`).
+/// - [propagates_param]: Per-slot flag indicating flow from parameter to return.
+/// - [param_constraints]: Per-slot declared upper-bound precision cap.
+/// - [return_constraint]: Declared return upper-bound precision cap.
+struct PrecisionSummary {
+  return_level: PrecisionLevel,
+  return_origin: OriginId | #none,
+  returns_float: bool,
+  param_names: [SymId | #none],
+  propagates_param: [bool],
+  param_constraints: [PrecisionLevel | #none],
+  return_constraint: PrecisionLevel | #none,
+}
+
+/// Unit-wide precision-contamination analysis table with $O(1)$ expression and definition queries.
+///
+/// ## Fields
+/// - [expr_precision]: Map from `ExprId` to `PrecisionLevel`.
+/// - [def_precision]: Map from `DefId.raw` to `PrecisionLevel`.
+/// - [def_summaries]: Map from `DefId.raw` to `PrecisionSummary`.
+/// - [origins]: Provenance DAG arena.
+/// - [diagnostics]: Structured errors and unconditional warnings.
+/// - [error_count]: Error diagnostic count.
+/// - [warning_count]: Warning diagnostic count.
+struct PrecisionTable {
+  expr_precision: Map(int, PrecisionLevel),
+  def_precision: Map(int, PrecisionLevel),
+  def_summaries: Map(int, PrecisionSummary),
+  origins: OriginArena,
+  diagnostics: [DiagDoc],
+  error_count: int,
+  warning_count: int,
+}
+
+/// Creates an empty [PrecisionTable].
+///
+/// ## Returns
+/// Fresh empty table.
+precision_table_new() -> PrecisionTable = PrecisionTable(
+  expr_precision: Map(),
+  def_precision: Map(),
+  def_summaries: Map(),
+  origins: origin_arena_new(),
+  diagnostics: [],
+  error_count: 0,
+  warning_count: 0,
+);
+
+/// Returns inferred `PrecisionLevel` for expression [expr_id] in $O(1)$ (`#exact` if absent).
+///
+/// ## Params
+/// - [tbl]: Precision table.
+/// - [expr_id]: Expression handle.
+///
+/// ## Returns
+/// `PrecisionLevel`.
+precision_table_expr_level(tbl: PrecisionTable, expr_id: int) -> PrecisionLevel = tbl.expr_precision.get(
+  expr_id,
+)
+  else #notFound -> #exact;
+
+/// Returns inferred `PrecisionLevel` for definition [def_raw] in $O(1)$ (`#exact` if absent).
+///
+/// ## Params
+/// - [tbl]: Precision table.
+/// - [def_raw]: Raw `DefId`.
+///
+/// ## Returns
+/// `PrecisionLevel`.
+precision_table_def_level(tbl: PrecisionTable, def_raw: int) -> PrecisionLevel = tbl.def_precision.get(
+  def_raw,
+)
+  else #notFound -> #exact;
+
+/// Binary arithmetic operations eligible for exact-integer-range proof (`§3.1.2`).
+///
+/// ## Variants
+/// - [#add], [#sub], [#mul].
+type ExactIntBinOp = #add | #sub | #mul;
+
+/// Maps `FloatKind` to `NumericCarrier`.
+///
+/// ## Params
+/// - [kind]: Float precision kind.
+///
+/// ## Returns
+/// Corresponding `NumericCarrier`.
+float_kind_to_carrier(kind: FloatKind) -> NumericCarrier = match kind {
+  #f16 -> #f16,
+  #bf16 -> #bf16,
+  #f32 -> #f32,
+  #f64 -> #f64,
+};
+
+/// Exact integer significand limit $2^p$ for `f64`/`f32`/`f16`/`bf16` (`§3.1.2`).
+///
+/// ## Params
+/// - [kind]: Float kind.
+///
+/// ## Returns
+/// Exact `Int` equal to $2^p$.
+exact_int_limit(kind: FloatKind) -> Int = match kind {
+  #f64 -> pow2_int(53),
+  #f32 -> pow2_int(24),
+  #f16 -> pow2_int(11),
+  #bf16 -> pow2_int(8),
+};
+
+/// Proves whether converting integer interval [iv] to float [kind] is exact (`iv <= [-2^p, +2^p]`).
+///
+/// ## Params
+/// - [iv]: Static integer interval.
+/// - [kind]: Target float kind.
+///
+/// ## Returns
+/// `true` iff every integer in [iv] is exactly representable in [kind].
+is_int_cast_proved_exact(iv: Interval, kind: FloatKind) -> bool = match iv_lo(iv) {
+  #finite(lo) -> match iv_hi(iv) {
+    #finite(hi) -> {
+      lim = exact_int_limit(kind);
+      ord_is_le(int_cmp(int_neg(lim), int_from_zed(lo))) && ord_is_le(int_cmp(int_from_zed(hi), lim))
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Proves whether `+`, `-`, or `*` of two integer intervals stays exact in [kind] (`§3.1.2`).
+///
+/// ## Params
+/// - [op]: Binary integer op.
+/// - [lhs]: Left interval.
+/// - [rhs]: Right interval.
+/// - [kind]: Target float kind.
+///
+/// ## Returns
+/// `true` iff result fits within $\pm 2^p$.
+is_int_op_proved_exact(op: ExactIntBinOp, lhs: Interval, rhs: Interval, kind: FloatKind) -> bool {
+  res = match op { #add -> iv_add(lhs, rhs), #sub -> iv_sub(lhs, rhs), #mul -> iv_mul(lhs, rhs) };
+  is_int_cast_proved_exact(res, kind)
+}
+
+/// Proves whether converting exact rational [r] to float [kind] is exact (`§3.1.2`).
+///
+/// ## Params
+/// - [r]: Exact rational.
+/// - [kind]: Target float kind.
+///
+/// ## Returns
+/// `true` when exactly representable.
+is_rat_cast_proved_exact(r: Rat, kind: FloatKind) -> bool = is_exact_const_in_carrier(
+  r,
+  float_kind_to_carrier(kind),
+);
+
+/// Recognizes an exact power of two $\pm 2^k$, returning `k` or `#none`.
+///
+/// ## Params
+/// - [r]: Exact rational.
+///
+/// ## Returns
+/// Signed integer exponent `k` or `#none`.
+is_exact_pow2_rat(r: Rat) -> int | #none = if rat_is_zero(r) { #none } else {
+  an = int_abs(r.num);
+  if int_eq(r.den, int_one()) {
+    bits = int_bit_len(an);
+    if bits == 0 || bits > 2048 { #none } else {
+      k = bits - 1;
+      if int_eq(an, pow2_int(k)) then k else #none
+    }
+  } else if int_eq(an, int_one()) {
+    bits = int_bit_len(r.den);
+    if bits == 0 || bits > 2048 { #none } else {
+      k = bits - 1;
+      if int_eq(r.den, pow2_int(k)) then 0 - k else #none
+    }
+  } else { #none }
+};
+
+/// Returns `(min_normal, max_finite)` exact rational bounds for float [kind].
+///
+/// ## Params
+/// - [kind]: Float kind.
+///
+/// ## Returns
+/// Pair `(min_normal, max_finite)`.
+local carrier_normal_bounds(kind: FloatKind) -> (Rat, Rat) = match kind {
+  #f16 -> (nrat_or_zero(rat_new(int_one(), pow2_int(14))), rat_from_int(int_from_zed(65504))),
+  #bf16 -> (
+    nrat_or_zero(rat_new(int_one(), pow2_int(126))),
+    rat_from_int(int_mul(int_from_zed(255), pow2_int(120))),
+  ),
+  #f32 -> (
+    nrat_or_zero(rat_new(int_one(), pow2_int(126))),
+    rat_from_int(int_mul(int_sub(pow2_int(24), int_one()), pow2_int(104))),
+  ),
+  #f64 -> (
+    nrat_or_zero(rat_new(int_one(), pow2_int(1022))),
+    rat_from_int(int_mul(int_sub(pow2_int(53), int_one()), pow2_int(971))),
+  ),
+};
+
+/// Proves whether scaling `[lhs_lo, lhs_hi]` by $\pm 2^{\text{scale\_exp}}$ stays normal/zero (`§3.1.2`).
+///
+/// ## Params
+/// - [lhs_lo]: Lower finite endpoint.
+/// - [lhs_hi]: Upper finite endpoint.
+/// - [scale_exp]: Power-of-two exponent.
+/// - [is_div]: `true` for division, `false` for multiplication.
+/// - [kind]: Target float kind.
+///
+/// ## Returns
+/// `true` when exact without subnormal rounding or overflow.
+is_pow2_scale_proved_exact(
+  lhs_lo: Rat,
+  lhs_hi: Rat,
+  scale_exp: int,
+  is_div: bool,
+  kind: FloatKind,
+) -> bool = if !ord_is_le(rat_cmp(lhs_lo, lhs_hi)) { false } else if rat_is_zero(lhs_lo)
+  && rat_is_zero(lhs_hi) { true } else if !rat_is_positive(lhs_lo) && !rat_is_negative(lhs_hi) {
+  false
+} else {
+  eff = if is_div then 0 - scale_exp else scale_exp;
+  if abs(eff) > 2048 { false } else {
+    factor = if eff >= 0 { rat_from_int(pow2_int(eff)) } else {
+      nrat_or_zero(rat_new(int_one(), pow2_int(0 - eff)))
+    };
+    aa = rat_abs(lhs_lo);
+    ab = rat_abs(lhs_hi);
+    (mn, mx) = if ord_is_le(rat_cmp(aa, ab)) then (aa, ab) else (ab, aa);
+    (min_n, max_f) = carrier_normal_bounds(kind);
+    ord_is_le(rat_cmp(min_n, rat_mul(mn, factor))) && ord_is_le(rat_cmp(rat_mul(mx, factor), max_f))
+  }
+};
+
+/// Proves Sterbenz's lemma ($b/2 \le a \le 2b$ or symmetric negative) across two intervals (`§3.1.2`).
+///
+/// ## Params
+/// - [a_lo], [a_hi]: Endpoints of `a`.
+/// - [b_lo], [b_hi]: Endpoints of `b`.
+///
+/// ## Returns
+/// `true` iff `a - b` is exact by Sterbenz's lemma.
+is_sterbenz_exact(a_lo: Rat, a_hi: Rat, b_lo: Rat, b_hi: Rat) -> bool = if !ord_is_le(rat_cmp(a_lo, a_hi))
+  || !ord_is_le(rat_cmp(b_lo, b_hi)) { false } else {
+  two = rat_from_int(int_from_zed(2));
+  if rat_is_positive(a_lo) && rat_is_positive(b_lo) {
+    ord_is_le(rat_cmp(b_hi, rat_mul(a_lo, two))) && ord_is_le(rat_cmp(a_hi, rat_mul(b_lo, two)))
+  } else if rat_is_negative(a_hi) && rat_is_negative(b_hi) {
+    ord_is_le(rat_cmp(rat_neg(b_lo), rat_mul(rat_neg(a_hi), two)))
+      && ord_is_le(rat_cmp(rat_neg(a_lo), rat_mul(rat_neg(b_hi), two)))
+  } else { false }
+};
+
+/// Returns `true` iff [name] is an exact sign/magnitude/min/max operation (`§3.1.2`).
+///
+/// ## Params
+/// - [name]: Function name.
+///
+/// ## Returns
+/// `true` for `abs`, `copySign`, `min`, `max`, `minNum`, `maxNum`.
+is_unary_or_minmax_exact(name: Utf8String) -> bool = match name {
+  "abs" -> true,
+  "copySign" -> true,
+  "min" -> true,
+  "max" -> true,
+  "minNum" -> true,
+  "maxNum" -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff float conversion `from -> to` is an exact widening or identity cast (`§3.1.2`).
+///
+/// ## Params
+/// - [from]: Source float kind.
+/// - [to]: Destination float kind.
+///
+/// ## Returns
+/// `true` for exact widening/identity casts (`f16 <-> bf16` is `false`).
+is_widening_float_cast(from: FloatKind, to: FloatKind) -> bool = match (from, to) {
+  (#f16, #f16) -> true,
+  (#f16, #f32) -> true,
+  (#f16, #f64) -> true,
+  (#bf16, #bf16) -> true,
+  (#bf16, #f32) -> true,
+  (#bf16, #f64) -> true,
+  (#f32, #f32) -> true,
+  (#f32, #f64) -> true,
+  (#f64, #f64) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [name] is one of the exact rounding-to-integer functions (`§3.1.3`, `§3.2`).
+///
+/// ## Params
+/// - [name]: Function name.
+///
+/// ## Returns
+/// `true` for `round`, `floor`, `ceil`, `trunc`, `awayFromZero`.
+is_rounding_fn_name(name: Utf8String) -> bool = match name {
+  "round" -> true,
+  "floor" -> true,
+  "ceil" -> true,
+  "trunc" -> true,
+  "awayFromZero" -> true,
+  _ -> false,
+};
+
+/// Parses a surface decimal/scientific float literal into an exact `Rat`.
+///
+/// ## Params
+/// - [raw]: Float literal lexeme.
+///
+/// ## Returns
+/// Exact `Rat` or `#none`.
+parse_decimal_rat_exact(raw: Utf8String) -> Rat | #none = if str_starts_with(raw, "-") {
+  parse_rat_lit(raw.slice(1, raw.byte_len), true)
+} else if str_starts_with(raw, "+") { parse_rat_lit(raw.slice(1, raw.byte_len), false) } else {
+  parse_rat_lit(raw, false)
+};
+
+/// Rejects `without inexact(...)` and `without precision(...)` unconditionally (`§3.1.3`).
+///
+/// ## Params
+/// - [reg]: Active `FacetRegistry`.
+/// - [facet_name]: `"inexact"` or `"precision"`.
+/// - [arg]: Removal argument.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc` (`E_PRECISION_NON_REMOVABLE`).
+check_without_precision_rejected(
+  reg: FacetRegistry,
+  facet_name: Utf8String,
+  arg: FacetArg,
+  span: Span,
+) -> DiagDoc {
+  _chk = match facet_registry_get_by_name(reg, facet_name) {
+    #none -> #ok(facet_set_new()),
+    def -> apply_without_checked(reg, facet_set_new(), def.id, arg, false, span),
+  };
+  diag_with_note(
+    diag_error(
+      e_precision_non_removable(),
+      span,
+      "`without "
+        ++ facet_name
+        ++ "(...)` is forbidden: `"
+        ++ facet_name
+        ++ "` is a non-removable flow facet",
+    ),
+    "only `units`, `names`, and `order` set `removable: true`; compute in `int` or `rat` to stay `#exact`",
+  )
+}

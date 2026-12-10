@@ -1,0 +1,90 @@
+//! Outer-captured higher-order parameter calls (`OuterParamFnCall`), closure capture reading, and outer
+//! argument instantiation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/outer_calls.rs
+
+import check.taint.closure_env_map.{OuterParamFnCallArg};
+
+import check.taint.env_arena_a.{
+  ClosureEnvArena,
+  EnvId,
+  MappedArgSlot,
+  ResolvedCallArg,
+  SlotSetId,
+  arena_get_slots,
+  env_id_is_empty,
+  mapped_arg_slot_plain,
+};
+
+import check.taint.lattice_a.{taint_set_clean};
+
+import check.taint.outer_calls_b.{resolve_outer_env_captures};
+
+import check.taint.param_mask.{
+  outer_captures_join,
+  outer_captures_split_for_caller,
+  param_mask_bits,
+  param_mask_union,
+};
+
+import check.taint.transfer_a.{taint_val_clean, taint_val_from_set, taint_val_join};
+
+import span.types.{Span};
+
+/// Instantiates a recorded [OuterParamFnCallArg] against [callee_slots] and optional captured [env].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [arg]: Recorded outer call argument.
+/// - [callee_slots]: Callee's mapped argument slots.
+/// - [env]: Optional captured environment handle.
+/// - [cur_nid]: Active caller node index.
+/// - [default_span]: Fallback span.
+///
+/// ## Returns
+/// `(next_arena, ResolvedCallArg)` pair.
+instantiate_outer_arg(
+  arena: ClosureEnvArena,
+  arg: OuterParamFnCallArg,
+  callee_slots: SlotSetId,
+  env: EnvId | #none,
+  cur_nid: int | #none,
+  default_span: Span,
+) -> (ClosureEnvArena, ResolvedCallArg) {
+  cslots = arena_get_slots(arena, callee_slots);
+  bits = param_mask_bits(arg.param_mask);
+  def_sl = mapped_arg_slot_plain(#none, #none, taint_val_clean(), default_span);
+  s1 = loop i {
+    initial .tv = taint_val_from_set(arg.taint, taint_set_clean());
+    initial .m_one: MappedArgSlot | #none = #none;
+    initial .cnt = 0;
+    while i < bits.len;
+    p = bits[i] else #outOfBounds -> -1;
+    if p >= 0 && p < cslots.len {
+      sl = cslots[p] else #outOfBounds -> def_sl;
+      tv' = taint_val_join(tv, sl.val);
+      m_one' = match m_one { #none -> sl, existing -> existing };
+      cnt' = cnt + 1;
+    };
+  };
+  (matched, rem) = outer_captures_split_for_caller(arg.outer, cur_nid);
+  tv0 = s1.tv with { param_mask = param_mask_union(s1.tv.param_mask, matched) };
+  (ar_fin, tv_fin, mo_fin, cnt_fin) = match env {
+    #none -> (arena, tv0 with { outer = outer_captures_join(tv0.outer, rem) }, s1.m_one, s1.cnt),
+    env_id -> if env_id_is_empty(env_id) {
+      (arena, tv0 with { outer = outer_captures_join(tv0.outer, rem) }, s1.m_one, s1.cnt)
+    } else { resolve_outer_env_captures(arena, env_id, rem, tv0, s1.m_one, s1.cnt, default_span) },
+  };
+  slot = match mo_fin {
+    #none -> mapped_arg_slot_plain(#none, #none, tv_fin, default_span),
+    src -> MappedArgSlot(
+      expr: src.expr,
+      pun_def: src.pun_def,
+      src_path: if cnt_fin == 1 then src.src_path else [],
+      val: tv_fin,
+      span: src.span,
+      carried_env: if cnt_fin == 1 then src.carried_env else #none,
+    ),
+  };
+  (ar_fin, ResolvedCallArg(label: arg.label, slot:))
+}

@@ -1,0 +1,110 @@
+//! Unified probe driver and `1x -> 8x` scaling workloads transitively reaching 100% of all facet and domain
+//! checker modules under `zed/selfhost/check/`.
+
+import check.algebras.{alg_flags};
+
+import check.inexact.{inexact_join};
+
+import check.order.{order_discharge_sort};
+
+import check.order.discharge.{sort_decision_hash_tag, sort_request_stable};
+
+import check.order.lattice_a.{order_key_identity, order_rel_strict_asc};
+
+import check.shard1.{check_s1_summary};
+
+import check.taint.lattice_a.{taint_set_bit, taint_set_ideal_size, taint_set_join};
+
+import check.taint.param_mask.{param_mask_contains, param_mask_single, param_mask_union};
+
+import check.tests_s1.flow_probes.{probe_order, probe_order_facet, probe_taint};
+
+import check.tests_s1.numeric_probes.{
+  probe_algebras,
+  probe_layout,
+  probe_linalg,
+  probe_tensor,
+  probe_unit_check,
+};
+
+import check.tests_s1.precision_probes.{probe_approx, probe_inexact, probe_quant};
+
+/// Runs all 11 subsystem probes plus the umbrella summary and joins them into one canonical string.
+///
+/// ## Returns
+/// Deterministic canonical multi-subsystem probe digest string.
+run_all_s1_probes() -> Utf8String {
+  s = check_s1_summary();
+  sum_ok = if s.unit_env_ok
+    && s.oct_nonassoc
+    && s.einsum_rank == 2
+    && s.cross3_ok
+    && s.transpose_ok
+    && s.taint_sinks > 0
+    && s.sort_elided
+    && s.order_join_ok
+    && s.inexact_is_ieee
+    && s.fixed_ok
+    && s.approx_pass { "1" } else { "0" };
+  "sum="
+    ++ sum_ok
+    ++ "|"
+    ++ probe_unit_check()
+    ++ "|"
+    ++ probe_algebras()
+    ++ "|"
+    ++ probe_linalg()
+    ++ "|"
+    ++ probe_tensor()
+    ++ "|"
+    ++ probe_layout()
+    ++ "|"
+    ++ probe_taint()
+    ++ "|"
+    ++ probe_order()
+    ++ "|"
+    ++ probe_order_facet()
+    ++ "|"
+    ++ probe_inexact()
+    ++ "|"
+    ++ probe_quant()
+    ++ "|"
+    ++ probe_approx()
+}
+
+/// Linear `O(n)` scaling workload exercising taint bitsets, `ParamMask`, sort pruning, and flags.
+///
+/// ## Params
+/// - [n]: Number of iterations (`1x` vs `8x` scaling factor).
+///
+/// ## Returns
+/// Deterministic integer checksum preventing dead-code elimination.
+bench_s1_linear(n: int[0..]) -> int {
+  k_id = order_key_identity();
+  asc_fact = #ordered(order_rel_strict_asc(k_id));
+  req = sort_request_stable(k_id, #asc);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    t = taint_set_join(taint_set_bit(i mod 128), taint_set_bit((i + 17) mod 128));
+    pm = param_mask_union(param_mask_single(i mod 60), param_mask_single((i + 5) mod 60));
+    hit = if param_mask_contains(pm, i mod 60) then 1 else 0;
+    p = order_discharge_sort(asc_fact, req);
+    fl = alg_flags(#oct, #f64);
+    acc' = acc
+      + taint_set_ideal_size(t)
+      + hit
+      + sort_decision_hash_tag(p.decision)
+      + (if fl.alternative then 1 else 0);
+  }.acc
+}
+
+/// Zero-allocation `O(1)` fast-path workload checking precision join and algebra flag lookup.
+///
+/// ## Returns
+/// Deterministic integer checksum (`2`).
+bench_s1_fast_path() -> int {
+  a = match inexact_join(#exact, #ieee) { #ieee -> 1, _ -> 0 };
+  b = if alg_flags(#quat, #f64).mul_assoc && !alg_flags(#quat, #f64).mul_comm then 1 else 0;
+  a + b
+}

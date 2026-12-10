@@ -1,0 +1,443 @@
+//! Surface Zed AST unit-facet bridge (`syntax.ast.AstArena`), auditing `with units(...)`,
+//! `with assumedUnits(...)`, `@units(...)`, and `@assumedUnits(...)` across every declaration, type,
+//! statement, and expression node (`§2.3`, `§4.2`, `§4.6`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/ast_bridge.rs
+
+import check.shared_s1.facet_ops_a.{e_facet_invalid_without, validate_and_resolve_attachment};
+
+import check.unit_check.ast_bridge_walk_a.{AstWorkQueues};
+
+import check.unit_check.attach.{UnitDeclAnnotation, check_decl_unit_spec, check_without_units};
+
+import check.unit_check.model.{unit_env_resolve_text};
+
+import check.unit_check.model_a.{
+  AssumedUnitPosition,
+  UnitCheckEnv,
+  e_unit_duplicate_conflict,
+  e_unit_invalid_text,
+  qty_strict,
+};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units.ext_intern as unit_it_m;
+
+import domains.units.parse_num_utf8.{str_ends_with, str_starts_with};
+
+import domains.units.types.{Unit};
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+import types.arena_ctors.{arena_func};
+
+import types.arena_node.{TypeArena};
+
+import types.facet.registry.{facet_registry_get_by_id, facet_registry_id_by_name};
+
+import types.facet.target.{facet_target_function};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Summary produced by `check_ast_unit_annotations` over a parsed Zed module.
+///
+/// ## Fields
+/// - [checked_facets]: Total `units(...)` and `assumedUnits(...)` facets validated.
+/// - [forwarded_result_units]: Number of `@units(...)` annotations forwarded to function results (`§2.3.2`).
+/// - [resolved_units]: Resolved canonical units encountered in declaration order.
+/// - [diagnostics]: Diagnostics collected across the AST.
+struct AstUnitCheckReport {
+  checked_facets: int,
+  forwarded_result_units: int,
+  resolved_units: [Unit],
+  diagnostics: [DiagDoc],
+}
+
+/// Creates an empty [AstUnitCheckReport].
+///
+/// ## Returns
+/// Fresh empty report.
+ast_unit_report_empty() -> AstUnitCheckReport = AstUnitCheckReport(
+  checked_facets: 0,
+  forwarded_result_units: 0,
+  resolved_units: [],
+  diagnostics: [],
+);
+
+/// Mutable-by-value state threaded through the iterative surface AST unit walker.
+///
+/// ## Fields
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [report]: Accumulated check report.
+/// - [queues]: Pending decl/type/expr work queues.
+struct AstUnitWalker {
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  report: AstUnitCheckReport,
+  queues: AstWorkQueues,
+}
+
+/// Unescapes `\"` and `\\` pairs inside a string literal interior.
+///
+/// ## Params
+/// - [s]: Interior string text.
+///
+/// ## Returns
+/// Unescaped UTF-8 string.
+local unescape_basic_str(s: Utf8String) -> Utf8String = loop {
+  initial i = 0;
+  initial .out = "";
+  while i < s.byte_len;
+  b = s.byte_at(i) else #outOfBounds -> 0;
+  if b == 92 && i + 1 < s.byte_len {
+    b2 = s.byte_at(i + 1) else #outOfBounds -> 0;
+    if b2 == 34 || b2 == 92 {
+      out' = out ++ s.slice(i + 1, i + 2);
+      i' = i + 2;
+    } else {
+      out' = out ++ s.slice(i, i + 1);
+      i' = i + 1;
+    };
+  } else {
+    out' = out ++ s.slice(i, i + 1);
+    i' = i + 1;
+  };
+}.out;
+
+/// Strips outer quotes and unescapes `\"` / `\\` from a single string literal call argument.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [args]: Call argument list.
+/// - [ast_it]: AST string interner.
+///
+/// ## Returns
+/// Unescaped string text, or `#none` when not a single string literal argument.
+extract_single_str_arg(ast: AstArena, args: [CallArg], ast_it: AstInterner) -> Utf8String
+  | #none = if args.len != 1 { #none } else {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  arg0 = args[0] else #outOfBounds -> def_a;
+  match arg0.value {
+    #none -> #none,
+    val_id -> match arena_expr(ast, val_id) {
+      #string(sym) -> match interner_resolve(ast_it, sym) {
+        #none -> #none,
+        raw -> {
+          inner = if raw.byte_len >= 2 && str_starts_with(raw, "\"") && str_ends_with(raw, "\"") {
+            raw.slice(1, raw.byte_len - 1)
+          } else { raw };
+          unescape_basic_str(inner)
+        },
+      },
+      _ -> #none,
+    },
+  }
+};
+
+/// Validates one `(units_text, assumed_units_text)` pair at [pos] and records units or diagnostics.
+///
+/// ## Params
+/// - [w]: Current walker state.
+/// - [u_txt]: Optional `units(...)` text.
+/// - [a_txt]: Optional `assumedUnits(...)` text.
+/// - [pos]: Syntactic `AssumedUnitPosition`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Updated [AstUnitWalker].
+record_decl_unit_pair(
+  w: AstUnitWalker,
+  u_txt: Utf8String | #none,
+  a_txt: Utf8String | #none,
+  pos: AssumedUnitPosition,
+  span: Span,
+) -> AstUnitWalker {
+  spec = UnitDeclAnnotation(units_text: u_txt, assumed_units_text: a_txt, position: pos, span:);
+  match check_decl_unit_spec(w.env, spec, w.unit_it) {
+    #err(d) -> w with { report = w.report with { diagnostics = w.report.diagnostics.push(d) } },
+    #ok(res) -> {
+      (env1, it1, g_opt) = res;
+      ru = match g_opt { #none -> w.report.resolved_units, g -> w.report.resolved_units.push(g.unit) };
+      w with { env = env1, unit_it = it1, report = w.report with { resolved_units = ru } }
+    },
+  }
+}
+
+/// Checks if `units` can forward from a function declaration to its result type (`§2.3.2`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [ty_arena]: Type arena template.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `true` iff `validate_and_resolve_attachment` accepts forwarding.
+local can_forward_units_to_fn_result(
+  env: UnitCheckEnv,
+  ty_arena: TypeArena,
+  span: Span,
+) -> bool = match facet_registry_id_by_name(env.facets, "units") {
+  #none -> false,
+  fid -> {
+    fn_out = arena_func(ty_arena, [ty_arena.f64_ty], ty_arena.f64_ty);
+    match validate_and_resolve_attachment(
+      env.facets,
+      fn_out.arena,
+      fid,
+      facet_target_function(),
+      fn_out.id,
+      span,
+    ) {
+      #ok(_) -> true,
+      #err(_) -> false,
+    }
+  },
+};
+
+/// Emits `E_UNIT_DUPLICATE_CONFLICT` when [prev] differs from [txt].
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [prev]: Previous slot value.
+/// - [txt]: New unit text.
+/// - [facet_name]: `"units"` or `"assumedUnits"`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Updated [AstUnitWalker].
+local record_slot_conflict(
+  w: AstUnitWalker,
+  prev: Utf8String | #none,
+  txt: Utf8String,
+  facet_name: Utf8String,
+  span: Span,
+) -> AstUnitWalker = match prev {
+  #none -> w,
+  p -> if p != txt {
+    d = diag_error(
+      e_unit_duplicate_conflict(),
+      span,
+      "conflicting `" ++ facet_name ++ "` facts: `" ++ p ++ "` vs `" ++ txt ++ "`",
+    );
+    w with { report = w.report with { diagnostics = w.report.diagnostics.push(d) } }
+  } else { w },
+};
+
+/// Audits declaration-level `@units(...)` / `@assumedUnits(...)` annotations on [inner].
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST string interner.
+/// - [annots]: Leading annotations.
+/// - [inner]: Annotated declaration handle.
+/// - [ty_arena]: Template type arena.
+///
+/// ## Returns
+/// Updated [AstUnitWalker].
+check_decl_annots(
+  w: AstUnitWalker,
+  ast: AstArena,
+  ast_it: AstInterner,
+  annots: [Annot],
+  inner: DeclId,
+  ty_arena: TypeArena,
+) -> AstUnitWalker {
+  is_fn = match arena_decl(ast, inner) { #function(_) -> true, #method(_) -> true, _ -> false };
+  def_sp = match arena_decl_span(ast, inner) { #none -> span_synthetic(), s -> s };
+  def_ann = Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+  scan = loop i {
+    initial .cur = w;
+    initial .u_txt: Utf8String | #none = #none;
+    initial .a_txt: Utf8String | #none = #none;
+    initial .fsp = def_sp;
+    while i < annots.len;
+    a = annots[i] else #outOfBounds -> def_ann;
+    name = match interner_resolve(ast_it, a.name) { #none -> "", s -> s };
+    if name == "units" || name == "assumedUnits" {
+      fsp' = a.span;
+      c1 = cur with { report = cur.report with { checked_facets = cur.report.checked_facets + 1 } };
+      match extract_single_str_arg(ast, a.args, ast_it) {
+        #none -> {
+          d = diag_error(
+            e_unit_invalid_text(),
+            a.span,
+            "`@" ++ name ++ "(...)` requires a single compile-time string literal `UnitText`",
+          );
+          cur' = c1 with { report = c1.report with { diagnostics = c1.report.diagnostics.push(d) } };
+        },
+        txt -> if name == "units" {
+          fwd_inc = if is_fn && can_forward_units_to_fn_result(c1.env, ty_arena, a.span) then 1 else 0;
+          c2 = c1 with {
+            report = c1.report with { forwarded_result_units = c1.report.forwarded_result_units + fwd_inc },
+          };
+          cur' = record_slot_conflict(c2, u_txt, txt, "units", a.span);
+          u_txt' = txt;
+        } else {
+          cur' = record_slot_conflict(c1, a_txt, txt, "assumedUnits", a.span);
+          a_txt' = txt;
+        },
+      };
+    };
+  };
+  pos: AssumedUnitPosition = if is_fn then #resultType else #localBinding;
+  record_decl_unit_pair(scan.cur, scan.u_txt, scan.a_txt, pos, scan.fsp)
+}
+
+/// Audits type-attached `with units(...)` / `with assumedUnits(...)` clauses at [pos].
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST string interner.
+/// - [facets]: Type facet list.
+/// - [pos]: Syntactic position.
+///
+/// ## Returns
+/// Updated [AstUnitWalker].
+check_type_facets_slice(
+  w: AstUnitWalker,
+  ast: AstArena,
+  ast_it: AstInterner,
+  facets: [TypeFacet],
+  pos: AssumedUnitPosition,
+) -> AstUnitWalker {
+  def_f = TypeFacet(facet: SymId(raw: 0), args: [], span: span_synthetic());
+  scan = loop i {
+    initial .cur = w;
+    initial .u_txt: Utf8String | #none = #none;
+    initial .a_txt: Utf8String | #none = #none;
+    initial .sp = span_synthetic();
+    while i < facets.len;
+    f = facets[i] else #outOfBounds -> def_f;
+    name = match interner_resolve(ast_it, f.facet) { #none -> "", s -> s };
+    if name == "units" || name == "assumedUnits" {
+      sp' = f.span;
+      c1 = cur with { report = cur.report with { checked_facets = cur.report.checked_facets + 1 } };
+      match extract_single_str_arg(ast, f.args, ast_it) {
+        #none -> {
+          d = diag_error(
+            e_unit_invalid_text(),
+            f.span,
+            "`with " ++ name ++ "(...)` requires a single compile-time string literal `UnitText`",
+          );
+          cur' = c1 with { report = c1.report with { diagnostics = c1.report.diagnostics.push(d) } };
+        },
+        txt -> if name == "units" {
+          cur' = record_slot_conflict(c1, u_txt, txt, "units", f.span);
+          u_txt' = txt;
+        } else {
+          cur' = record_slot_conflict(c1, a_txt, txt, "assumedUnits", f.span);
+          a_txt' = txt;
+        },
+      };
+    };
+  };
+  record_decl_unit_pair(scan.cur, scan.u_txt, scan.a_txt, pos, scan.sp)
+}
+
+/// Audits `expr without facet(...)` in surface AST expressions (`§2.3.5`).
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST string interner.
+/// - [base]: Base expression handle.
+/// - [facet]: Removed facet symbol.
+/// - [args]: Optional argument list.
+/// - [sp]: Expression span.
+///
+/// ## Returns
+/// Updated [AstUnitWalker].
+check_expr_without(
+  w: AstUnitWalker,
+  ast: AstArena,
+  ast_it: AstInterner,
+  base: ExprId,
+  facet: SymId,
+  args: [CallArg] | #none,
+  sp: Span,
+) -> AstUnitWalker {
+  name = match interner_resolve(ast_it, facet) { #none -> "", s -> s };
+  if name == "units" {
+    w1 = w with { report = w.report with { checked_facets = w.report.checked_facets + 1 } };
+    txt_opt = match args { #none -> #none, xs -> extract_single_str_arg(ast, xs, ast_it) };
+    match txt_opt {
+      #none -> w1 with {
+        report = w1.report with {
+          diagnostics = w1.report.diagnostics.push(
+            diag_error(
+              e_unit_invalid_text(),
+              sp,
+              "`without units(...)` requires a compile-time `UnitText` string",
+            ),
+          ),
+        },
+      },
+      txt -> match unit_env_resolve_text(w1.env, txt, w1.unit_it, sp) {
+        #err(d) -> w1 with { report = w1.report with { diagnostics = w1.report.diagnostics.push(d) } },
+        #ok(r) -> {
+          w2 = w1 with {
+            env = r[0],
+            unit_it = r[1],
+            report = w1.report with { resolved_units = w1.report.resolved_units.push(r[2]) },
+          };
+          match arena_expr(ast, base) {
+            #withFacet(wf) -> {
+              bf_name = match interner_resolve(ast_it, wf.facet) { #none -> "", s -> s };
+              if bf_name == "units" {
+                match extract_single_str_arg(ast, wf.args, ast_it) {
+                  #none -> w2,
+                  btxt -> match unit_env_resolve_text(w2.env, btxt, w2.unit_it, sp) {
+                    #err(_) -> w2,
+                    #ok(br) -> {
+                      bqty = qty_strict(#f64, br[2], #written) with { written = btxt };
+                      match check_without_units(br[0], bqty, txt, false, br[1], sp) {
+                        #ok(wo) -> w2 with { env = wo[0], unit_it = wo[1] },
+                        #err(d) -> w2 with {
+                          env = br[0],
+                          unit_it = br[1],
+                          report = w2.report with { diagnostics = w2.report.diagnostics.push(d) },
+                        },
+                      }
+                    },
+                  },
+                }
+              } else { w2 }
+            },
+            _ -> w2,
+          }
+        },
+      },
+    }
+  } else {
+    removable = match facet_registry_id_by_name(w.env.facets, name) {
+      #none -> false,
+      fid -> match facet_registry_get_by_id(w.env.facets, fid) { #none -> false, fd -> fd.removable },
+    };
+    if !removable {
+      d = diag_error(e_facet_invalid_without(), sp, "facet `" ++ name ++ "` is not removable with `without`");
+      w with { report = w.report with { diagnostics = w.report.diagnostics.push(d) } }
+    } else { w }
+  }
+}

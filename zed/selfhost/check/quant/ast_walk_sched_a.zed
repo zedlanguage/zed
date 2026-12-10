@@ -1,0 +1,440 @@
+//! Worklist types (`QStep`, `QWalkState`) and expression/statement scheduling helpers for `quant`.
+//!
+//! Mirrors: crates/zed-check/src/quant/ast_walk_sched.rs
+
+import check.quant.ast_call_a.{QuantWalkCtx};
+
+import check.quant.fixed_site.{unwrap_annots};
+
+import check.quant.parse_ty.{QuantCarrierType};
+
+import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
+
+import check.shared_s1.typed_ctx.{PunSite};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl.{StmtPush};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, FieldUpdate, Param, RecordField, UnaryOp};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Local alias for AST `TypeId`.
+local type AstTyId = ast_ids.TypeId;
+
+/// Iterative worklist step for `quant.ast_walk`.
+///
+/// ## Variants
+/// - [#eval], [#evalPun], [#decl], [#pushNone], [#discard], [#finishDiscard], [#bindLocal], [#bindIter],
+///   [#shadowNames], [#exitScope], [#enterLambda], [#finishLambda], [#finishReturn], [#finishUnary],
+///   [#finishBinary], [#finishIndex], [#finishArray], [#finishWith], [#finishCall], [#finishMethod],
+///   [#finishInfix], [#finishJoin].
+type QStep = #eval(ExprId)
+  | #evalPun(SymId | #none, PunSite)
+  | #decl(DeclId)
+  | #pushNone
+  | #discard
+  | #finishDiscard(int)
+  | #bindLocal(SymId, AstTyId | #none, ExprId, Span)
+  | #bindIter([SymId])
+  | #shadowNames([SymId])
+  | #exitScope(int)
+  | #enterLambda([Param])
+  | #finishLambda(int)
+  | #finishReturn(int, Span)
+  | #finishUnary(ExprId, UnaryOp)
+  | #finishBinary(ExprId, BinOp)
+  | #finishIndex
+  | #finishArray(int)
+  | #finishWith(int)
+  | #finishCall(ExprId, ExprId, [SymId | #none])
+  | #finishMethod(ExprId, SymId, [SymId | #none])
+  | #finishInfix(ExprId, SymId)
+  | #finishJoin(int);
+
+/// Iterative walker state for `quant.ast_walk`.
+///
+/// ## Fields
+/// - [env]: Active carrier environment (`SymId.raw -> QuantCarrierType`).
+/// - [env_keys]: Known keys inserted into [env].
+/// - [undo]: Scope undo stack.
+/// - [ret_stack]: Expected return carrier per enclosing callable.
+/// - [stack]: Pending [QStep] stack.
+/// - [vals]: Operand value stack.
+struct QWalkState {
+  env: Map(int, QuantCarrierType),
+  env_keys: [SymId],
+  undo: [(int, QuantCarrierType | #none)],
+  ret_stack: [QuantCarrierType | #none],
+  stack: [QStep],
+  vals: [QuantCarrierType | #none],
+}
+
+/// Pushes call argument evaluations (or pun steps) in reverse order onto [st.stack].
+///
+/// ## Params
+/// - [st]: Walker state.
+/// - [eid]: Call expression handle.
+/// - [args]: Call argument list.
+///
+/// ## Returns
+/// Updated [QWalkState].
+push_q_call_args(st: QWalkState, eid: ExprId, args: [CallArg]) -> QWalkState {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  s1 = loop {
+    initial i = args.len - 1;
+    initial .out = st.stack;
+    while i >= 0;
+    a = args[i] else #outOfBounds -> def_a;
+    out' = match a.value {
+      #none -> {
+        fs = match a.label { #none -> 0, s -> s.raw };
+        out.push(#evalPun(a.label, PunSite(owner_expr: eid, field_sym: fs)))
+      },
+      aid -> out.push(#eval(aid)),
+    };
+    i' = i - 1;
+  }.out;
+  st with { stack = s1 }
+}
+
+/// Collects argument labels from [args].
+///
+/// ## Params
+/// - [args]: Call arguments.
+///
+/// ## Returns
+/// `[SymId | #none]` label array.
+collect_arg_labels(args: [CallArg]) -> [SymId | #none] {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  loop i {
+    initial .out: [SymId | #none] = [];
+    while i < args.len;
+    out' = out.push((args[i] else #outOfBounds -> def_a).label);
+  }.out
+}
+
+/// Pushes `#eval` for [xs] in reverse under `#finishDiscard(xs.len)`.
+///
+/// ## Params
+/// - [st]: Walker state.
+/// - [xs]: Discarded expression handles.
+///
+/// ## Returns
+/// Updated [QWalkState].
+local sched_q_discard_list(st: QWalkState, xs: [ExprId]) -> QWalkState {
+  s1 = loop {
+    initial i = xs.len - 1;
+    initial .out = st.stack.push(#finishDiscard(xs.len));
+    while i >= 0;
+    out' = out.push(#eval(xs[i] else #outOfBounds -> 0));
+    i' = i - 1;
+  }.out;
+  st with { stack = s1 }
+}
+
+/// Pushes index-key expression evaluations onto [stk].
+///
+/// ## Params
+/// - [stk]: Work stack.
+/// - [keys]: Index keys.
+///
+/// ## Returns
+/// Extended stack.
+local push_q_index_keys(stk: [QStep], keys: [IndexKey]) -> [QStep] {
+  def_k: IndexKey = #expr(IndexKeyExpr(expr: 0, span: span_synthetic()));
+  loop {
+    initial i = keys.len - 1;
+    initial .out = stk;
+    while i >= 0;
+    k = keys[i] else #outOfBounds -> def_k;
+    e = match k { #bound(b) -> b.iter, #expr(ex) -> ex.expr };
+    out' = out.push(#discard).push(#eval(e));
+    i' = i - 1;
+  }.out
+}
+
+/// Schedules binding statement/declaration onto [stk].
+///
+/// ## Params
+/// - [stk]: Work stack.
+/// - [targets]: Binding targets.
+/// - [decl_ty]: Optional declared type.
+/// - [value]: Initializer expression.
+/// - [span]: Binding span.
+///
+/// ## Returns
+/// Extended work stack.
+local sched_q_bind(
+  stk: [QStep],
+  targets: [BindTarget],
+  decl_ty: AstTyId | #none,
+  value: ExprId,
+  span: Span,
+) -> [QStep] {
+  empty_syms: [SymId] = [];
+  s1 = if targets.len == 1 {
+    t0 = targets[0] else #outOfBounds -> #none;
+    match t0 {
+      #name(sym) -> stk.push(#bindLocal(sym, decl_ty, value, span)),
+      _ -> stk.push(#shadowNames(empty_syms)),
+    }
+  } else {
+    syms = loop i {
+      initial .ss: [SymId] = [];
+      while i < targets.len;
+      t_opt = targets[i] else #outOfBounds -> #none;
+      ss' = match t_opt { #name(s) -> ss.push(s), _ -> ss };
+    }.ss;
+    stk.push(#shadowNames(syms))
+  };
+  s1.push(#eval(value))
+}
+
+/// Schedules a port-push statement or declaration onto [out].
+///
+/// ## Params
+/// - [out]: Active step stack.
+/// - [p]: Push node.
+///
+/// ## Returns
+/// Extended step stack.
+local sched_q_push(out: [QStep], p: StmtPush) -> [QStep] = loop {
+  initial j = p.target.keys.len - 1;
+  initial .acc = out.push(#discard).push(#eval(p.value));
+  while j >= 0;
+  acc' = acc.push(#discard).push(#eval(p.target.keys[j] else #outOfBounds -> 0));
+  j' = j - 1;
+}.acc;
+
+/// Schedules block statements and optional tail expression onto [st.stack].
+///
+/// ## Params
+/// - [ctx]: Walk context.
+/// - [st]: Walker state.
+/// - [stmts]: Block statements.
+/// - [tail]: Optional tail expression.
+/// - [fallback_span]: Fallback span.
+///
+/// ## Returns
+/// Updated [QWalkState].
+sched_q_block(
+  ctx: QuantWalkCtx,
+  st: QWalkState,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  fallback_span: Span,
+) -> QWalkState {
+  def_b = BoundaryItem(name: SymId(raw: 0), keys: [], value: 0, span: span_synthetic());
+  s0 = st.stack.push(#exitScope(st.undo.len));
+  s1 = match tail { #none -> s0.push(#pushNone), t -> s0.push(#eval(t)) };
+  s2 = loop {
+    initial i = stmts.len - 1;
+    initial .out = s1;
+    while i >= 0;
+    sid = stmts[i] else #outOfBounds -> 0;
+    sp = match arena_stmt_span(ctx.ast, sid) { #none -> fallback_span, s -> s };
+    out' = match arena_stmt(ctx.ast, sid) {
+      #none -> out,
+      #bind(b) -> sched_q_bind(out, b.targets, b.ty, b.value, sp),
+      #decl(raw_did) -> {
+        did = unwrap_annots(ctx.ast, raw_did);
+        dsp = match arena_decl_span(ctx.ast, did) { #none -> sp, s -> s };
+        match arena_decl(ctx.ast, did) {
+          #bind(b) -> sched_q_bind(out, b.targets, b.ty, b.value, dsp),
+          #function(_) -> out.push(#decl(raw_did)),
+          #method(_) -> out.push(#decl(raw_did)),
+          #push(p) -> sched_q_push(out, p),
+          #expr(e) -> out.push(#discard).push(#eval(e)),
+          #indexedDef(ix) -> push_q_index_keys(out.push(#discard).push(#eval(ix.value)), ix.keys),
+          _ -> out,
+        }
+      },
+      #return(es) -> loop {
+        initial j = es.len - 1;
+        initial .acc = out.push(#finishReturn(es.len, sp));
+        while j >= 0;
+        acc' = acc.push(#eval(es[j] else #outOfBounds -> 0));
+        j' = j - 1;
+      }.acc,
+      #expr(e) -> out.push(#discard).push(#eval(e)),
+      #while(e) -> out.push(#discard).push(#eval(e)),
+      #until(e) -> out.push(#discard).push(#eval(e)),
+      #push(p) -> sched_q_push(out, p),
+      #initial(ini) -> match ini.target {
+        #typed(it) -> out.push(#bindLocal(it.name, it.ty, ini.value, sp)).push(#eval(ini.value)),
+        #names(syms) -> out.push(#shadowNames(syms)).push(#eval(ini.value)),
+        #frameBoundary(fb) -> push_q_index_keys(out.push(#discard).push(#eval(ini.value)), fb.keys),
+        #indexed(ix) -> push_q_index_keys(out.push(#discard).push(#eval(ini.value)), ix.keys),
+      },
+      #indexedDef(ix) -> {
+        o1 = push_q_index_keys(out.push(#discard).push(#eval(ix.value)), ix.keys);
+        loop {
+          initial j = ix.boundaries.len - 1;
+          initial .acc = o1;
+          while j >= 0;
+          b = ix.boundaries[j] else #outOfBounds -> def_b;
+          acc' = push_q_index_keys(acc.push(#discard).push(#eval(b.value)), b.keys);
+          j' = j - 1;
+        }.acc
+      },
+      _ -> out,
+    };
+    i' = i - 1;
+  }.out;
+  st with { stack = s2 }
+}
+
+/// Schedules loop, `for`, `lambda`, `parBool`, `stringInterp`, and facet expressions onto [st].
+///
+/// ## Params
+/// - [dead]: Dead branch table.
+/// - [st]: Walker state.
+/// - [expr]: Expression node.
+///
+/// ## Returns
+/// Updated [QWalkState].
+local sched_q_expr_tail(dead: DeadBranchTable, st: QWalkState, expr: Expr) -> QWalkState = match expr {
+  #parBool(pb) -> {
+    live = loop i {
+      initial .out: [ExprId] = [];
+      while i < pb.operands.len;
+      e = pb.operands[i] else #outOfBounds -> 0;
+      if !dead_branch_is_dead(dead, e) {
+        out' = out.push(e);
+      };
+    }.out;
+    sched_q_discard_list(st, live)
+  },
+  #stringInterp(si) -> {
+    holes = loop i {
+      initial .out: [ExprId] = [];
+      while i < si.parts.len;
+      p = si.parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+      out' = match p { #hole(h) -> out.push(h), #literal(_) -> out };
+    }.out;
+    sched_q_discard_list(st, holes)
+  },
+  #for(fx) -> {
+    def_fg: ForGen = ForGen(binders: [], iter: 0, span: span_synthetic());
+    s0 = st.stack.push(#exitScope(st.undo.len)).push(#eval(fx.body));
+    s1 = match fx.guard { #none -> s0, g -> s0.push(#discard).push(#eval(g)) };
+    s2 = loop {
+      initial i = fx.gens.len - 1;
+      initial .out = s1;
+      while i >= 0;
+      g = fx.gens[i] else #outOfBounds -> def_fg;
+      syms = loop j {
+        initial .ss: [SymId] = [];
+        while j < g.binders.len;
+        ss' = match g.binders[j] else #outOfBounds -> #none { #name(s) -> ss.push(s), _ -> ss };
+      }.ss;
+      out' = out.push(#bindIter(syms)).push(#eval(g.iter));
+      i' = i - 1;
+    }.out;
+    st with { stack = s2 }
+  },
+  #loop(lx) -> {
+    s0 = st.stack.push(#exitScope(st.undo.len)).push(#eval(lx.body));
+    st with { stack = match lx.step_var { #none -> s0, sv -> s0.push(#shadowNames([sv])).push(#pushNone) } }
+  },
+  #lambda(l) -> st with {
+    stack = st.stack.push(#finishLambda(st.undo.len)).push(#eval(l.body)).push(#enterLambda(l.params)),
+  },
+  #annotated(a) -> st with { stack = st.stack.push(#eval(a.expr)) },
+  #withFacet(wf) -> st with { stack = st.stack.push(#eval(wf.base)) },
+  _ -> st with { vals = st.vals.push(#none) },
+};
+
+/// Schedules composite expressions (arrays, records, displays, `for`, `loop`, `lambda`, facets).
+///
+/// ## Params
+/// - [dead]: Dead branch table.
+/// - [st]: Walker state.
+/// - [eid]: Expression handle.
+/// - [expr]: Expression node.
+///
+/// ## Returns
+/// Updated [QWalkState].
+sched_q_expr_composite(
+  dead: DeadBranchTable,
+  st: QWalkState,
+  eid: ExprId,
+  expr: Expr,
+) -> QWalkState = match expr {
+  #array(xs) -> st with {
+    stack = loop {
+      initial i = xs.len - 1;
+      initial .out = st.stack.push(#finishArray(xs.len));
+      while i >= 0;
+      out' = out.push(#eval(xs[i] else #outOfBounds -> 0));
+      i' = i - 1;
+    }.out,
+  },
+  #tuple(xs) -> sched_q_discard_list(st, xs),
+  #record(fs) -> {
+    def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    st with {
+      stack = loop {
+        initial i = fs.len - 1;
+        initial .out = st.stack.push(#finishDiscard(fs.len));
+        while i >= 0;
+        f = fs[i] else #outOfBounds -> def_rf;
+        out' = match f.value {
+          #none -> out.push(#evalPun(f.name, PunSite(owner_expr: eid, field_sym: f.name.raw))),
+          v -> out.push(#eval(v)),
+        };
+        i' = i - 1;
+      }.out,
+    }
+  },
+  #display(disp) -> match disp {
+    #empty -> st with { vals = st.vals.push(#none) },
+    #set(xs) -> sched_q_discard_list(st, xs),
+    #map(ps) -> st with {
+      stack = loop {
+        initial i = ps.len - 1;
+        initial .out = st.stack.push(#finishDiscard(ps.len * 2));
+        while i >= 0;
+        p = ps[i] else #outOfBounds -> (0, 0);
+        out' = out.push(#eval(p[1])).push(#eval(p[0]));
+        i' = i - 1;
+      }.out,
+    },
+  },
+  #with(wx) -> {
+    def_fu = FieldUpdate(path: [], value: 0, span: span_synthetic());
+    s1 = loop {
+      initial i = wx.updates.len - 1;
+      initial .out = st.stack.push(#finishWith(wx.updates.len));
+      while i >= 0;
+      out' = out.push(#eval((wx.updates[i] else #outOfBounds -> def_fu).value));
+      i' = i - 1;
+    }.out;
+    st with { stack = s1.push(#eval(wx.base)) }
+  },
+  #field(f) -> st with { stack = st.stack.push(#finishDiscard(1)).push(#eval(f.receiver)) },
+  #safeField(f) -> st with { stack = st.stack.push(#finishDiscard(1)).push(#eval(f.receiver)) },
+  #readFacet(f) -> st with { stack = st.stack.push(#finishDiscard(1)).push(#eval(f.receiver)) },
+  #is(ix) -> st with { stack = st.stack.push(#finishDiscard(1)).push(#eval(ix.expr)) },
+  #range(r) -> {
+    n = match r.end { #none -> 1, _ -> 2 };
+    s1 = st.stack.push(#finishDiscard(n));
+    s2 = match r.end { #none -> s1, e -> s1.push(#eval(e)) };
+    st with { stack = s2.push(#eval(r.start)) }
+  },
+  other -> sched_q_expr_tail(dead, st, other),
+};

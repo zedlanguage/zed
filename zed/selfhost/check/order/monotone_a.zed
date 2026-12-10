@@ -1,0 +1,373 @@
+//! Iterative monotonicity classification over `domains.injective` algebraic [KeyExpr] and
+//! `InjectivityWitness` values (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/monotone.rs
+
+import check.order.mono_alg.{Monotonicity};
+
+import domains.injective.types.{IntTerm, KeyDomain, KeyExpr, PieceBranch, RatTerm};
+
+import domains.shapes.ext_dom.{
+  Bound,
+  Interval,
+  bound_cmp,
+  bound_eq,
+  iv_add,
+  iv_as_singleton,
+  iv_hi,
+  iv_is_empty,
+  iv_lo,
+  iv_meet,
+  iv_mul_const,
+  iv_singleton,
+};
+
+import domains.shapes.ext_dom_int.{cong_top};
+
+import domains.units.ext_rat.{Rat, rat_add, rat_is_zero, rat_zero};
+
+/// Classifies integer slope `slope` into `#constant`, `#strictIncreasing`, or `#strictDecreasing`.
+///
+/// ## Params
+/// - [slope]: Integer slope.
+///
+/// ## Returns
+/// [Monotonicity].
+classify_int_slope(slope: int) -> Monotonicity = if slope == 0 { #constant } else if slope > 0 {
+  #strictIncreasing
+} else { #strictDecreasing };
+
+/// Classifies rational slope `slope` (`domains.units.ext_rat.Rat`).
+///
+/// ## Params
+/// - [slope]: Rational slope.
+///
+/// ## Returns
+/// [Monotonicity].
+classify_rat_slope(slope: Rat) -> Monotonicity = if rat_is_zero(slope) { #constant } else if slope.num > 0 {
+  #strictIncreasing
+} else { #strictDecreasing };
+
+/// Sums univariate coordinate-0 integer linear terms and classifies slope.
+///
+/// ## Params
+/// - [terms]: Integer linear terms.
+///
+/// ## Returns
+/// [Monotonicity].
+classify_int_linear_terms(terms: [IntTerm]) -> Monotonicity {
+  scan = loop i {
+    initial .slope = 0;
+    initial .bad = false;
+    while i < terms.len && !bad;
+    t = terms[i] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
+    if t.coeff != 0 {
+      if t.coord != 0 {
+        bad' = true;
+      } else {
+        slope' = slope + t.coeff;
+      };
+    };
+  };
+  if scan.bad then #nonMonotone else classify_int_slope(scan.slope)
+}
+
+/// Sums univariate coordinate-0 rational linear terms and classifies slope.
+///
+/// ## Params
+/// - [terms]: Rational linear terms.
+///
+/// ## Returns
+/// [Monotonicity].
+classify_rat_linear_terms(terms: [RatTerm]) -> Monotonicity {
+  scan = loop i {
+    initial .slope = rat_zero();
+    initial .bad = false;
+    while i < terms.len && !bad;
+    t = terms[i] else #outOfBounds -> RatTerm(coord: 0, coeff: rat_zero());
+    if !rat_is_zero(t.coeff) {
+      if t.coord != 0 {
+        bad' = true;
+      } else {
+        slope' = rat_add(slope, t.coeff);
+      };
+    };
+  };
+  if scan.bad then #nonMonotone else classify_rat_slope(scan.slope)
+}
+
+/// Classifies monotonicity of `k_0 ^ exp` over [domain].
+///
+/// ## Params
+/// - [exp]: Non-negative integer exponent.
+/// - [domain]: Coordinate domain.
+///
+/// ## Returns
+/// [Monotonicity].
+classify_int_pow_monotonicity(exp: int, domain: KeyDomain) -> Monotonicity = match domain {
+  #intDom(id) -> if exp == 0 { #constant } else if exp mod 2 == 1 { #strictIncreasing } else {
+    non_neg = match iv_lo(id.interval) { #none -> false, lo -> bound_cmp(lo, #finite(v: 0)) != #lt };
+    if non_neg { #strictIncreasing } else {
+      non_pos = match iv_hi(id.interval) { #none -> false, hi -> bound_cmp(hi, #finite(v: 0)) != #gt };
+      if non_pos then #strictDecreasing else #nonMonotone
+    }
+  },
+  _ -> #nonMonotone,
+};
+
+/// Extracts `(slope, offset)` from a univariate integer affine [KeyExpr] over coordinate `0`.
+///
+/// ## Params
+/// - [expr]: Key expression.
+///
+/// ## Returns
+/// `(slope, offset)` pair or `#none`.
+extract_univariate_linear(expr: KeyExpr) -> (int, int) | #none = match expr {
+  #coord(c) -> if c == 0 then (1, 0) else #none,
+  #constInt(n) -> (0, n),
+  #intLinear(terms, offset) -> {
+    scan = loop i {
+      initial .slope = 0;
+      initial .ok = true;
+      while i < terms.len && ok;
+      t = terms[i] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
+      if t.coeff != 0 {
+        if t.coord != 0 {
+          ok' = false;
+        } else {
+          slope' = slope + t.coeff;
+        };
+      };
+    };
+    if scan.ok then (scan.slope, offset) else #none
+  },
+  _ -> #none,
+};
+
+/// Active piecewise branch interval and image bounds used for monotonicity verification.
+///
+/// ## Fields
+/// - [iv]: Restricted active interval.
+/// - [slope]: Branch affine slope.
+/// - [img_lo]: Lower image bound.
+/// - [img_hi]: Upper image bound.
+/// - [is_singleton]: `true` when branch domain is a singleton integer.
+local struct ActivePiece { iv: Interval, slope: int, img_lo: Bound, img_hi: Bound, is_singleton: bool }
+
+/// Compares two intervals by their lower endpoints.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// `true` iff `lo(a) <= lo(b)`.
+local iv_lo_le(a: Interval, b: Interval) -> bool = match (iv_lo(a), iv_lo(b)) {
+  (#none, _) -> true,
+  (_, #none) -> false,
+  (la, lb) -> bound_cmp(la, lb) != #gt,
+};
+
+/// Sorts [pieces] in ascending order of lower domain endpoint via iterative merge sort.
+///
+/// ## Params
+/// - [pieces]: Unsorted active pieces.
+///
+/// ## Returns
+/// Lower-endpoint sorted active pieces.
+local sort_active_pieces(pieces: [ActivePiece]) -> [ActivePiece] = if pieces.len <= 1 { pieces } else {
+  n = pieces.len;
+  sent = ActivePiece(iv: #empty, slope: 0, img_lo: #negInf, img_hi: #negInf, is_singleton: false);
+  loop {
+    initial width = 1;
+    initial .cur = pieces;
+    while width < n;
+    nxt = loop {
+      initial lo = 0;
+      initial .acc: [ActivePiece] = [];
+      while lo < n;
+      mid = min(lo + width, n);
+      hi = min(lo + width * 2, n);
+      run = loop {
+        initial i = lo;
+        initial j = mid;
+        initial .out: [ActivePiece] = [];
+        while i < mid || j < hi;
+        take_l = if i < mid {
+          if j >= hi { true } else {
+            a = cur[i] else #outOfBounds -> sent;
+            b = cur[j] else #outOfBounds -> sent;
+            iv_lo_le(a.iv, b.iv)
+          }
+        } else { false };
+        if take_l {
+          out' = out.push(cur[i] else #outOfBounds -> sent);
+          i' = i + 1;
+        } else {
+          out' = out.push(cur[j] else #outOfBounds -> sent);
+          j' = j + 1;
+        };
+      }.out;
+      acc' = acc.concat(run);
+      lo' = hi;
+    }.acc;
+    cur' = nxt;
+    width' = width * 2;
+  }.cur
+};
+
+/// Verifies that sorted [pieces] are pairwise disjoint, adjacent, and cover [base_iv].
+///
+/// ## Params
+/// - [base_iv]: Base integer domain interval.
+/// - [pieces]: Sorted active pieces.
+///
+/// ## Returns
+/// `true` iff [pieces] partition [base_iv].
+local pieces_disjoint_and_cover(base_iv: Interval, pieces: [ActivePiece]) -> bool = if pieces.len == 0 {
+  false
+} else {
+  sent = ActivePiece(iv: #empty, slope: 0, img_lo: #negInf, img_hi: #negInf, is_singleton: false);
+  first = pieces[0] else #outOfBounds -> sent;
+  last = pieces[pieces.len - 1] else #outOfBounds -> sent;
+  covers = match (iv_lo(base_iv), iv_hi(base_iv), iv_lo(first.iv), iv_hi(last.iv)) {
+    (#none, _, _, _) -> false,
+    (_, #none, _, _) -> false,
+    (_, _, #none, _) -> false,
+    (_, _, _, #none) -> false,
+    (blo, bhi, flo, lhi) -> bound_cmp(flo, blo) != #gt && bound_cmp(lhi, bhi) != #lt,
+  };
+  if !covers { false } else {
+    loop i {
+      initial .ok = true;
+      while i + 1 < pieces.len && ok;
+      p0 = pieces[i] else #outOfBounds -> sent;
+      p1 = pieces[i + 1] else #outOfBounds -> sent;
+      disj = iv_is_empty(iv_meet(p0.iv, p1.iv));
+      adj = match (iv_hi(p0.iv), iv_lo(p1.iv)) { (#finite(h), #finite(l)) -> h + 1 >= l, _ -> false };
+      if !disj || !adj {
+        ok' = false;
+      };
+    }.ok
+  }
+};
+
+/// Classifies global monotonicity of sorted disjoint covering [pieces].
+///
+/// ## Params
+/// - [pieces]: Sorted active pieces.
+///
+/// ## Returns
+/// [Monotonicity].
+local classify_sorted_pieces(pieces: [ActivePiece]) -> Monotonicity {
+  sent = ActivePiece(iv: #empty, slope: 0, img_lo: #negInf, img_hi: #negInf, is_singleton: false);
+  all_const = loop i {
+    initial .ok = true;
+    while i < pieces.len && ok;
+    p = pieces[i] else #outOfBounds -> sent;
+    ok' = bound_eq(p.img_lo, p.img_hi)
+      && (i == 0 || bound_eq((pieces[i - 1] else #outOfBounds -> sent).img_lo, p.img_lo));
+  }.ok;
+  if all_const { #constant } else {
+    inc_ok = loop i {
+      initial .ok = true;
+      while i < pieces.len && ok;
+      p = pieces[i] else #outOfBounds -> sent;
+      step_ok = (p.is_singleton || p.slope >= 0)
+        && (i == 0 || bound_cmp((pieces[i - 1] else #outOfBounds -> sent).img_hi, p.img_lo) != #gt);
+      ok' = step_ok;
+    }.ok;
+    if inc_ok {
+      strict = loop i {
+        initial .ok = true;
+        while i < pieces.len && ok;
+        p = pieces[i] else #outOfBounds -> sent;
+        step_ok = (p.is_singleton || p.slope > 0)
+          && (i == 0 || bound_cmp((pieces[i - 1] else #outOfBounds -> sent).img_hi, p.img_lo) == #lt);
+        ok' = step_ok;
+      }.ok;
+      if strict then #strictIncreasing else #weakIncreasing
+    } else {
+      dec_ok = loop i {
+        initial .ok = true;
+        while i < pieces.len && ok;
+        p = pieces[i] else #outOfBounds -> sent;
+        step_ok = (p.is_singleton || p.slope <= 0)
+          && (i == 0 || bound_cmp((pieces[i - 1] else #outOfBounds -> sent).img_lo, p.img_hi) != #lt);
+        ok' = step_ok;
+      }.ok;
+      if dec_ok {
+        strict = loop i {
+          initial .ok = true;
+          while i < pieces.len && ok;
+          p = pieces[i] else #outOfBounds -> sent;
+          step_ok = (p.is_singleton || p.slope < 0)
+            && (i == 0 || bound_cmp((pieces[i - 1] else #outOfBounds -> sent).img_lo, p.img_hi) == #gt);
+          ok' = step_ok;
+        }.ok;
+        if strict then #strictDecreasing else #weakDecreasing
+      } else { #nonMonotone }
+    }
+  }
+}
+
+/// Verifies global monotonicity of a piecewise integer map over disjoint intervals covering [domain].
+///
+/// ## Params
+/// - [branches]: Piecewise branches.
+/// - [domain]: Coordinate domain.
+///
+/// ## Returns
+/// [Monotonicity].
+classify_piecewise_monotonicity(branches: [PieceBranch], domain: KeyDomain) -> Monotonicity = match domain {
+  #intDom(base_dom) -> {
+    _ = cong_top();
+    coll = loop i {
+      initial .out: [ActivePiece] = [];
+      initial .bad = false;
+      while i < branches.len && !bad;
+      br = branches[i] else #outOfBounds -> PieceBranch(domain: #empty, expr: #constInt(n: 0));
+      active_iv = iv_meet(br.domain, base_dom.interval);
+      if !iv_is_empty(active_iv) {
+        match extract_univariate_linear(br.expr) {
+          #none -> {
+            bad' = true;
+          },
+          ab -> {
+            img = iv_add(iv_mul_const(active_iv, ab[0]), iv_singleton(ab[1]));
+            match iv_lo(img) {
+              #none -> {
+                bad' = true;
+              },
+              ilo -> match iv_hi(img) {
+                #none -> {
+                  bad' = true;
+                },
+                ihi -> {
+                  is_s = match iv_as_singleton(active_iv) { #none -> false, _ -> true };
+                  out' = out.push(
+                    ActivePiece(iv: active_iv, slope: ab[0], img_lo: ilo, img_hi: ihi, is_singleton: is_s),
+                  );
+                },
+              },
+            };
+          },
+        };
+      };
+    };
+    if coll.bad || coll.out.len == 0 { #nonMonotone } else {
+      sorted = sort_active_pieces(coll.out);
+      if !pieces_disjoint_and_cover(base_dom.interval, sorted) { #nonMonotone } else {
+        classify_sorted_pieces(sorted)
+      }
+    }
+  },
+  _ -> #nonMonotone,
+};
+
+/// Iterative work step for `classify_key_expr_iter`.
+///
+/// ## Variants
+/// - [#eval(KeyExpr)]: Inspect key expression.
+/// - [#composeOuter(Monotonicity)]: Compose outer monotonicity onto top value.
+type MonoStep = #eval(KeyExpr) | #composeOuter(Monotonicity);

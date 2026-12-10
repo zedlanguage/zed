@@ -1,0 +1,434 @@
+//! Binary physical-unit operator transfer checking across linear (`§4.1`, `§4.8`), affine point (`§4.10`),
+//! logarithmic (`§4.12`), and `assumedUnits(u)` (`§4.6`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/ops_bin.rs
+
+import check.shared_s1.rat_fmt.{s1_ext_rat_to_string};
+
+import check.unit_check.convert_a.{affine_error_to_diag};
+
+import check.unit_check.model.{const_val_as_rat, make_derived_qty, unit_error_to_diag};
+
+import check.unit_check.model_a.{
+  AssumedFlagOp,
+  QuantityType,
+  UnitCheckEnv,
+  e_unit_lossy_int_scale,
+  e_unit_mismatch,
+  propagate_assumed_flag,
+  qty_effective_unit,
+  unit_env_format_base,
+  unit_env_format_diag,
+};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import domains.units.expand.{expand_vec_to_base};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.ext_rat.{Rat, rat_eq, rat_from_int, rat_is_int};
+
+import domains.units.ops.{check_unit_op};
+
+import domains.units.ops_rules.{UnitOp, opt_rat_none, opt_rat_some};
+
+import domains.units.registry.{reg_op_context, reg_resolved_by_axis};
+
+import domains.units.types.{Unit, unit_is_dimensionless_unkinded, unit_is_log, unit_is_point};
+
+import domains.units.vec.{uvec_eq};
+
+import domains.units_affine.log_ops.{LogOpResult, check_log_op};
+
+import domains.units_affine.point_ops.{AffinePointOp, PointOpOutcome, check_point_op};
+
+import domains.units_affine.types as uat;
+
+import domains.units_affine.types.{opt_unit_none, opt_unit_some};
+
+import span.types.{Span};
+
+/// Binary operations checked by `check_binary_op` and `check_binary_op_plan`.
+///
+/// ## Variants
+/// - [#add], [#sub], [#mul], [#div], [#intDiv], [#pow], [#minMax], [#modGcdHypot], [#shift], [#bitwise],
+///   [#atan2].
+type BinaryUnitOp = #add
+  | #sub
+  | #mul
+  | #div
+  | #intDiv
+  | #pow
+  | #minMax
+  | #modGcdHypot
+  | #shift
+  | #bitwise
+  | #atan2;
+
+/// Checked binary physical-unit operation carrying the resulting `QuantityType` and optional point scale.
+///
+/// ## Fields
+/// - [ty]: Derived result quantity type.
+/// - [point_scale]: Exact rational scale factor for affine point operations, or `#none`.
+struct CheckedBinaryOp { ty: QuantityType, point_scale: Rat | #none }
+
+/// Resolves binary operand units (applying `assumedUnits` adoption) and output 1-bit `assumed` flag.
+///
+/// ## Params
+/// - [op]: Binary operator kind.
+/// - [lhs]: Left operand quantity.
+/// - [rhs]: Right operand quantity.
+///
+/// ## Returns
+/// Triple `(lu, ru, out_assumed)`.
+resolve_binary_operands(op: BinaryUnitOp, lhs: QuantityType, rhs: QuantityType) -> (Unit, Unit, bool) {
+  lf: bool | #none = match lhs.unit { #none -> #none, g -> g.assumed };
+  rf: bool | #none = match rhs.unit { #none -> #none, g -> g.assumed };
+  adopts = op == #add || op == #sub || op == #minMax;
+  (lu, ru) = if adopts {
+    match lhs.unit {
+      #none -> match rhs.unit {
+        #none -> (qty_effective_unit(lhs), qty_effective_unit(rhs)),
+        rg -> if rg.assumed && !unit_is_point(rg.unit) && !unit_is_log(rg.unit) { (rg.unit, rg.unit) } else {
+          (qty_effective_unit(lhs), qty_effective_unit(rhs))
+        },
+      },
+      lg -> match rhs.unit {
+        #none -> if lg.assumed && !unit_is_point(lg.unit) && !unit_is_log(lg.unit) {
+          (lg.unit, lg.unit)
+        } else { (qty_effective_unit(lhs), qty_effective_unit(rhs)) },
+        _ -> (qty_effective_unit(lhs), qty_effective_unit(rhs)),
+      },
+    }
+  } else { (qty_effective_unit(lhs), qty_effective_unit(rhs)) };
+  flag_op: AssumedFlagOp = match op {
+    #add -> #addSubMinMaxClamp,
+    #sub -> #addSubMinMaxClamp,
+    #minMax -> #addSubMinMaxClamp,
+    #mul -> #mul,
+    #div -> #div,
+    #intDiv -> #div,
+    _ -> #other,
+  };
+  (lu, ru, propagate_assumed_flag(flag_op, lf, rf))
+}
+
+/// Builds an `E_UNIT_LOSSY_INT_SCALE` diagnostic with closed repair options (`§4.10.2`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [lu]: Left unit.
+/// - [ru]: Right unit.
+/// - [outcome]: Point operation outcome.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+local lossy_int_point_scale_diag(
+  env: UnitCheckEnv,
+  lu: Unit,
+  ru: Unit,
+  outcome: PointOpOutcome,
+  interner: StringInterner,
+  span: Span,
+) -> DiagDoc {
+  l_diag = unit_env_format_diag(env, lu, interner);
+  r_diag = unit_env_format_diag(env, ru, interner);
+  d0 = diag_with_note(
+    diag_error(
+      e_unit_lossy_int_scale(),
+      span,
+      "affine point operation on `int` requires non-integer scale factor `"
+        ++ s1_ext_rat_to_string(outcome.scale)
+        ++ "` (`"
+        ++ l_diag
+        ++ "` vs `"
+        ++ r_diag
+        ++ "`)",
+    ),
+    "use `rat` or `f64` for exact/floating rescaling, or convert explicitly to the underlying linear unit",
+  );
+  d1 = diag_with_repair(
+    d0,
+    RepairOption(
+      description: "widen operands to exact `rat`",
+      edits: [TextEdit(span:, replacement: "rat(x)")],
+      safety: #behaviorPreserving,
+    ),
+  );
+  d2 = diag_with_repair(
+    d1,
+    RepairOption(
+      description: "convert operands to `f64`",
+      edits: [TextEdit(span:, replacement: "f64(x)")],
+      safety: #precisionOrOrderRelaxing,
+    ),
+  );
+  pt = if unit_is_point(lu) then lu else ru;
+  match pt.form {
+    #point(po) -> match reg_resolved_by_axis(env.registry, po[0]) {
+      #none -> d2,
+      res -> {
+        u = unit_env_format_base(env, res.underlying_linear, interner);
+        diag_with_repair(
+          d2,
+          RepairOption(
+            description: "convert point reading explicitly to `" ++ u ++ "`",
+            edits: [TextEdit(span:, replacement: "t.to(\"" ++ u ++ "\")")],
+            safety: #behaviorPreserving,
+          ),
+        )
+      },
+    },
+    _ -> d2,
+  }
+}
+
+/// Checks an affine point binary operation (`§4.10`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Binary operator.
+/// - [lhs]: Left quantity.
+/// - [lu]: Left unit.
+/// - [ru]: Right unit.
+/// - [out_assumed]: Output assumed flag.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedBinaryOp)` or `#err(DiagDoc)`.
+check_point_binary(
+  env: UnitCheckEnv,
+  op: BinaryUnitOp,
+  lhs: QuantityType,
+  lu: Unit,
+  ru: Unit,
+  out_assumed: bool,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(CheckedBinaryOp) | #err(DiagDoc) {
+  pt_op: AffinePointOp = match op {
+    #add -> #add,
+    #sub -> #sub,
+    #minMax -> #minMax,
+    #div -> #div,
+    #intDiv -> #div,
+    #pow -> #pow,
+    _ -> #mul,
+  };
+  match check_point_op(env.registry, interner, pt_op, lu, opt_unit_some(ru)) {
+    #err(err) -> #err(affine_error_to_diag(e_unit_mismatch(), err, span)),
+    #ok(outcome) -> if lhs.numeric == #int && !rat_is_int(outcome.scale) {
+      #err(lossy_int_point_scale_diag(env, lu, ru, outcome, interner, span))
+    } else {
+      keep_assumed = out_assumed && unit_is_point(outcome.result_unit);
+      #ok(
+        CheckedBinaryOp(
+          ty: make_derived_qty(lhs.numeric, outcome.result_unit, keep_assumed),
+          point_scale: outcome.scale,
+        ),
+      )
+    },
+  }
+}
+
+/// Checks scalar multiplication on logarithmic units (`§4.12` rule 2).
+///
+/// ## Params
+/// - [lhs]: Left quantity.
+/// - [rhs]: Right quantity.
+/// - [lu]: Left unit.
+/// - [ru]: Right unit.
+///
+/// ## Returns
+/// `LogOpResult`.
+local check_log_mul(lhs: QuantityType, rhs: QuantityType, lu: Unit, ru: Unit) -> LogOpResult = if unit_is_log(
+  lu,
+)
+  && unit_is_dimensionless_unkinded(ru) {
+  sc = match const_val_as_rat(rhs.const_val) { #none -> uat.opt_rat_none(), r -> uat.opt_rat_some(r) };
+  check_log_op(#scaleMul(const_scalar: sc), lu, opt_unit_none())
+} else if unit_is_log(ru) && unit_is_dimensionless_unkinded(lu) {
+  sc = match const_val_as_rat(lhs.const_val) { #none -> uat.opt_rat_none(), r -> uat.opt_rat_some(r) };
+  check_log_op(#scaleMul(const_scalar: sc), ru, opt_unit_none())
+} else { check_log_op(#mulLog, lu, opt_unit_some(ru)) };
+
+/// Checks scalar division on logarithmic units (`§4.12` rule 2).
+///
+/// ## Params
+/// - [rhs]: Right quantity.
+/// - [lu]: Left unit.
+/// - [ru]: Right unit.
+///
+/// ## Returns
+/// `LogOpResult`.
+local check_log_div(rhs: QuantityType, lu: Unit, ru: Unit) -> LogOpResult = if unit_is_log(lu)
+  && unit_is_dimensionless_unkinded(ru) {
+  sc = match const_val_as_rat(rhs.const_val) { #none -> uat.opt_rat_none(), r -> uat.opt_rat_some(r) };
+  check_log_op(#scaleDiv(const_scalar: sc), lu, opt_unit_none())
+} else { check_log_op(#divLog, lu, opt_unit_some(ru)) };
+
+/// Checks inverse exponential `2.0^log2(u) -> u` and `10.0^log10(u) -> u` (`§4.12` rule 4).
+///
+/// ## Params
+/// - [lhs]: Base quantity.
+/// - [lu]: Left unit.
+/// - [ru]: Right unit.
+///
+/// ## Returns
+/// `LogOpResult`.
+local check_log_pow(lhs: QuantityType, lu: Unit, ru: Unit) -> LogOpResult = if unit_is_log(ru)
+  && unit_is_dimensionless_unkinded(lu) {
+  match const_val_as_rat(lhs.const_val) {
+    #none -> check_log_op(#pow, ru, opt_unit_none()),
+    br -> if rat_eq(br, rat_from_int(2)) {
+      check_log_op(#inverseExp(base: #base2), ru, opt_unit_none())
+    } else if rat_eq(br, rat_from_int(10)) {
+      check_log_op(#inverseExp(base: #base10), ru, opt_unit_none())
+    } else { check_log_op(#pow, ru, opt_unit_none()) },
+  }
+} else { check_log_op(#pow, if unit_is_log(lu) then lu else ru, opt_unit_none()) };
+
+/// Checks a logarithmic binary operation (`§4.12`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Binary operator.
+/// - [lhs]: Left quantity.
+/// - [rhs]: Right quantity.
+/// - [lu]: Left unit.
+/// - [ru]: Right unit.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+check_log_binary(
+  env: UnitCheckEnv,
+  op: BinaryUnitOp,
+  lhs: QuantityType,
+  rhs: QuantityType,
+  lu: Unit,
+  ru: Unit,
+  span: Span,
+) -> #ok(QuantityType) | #err(DiagDoc) {
+  _ = env;
+  res: LogOpResult = match op {
+    #add -> check_log_op(#add, lu, opt_unit_some(ru)),
+    #sub -> check_log_op(#sub, lu, opt_unit_some(ru)),
+    #minMax -> check_log_op(#minMax, lu, opt_unit_some(ru)),
+    #mul -> check_log_mul(lhs, rhs, lu, ru),
+    #div -> check_log_div(rhs, lu, ru),
+    #intDiv -> check_log_div(rhs, lu, ru),
+    #pow -> check_log_pow(lhs, lu, ru),
+    _ -> check_log_op(#pow, if unit_is_log(lu) then lu else ru, opt_unit_none()),
+  };
+  match res {
+    #ok(val) -> #ok(make_derived_qty(lhs.numeric, val, false)),
+    #err(err) -> #err(affine_error_to_diag(e_unit_mismatch(), err, span)),
+  }
+}
+
+/// Enriches a linear binary mismatch diagnostic with `.to(...)` repairs when base dimensions match.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Binary operator.
+/// - [lu]: Left unit.
+/// - [ru]: Right unit.
+/// - [reason]: Base error message.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Enriched `DiagDoc`.
+local enrich_binary_linear_err(
+  env: UnitCheckEnv,
+  op: BinaryUnitOp,
+  lu: Unit,
+  ru: Unit,
+  reason: Utf8String,
+  interner: StringInterner,
+  span: Span,
+) -> DiagDoc {
+  l_diag = unit_env_format_diag(env, lu, interner);
+  r_diag = unit_env_format_diag(env, ru, interner);
+  d0 = diag_error(e_unit_mismatch(), span, reason ++ ": `" ++ l_diag ++ "` vs `" ++ r_diag ++ "`");
+  same_dim_op = op == #add || op == #sub || op == #minMax || op == #modGcdHypot || op == #atan2;
+  if same_dim_op {
+    l_exp = expand_vec_to_base(env.registry, lu.vec);
+    r_exp = expand_vec_to_base(env.registry, ru.vec);
+    if uvec_eq(l_exp.base_vec, r_exp.base_vec) {
+      l_base = unit_env_format_base(env, lu, interner);
+      r_base = unit_env_format_base(env, ru, interner);
+      d1 = diag_with_repair(
+        d0,
+        RepairOption(
+          description: "convert left operand to `" ++ r_diag ++ "`",
+          edits: [TextEdit(span:, replacement: "lhs.to(\"" ++ r_base ++ "\")")],
+          safety: #behaviorPreserving,
+        ),
+      );
+      diag_with_repair(
+        d1,
+        RepairOption(
+          description: "convert right operand to `" ++ l_diag ++ "`",
+          edits: [TextEdit(span:, replacement: "rhs.to(\"" ++ l_base ++ "\")")],
+          safety: #behaviorPreserving,
+        ),
+      )
+    } else { d0 }
+  } else { d0 }
+}
+
+/// Checks a linear binary physical-unit operator (`§4.1`, `§4.8`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Binary operator.
+/// - [lhs]: Left quantity.
+/// - [rhs]: Right quantity.
+/// - [lu]: Left unit.
+/// - [ru]: Right unit.
+/// - [out_assumed]: Output assumed flag.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+check_linear_binary(
+  env: UnitCheckEnv,
+  op: BinaryUnitOp,
+  lhs: QuantityType,
+  rhs: QuantityType,
+  lu: Unit,
+  ru: Unit,
+  out_assumed: bool,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(QuantityType) | #err(DiagDoc) {
+  exp_opt = match const_val_as_rat(rhs.const_val) { #none -> opt_rat_none(), r -> opt_rat_some(r) };
+  uop: UnitOp = match op {
+    #add -> #add,
+    #sub -> #sub,
+    #mul -> #mul,
+    #div -> #div,
+    #intDiv -> #intDiv,
+    #pow -> #pow(const_exp: exp_opt),
+    #minMax -> #minMax,
+    #modGcdHypot -> #minMax,
+    #shift -> #shift,
+    #bitwise -> #bitwise,
+    #atan2 -> #atan2,
+  };
+  match check_unit_op(uop, [lu, ru], reg_op_context(env.registry)) {
+    #ok(unit) -> #ok(make_derived_qty(lhs.numeric, unit, out_assumed)),
+    err -> #err(
+      enrich_binary_linear_err(env, op, lu, ru, unit_error_to_diag(err, span).headline, interner, span),
+    ),
+  }
+}

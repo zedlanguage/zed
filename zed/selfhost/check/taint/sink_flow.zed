@@ -1,0 +1,302 @@
+//! Core taint summary, unit table, builder state (`TaintSummary`, `TaintTable`, `TaintNodeKey`,
+//! `ParamTaintInfo`, `CallableMeta`, `SinkFlowState`, `TaintBuilder`), and BLAKE3 summary digests.
+//!
+//! Mirrors: crates/zed-check/src/taint/sink_flow.rs
+
+import check.shared_s1.effects.{EffectTable};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx};
+
+import check.taint.closure_env_map.{OuterParamFnCall, ParamFnCall};
+
+import check.taint.env_arena_a.{ClosureEnvArena, EnvId, closure_env_arena_new, env_id_empty};
+
+import check.taint.lattice_a.{TaintLattice, TaintSet};
+
+import check.taint.param_mask.{OuterCaptures, ParamMask, param_mask_empty};
+
+import check.taint.sink_flow_a.{
+  CallableMeta,
+  ParamTaintInfo,
+  SinkFlowState,
+  binder_def_key,
+  sentinel_callable_meta,
+  sink_flow_state_empty,
+  taint_node_key_str,
+};
+
+import check.taint.sinks_a.{SanitizerAuditEntry, TaintConfig};
+
+import check.taint.transfer_a.{TaintVal};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Full state threaded functionally through all taint collection, SCC solving, and checking passes.
+///
+/// ## Fields
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [selected_calls]: Optional overload-selected callee map (`ExprId -> DefId`).
+/// - [effects]: External-effect and dead-branch table.
+/// - [interner]: String interner.
+/// - [config]: Active [TaintConfig].
+/// - [lattice]: Active [TaintLattice].
+/// - [nodes]: Dense table of [CallableMeta] nodes.
+/// - [node_parent]: Lexical enclosing parent node index per node.
+/// - [node_idx]: Map from `taint_node_key_str(key)` to node index.
+/// - [param_default_owner]: Map from `dnid` to `(owner_nid, param_idx)`.
+/// - [struct_fields_meta]: Map from struct `DeclId` to `[ParamTaintInfo]`.
+/// - [struct_default_owner]: Map from `dnid` to `(struct_decl, field_idx)`.
+/// - [struct_field_def_idx]: Map from `struct_field_key` (`did:def_raw`) to field index.
+/// - [binder_defs]: Map from `binder_def_key(sym, span)` to `DefId`.
+/// - [port_defs]: Set of external-port `DefId.raw` values.
+/// - [def_var_taint]: Map from `DefId.raw` to captured/declared [TaintVal].
+/// - [def_outer_pmask]: Map from `DefId.raw` to captured [OuterCaptures].
+/// - [def_readers]: Map from `DefId.raw` to reading node indices.
+/// - [def_reader_seen]: Set of `def_raw:nid` pairs already registered.
+/// - [node_captured_pmask]: Per-node captured [OuterCaptures].
+/// - [lambda_param_taint]: Map from `lam_eid:slot` to observed [TaintSet].
+/// - [raw_alias_binds]: Collected `(DefId, ExprId, owner_nid)` alias bindings.
+/// - [local_fn_aliases]: Map from `DefId.raw` to aliased callable node IDs.
+/// - [flows]: Phase-1 [SinkFlowState].
+/// - [value_bind_nodes]: Map from top-level value `DefId.raw` to node id.
+/// - [bind_alias_defs]: Map from primary `DefId.raw` to sibling tuple-bind `[DefId]`.
+/// - [method_defs]: Map from method `SymId.raw` to candidate node IDs.
+/// - [fn_defs]: Map from function `SymId.raw` to candidate node IDs.
+/// - [sanitizer_by_def]: Map from sanitizer `DefId.raw` to `sanitizers` index.
+/// - [sanitizer_by_prelude]: Map from prelude sanitizer name to `sanitizers` index.
+/// - [sanitizers]: Auditable `@sanitizer` inventory.
+/// - [cur_eval_nid]: Currently evaluating callable node index.
+/// - [record_flows]: `true` during summary fixpoint passes, `false` during final check pass.
+/// - [dirty_nodes]: Queue of node indices dirtied by capture/lambda updates.
+/// - [cur_sink_pmask]: Accumulated parameter-to-sink mask for `cur_eval_nid`.
+/// - [node_ret_pmask]: Per-node exact parameter-to-return [ParamMask].
+/// - [node_sink_pmask]: Per-node exact parameter-to-sink [ParamMask].
+/// - [node_param_fn_calls]: Per-node recorded `[ParamFnCall]`.
+/// - [node_outer_param_fn_calls]: Per-node recorded `[OuterParamFnCall]`.
+/// - [env_arena]: Hash-consed [ClosureEnvArena].
+/// - [node_ret_closure_env]: Per-node returned [EnvId].
+/// - [ret_env_changed]: Flag set when any node's return closure env grew.
+struct TaintBuilder {
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  selected_calls: Map(int, DefId) | #none,
+  effects: EffectTable,
+  interner: StringInterner,
+  config: TaintConfig,
+  lattice: TaintLattice,
+  nodes: [CallableMeta],
+  node_parent: [int | #none],
+  node_idx: Map(Utf8String, int),
+  param_default_owner: Map(int, (int, int)),
+  struct_fields_meta: Map(int, [ParamTaintInfo]),
+  struct_default_owner: Map(int, (DeclId, int)),
+  struct_field_def_idx: Map(Utf8String, int),
+  binder_defs: Map(Utf8String, DefId),
+  port_defs: Set(int),
+  def_var_taint: Map(int, TaintVal),
+  def_outer_pmask: Map(int, OuterCaptures),
+  def_readers: Map(int, [int]),
+  def_reader_seen: Set(Utf8String),
+  node_captured_pmask: [OuterCaptures],
+  lambda_param_taint: Map(Utf8String, TaintSet),
+  raw_alias_binds: [(DefId, ExprId, int | #none)],
+  local_fn_aliases: Map(int, [int]),
+  flows: SinkFlowState,
+  value_bind_nodes: Map(int, int),
+  bind_alias_defs: Map(int, [DefId]),
+  method_defs: Map(int, [int]),
+  fn_defs: Map(int, [int]),
+  sanitizer_by_def: Map(int, int),
+  sanitizer_by_prelude: Map(Utf8String, int),
+  sanitizers: [SanitizerAuditEntry],
+  cur_eval_nid: int | #none,
+  record_flows: bool,
+  dirty_nodes: [int],
+  cur_sink_pmask: ParamMask,
+  node_ret_pmask: [ParamMask],
+  node_sink_pmask: [ParamMask],
+  node_param_fn_calls: [[ParamFnCall]],
+  node_outer_param_fn_calls: [[OuterParamFnCall]],
+  env_arena: ClosureEnvArena,
+  node_ret_closure_env: [EnvId],
+  ret_env_changed: bool,
+}
+
+/// Initializes a fresh [TaintBuilder] indexing all parameter/local/value binders from [resolved].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [selected_calls]: Optional overload-selected calls map.
+/// - [effects]: Unit external-effect table.
+/// - [interner]: String interner.
+/// - [config]: Taint configuration.
+///
+/// ## Returns
+/// Initialized [TaintBuilder].
+taint_builder_new(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  selected_calls: Map(int, DefId) | #none,
+  effects: EffectTable,
+  interner: StringInterner,
+  config: TaintConfig,
+) -> TaintBuilder {
+  bdefs = loop i {
+    initial .m: Map(Utf8String, DefId) = Map();
+    while i < resolved.def_ids.len;
+    did = resolved.def_ids[i] else #outOfBounds -> DefId(raw: 0);
+    kind = resolved.def_kinds.get(did.raw) else #notFound -> #dkFunc;
+    is_bind = match kind { #dkParam -> true, #dkLocal -> true, #dkValue -> true, _ -> false };
+    if is_bind {
+      nm = resolved.def_names.get(did.raw) else #notFound -> SymId(raw: 0);
+      sp = resolved.def_spans.get(did.raw) else #notFound -> span_synthetic();
+      m' = m.set(binder_def_key(nm, sp), did);
+    };
+  }.m;
+  TaintBuilder(
+    ast:,
+    resolved:,
+    selected_calls:,
+    effects:,
+    interner:,
+    config:,
+    lattice: config.base_lattice,
+    nodes: [],
+    node_parent: [],
+    node_idx: Map(),
+    param_default_owner: Map(),
+    struct_fields_meta: Map(),
+    struct_default_owner: Map(),
+    struct_field_def_idx: Map(),
+    binder_defs: bdefs,
+    port_defs: Set(),
+    def_var_taint: Map(),
+    def_outer_pmask: Map(),
+    def_readers: Map(),
+    def_reader_seen: Set(),
+    node_captured_pmask: [],
+    lambda_param_taint: Map(),
+    raw_alias_binds: [],
+    local_fn_aliases: Map(),
+    flows: sink_flow_state_empty(),
+    value_bind_nodes: Map(),
+    bind_alias_defs: Map(),
+    method_defs: Map(),
+    fn_defs: Map(),
+    sanitizer_by_def: Map(),
+    sanitizer_by_prelude: Map(),
+    sanitizers: [],
+    cur_eval_nid: #none,
+    record_flows: true,
+    dirty_nodes: [],
+    cur_sink_pmask: param_mask_empty(),
+    node_ret_pmask: [],
+    node_sink_pmask: [],
+    node_param_fn_calls: [],
+    node_outer_param_fn_calls: [],
+    env_arena: closure_env_arena_new(),
+    node_ret_closure_env: [],
+    ret_env_changed: false,
+  )
+}
+
+/// Interns [meta] with optional enclosing [parent] into [b], returning `(next_b, nid)`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [meta]: Callable metadata.
+/// - [parent]: Optional lexical parent node index.
+///
+/// ## Returns
+/// `(next_b, nid)` pair.
+taint_builder_intern_node_with_parent(b: TaintBuilder, meta: CallableMeta, parent: int | #none) -> (
+  TaintBuilder,
+  int,
+) {
+  k = taint_node_key_str(meta.key);
+  match b.node_idx.get(k) {
+    #notFound -> {
+      id = b.nodes.len;
+      nb = b with {
+        node_idx = b.node_idx.set(k, id),
+        nodes = b.nodes.push(meta),
+        node_parent = b.node_parent.push(parent),
+      };
+      (nb, id)
+    },
+    existing -> (b, existing),
+  }
+}
+
+/// Returns the owning callable node index whose parameter `DefId`s are visible inside [nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Active callable or parameter-default node index.
+///
+/// ## Returns
+/// Owning callable node index.
+taint_builder_param_owner(b: TaintBuilder, nid: int) -> int = match b.param_default_owner.get(nid) {
+  #notFound -> nid,
+  pair -> pair[0],
+};
+
+/// Returns the callable metadata at index [nid] or sentinel metadata when out of bounds.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Node index.
+///
+/// ## Returns
+/// [CallableMeta] record.
+taint_builder_node(b: TaintBuilder, nid: int) -> CallableMeta = b.nodes[nid]
+  else #outOfBounds -> sentinel_callable_meta();
+
+/// Looks up a declared sink node id by function/method [sink_name].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [sink_name]: Sink name.
+///
+/// ## Returns
+/// Node index or `#none`.
+find_sink_decl_nid_by_name(b: TaintBuilder, sink_name: Utf8String) -> int
+  | #none = b.flows.sink_decl_meta_by_name.get(sink_name) else #notFound -> #none;
+
+/// Finds a declared sink node matching [sink_name] preferring [targets].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [targets]: Resolved callee node IDs.
+/// - [sink_name]: Sink name.
+///
+/// ## Returns
+/// Node index or `#none`.
+find_sink_decl_nid(b: TaintBuilder, targets: [int], sink_name: Utf8String) -> int | #none {
+  hit = loop i {
+    initial .found = -1;
+    while i < targets.len && found < 0;
+    t = targets[i] else #outOfBounds -> -1;
+    m = taint_builder_node(b, t);
+    if !m.is_value_bind && m.name == sink_name {
+      found' = t;
+    };
+  }.found;
+  if hit >= 0 then hit else find_sink_decl_nid_by_name(b, sink_name)
+}
+
+/// Ensures `env_id_empty()` stays referenced cleanly for initial per-node vectors.
+///
+/// ## Returns
+/// Empty `EnvId`.
+taint_empty_ret_env() -> EnvId = env_id_empty();

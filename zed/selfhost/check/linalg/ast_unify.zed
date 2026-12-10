@@ -1,0 +1,142 @@
+//! Isolated $O(\text{rank})$ per-call shape unification plus single-pass end-of-body $O((V + E) \log V)$
+//! cross-call constraint tracking for `linalg.ast_eval`.
+//!
+//! Mirrors: crates/zed-check/src/linalg/ast_unify.rs
+
+import check.linalg.ast_unify_a.{ConstraintTracker, tracker_record_eq};
+
+import check.linalg.einsum_a.{EinsumSpec};
+
+import check.tensor.ops_a.{shape_error_to_diag};
+
+import check.tensor.units_a.{TensorType};
+
+import diag.model.{DiagDoc};
+
+import domains.shapes.shape_type.{ShapeAxis, opt_sym_none, shape_rank, shape_scalar};
+
+import domains.shapes.size_expr.{SizeExpr, size_from_int};
+
+import domains.shapes.unify.{ShapeUnifier, unifier_solve};
+
+import domains.units.types.{unit_one};
+
+import span.types.{Span, span_synthetic};
+
+/// Records cross-call constraints for unary linear-algebra operations (`inv`, `cholesky`, `trace`, `det`).
+///
+/// ## Params
+/// - [tr]: Tracker.
+/// - [unifier]: Declaration unifier.
+/// - [name]: Operation name.
+/// - [a]: Input tensor.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// Pair `(updated_tracker, updated_unifier)`.
+tracker_record_unary_eqs(
+  tr: ConstraintTracker,
+  unifier: ShapeUnifier,
+  name: Utf8String,
+  a: TensorType,
+  span: Span,
+) -> (ConstraintTracker, ShapeUnifier) {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  r = shape_rank(a.shape);
+  if name == "inv" && r >= 2 && r mod 2 == 0 {
+    half = r div 2;
+    p = loop i {
+      initial .t = tr;
+      initial .u = unifier;
+      while i < half;
+      (t1, u1) = tracker_record_eq(
+        t,
+        u,
+        (a.shape.axes[i] else #outOfBounds -> def_ax).extent,
+        (a.shape.axes[i + half] else #outOfBounds -> def_ax).extent,
+        span,
+      );
+      t' = t1;
+      u' = u1;
+    };
+    (p.t, p.u)
+  } else if (name == "cholesky" || name == "trace" || name == "det") && r == 2 {
+    tracker_record_eq(
+      tr,
+      unifier,
+      (a.shape.axes[0] else #outOfBounds -> def_ax).extent,
+      (a.shape.axes[1] else #outOfBounds -> def_ax).extent,
+      span,
+    )
+  } else { (tr, unifier) }
+}
+
+/// Records cross-call constraints across shared index labels of an `einsum` contraction.
+///
+/// ## Params
+/// - [tr]: Tracker.
+/// - [unifier]: Declaration unifier.
+/// - [spec]: Parsed `EinsumSpec`.
+/// - [ops]: Original operand tensors.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// Pair `(updated_tracker, updated_unifier)`.
+tracker_record_einsum_eqs(
+  tr: ConstraintTracker,
+  unifier: ShapeUnifier,
+  spec: EinsumSpec,
+  ops: [TensorType],
+  span: Span,
+) -> (ConstraintTracker, ShapeUnifier) {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  def_t = TensorType(carrier: #f64, shape: shape_scalar(), leaf_unit: unit_one(), level_units: []);
+  res = loop idx {
+    initial .t = tr;
+    initial .u = unifier;
+    initial .first: Map(int, SizeExpr) = Map();
+    while idx < ops.len && idx < spec.input_labels.len;
+    op = ops[idx] else #outOfBounds -> def_t;
+    labels: [int] = spec.input_labels[idx] else #outOfBounds -> [];
+    sub = loop ai {
+      initial .ti = t;
+      initial .ui = u;
+      initial .fi = first;
+      while ai < labels.len;
+      lbl = labels[ai] else #outOfBounds -> 0;
+      ext = (op.shape.axes[ai] else #outOfBounds -> def_ax).extent;
+      match fi.get(lbl) {
+        #notFound -> {
+          fi' = fi.set(lbl, ext);
+        },
+        prev -> {
+          (t1, u1) = tracker_record_eq(ti, ui, prev, ext, span);
+          ti' = t1;
+          ui' = u1;
+        },
+      };
+    };
+    t' = sub.ti;
+    u' = sub.ui;
+    first' = sub.fi;
+  };
+  (res.t, res.u)
+}
+
+/// Runs a single $O((V + E) \log V)$ global solve over accumulated cross-call equalities.
+///
+/// ## Params
+/// - [tr]: Constraint tracker.
+/// - [unifier]: Declaration unifier.
+/// - [diags]: Existing diagnostic list.
+///
+/// ## Returns
+/// Updated `[DiagDoc]`.
+tracker_finalize(
+  tr: ConstraintTracker,
+  unifier: ShapeUnifier,
+  diags: [DiagDoc],
+) -> [DiagDoc] = if tr.seen_eqs.len == 0 { diags } else {
+  sp = match tr.last_span { #none -> span_synthetic(), s -> s };
+  match unifier_solve(unifier) { #ok(_) -> diags, #err(err) -> diags.push(shape_error_to_diag(err, sp)) }
+};

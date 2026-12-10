@@ -1,0 +1,442 @@
+//! Field-path peeling across `Expr::With`, `ParamPathBind` extraction, pattern parameter-path destructuring,
+//! direct-def field-flow lookup, and resolve helpers (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/field_flow.rs
+
+import check.shared_s1.arr.{s1_int_to_str, s1_push_unique_str};
+
+import check.shared_s1.effects.{effect_table_is_branch_dead};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import check.taint.param_flow_a.{ParamPathBind};
+
+import check.taint.param_mask.{ParamMask, param_mask_is_empty};
+
+import check.taint.path_map_a.{merge_strings, sym_path_starts_with, sym_path_tail};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_flow_a.{binder_def_key};
+
+import check.taint.sinks_a.{taint_config_find_sink};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_pat, arena_pat_span};
+
+import syntax.ast.expr_ops.{FieldUpdate};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+/// Dynamic dependency trace recorded during `eval_expr_flow_in_deps` for the `$O(V + E)` worklist.
+///
+/// ## Fields
+/// - [defs]: Read `DefId` handles.
+/// - [fns]: Read callable node indices.
+/// - [struct_defaults]: Read `struct_field_key` strings.
+struct FlowReadDeps { defs: [DefId], fns: [int], struct_defaults: [Utf8String] }
+
+/// Empty [FlowReadDeps].
+///
+/// ## Returns
+/// Empty `FlowReadDeps`.
+flow_read_deps_empty() -> FlowReadDeps = FlowReadDeps(defs: [], fns: [], struct_defaults: []);
+
+/// Peels trivial single-tail blocks, annotations, and facet wrappers off [eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Innermost unwrapped `ExprId`.
+peel_tail_expr(b: TaintBuilder, eid: ExprId) -> ExprId = loop {
+  initial .cur = eid;
+  initial done = false;
+  while !done;
+  match arena_expr(b.ast, cur) {
+    #block(blk) -> match blk.tail {
+      #none -> {
+        done' = true;
+      },
+      t -> {
+        cur' = t;
+      },
+    },
+    #annotated(a) -> {
+      cur' = a.expr;
+    },
+    #withFacet(wf) -> {
+      cur' = wf.base;
+    },
+    #without(wo) -> {
+      cur' = wo.base;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Reverses a `[SymId]` path array.
+///
+/// ## Params
+/// - [xs]: Symbol array.
+///
+/// ## Returns
+/// Reversed symbol array.
+reverse_syms(xs: [SymId]) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < xs.len;
+  out' = out.push(xs[xs.len - 1 - i] else #outOfBounds -> SymId(raw: 0));
+}.out;
+
+/// Peels nested `.field` / `?.field` suffixes and unmodified `Expr::With` overlays off [eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `(base_expr, forward_path, overwritten_relative_paths)` triple.
+peel_field_chain_full(b: TaintBuilder, eid: ExprId) -> (ExprId, [SymId], [[SymId]]) {
+  walk = loop {
+    initial .cur = eid;
+    initial .rev: [SymId] = [];
+    initial .overwritten: [[SymId]] = [];
+    initial done = false;
+    while !done;
+    peeled = peel_tail_expr(b, cur);
+    match arena_expr(b.ast, peeled) {
+      #field(f) -> {
+        rev' = rev.push(f.field);
+        cur' = f.receiver;
+      },
+      #safeField(f) -> {
+        rev' = rev.push(f.field);
+        cur' = f.receiver;
+      },
+      #with(w) -> {
+        fwd = reverse_syms(rev);
+        matched_u = if fwd.len > 0 {
+          loop i {
+            initial .hit = -1;
+            while i < w.updates.len && hit < 0;
+            idx = w.updates.len - 1 - i;
+            u = w.updates[idx] else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
+            if u.path.len > 0 && sym_path_starts_with(fwd, u.path) {
+              hit' = idx;
+            };
+          }.hit
+        } else { -1 };
+        if matched_u >= 0 {
+          u = w.updates[matched_u]
+            else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
+          rev' = rev.slice(0, rev.len - u.path.len);
+          cur' = u.value;
+        } else {
+          ov1 = loop j {
+            initial .acc = overwritten;
+            while j < w.updates.len;
+            u = w.updates[j] else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
+            if u.path.len > fwd.len && sym_path_starts_with(u.path, fwd) {
+              acc' = acc.push(sym_path_tail(u.path, fwd.len));
+            };
+          }.acc;
+          overwritten' = ov1;
+          cur' = w.base;
+        };
+      },
+      _ -> {
+        cur' = peeled;
+        done' = true;
+      },
+    };
+  };
+  (walk.cur, reverse_syms(walk.rev), walk.overwritten)
+}
+
+/// Reads the live [TaintVal] for [eid] from [expr_vals] (clean when dead or absent).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Expression handle.
+/// - [expr_vals]: Map from `ExprId` to evaluated [TaintVal].
+///
+/// ## Returns
+/// Live [TaintVal].
+live_expr_val(
+  b: TaintBuilder,
+  eid: ExprId,
+  expr_vals: Map(int, TaintVal),
+) -> TaintVal = if effect_table_is_branch_dead(b.effects, eid) { taint_val_clean() } else {
+  expr_vals.get(eid) else #notFound -> taint_val_clean()
+};
+
+/// Returns `true` iff any path in [overwritten] covers [suffix].
+///
+/// ## Params
+/// - [overwritten]: Overwritten path list.
+/// - [suffix]: Candidate path.
+///
+/// ## Returns
+/// `true` when [suffix] is overwritten.
+local suffix_is_overwritten(overwritten: [[SymId]], suffix: [SymId]) -> bool = loop i {
+  initial .hit = false;
+  while i < overwritten.len && !hit;
+  ov = overwritten[i] else #outOfBounds -> [];
+  if sym_path_starts_with(suffix, ov) {
+    hit' = true;
+  };
+}.hit;
+
+/// Extracts a [ParamPathBind] for binding `i = rhs`, preserving relative subpaths overwritten by `with`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [expr_id]: RHS expression handle.
+/// - [param_paths]: Existing local parameter-path bindings.
+/// - [expr_vals]: Evaluated expression taint values.
+///
+/// ## Returns
+/// [ParamPathBind] or `#none`.
+extract_param_path_bind(
+  b: TaintBuilder,
+  expr_id: ExprId,
+  param_paths: Map(int, ParamPathBind),
+  expr_vals: Map(int, TaintVal),
+) -> ParamPathBind | #none {
+  (base, suffix, overwritten) = peel_field_chain_full(b, expr_id);
+  from_prev: ParamPathBind | #none = match resolved_expr_lookup(b.resolved, base) {
+    #resSingle(d) -> match param_paths.get(d.raw) {
+      #notFound -> #none,
+      prev -> if suffix_is_overwritten(prev.overwritten, suffix) { #none } else {
+        ov_all = loop i {
+          initial .acc = overwritten;
+          while i < prev.overwritten.len;
+          ov = prev.overwritten[i] else #outOfBounds -> [];
+          if ov.len > suffix.len && sym_path_starts_with(ov, suffix) {
+            acc' = acc.push(sym_path_tail(ov, suffix.len));
+          };
+        }.acc;
+        ParamPathBind(pmask: prev.pmask, prefix: prev.prefix.concat(suffix), overwritten: ov_all)
+      },
+    },
+    _ -> #none,
+  };
+  match from_prev {
+    #none -> {
+      bv = live_expr_val(b, base, expr_vals);
+      if !param_mask_is_empty(bv.param_mask) && (suffix.len > 0 || overwritten.len > 0) {
+        ParamPathBind(pmask: bv.param_mask, prefix: suffix, overwritten:)
+      } else { #none }
+    },
+    res -> res,
+  }
+}
+
+/// Extracts `(param_mask, field_path)` when [expr_id] reads a callable or nested field from a parameter.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [expr_id]: Expression handle.
+/// - [param_paths]: Local parameter-path bindings.
+/// - [expr_vals]: Evaluated expression taint values.
+///
+/// ## Returns
+/// `(ParamMask, [SymId])` or `#none`.
+extract_param_field_access(
+  b: TaintBuilder,
+  expr_id: ExprId,
+  param_paths: Map(int, ParamPathBind),
+  expr_vals: Map(int, TaintVal),
+) -> (ParamMask, [SymId]) | #none {
+  (base, suffix, _) = peel_field_chain_full(b, expr_id);
+  from_prev: (ParamMask, [SymId]) | #none = match resolved_expr_lookup(b.resolved, base) {
+    #resSingle(d) -> match param_paths.get(d.raw) {
+      #notFound -> #none,
+      prev -> if suffix_is_overwritten(prev.overwritten, suffix) { #none } else {
+        (prev.pmask, prev.prefix.concat(suffix))
+      },
+    },
+    _ -> #none,
+  };
+  match from_prev {
+    #none -> {
+      bv = live_expr_val(b, base, expr_vals);
+      if !param_mask_is_empty(bv.param_mask) then (bv.param_mask, suffix) else #none
+    },
+    res -> res,
+  }
+}
+
+/// Pushes record/constructor pattern field parameter paths onto work stack and map.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [fields]: Pattern fields.
+/// - [path]: Current field path.
+/// - [pmask]: Parameter mask.
+/// - [stack]: Pattern work stack.
+/// - [pp]: Parameter path map.
+///
+/// ## Returns
+/// `(next_stack, next_pp)` pair.
+local push_field_param_paths(
+  b: TaintBuilder,
+  fields: [PatField],
+  path: [SymId],
+  pmask: ParamMask,
+  stack: [(PatId, [SymId])],
+  pp: Map(int, ParamPathBind),
+) -> ([(PatId, [SymId])], Map(int, ParamPathBind)) {
+  scan = loop i {
+    initial .st = stack;
+    initial .m = pp;
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+    sub = path.push(f.name);
+    (s2, m2) = match f.pat {
+      #none -> match b.binder_defs.get(binder_def_key(f.name, f.span)) {
+        #notFound -> (st, m),
+        d -> (st, m.set(d.raw, ParamPathBind(pmask:, prefix: sub, overwritten: []))),
+      },
+      sp -> (st.push((sp, sub)), m),
+    };
+    st' = s2;
+    m' = m2;
+  };
+  (scan.st, scan.m)
+}
+
+/// Records parameter field-path bindings introduced by destructuring [pat] against [src].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [pat]: Match arm pattern handle.
+/// - [src]: Scrutinee expression handle.
+/// - [param_paths]: Existing local parameter-path map.
+/// - [expr_vals]: Evaluated expression taint values.
+///
+/// ## Returns
+/// Updated `param_paths` map.
+bind_match_param_paths(
+  b: TaintBuilder,
+  pat: PatId,
+  src: ExprId,
+  param_paths: Map(int, ParamPathBind),
+  expr_vals: Map(int, TaintVal),
+) -> Map(int, ParamPathBind) = match extract_param_field_access(b, src, param_paths, expr_vals) {
+  #none -> param_paths,
+  acc -> {
+    pmask = acc[0];
+    base_path = acc[1];
+    loop {
+      initial stack: [(PatId, [SymId])] = [(pat, base_path)];
+      initial .pp = param_paths;
+      while stack.len > 0;
+      top = stack[stack.len - 1] else #outOfBounds -> (0, []);
+      rest = stack.slice(0, stack.len - 1);
+      pid = top[0];
+      path = top[1];
+      sp = arena_pat_span(b.ast, pid);
+      (ns, np) = match arena_pat(b.ast, pid) {
+        #name(sym) -> if path.len > 0 {
+          match b.binder_defs.get(binder_def_key(sym, sp)) {
+            #notFound -> (rest, pp),
+            d -> (rest, pp.set(d.raw, ParamPathBind(pmask:, prefix: path, overwritten: []))),
+          }
+        } else { (rest, pp) },
+        #is(ix) -> match ix.binder {
+          #none -> (rest, pp),
+          sym -> if path.len > 0 {
+            match b.binder_defs.get(binder_def_key(sym, sp)) {
+              #notFound -> (rest, pp),
+              d -> (rest, pp.set(d.raw, ParamPathBind(pmask:, prefix: path, overwritten: []))),
+            }
+          } else { (rest, pp) },
+        },
+        #ctor(cx) -> push_field_param_paths(b, cx.fields, path, pmask, rest, pp),
+        #record(fields) -> push_field_param_paths(b, fields, path, pmask, rest, pp),
+        _ -> (rest, pp),
+      };
+      stack' = ns;
+      pp' = np;
+    }.pp
+  },
+};
+
+/// Resolves `(owner_nid, param_idx)` for parameter [def_id] in lexical context [cur].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [def_id]: Parameter definition handle.
+/// - [cur]: Optional active callable node index.
+///
+/// ## Returns
+/// `(owner_nid, param_idx)` or `#none`.
+resolve_param_def_owner_in(b: TaintBuilder, def_id: DefId, cur: int | #none) -> (int, int) | #none {
+  from_struct = loop {
+    initial walk = cur;
+    initial .hit: (int, int) | #none = #none;
+    initial steps = 0;
+    while match walk { #none -> false, _ -> true }
+      && match hit { #none -> true, _ -> false }
+      && steps < b.node_parent.len + 1;
+    nid = match walk { #none -> 0, x -> x };
+    hit' = match b.struct_default_owner.get(nid) {
+      #notFound -> #none,
+      sp -> {
+        sfk = s1_int_to_str(sp[0]) ++ ":" ++ s1_int_to_str(def_id.raw);
+        match b.struct_field_def_idx.get(sfk) {
+          #notFound -> #none,
+          fidx -> if fidx < sp[1] then (nid, fidx) else #none,
+        }
+      },
+    };
+    walk' = b.node_parent[nid] else #outOfBounds -> #none;
+    steps' = steps + 1;
+  }.hit;
+  match from_struct { #none -> b.flows.param_def_owner.get(def_id.raw) else #notFound -> #none, p -> p }
+}
+
+/// Collects direct sink names for [def_id] into [out].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [def_id]: Definition handle.
+/// - [out]: Existing sink names.
+///
+/// ## Returns
+/// Updated sink names array.
+collect_def_sinks(b: TaintBuilder, def_id: DefId, out: [Utf8String]) -> [Utf8String] {
+  (o1, _) = match b.flows.local_sink_aliases.get(def_id.raw) {
+    #notFound -> (out, false),
+    aliases -> merge_strings(out, aliases),
+  };
+  is_callable = match b.resolved.def_kinds.get(def_id.raw) {
+    #dkFunc -> true,
+    #dkMethod(_) -> true,
+    #dkPrelude(_) -> true,
+    _ -> false,
+  };
+  if !is_callable { o1 } else {
+    sym = b.resolved.def_names.get(def_id.raw) else #notFound -> SymId(raw: 0);
+    match interner_resolve(b.interner, sym) {
+      #none -> o1,
+      nm -> match taint_config_find_sink(b.config, nm, false) {
+        #none -> o1,
+        _ -> s1_push_unique_str(o1, nm),
+      },
+    }
+  }
+}

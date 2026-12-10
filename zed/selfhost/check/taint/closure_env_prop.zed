@@ -1,0 +1,255 @@
+//! Field-sensitive closure environment propagation across non-call expressions, pattern-binder projection,
+//! indirect `Ty::Fn` call-site classification, and dense [TaintTable] finalization.
+//!
+//! Mirrors: crates/zed-check/src/taint/closure_env_prop.rs
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import check.taint.call_chains.{
+  CallChainMap,
+  call_chain_map_is_empty,
+  cchain_copy_expr_to_expr,
+  cchain_copy_local_to_expr,
+};
+
+import check.taint.closure_env_map.{ClosureEnvMap, cenv_merge_local};
+
+import check.taint.closure_env_prop_a.{push_field_pat_envs, push_same_path_pats};
+
+import check.taint.env_arena_a.{EnvId, env_id_is_empty};
+
+import check.taint.env_arena_b.{arena_project};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{
+  TaintSummary,
+  TaintTable,
+  binder_def_key,
+  compute_taint_summary_digest,
+  taint_summary_clean,
+  tv_to_summary,
+};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer_a.{TaintVal};
+
+import diag.bag.{DiagBag};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr, arena_pat, arena_pat_span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+/// Projects field-sensitive closure capture environments across `match`/`else` pattern binders.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [pat]: Pattern handle.
+/// - [src]: Scrutinee expression handle.
+/// - [cenv]: Active closure environment map.
+///
+/// ## Returns
+/// `(next_b, next_cenv)` pair.
+bind_match_closure_envs(b: TaintBuilder, pat: PatId, src: ExprId, cenv: ClosureEnvMap) -> (
+  TaintBuilder,
+  ClosureEnvMap,
+) {
+  src_env_opt: EnvId | #none = match cenv.expr_env.get(src) {
+    #notFound -> #none,
+    id -> if env_id_is_empty(id) then #none else id,
+  };
+  match src_env_opt {
+    #none -> (b, cenv),
+    src_env -> {
+      run = loop {
+        initial .ar = b.env_arena;
+        initial .cm = cenv;
+        initial stack: [(PatId, [SymId])] = [(pat, [])];
+        while stack.len > 0;
+        top = stack[stack.len - 1] else #outOfBounds -> (0, []);
+        rest = stack.slice(0, stack.len - 1);
+        pid = top[0];
+        path = top[1];
+        sp = arena_pat_span(b.ast, pid);
+        (a2, c2, st2) = match arena_pat(b.ast, pid) {
+          #name(sym) -> match b.binder_defs.get(binder_def_key(sym, sp)) {
+            #notFound -> (ar, cm, rest),
+            d -> {
+              (ax, proj) = arena_project(ar, src_env, path);
+              (cx, ax2) = cenv_merge_local(cm, ax, d, proj);
+              (ax2, cx, rest)
+            },
+          },
+          #is(ix) -> match ix.binder {
+            #none -> (ar, cm, rest),
+            sym -> match b.binder_defs.get(binder_def_key(sym, sp)) {
+              #notFound -> (ar, cm, rest),
+              d -> {
+                (ax, proj) = arena_project(ar, src_env, path);
+                (cx, ax2) = cenv_merge_local(cm, ax, d, proj);
+                (ax2, cx, rest)
+              },
+            },
+          },
+          #ctor(cx) -> push_field_pat_envs(b, cx.fields, path, src_env, ar, cm, rest),
+          #record(fields) -> push_field_pat_envs(b, fields, path, src_env, ar, cm, rest),
+          #tuple(ps) -> (ar, cm, push_same_path_pats(ps, path, rest)),
+          #or(ps) -> (ar, cm, push_same_path_pats(ps, path, rest)),
+          #list(lx) -> (ar, cm, push_same_path_pats(lx.items, path, rest)),
+          #atom(ax) -> {
+            st1 = push_same_path_pats(ax.ordered, path, rest);
+            push_field_pat_envs(b, ax.fields, path, src_env, ar, cm, st1)
+          },
+          _ -> (ar, cm, rest),
+        };
+        ar' = a2;
+        cm' = c2;
+        stack' = st2;
+      };
+      (b with { env_arena = run.ar }, run.cm)
+    },
+  }
+}
+
+/// Propagates [CallChainMap] across non-call wrapper expressions.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Expression handle.
+/// - [expr]: AST expression node.
+/// - [call_chains]: Active call-chain map.
+///
+/// ## Returns
+/// Updated [CallChainMap].
+propagate_call_chain_non_call(
+  b: TaintBuilder,
+  eid: ExprId,
+  expr: Expr,
+  call_chains: CallChainMap,
+) -> CallChainMap = if call_chain_map_is_empty(call_chains) { call_chains } else {
+  match expr {
+    #name(_) -> match resolved_expr_lookup(b.resolved, eid) {
+      #resSingle(d) -> cchain_copy_local_to_expr(call_chains, d, eid),
+      _ -> call_chains,
+    },
+    #annotated(a) -> cchain_copy_expr_to_expr(call_chains, a.expr, eid),
+    #block(blk) -> match blk.tail {
+      #none -> call_chains,
+      t -> cchain_copy_expr_to_expr(call_chains, t, eid),
+    },
+    _ -> call_chains,
+  }
+};
+
+/// Returns `true` iff [call_eid] calling [callee] is an indirect `Ty::Fn` value invocation.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee]: Callee expression handle.
+///
+/// ## Returns
+/// `true` when arguments bind strictly by index.
+is_indirect_call_site(b: TaintBuilder, call_eid: ExprId, callee: ExprId) -> bool {
+  direct_sel = match b.selected_calls {
+    #none -> false,
+    sel -> match sel.get(call_eid) {
+      #notFound -> false,
+      def_id -> match b.resolved.def_kinds.get(def_id.raw) {
+        #dkFunc -> true,
+        #dkMethod(_) -> true,
+        #dkPrelude(_) -> true,
+        _ -> false,
+      },
+    },
+  };
+  if direct_sel { false } else {
+    is_name = match arena_expr(b.ast, callee) { #name(_) -> true, _ -> false };
+    if !is_name { true } else {
+      match resolved_expr_lookup(b.resolved, callee) {
+        #resSingle(def_id) -> match b.resolved.def_kinds.get(def_id.raw) {
+          #dkFunc -> false,
+          #dkMethod(_) -> false,
+          #dkPrelude(_) -> false,
+          _ -> true,
+        },
+        _ -> false,
+      }
+    }
+  }
+}
+
+/// Finalizes all converged summaries, expression values, violations, and diagnostics into [TaintTable].
+///
+/// ## Params
+/// - [b]: Completed taint builder.
+/// - [summaries]: Converged per-node summaries.
+/// - [expr_vals]: Final evaluated expression values.
+/// - [violations]: Sorted taint violations.
+/// - [diags]: Diagnostic bag.
+///
+/// ## Returns
+/// Immutable [TaintTable].
+finish_taint_table(
+  b: TaintBuilder,
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  expr_keys: [ExprId],
+  violations: [TaintViolation],
+  diags: DiagBag,
+) -> TaintTable {
+  nodes_pass = loop nid {
+    initial .ds: Map(int, TaintSummary) = Map();
+    initial .ls: Map(int, TaintSummary) = Map();
+    initial .dkeys: [DefId] = [];
+    while nid < b.nodes.len;
+    meta = taint_builder_node(b, nid);
+    raw = summaries[nid] else #outOfBounds -> taint_summary_clean();
+    sum = raw with { digest = compute_taint_summary_digest(raw, b.lattice) };
+    (ds2, ls2, dk2) = match meta.key {
+      #defKey(d) -> (ds.set(d.raw, sum), ls, if ds.contains(d.raw) then dkeys else dkeys.push(d)),
+      #lambdaKey(e) -> (ds, ls.set(e, sum), dkeys),
+      _ -> (ds, ls, dkeys),
+    };
+    ds' = ds2;
+    ls' = ls2;
+    dkeys' = dk2;
+  };
+  defs_pass = loop i {
+    initial .ds = nodes_pass.ds;
+    initial .dkeys = nodes_pass.dkeys;
+    while i < b.resolved.def_ids.len;
+    d = b.resolved.def_ids[i] else #outOfBounds -> DefId(raw: 0);
+    if !ds.contains(d.raw) {
+      (ds2, dk2) = match b.def_var_taint.get(d.raw) {
+        #notFound -> (ds, dkeys),
+        tv -> (ds.set(d.raw, tv_to_summary(tv, b.lattice)), dkeys.push(d)),
+      };
+      ds' = ds2;
+      dkeys' = dk2;
+    };
+  };
+  es = loop j {
+    initial .m: Map(int, TaintSummary) = Map();
+    while j < expr_keys.len;
+    ek = expr_keys[j] else #outOfBounds -> 0;
+    m' = match expr_vals.get(ek) { #notFound -> m, tv -> m.set(ek, tv_to_summary(tv, b.lattice)) };
+  }.m;
+  TaintTable(
+    lattice: b.lattice,
+    def_summaries: defs_pass.ds,
+    expr_summaries: es,
+    lambda_summaries: nodes_pass.ls,
+    def_summary_keys: defs_pass.dkeys,
+    sanitizers: b.sanitizers,
+    violations:,
+    diags:,
+  )
+}

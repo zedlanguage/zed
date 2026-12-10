@@ -1,0 +1,431 @@
+//! End-to-end user-facet law verification, `#semantic`/`#evidence`/`#hint` kind ceiling enforcement,
+//! compile-time-only `::` evidence reads, `without` removability, and content-addressed reduction integration
+//! (`design/04-04 §2.1–§2.5`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/user_facet.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.facet_ops.{apply_reductions};
+
+import check.shared_s1.facet_ops_a.{
+  AttachmentResolution,
+  CheckerStageProfile,
+  ProofGrade,
+  ReductionReport,
+  apply_without_checked,
+  attach_checked,
+  check_extension_stage,
+  evidence_licenses_rewrite,
+  is_reduction_monotone,
+};
+
+import check.unit_check.model_a.{e_unit_user_facet_law};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.facet.arg.{FacetArg};
+
+import types.facet.defs.{FacetDef, ReductionDef, reduction_def_apply};
+
+import types.facet.error.{facet_error_display};
+
+import types.facet.facet_set.{AttachOutcome, FacetAttachment, FacetSet};
+
+import types.facet.lattice.{lattice_le};
+
+import types.facet.prelude.{prelude_facet_defs};
+
+import types.facet.registry.{
+  FacetRegistry,
+  facet_registry_get_by_id,
+  facet_registry_id_by_name,
+  facet_registry_register_facet,
+  facet_registry_register_reduction,
+};
+
+import types.facet.target.{FacetTarget};
+
+import types.facet.types.{
+  FacetId,
+  FacetKind,
+  ReductionId,
+  facet_id_hex_key,
+  facet_kind_enters_value_equality,
+  facet_kind_is_compile_time_only_read,
+};
+
+/// Evaluation stage at which a `::facet` read occurs (`design/04-04 §2.1`).
+///
+/// ## Variants
+/// - [#compileTime]: Permitted for `#semantic`, `#evidence`, and `#hint`.
+/// - [#runtime]: Forbidden for `#evidence` facets per `§2.1`.
+type FacetReadStage = #compileTime | #runtime;
+
+/// Verified kind-ceiling and proof-grade summary for a registered facet (`§2.1–§2.3`).
+///
+/// ## Fields
+/// - [id]: Content-addressed BLAKE3 identifier.
+/// - [name]: Canonical facet name.
+/// - [kind]: Normative `FacetKind`.
+/// - [grade]: Verification-ladder proof grade.
+/// - [licenses_rewrite]: `true` iff facts may license check elimination or optimization rewrites.
+/// - [enters_value_equality]: `true` iff facts participate in value equality.
+/// - [compile_time_only_read]: `true` iff `::` reads are compile-time-stage only.
+/// - [removable]: `true` iff `without` is permitted.
+/// - [repeatable]: `true` iff repeated facts form an unordered set.
+struct VerifiedFacetRecord {
+  id: FacetId,
+  name: Utf8String,
+  kind: FacetKind,
+  grade: ProofGrade,
+  licenses_rewrite: bool,
+  enters_value_equality: bool,
+  compile_time_only_read: bool,
+  removable: bool,
+  repeatable: bool,
+}
+
+/// End-to-end user-facet and reduction checker enforcing all `§2.1–§2.5` laws.
+///
+/// ## Fields
+/// - [records]: Map from `FacetId` hex key to [VerifiedFacetRecord].
+struct UserFacetChecker { records: Map(Utf8String, VerifiedFacetRecord) }
+
+/// Returns the integer rank of [g] (`0` proved .. `3` unproved) for taking the weaker bound.
+///
+/// ## Params
+/// - [g]: Verification proof grade.
+///
+/// ## Returns
+/// Rank in `0..=3`.
+local grade_rank(g: ProofGrade) -> int = match g {
+  #proved -> 0,
+  #checkedExhaustive -> 1,
+  #assumed -> 2,
+  #unproved -> 3,
+};
+
+/// Returns the weaker (higher rank) of two [ProofGrade] values.
+///
+/// ## Params
+/// - [a]: First proof grade.
+/// - [b]: Second proof grade.
+///
+/// ## Returns
+/// Weaker [ProofGrade].
+local grade_max(a: ProofGrade, b: ProofGrade) -> ProofGrade = if grade_rank(a) >= grade_rank(b) then a else b;
+
+/// Builds a [VerifiedFacetRecord] from validated [def] and [grade].
+///
+/// ## Params
+/// - [def]: Registered `FacetDef`.
+/// - [grade]: Effective proof grade.
+///
+/// ## Returns
+/// Populated [VerifiedFacetRecord].
+local build_record(def: FacetDef, grade: ProofGrade) -> VerifiedFacetRecord {
+  is_order = def.name == "order";
+  is_ev = match def.kind { #evidence -> true, _ -> false };
+  VerifiedFacetRecord(
+    id: def.id,
+    name: def.name,
+    kind: def.kind,
+    grade:,
+    licenses_rewrite: is_ev && evidence_licenses_rewrite(grade),
+    enters_value_equality: facet_kind_enters_value_equality(def.kind, is_order),
+    compile_time_only_read: facet_kind_is_compile_time_only_read(def.kind),
+    removable: def.removable,
+    repeatable: def.repeatable,
+  )
+}
+
+/// Seeds a [UserFacetChecker] with verified records for all canonical prelude facets in [reg].
+///
+/// ## Params
+/// - [reg]: Populated `FacetRegistry`.
+///
+/// ## Returns
+/// Seeded [UserFacetChecker].
+user_facet_checker_with_prelude(reg: FacetRegistry) -> UserFacetChecker {
+  defs = prelude_facet_defs();
+  recs = loop i {
+    initial .m: Map(Utf8String, VerifiedFacetRecord) = Map();
+    while i < defs.len;
+    cand_opt = defs[i] else #outOfBounds -> #none;
+    m' = match cand_opt {
+      #none -> m,
+      canonical -> match facet_registry_get_by_id(reg, canonical.id) {
+        #none -> m,
+        def -> m.set(facet_id_hex_key(def.id), build_record(def, #proved)),
+      },
+    };
+  }.m;
+  UserFacetChecker(records: recs)
+}
+
+/// Looks up the [VerifiedFacetRecord] for [id] in $O(1)$.
+///
+/// ## Params
+/// - [checker]: User facet checker.
+/// - [id]: Content-addressed `FacetId`.
+///
+/// ## Returns
+/// `VerifiedFacetRecord | #none`.
+user_facet_checker_record(checker: UserFacetChecker, id: FacetId) -> VerifiedFacetRecord
+  | #none = checker.records.get(facet_id_hex_key(id)) else #notFound -> #none;
+
+/// Verifies and registers a user-defined `FacetDef` under [stage] and [law_grade] (`§2.1–§2.2`).
+///
+/// ## Params
+/// - [checker]: Current user facet checker.
+/// - [reg]: Active `FacetRegistry`.
+/// - [def]: Validated `FacetDef`.
+/// - [stage]: Checker-stage totality/purity profile.
+/// - [law_grade]: Proof grade returned by facet law verification.
+///
+/// ## Returns
+/// `#ok((UserFacetChecker, FacetRegistry, VerifiedFacetRecord))` or `#err([DiagDoc])`.
+user_facet_register(
+  checker: UserFacetChecker,
+  reg: FacetRegistry,
+  def: FacetDef,
+  stage: CheckerStageProfile,
+  law_grade: ProofGrade,
+) -> #ok((UserFacetChecker, FacetRegistry, VerifiedFacetRecord))
+  | #err([DiagDoc]) = match check_extension_stage(stage) {
+  #err(ds) -> #err(ds),
+  #ok(stage_grade) -> {
+    eff_grade = match def.kind {
+      #evidence -> grade_max(grade_max(stage_grade, stage.soundness_grade), law_grade),
+      _ -> #proved,
+    };
+    match facet_registry_register_facet(reg, def) {
+      #err(err) -> #err([diag_error(e_unit_user_facet_law(), stage.span, facet_error_display(err))]),
+      #ok(out) -> {
+        rec = build_record(def, eff_grade);
+        next_c = checker with { records = checker.records.set(facet_id_hex_key(out.id), rec) };
+        #ok((next_c, out.registry, rec))
+      },
+    }
+  },
+};
+
+/// Verifies reductivity (`of.le(reduce(e, r), e)`) and monotonicity, then registers [red] (`§2.2`).
+///
+/// ## Params
+/// - [reg]: Active `FacetRegistry`.
+/// - [red]: Candidate `ReductionDef`.
+/// - [of_def]: Target `FacetDef`.
+/// - [from_def]: Source `FacetDef`.
+/// - [stage]: Checker-stage profile.
+/// - [law_grade]: Soundness law grade.
+///
+/// ## Returns
+/// `#ok((FacetRegistry, ReductionId, ProofGrade))` or `#err([DiagDoc])`.
+user_reduction_register(
+  reg: FacetRegistry,
+  red: ReductionDef,
+  of_def: FacetDef,
+  from_def: FacetDef,
+  stage: CheckerStageProfile,
+  law_grade: ProofGrade,
+) -> #ok((FacetRegistry, ReductionId, ProofGrade)) | #err([DiagDoc]) = match check_extension_stage(stage) {
+  #err(ds) -> #err(ds),
+  #ok(stage_grade) -> if !is_reduction_monotone(red, of_def.lattice, from_def.lattice) {
+    #err(
+      [
+        diag_error(
+          e_unit_user_facet_law(),
+          stage.span,
+          "reduction `" ++ red.name ++ "` violates `reduceMono`",
+        ),
+      ],
+    )
+  } else {
+    reductive_err = loop e {
+      initial .err: DiagDoc | #none = #none;
+      while e < red.of_len && match err { #none -> true, _ -> false };
+      err' = loop r {
+        initial .inner: DiagDoc | #none = #none;
+        while r < red.from_len && match inner { #none -> true, _ -> false };
+        inner' = match reduction_def_apply(red, e, r) {
+          #none -> #none,
+          out_v -> if !lattice_le(of_def.lattice, out_v, e) {
+            diag_error(
+              e_unit_user_facet_law(),
+              stage.span,
+              "reduction `"
+                ++ red.name
+                ++ "` is not reductive: reduce("
+                ++ s1_int_to_str(e)
+                ++ ", "
+                ++ s1_int_to_str(r)
+                ++ ") = "
+                ++ s1_int_to_str(out_v)
+                ++ " is not <= "
+                ++ s1_int_to_str(e),
+            )
+          } else { #none },
+        };
+      }.inner;
+    }.err;
+    match reductive_err {
+      #none -> {
+        eff_grade = match of_def.kind {
+          #evidence -> grade_max(grade_max(stage_grade, stage.soundness_grade), law_grade),
+          _ -> #proved,
+        };
+        match facet_registry_register_reduction(reg, red) {
+          #err(err) -> #err([diag_error(e_unit_user_facet_law(), stage.span, facet_error_display(err))]),
+          #ok(out) -> #ok((out.registry, out.id, eff_grade)),
+        }
+      },
+      d -> #err([d]),
+    }
+  },
+};
+
+/// Enforces `§2.1` `::` read-stage ceilings (`#evidence` facts are readable at compile-time stage ONLY).
+///
+/// ## Params
+/// - [checker]: User facet checker.
+/// - [reg]: Active `FacetRegistry`.
+/// - [facet_name]: Queried facet name.
+/// - [stage]: Read evaluation stage.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(VerifiedFacetRecord)` or `#err(DiagDoc)`.
+user_facet_check_read_stage(
+  checker: UserFacetChecker,
+  reg: FacetRegistry,
+  facet_name: Utf8String,
+  stage: FacetReadStage,
+  span: Span,
+) -> #ok(VerifiedFacetRecord) | #err(DiagDoc) = match facet_registry_id_by_name(reg, facet_name) {
+  #none -> #err(
+    diag_error(
+      e_unit_user_facet_law(),
+      span,
+      "unknown facet `" ++ facet_name ++ "` in `::" ++ facet_name ++ "` read",
+    ),
+  ),
+  id -> match user_facet_checker_record(checker, id) {
+    #none -> #err(
+      diag_error(
+        e_unit_user_facet_law(),
+        span,
+        "facet `" ++ facet_name ++ "` has not passed law verification",
+      ),
+    ),
+    rec -> if stage == #runtime && rec.compile_time_only_read {
+      #err(
+        diag_with_note(
+          diag_error(
+            e_unit_user_facet_law(),
+            span,
+            "`#evidence` facet `"
+              ++ facet_name
+              ++ "` cannot be read via `::"
+              ++ facet_name
+              ++ "` at runtime stage",
+          ),
+          "evidence facets never enter value equality and their `::` reads are compile-time-stage"
+            ++ " only (§2.1)",
+        ),
+      )
+    } else { #ok(rec) },
+  },
+};
+
+/// Validates and attaches a fact (`§2.3.2–§2.3.3`).
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [arena]: Type arena.
+/// - [set]: Current facet set.
+/// - [att]: Incoming attachment.
+/// - [written_target]: Written target mask.
+/// - [target_ty]: Optional target type.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((FacetSet, AttachmentResolution, AttachOutcome))` or `#err(DiagDoc)`.
+user_facet_check_attach(
+  reg: FacetRegistry,
+  arena: TypeArena,
+  set: FacetSet,
+  att: FacetAttachment,
+  written_target: FacetTarget,
+  target_ty: TypeId | #none,
+  span: Span,
+) -> #ok((FacetSet, AttachmentResolution, AttachOutcome)) | #err(DiagDoc) = attach_checked(
+  reg,
+  arena,
+  set,
+  att,
+  written_target,
+  target_ty,
+  span,
+);
+
+/// Enforces `§2.3.5` `without` removability rules (`units`, `names`, and `order` only in prelude).
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [set]: Current facet set.
+/// - [facet_name]: Target facet name.
+/// - [exact_arg]: Exact carried argument required for removal.
+/// - [on_type]: `true` when written on a type rather than a value expression.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(FacetSet)` or `#err(DiagDoc)`.
+user_facet_check_without(
+  reg: FacetRegistry,
+  set: FacetSet,
+  facet_name: Utf8String,
+  exact_arg: FacetArg,
+  on_type: bool,
+  span: Span,
+) -> #ok(FacetSet) | #err(DiagDoc) = match facet_registry_id_by_name(reg, facet_name) {
+  #none -> #err(
+    diag_error(e_unit_user_facet_law(), span, "unknown facet `" ++ facet_name ++ "` in `without`"),
+  ),
+  fid -> match apply_without_checked(reg, set, fid, exact_arg, on_type, span) {
+    #ok(next) -> #ok(next),
+    #err(doc) -> if facet_name == "taint" {
+      #err(
+        diag_with_repair(
+          doc,
+          RepairOption(
+            description: "lower `taint` explicitly through a `@sanitizer` boundary",
+            edits: [TextEdit(span:, replacement: "@sanitizer")],
+            safety: #capabilityOrTargetChanging,
+          ),
+        ),
+      )
+    } else { #err(doc) },
+  },
+};
+
+/// Executes all active verified reductions in deterministic ascending BLAKE3 order (`§2.2`).
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [initial_state]: Initial map from facet hex key to lattice element index.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(ReductionReport)` or `#err(DiagDoc)`.
+user_facet_run_reductions(reg: FacetRegistry, initial_state: Map(Utf8String, int), span: Span) -> #ok(
+  ReductionReport,
+)
+  | #err(DiagDoc) = apply_reductions(reg, initial_state, span);

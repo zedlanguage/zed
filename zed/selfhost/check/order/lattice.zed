@@ -1,0 +1,152 @@
+//! Canonical `OrderRelation` / `SeqOrderFact` complete bounded lattice and interner-independent framed BLAKE3
+//! digests (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/lattice.rs
+//!
+//! Lattice ordering (`a <= b` means `a` is at least as precise as `b`):
+//! `Trivial <= Ordered(strict: true, stable: true) <= Ordered(strict: false, stable: true)`
+//! `<= Ordered(strict: false, stable: false) <= Unknown`.
+
+import check.order.lattice_a.{
+  OrderKeyId,
+  OrderRelation,
+  SeqOrderFact,
+  fact_hash_tag,
+  order_dir_hash_tag,
+  order_key_eq,
+  order_rel_describe,
+  order_rel_reversed,
+};
+
+import hash.digest.{ContentAddress};
+
+import hash.hasher.{Hasher, hasher_new};
+
+/// Least upper bound (`join`) across control-flow branches.
+///
+/// ## Params
+/// - [a]: First branch order fact.
+/// - [b]: Second branch order fact.
+///
+/// ## Returns
+/// Joined [SeqOrderFact].
+seq_order_join(a: SeqOrderFact, b: SeqOrderFact) -> SeqOrderFact = match (a, b) {
+  (#trivial, x) -> x,
+  (x, #trivial) -> x,
+  (#unknown, _) -> #unknown,
+  (_, #unknown) -> #unknown,
+  (#ordered(ra), #ordered(rb)) -> if order_key_eq(ra.key_id, rb.key_id) && ra.dir == rb.dir {
+    #ordered(
+      OrderRelation(
+        key_id: ra.key_id,
+        dir: ra.dir,
+        strict: ra.strict && rb.strict,
+        stable: ra.stable && rb.stable,
+      ),
+    )
+  } else { #unknown },
+};
+
+/// Greatest lower bound (`meet`) combining two static order facts on the same sequence.
+///
+/// ## Params
+/// - [a]: First order fact.
+/// - [b]: Second order fact.
+///
+/// ## Returns
+/// Meet [SeqOrderFact].
+seq_order_meet(a: SeqOrderFact, b: SeqOrderFact) -> SeqOrderFact = match (a, b) {
+  (#unknown, x) -> x,
+  (x, #unknown) -> x,
+  (#trivial, _) -> #trivial,
+  (_, #trivial) -> #trivial,
+  (#ordered(ra), #ordered(rb)) -> if order_key_eq(ra.key_id, rb.key_id) && ra.dir == rb.dir {
+    #ordered(
+      OrderRelation(
+        key_id: ra.key_id,
+        dir: ra.dir,
+        strict: ra.strict || rb.strict,
+        stable: ra.stable || rb.stable,
+      ),
+    )
+  } else { #trivial },
+};
+
+/// Transfer rule for `reverse` / `rev`.
+///
+/// ## Params
+/// - [f]: Input order fact.
+///
+/// ## Returns
+/// Reversed [SeqOrderFact].
+seq_order_reverse(f: SeqOrderFact) -> SeqOrderFact = match f {
+  #trivial -> #trivial,
+  #unknown -> #unknown,
+  #ordered(r) -> #ordered(order_rel_reversed(r)),
+};
+
+/// Refines [f] to `#trivial` when static length bounds prove `len <= 1`.
+///
+/// ## Params
+/// - [f]: Order fact.
+/// - [is_len_le_one]: `true` when length `<= 1` is proven.
+///
+/// ## Returns
+/// Refined [SeqOrderFact].
+seq_order_refine_trivial(f: SeqOrderFact, is_len_le_one: bool) -> SeqOrderFact = if is_len_le_one {
+  #trivial
+} else { f };
+
+/// Writes canonical [key] into framed BLAKE3 hasher [h].
+///
+/// ## Params
+/// - [h]: Framed BLAKE3 hasher.
+/// - [key]: Order key identifier.
+///
+/// ## Returns
+/// Updated [Hasher].
+write_order_key(h: Hasher, key: OrderKeyId) -> Hasher = h
+  .write_str(key.canonical)
+  .write_bytes(key.digest.as_bytes);
+
+/// Writes [fact] into framed BLAKE3 hasher [h] matching Rust `write_order_fact` bit-for-bit.
+///
+/// ## Params
+/// - [h]: Framed BLAKE3 hasher.
+/// - [fact]: Order fact.
+///
+/// ## Returns
+/// Updated [Hasher].
+write_order_fact(h: Hasher, fact: SeqOrderFact) -> Hasher = match fact {
+  #trivial -> h.write_u8(0),
+  #unknown -> h.write_u8(1),
+  #ordered(rel) -> write_order_key(h.write_u8(2), rel.key_id)
+    .write_u8(order_dir_hash_tag(rel.dir))
+    .write_u8(if rel.strict then 1 else 0)
+    .write_u8(if rel.stable then 1 else 0),
+};
+
+/// Computes a deterministic framed BLAKE3-256 digest of [fact] under `Domain::Cert`.
+///
+/// ## Params
+/// - [fact]: Sequence order fact.
+///
+/// ## Returns
+/// 256-bit `ContentAddress`.
+seq_order_digest(fact: SeqOrderFact) -> ContentAddress = write_order_fact(
+  hasher_new(#cert).write_str(fact_hash_tag()),
+  fact,
+).finish;
+
+/// Formats a human-readable summary of [fact] for diagnostics and witness rationales.
+///
+/// ## Params
+/// - [fact]: Sequence order fact.
+///
+/// ## Returns
+/// Description string.
+seq_order_describe(fact: SeqOrderFact) -> Utf8String = match fact {
+  #trivial -> "trivial (length <= 1)",
+  #ordered(rel) -> order_rel_describe(rel),
+  #unknown -> "unknown (unordered)",
+};

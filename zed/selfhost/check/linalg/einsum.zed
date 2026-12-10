@@ -1,0 +1,114 @@
+//! Explicit-index Einstein-summation (`einsum`) contraction parser and $O((V + E) \log V)$ shape/unit checker
+//! (`R6-02a/linalg-ops`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/linalg/einsum.rs
+
+import check.linalg.contraction_a.{CheckedLinalgResult};
+
+import check.linalg.dispatch.{plan_dispatch};
+
+import check.linalg.einsum_a.{
+  EinsumSpec,
+  collect_einsum_operands,
+  fold_einsum_contracted_units,
+  multiply_level_map_list,
+};
+
+import check.linalg.structure.{e_linalg_contract_index};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.tensor.ops_a.{shape_error_to_diag};
+
+import check.tensor.units_a.{LevelUnitMap, TensorType};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.shape_type.{ShapeAxis, shape_new, shape_scalar};
+
+import domains.shapes.unify.{ShapeUnifier};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{unit_one};
+
+import span.types.{Span};
+
+/// Checks an explicit-index `einsum` contraction in $O((V + E) \log V)$ time (`§8.4`).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [spec]: Parsed [EinsumSpec].
+/// - [operands]: Input operand tensor types.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_einsum(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  spec: EinsumSpec,
+  operands: [TensorType],
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = if operands.len == 0
+  || operands.len != spec.input_labels.len {
+  #err(
+    diag_error(
+      e_linalg_contract_index(),
+      span,
+      "`einsum` expects "
+        ++ s1_int_to_str(spec.input_labels.len)
+        ++ " operand(s), found "
+        ++ s1_int_to_str(operands.len),
+    ),
+  )
+} else {
+  def_t = TensorType(carrier: #f64, shape: shape_scalar(), leaf_unit: unit_one(), level_units: []);
+  carrier = (operands[0] else #outOfBounds -> def_t).carrier;
+  match collect_einsum_operands(unifier, env, spec, operands, span) {
+    #err(d) -> #err(d),
+    #ok(st) -> match fold_einsum_contracted_units(env, spec, st, interner, span) {
+      #err(d) -> #err(d),
+      #ok(leaf_unit) -> {
+        out_build = loop i {
+          initial .acc: #ok(([ShapeAxis], [LevelUnitMap | #none])) | #err(DiagDoc) = #ok(([], []));
+          while i < spec.output_labels.len && match acc { #ok(_) -> true, #err(_) -> false };
+          lbl = spec.output_labels[i] else #outOfBounds -> 0;
+          acc' = match acc {
+            #err(d) -> #err(d),
+            #ok(pair) -> {
+              axes1 = match st.label_axis.get(lbl) { #notFound -> pair[0], ax -> pair[0].push(ax) };
+              m_res: #ok(LevelUnitMap | #none) | #err(DiagDoc) = match st.label_units.get(lbl) {
+                #notFound -> #ok(#none),
+                maps -> if maps.len == 0 { #ok(#none) } else {
+                  match multiply_level_map_list(env, maps, span) { #err(d) -> #err(d), #ok(m) -> #ok(m) }
+                },
+              };
+              match m_res { #err(d) -> #err(d), #ok(mo) -> #ok((axes1, pair[1].push(mo))) }
+            },
+          };
+        }.acc;
+        match out_build {
+          #err(d) -> #err(d),
+          #ok(ob) -> match shape_new(ob[0]) {
+            #err(err) -> #err(shape_error_to_diag(err, span)),
+            #ok(shape) -> #ok(
+              (
+                st.unifier,
+                CheckedLinalgResult(
+                  tensor: TensorType(carrier:, shape:, leaf_unit:, level_units: ob[1]),
+                  dispatch: plan_dispatch(#einsum, #dense, #none, true),
+                ),
+              ),
+            ),
+          },
+        }
+      },
+    },
+  }
+};

@@ -1,0 +1,452 @@
+//! Top-level and local `Bind` / `IndexedDef` taint collection, alias tracking, and statement-level local
+//! binding evaluation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/bind_helpers.rs
+
+import check.shared_s1.effects.{unwrap_decl_id};
+
+import check.shared_s1.typed_ctx.{resolved_decl_all_defs, resolved_decl_def};
+
+import check.taint.bind_helpers_a.{record_local_capture_flow, register_top_bind};
+
+import check.taint.call_chains.{CallChainMap, cchain_copy_expr_to_local};
+
+import check.taint.closure_env_map.{ClosureEnvMap, cenv_copy_expr_to_local};
+
+import check.taint.closure_env_prop.{bind_match_closure_envs};
+
+import check.taint.field_flow_a.{
+  bind_match_param_paths,
+  extract_param_path_bind,
+  live_expr_val,
+  peel_tail_expr,
+};
+
+import check.taint.hof_carry_a.{push_indexed_extra_exprs};
+
+import check.taint.param_flow_a.{ParamPathBind};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_flow_a.{binder_def_key};
+
+import check.taint.transfer.{collect_pat_binders};
+
+import check.taint.transfer_a.{
+  DeclTaintAnnots,
+  TaintVal,
+  taint_val_clean,
+  taint_val_join,
+  taint_val_strip_param_masks,
+};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
+
+/// Collects a top-level or local `Decl::IndexedDef` declaration including key/boundary expressions.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [did]: Declaration handle.
+/// - [name]: Family name symbol.
+/// - [keys]: Index keys.
+/// - [value]: Value expression.
+/// - [boundaries]: Boundary items.
+/// - [span]: Declaration span.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [is_top]: `true` at top level.
+/// - [parent]: Optional enclosing parent node index.
+/// - [meta]: Extracted annotations.
+/// - [expr_work]: Expression collection worklist.
+///
+/// ## Returns
+/// `(next_b, next_expr_work)` pair.
+collect_indexed_decl(
+  b: TaintBuilder,
+  did: DeclId,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  span: Span,
+  in_cs: bool,
+  is_top: bool,
+  parent: int | #none,
+  meta: DeclTaintAnnots,
+  expr_work: [(ExprId, bool, int | #none)],
+) -> (TaintBuilder, [(ExprId, bool, int | #none)]) {
+  extras = push_indexed_extra_exprs(keys, boundaries, []);
+  (b1, owner) = if is_top {
+    dd = resolved_decl_def(b.resolved, did);
+    (bx, nid) = register_top_bind(b, did, [#name(name)], value, extras, dd, span, in_cs, parent, meta);
+    (bx, nid)
+  } else { (b, parent) };
+  ew1 = loop i {
+    initial .ew = expr_work.push((value, in_cs, owner));
+    while i < extras.len;
+    ew' = ew.push((extras[i] else #outOfBounds -> 0, in_cs, owner));
+  }.ew;
+  (b1, ew1)
+}
+
+/// Inserts or joins local taint [tv] for [d], keeping the name-to-def index updated.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [d]: Local `DefId`.
+/// - [tv]: Taint value.
+/// - [join_existing]: When `true`, joins with any existing local entry.
+/// - [locals]: Local taint map.
+/// - [local_by_name]: Map from identifier text to local `DefId`s.
+///
+/// ## Returns
+/// `(next_locals, next_local_by_name)` pair.
+insert_local_taint(
+  b: TaintBuilder,
+  d: DefId,
+  tv: TaintVal,
+  join_existing: bool,
+  locals: Map(int, TaintVal),
+  local_by_name: Map(Utf8String, [DefId]),
+) -> (Map(int, TaintVal), Map(Utf8String, [DefId])) = match locals.get(d.raw) {
+  #notFound -> {
+    lbn = match b.resolved.def_names.get(d.raw) {
+      #notFound -> local_by_name,
+      sym -> match interner_resolve(b.interner, sym) {
+        #none -> local_by_name,
+        nm -> {
+          prev: [DefId] = local_by_name.get(nm) else #notFound -> [];
+          local_by_name.set(nm, prev.push(d))
+        },
+      },
+    };
+    (locals.set(d.raw, tv), lbn)
+  },
+  cur -> {
+    nxt = if join_existing then taint_val_join(cur, tv) else tv;
+    (locals.set(d.raw, nxt), local_by_name)
+  },
+};
+
+/// Propagates a primed loop-state write `x' = tv` into matching base-named locals.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [sym]: Assigned target symbol (ending in `'` for next-state writes).
+/// - [tv]: Assigned taint value.
+/// - [locals]: Local taint map.
+/// - [local_by_name]: Local name index.
+///
+/// ## Returns
+/// Updated `locals` map.
+propagate_primed_sym(
+  b: TaintBuilder,
+  sym: SymId,
+  tv: TaintVal,
+  locals: Map(int, TaintVal),
+  local_by_name: Map(Utf8String, [DefId]),
+) -> Map(int, TaintVal) = match interner_resolve(b.interner, sym) {
+  #none -> locals,
+  raw -> if raw.byte_len > 0 && (raw.byte_at(raw.byte_len - 1) else #outOfBounds -> 0) == 39 {
+    base = raw.slice(0, raw.len - 1);
+    defs: [DefId] = local_by_name.get(base) else #notFound -> [];
+    loop i {
+      initial .loc = locals;
+      while i < defs.len;
+      d = defs[i] else #outOfBounds -> DefId(raw: 0);
+      loc' = match loc.get(d.raw) { #notFound -> loc, cur -> loc.set(d.raw, taint_val_join(cur, tv)) };
+    }.loc
+  } else { locals },
+};
+
+/// Evaluates taint of an `IndexedDef` statement (value + key/boundary expressions).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [keys]: Index keys.
+/// - [value]: Value expression.
+/// - [boundaries]: Boundary items.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// Combined [TaintVal].
+eval_indexed_local_val(
+  b: TaintBuilder,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  expr_vals: Map(int, TaintVal),
+) -> TaintVal {
+  extras = push_indexed_extra_exprs(keys, boundaries, []);
+  loop i {
+    initial .tv = live_expr_val(b, value, expr_vals);
+    while i < extras.len;
+    ex = extras[i] else #outOfBounds -> 0;
+    tv' = taint_val_join(tv, live_expr_val(b, ex, expr_vals));
+  }.tv
+}
+
+/// Mutable evaluation-local state threaded across statement/pattern/for binder hooks.
+///
+/// ## Fields
+/// - [b]: Taint builder.
+/// - [locals]: Local `DefId.raw -> TaintVal` map.
+/// - [local_by_name]: Identifier name to `[DefId]` map.
+/// - [param_paths]: Local parameter field-path bindings.
+/// - [closure_envs]: Active closure environment map.
+/// - [call_chains]: Active call-chain map.
+struct BindLocalState {
+  b: TaintBuilder,
+  locals: Map(int, TaintVal),
+  local_by_name: Map(Utf8String, [DefId]),
+  param_paths: Map(int, ParamPathBind),
+  closure_envs: ClosureEnvMap,
+  call_chains: CallChainMap,
+}
+
+/// Binds local state for a target list (`a, b = value`).
+///
+/// ## Params
+/// - [st]: Current local state.
+/// - [targets]: Binding targets.
+/// - [value]: RHS expression.
+/// - [sp]: Statement/decl span.
+/// - [decl_defs]: Optional resolved `decl_all_defs`.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// Updated [BindLocalState].
+bind_target_list(
+  st: BindLocalState,
+  targets: [BindTarget],
+  value: ExprId,
+  sp: Span,
+  decl_defs: [DefId],
+  expr_vals: Map(int, TaintVal),
+) -> BindLocalState {
+  tv = expr_vals.get(value) else #notFound -> taint_val_clean();
+  tuple_elems: [ExprId] | #none = match arena_expr(st.b.ast, peel_tail_expr(st.b, value)) {
+    #tuple(es) -> if es.len == targets.len then es else #none,
+    _ -> #none,
+  };
+  loop ti {
+    initial named_idx = 0;
+    initial .cur = st;
+    while ti < targets.len;
+    t = targets[ti] else #outOfBounds -> #wild;
+    (cur2, ni2) = match t {
+      #wild -> (cur, named_idx),
+      #name(sym) -> {
+        def_opt: DefId | #none = if named_idx < decl_defs.len {
+          decl_defs[named_idx] else #outOfBounds -> #none
+        } else { cur.b.binder_defs.get(binder_def_key(sym, sp)) else #notFound -> #none };
+        rhs_expr = match tuple_elems { #none -> value, es -> es[ti] else #outOfBounds -> value };
+        is_exact = targets.len == 1 || match tuple_elems { #none -> false, _ -> true };
+        c1 = match def_opt {
+          #none -> cur,
+          d -> {
+            pp1 = if is_exact {
+              match extract_param_path_bind(cur.b, rhs_expr, cur.param_paths, expr_vals) {
+                #none -> cur.param_paths,
+                bind -> cur.param_paths.set(d.raw, bind),
+              }
+            } else { cur.param_paths };
+            (ce1, ar1) = cenv_copy_expr_to_local(cur.closure_envs, cur.b.env_arena, rhs_expr, d);
+            cc1 = cchain_copy_expr_to_local(cur.call_chains, rhs_expr, d);
+            bx = cur.b with { env_arena = ar1 };
+            next_tv = match bx.def_var_taint.get(d.raw) {
+              #notFound -> tv,
+              decl_v -> taint_val_join(tv, taint_val_strip_param_masks(decl_v)),
+            };
+            b2 = record_local_capture_flow(bx, d, next_tv);
+            (loc1, lbn1) = insert_local_taint(b2, d, next_tv, true, cur.locals, cur.local_by_name);
+            BindLocalState(
+              b: b2,
+              locals: loc1,
+              local_by_name: lbn1,
+              param_paths: pp1,
+              closure_envs: ce1,
+              call_chains: cc1,
+            )
+          },
+        };
+        loc2 = propagate_primed_sym(c1.b, sym, tv, c1.locals, c1.local_by_name);
+        (c1 with { locals = loc2 }, named_idx + 1)
+      },
+    };
+    cur' = cur2;
+    named_idx' = ni2;
+  }.cur
+}
+
+/// Binds local state for an `initial` loop statement target.
+///
+/// ## Params
+/// - [st]: Current local state.
+/// - [target]: Loop initializer target.
+/// - [value]: Initializer expression.
+/// - [sp]: Statement span.
+/// - [tv]: Evaluated initializer taint value.
+///
+/// ## Returns
+/// Updated [BindLocalState].
+bind_initial_target(
+  st: BindLocalState,
+  target: InitTarget,
+  value: ExprId,
+  sp: Span,
+  tv: TaintVal,
+) -> BindLocalState {
+  syms: [SymId] = match target { #typed(t) -> [t.name], #names(vs) -> vs, _ -> [] };
+  loop i {
+    initial .cur = st;
+    while i < syms.len;
+    sym = syms[i] else #outOfBounds -> SymId(raw: 0);
+    cur' = match cur.b.binder_defs.get(binder_def_key(sym, sp)) {
+      #notFound -> cur,
+      d -> {
+        (loc1, lbn1) = insert_local_taint(cur.b, d, tv, false, cur.locals, cur.local_by_name);
+        b1 = record_local_capture_flow(cur.b, d, tv);
+        (ce1, ar1) = cenv_copy_expr_to_local(cur.closure_envs, b1.env_arena, value, d);
+        cc1 = cchain_copy_expr_to_local(cur.call_chains, value, d);
+        cur with {
+          b = b1 with { env_arena = ar1 },
+          locals = loc1,
+          local_by_name = lbn1,
+          closure_envs = ce1,
+          call_chains = cc1,
+        }
+      },
+    };
+  }.cur
+}
+
+/// Binds local state for one statement [sid] during bottom-up expression evaluation.
+///
+/// ## Params
+/// - [st]: Current local state.
+/// - [sid]: Statement handle.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// Updated [BindLocalState].
+bind_stmt_locals(st: BindLocalState, sid: StmtId, expr_vals: Map(int, TaintVal)) -> BindLocalState {
+  sp = match arena_stmt_span(st.b.ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_stmt(st.b.ast, sid) {
+    #bind(b) -> bind_target_list(st, b.targets, b.value, sp, [], expr_vals),
+    #initial(ini) -> {
+      tv = expr_vals.get(ini.value) else #notFound -> taint_val_clean();
+      bind_initial_target(st, ini.target, ini.value, sp, tv)
+    },
+    #indexedDef(ix) -> {
+      tv = eval_indexed_local_val(st.b, ix.keys, ix.value, ix.boundaries, expr_vals);
+      match st.b.binder_defs.get(binder_def_key(ix.name, sp)) {
+        #notFound -> st,
+        d -> {
+          b1 = record_local_capture_flow(st.b, d, tv);
+          (loc1, lbn1) = insert_local_taint(b1, d, tv, true, st.locals, st.local_by_name);
+          (ce1, ar1) = cenv_copy_expr_to_local(st.closure_envs, b1.env_arena, ix.value, d);
+          cc1 = cchain_copy_expr_to_local(st.call_chains, ix.value, d);
+          st with {
+            b = b1 with { env_arena = ar1 },
+            locals = loc1,
+            local_by_name = lbn1,
+            closure_envs = ce1,
+            call_chains = cc1,
+          }
+        },
+      }
+    },
+    #push(p) -> if p.target.path.len > 0 {
+      tv = expr_vals.get(p.value) else #notFound -> taint_val_clean();
+      sym = p.target.path[0] else #outOfBounds -> SymId(raw: 0);
+      st with { locals = propagate_primed_sym(st.b, sym, tv, st.locals, st.local_by_name) }
+    } else { st },
+    #decl(did) -> {
+      inner = unwrap_decl_id(st.b.ast, did);
+      dsp = match arena_decl_span(st.b.ast, inner) { #none -> span_synthetic(), s -> s };
+      match arena_decl(st.b.ast, inner) {
+        #bind(b) -> bind_target_list(
+          st,
+          b.targets,
+          b.value,
+          dsp,
+          resolved_decl_all_defs(st.b.resolved, inner),
+          expr_vals,
+        ),
+        #indexedDef(ix) -> {
+          tv = eval_indexed_local_val(st.b, ix.keys, ix.value, ix.boundaries, expr_vals);
+          d_opt: DefId | #none = match resolved_decl_def(st.b.resolved, inner) {
+            #none -> st.b.binder_defs.get(binder_def_key(ix.name, dsp)) else #notFound -> #none,
+            d -> d,
+          };
+          match d_opt {
+            #none -> st,
+            d -> {
+              b1 = record_local_capture_flow(st.b, d, tv);
+              (loc1, lbn1) = insert_local_taint(b1, d, tv, true, st.locals, st.local_by_name);
+              (ce1, ar1) = cenv_copy_expr_to_local(st.closure_envs, b1.env_arena, ix.value, d);
+              cc1 = cchain_copy_expr_to_local(st.call_chains, ix.value, d);
+              st with {
+                b = b1 with { env_arena = ar1 },
+                locals = loc1,
+                local_by_name = lbn1,
+                closure_envs = ce1,
+                call_chains = cc1,
+              }
+            },
+          }
+        },
+        _ -> st,
+      }
+    },
+    _ -> st,
+  }
+}
+
+/// Binds local taint, capture flows, parameter paths, and closure environments for a `match` arm.
+///
+/// ## Params
+/// - [st]: Current local state.
+/// - [pat]: Pattern handle.
+/// - [src]: Scrutinee expression handle.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// Updated [BindLocalState].
+bind_match_arm_locals(
+  st: BindLocalState,
+  pat: PatId,
+  src: ExprId,
+  expr_vals: Map(int, TaintVal),
+) -> BindLocalState {
+  tv = expr_vals.get(src) else #notFound -> taint_val_clean();
+  binders = collect_pat_binders(st.b.ast, pat);
+  s1 = loop i {
+    initial .cur = st;
+    while i < binders.len;
+    pair = binders[i] else #outOfBounds -> (SymId(raw: 0), span_synthetic());
+    cur' = match cur.b.binder_defs.get(binder_def_key(pair[0], pair[1])) {
+      #notFound -> cur,
+      d -> {
+        (loc1, lbn1) = insert_local_taint(cur.b, d, tv, false, cur.locals, cur.local_by_name);
+        b1 = record_local_capture_flow(cur.b, d, tv);
+        cur with { b = b1, locals = loc1, local_by_name = lbn1 }
+      },
+    };
+  }.cur;
+  (b2, ce2) = bind_match_closure_envs(s1.b, pat, src, s1.closure_envs);
+  pp2 = bind_match_param_paths(b2, pat, src, s1.param_paths, expr_vals);
+  s1 with { b = b2, closure_envs = ce2, param_paths = pp2 }
+}

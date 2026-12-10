@@ -1,0 +1,425 @@
+//! Polymorphic unit call instantiation enforcing `§4.1`, `§4.7` (no unit-variable rescaling), `§4.10.3` (no
+//! point unit in product), and `§4.12.5` (no log unit var).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/poly_call.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.unit_check.convert_a.{CheckedRescale, affine_error_to_diag, check_arg_rescale};
+
+import check.unit_check.model_a.{
+  QuantityType,
+  UnitCheckEnv,
+  e_unit_polymorphic_error,
+  qty_effective_unit,
+  unit_env_format_diag,
+};
+
+import check.unit_check.poly.{PolyParamSpec, PolyUnitScheme, PolyUnitType, poly_solver_err_to_diag};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import domains.units.expand.{expand_vec_to_base};
+
+import domains.units.ext_intern.{StringInterner, SymId, interner_resolve};
+
+import domains.units.ext_rat.{Rat, rat_is_one};
+
+import domains.units.infer.{UnitInferSolver, solver_add_eq};
+
+import domains.units.infer_terms.{
+  UnitSolution,
+  UnitTerm,
+  VarCoeff,
+  usol_apply,
+  uterm_is_concrete,
+  uterm_known,
+};
+
+import domains.units.types.{
+  GradedUnit,
+  Unit,
+  UnitError,
+  UnitVarId,
+  opt_sym_eq,
+  unit_eq,
+  unit_is_log,
+  unit_is_point,
+  unit_linear,
+};
+
+import domains.units.vec.{uvec_is_one};
+
+import domains.units_affine.log_ops.{check_log_op};
+
+import domains.units_affine.point_ops.{check_point_op};
+
+import domains.units_affine.types.{nkind_name, opt_unit_none};
+
+import span.types.{Span};
+
+/// Mutable-by-value state threaded through polymorphic call argument binding.
+///
+/// ## Fields
+/// - [solver]: Linear constraint solver collecting parameter equalities.
+/// - [point_bindings]: Pass-through point-unit bindings keyed by raw `UnitVarId`.
+/// - [kind_bindings]: Pass-through optional kind bindings keyed by raw `UnitVarId`.
+/// - [arg_rescales]: Per-argument optional rescaling plans.
+struct CallInstState {
+  solver: UnitInferSolver,
+  point_bindings: Map(int, Unit),
+  kind_bindings: Map(int, SymId | #none),
+  arg_rescales: [CheckedRescale | #none],
+}
+
+/// Returns the single unit variable `v` when [term] is identically `v^1`, else `#none`.
+///
+/// ## Params
+/// - [term]: Linear unit term.
+///
+/// ## Returns
+/// Sole `UnitVarId` or `#none`.
+local single_unit_var(term: UnitTerm) -> UnitVarId | #none {
+  def_vc = VarCoeff(var: UnitVarId(raw: 0), coeff: Rat(num: 1, den: 1));
+  if uvec_is_one(term.known) && term.vars.len == 1 {
+    vc = term.vars[0] else #outOfBounds -> def_vc;
+    if rat_is_one(vc.coeff) then vc.var else #none
+  } else { #none }
+}
+
+/// Checks semantic kind consistency for one polymorphic argument (`§4.8`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [fixed_kind]: Optional fixed kind on the parameter term.
+/// - [single_var]: Optional sole unit variable on the parameter term.
+/// - [arg_u]: Concrete argument unit.
+/// - [kind_bindings]: Current variable kind bindings.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Map(int, SymId | #none))` or `#err(DiagDoc)`.
+local check_poly_kind(
+  env: UnitCheckEnv,
+  fixed_kind: SymId | #none,
+  single_var: UnitVarId | #none,
+  arg_u: Unit,
+  kind_bindings: Map(int, SymId | #none),
+  interner: StringInterner,
+  span: Span,
+) -> #ok(Map(int, SymId | #none)) | #err(DiagDoc) = match fixed_kind {
+  #none -> match single_var {
+    #none -> #ok(kind_bindings),
+    v -> match kind_bindings.get(v.raw) {
+      #notFound -> #ok(kind_bindings.set(v.raw, arg_u.kind)),
+      prev_k -> if !opt_sym_eq(prev_k, arg_u.kind) {
+        #err(
+          diag_error(
+            e_unit_polymorphic_error(),
+            span,
+            "conflicting unit kinds for unit variable `u"
+              ++ s1_int_to_str(v.raw)
+              ++ "` (use explicit `.to(...)`)",
+          ),
+        )
+      } else { #ok(kind_bindings) },
+    },
+  },
+  fk -> if !opt_sym_eq(arg_u.kind, fk) {
+    kname = match interner_resolve(interner, fk) { #outOfBounds -> "kind", s -> s };
+    #err(
+      diag_error(
+        e_unit_polymorphic_error(),
+        span,
+        "polymorphic unit kind mismatch: expected `#"
+          ++ kname
+          ++ "`, found `"
+          ++ unit_env_format_diag(env, arg_u, interner)
+          ++ "`",
+      ),
+    )
+  } else { #ok(kind_bindings) },
+};
+
+/// Constrains a pass-through point-unit argument (`§4.10.3`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [scheme]: Target polymorphic scheme.
+/// - [term]: Parameter unit term.
+/// - [fixed_kind]: Optional fixed kind.
+/// - [single_var]: Optional sole unit variable.
+/// - [arg_u]: Concrete point argument unit.
+/// - [st]: Current call instantiation state.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CallInstState)` or `#err(DiagDoc)`.
+local constrain_point_arg(
+  env: UnitCheckEnv,
+  scheme: PolyUnitScheme,
+  term: UnitTerm,
+  fixed_kind: SymId | #none,
+  single_var: UnitVarId | #none,
+  arg_u: Unit,
+  st: CallInstState,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(CallInstState) | #err(DiagDoc) {
+  no_fk = match fixed_kind { #none -> true, _ -> false };
+  allowed_var: UnitVarId | #none = match single_var {
+    #none -> #none,
+    v -> if no_fk && !scheme.product_vars.contains(v.raw) then v else #none,
+  };
+  match allowed_var {
+    #none -> match check_point_op(env.registry, interner, #instantiateVarInProduct, arg_u, opt_unit_none()) {
+      #err(err) -> #err(affine_error_to_diag(e_unit_polymorphic_error(), err, span)),
+      #ok(_) -> #ok(st),
+    },
+    v -> match st.point_bindings.get(v.raw) {
+      #notFound -> #ok(
+        st with {
+          point_bindings = st.point_bindings.set(v.raw, arg_u),
+          solver = solver_add_eq(st.solver, term, uterm_known(arg_u.vec)),
+        },
+      ),
+      prev -> if !unit_eq(prev, arg_u) {
+        #err(
+          diag_error(
+            e_unit_polymorphic_error(),
+            span,
+            "conflicting point-unit instantiation for unit variable `u"
+              ++ s1_int_to_str(v.raw)
+              ++ "`: `"
+              ++ unit_env_format_diag(env, prev, interner)
+              ++ "` vs `"
+              ++ unit_env_format_diag(env, arg_u, interner)
+              ++ "`",
+          ),
+        )
+      } else { #ok(st with { solver = solver_add_eq(st.solver, term, uterm_known(arg_u.vec)) }) },
+    },
+  }
+}
+
+/// Binds a non-concrete linear argument unit [arg_u] against polymorphic [term] and [kind].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [term]: Polymorphic unit term.
+/// - [kind]: Optional declared unit kind.
+/// - [sv]: Optional single unit variable in [term].
+/// - [arg_u]: Concrete linear argument unit.
+/// - [st]: Current instantiation state.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CallInstState)` or `#err(DiagDoc)`.
+local bind_linear_poly_term(
+  env: UnitCheckEnv,
+  term: UnitTerm,
+  kind: SymId | #none,
+  sv: UnitVarId | #none,
+  arg_u: Unit,
+  st: CallInstState,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(CallInstState) | #err(DiagDoc) {
+  pt_conflict = match sv {
+    #none -> #none,
+    v -> match st.point_bindings.get(v.raw) {
+      #notFound -> #none,
+      prev_pt -> diag_error(
+        e_unit_polymorphic_error(),
+        span,
+        "unit variable `u"
+          ++ s1_int_to_str(v.raw)
+          ++ "` bound to point unit `"
+          ++ unit_env_format_diag(env, prev_pt, interner)
+          ++ "`, cannot also match linear `"
+          ++ unit_env_format_diag(env, arg_u, interner)
+          ++ "`",
+      ),
+    },
+  };
+  match pt_conflict {
+    #none -> match check_poly_kind(env, kind, sv, arg_u, st.kind_bindings, interner, span) {
+      #err(d) -> #err(d),
+      #ok(kb1) -> #ok(
+        st with {
+          kind_bindings = kb1,
+          solver = solver_add_eq(st.solver, term, uterm_known(arg_u.vec)),
+          arg_rescales = st.arg_rescales.push(#none),
+        },
+      ),
+    },
+    d -> #err(d),
+  }
+}
+
+/// Binds one concrete argument [arg] against polymorphic parameter [param] into [st].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [scheme]: Target scheme.
+/// - [param]: Parameter spec.
+/// - [arg]: Concrete argument quantity.
+/// - [st]: Current instantiation state.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CallInstState)` or `#err(DiagDoc)`.
+bind_one_arg(
+  env: UnitCheckEnv,
+  scheme: PolyUnitScheme,
+  param: PolyParamSpec,
+  arg: QuantityType,
+  st: CallInstState,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(CallInstState) | #err(DiagDoc) = if arg.numeric != param.numeric {
+  #err(
+    diag_error(
+      e_unit_polymorphic_error(),
+      span,
+      "polymorphic argument numeric mismatch: expected `"
+        ++ nkind_name(param.numeric)
+        ++ "`, found `"
+        ++ nkind_name(arg.numeric)
+        ++ "`",
+    ),
+  )
+} else {
+  match param.unit {
+    #concrete(u) -> match check_arg_rescale(
+      env,
+      arg,
+      GradedUnit(unit: u, assumed: param.assumed),
+      param.numeric,
+      false,
+      #parameter,
+      interner,
+      span,
+    ) {
+      #err(d) -> #err(d),
+      #ok(resc) -> #ok(st with { arg_rescales = st.arg_rescales.push(resc) }),
+    },
+    #term(term, kind) -> if uterm_is_concrete(term) {
+      target = GradedUnit(unit: unit_linear(term.known, kind), assumed: param.assumed);
+      match check_arg_rescale(env, arg, target, param.numeric, false, #parameter, interner, span) {
+        #err(d) -> #err(d),
+        #ok(resc) -> #ok(st with { arg_rescales = st.arg_rescales.push(resc) }),
+      }
+    } else {
+      arg_u = qty_effective_unit(arg);
+      if unit_is_log(arg_u) {
+        match check_log_op(#instantiateVar, arg_u, opt_unit_none()) {
+          #err(err) -> #err(affine_error_to_diag(e_unit_polymorphic_error(), err, span)),
+          #ok(_) -> #ok(st with { arg_rescales = st.arg_rescales.push(#none) }),
+        }
+      } else {
+        sv = single_unit_var(term);
+        if unit_is_point(arg_u) {
+          match constrain_point_arg(env, scheme, term, kind, sv, arg_u, st, interner, span) {
+            #err(d) -> #err(d),
+            #ok(st1) -> #ok(st1 with { arg_rescales = st1.arg_rescales.push(#none) }),
+          }
+        } else { bind_linear_poly_term(env, term, kind, sv, arg_u, st, interner, span) }
+      }
+    },
+  }
+};
+
+/// Materializes the concrete return unit of a polymorphic call.
+///
+/// ## Params
+/// - [ret]: Generalized return unit type.
+/// - [sol]: Solved substitution.
+/// - [st]: Final instantiation state.
+/// - [product_vars]: Set of product-used raw variable ids.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Unit)` or `#err(DiagDoc)`.
+materialize_ret_unit(
+  ret: PolyUnitType,
+  sol: UnitSolution,
+  st: CallInstState,
+  product_vars: Set(int),
+  span: Span,
+) -> #ok(Unit) | #err(DiagDoc) = match ret {
+  #concrete(u) -> #ok(u),
+  #term(term, kind) -> {
+    sv = single_unit_var(term);
+    pt_hit: Unit | #none = match sv {
+      #none -> #none,
+      v -> st.point_bindings.get(v.raw) else #notFound -> #none,
+    };
+    match pt_hit {
+      #none -> {
+        applied = usol_apply(sol, term);
+        if !uterm_is_concrete(applied) {
+          #err(
+            diag_error(
+              e_unit_polymorphic_error(),
+              span,
+              "polymorphic return unit still contains unresolved unit variable(s)",
+            ),
+          )
+        } else {
+          out_kind: SymId | #none = match kind {
+            #none -> match sv {
+              #none -> #none,
+              v -> if !product_vars.contains(v.raw) {
+                st.kind_bindings.get(v.raw) else #notFound -> #none
+              } else { #none },
+            },
+            k -> k,
+          };
+          #ok(unit_linear(applied.known, out_kind))
+        }
+      },
+      pt -> #ok(pt),
+    }
+  },
+};
+
+/// Enriches a polymorphic call mismatch diagnostic with `.to(...)` note when scales differ (`§4.7`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [err]: Solver `UnitError`.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Enriched `DiagDoc`.
+poly_call_mismatch_diag(env: UnitCheckEnv, err: UnitError, interner: StringInterner, span: Span) -> DiagDoc {
+  d0 = poly_solver_err_to_diag(env, err, interner, span);
+  match err {
+    #dimensionMismatch(dm) -> {
+      base_exp = expand_vec_to_base(env.registry, dm[0]);
+      if uvec_is_one(base_exp.base_vec) {
+        diag_with_repair(
+          diag_with_note(
+            d0,
+            "arguments share the same base dimension but differ in scale; unit-variable parameters never"
+              ++ " implicitly rescale (§4.7)",
+          ),
+          RepairOption(
+            description: "convert arguments to a common unit explicitly via `.to(...)`",
+            edits: [TextEdit(span:, replacement: ".to(...)")],
+            safety: #behaviorPreserving,
+          ),
+        )
+      } else { d0 }
+    },
+    _ -> d0,
+  }
+}

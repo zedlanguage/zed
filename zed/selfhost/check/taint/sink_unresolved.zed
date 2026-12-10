@@ -1,0 +1,102 @@
+//! Unresolved/external higher-order sink/wrapper dispatch, canonical receiver/argument slot mapping, omitted
+//! parameter-default evaluation, and HOF callback contract/return evaluation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/sink_unresolved.rs
+
+import check.taint.env_arena_a.{ResolvedCallArg, mapped_arg_slot_plain};
+
+import check.taint.hof_carry.{apply_captured_outer};
+
+import check.taint.lattice_a.{taint_set_clean, taint_set_join};
+
+import check.taint.param_mask.{
+  outer_captures_empty,
+  outer_captures_join,
+  param_mask_bits,
+  param_mask_empty,
+  param_mask_is_empty,
+  param_mask_union,
+};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{TaintSummary, taint_summary_clean, taint_summary_effective};
+
+import check.taint.sink_unresolved_b.{map_hof_callback_param_slots};
+
+import check.taint.transfer_a.{
+  TaintVal,
+  extract_secret_subset,
+  taint_val_clean,
+  taint_val_effective,
+  taint_val_from_set,
+};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+/// Evaluates base return taint for a dispatched HOF callback [tid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [tid]: Target callable node index.
+/// - [labels]: Argument labels.
+/// - [resolved_args]: Resolved call arguments.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged summaries.
+///
+/// ## Returns
+/// Evaluated callback return [TaintVal].
+eval_hof_callback_ret_base(
+  b: TaintBuilder,
+  tid: int,
+  labels: [SymId | #none],
+  resolved_args: [ResolvedCallArg],
+  in_cs: bool,
+  summaries: [TaintSummary],
+) -> TaintVal {
+  sum = summaries[tid] else #outOfBounds -> taint_summary_clean();
+  def_ra = ResolvedCallArg(
+    label: #none,
+    slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+  );
+  in_sec = loop i {
+    initial .s = taint_set_clean();
+    while i < resolved_args.len;
+    s' = taint_set_join(s, (resolved_args[i] else #outOfBounds -> def_ra).slot.val.secret);
+  }.s;
+  if sum.is_sanitizer {
+    out_t = match sum.declared_return_taint { #none -> taint_set_clean(), t -> t };
+    sec = if in_cs && b.config.strict_cryptosafe_secrets { taint_set_join(in_sec, sum.secret_taint) } else {
+      extract_secret_subset(out_t, b.lattice)
+    };
+    taint_val_from_set(out_t, sec)
+  } else {
+    sv_final = map_hof_callback_param_slots(b, taint_builder_node(b, tid), labels, resolved_args, summaries);
+    ret_mask = b.node_ret_pmask[tid] else #outOfBounds -> param_mask_empty();
+    bits = param_mask_bits(ret_mask);
+    acc = loop i {
+      initial .val = taint_summary_effective(sum);
+      initial .pmask = param_mask_empty();
+      initial .outer = outer_captures_empty();
+      while i < bits.len;
+      pidx = bits[i] else #outOfBounds -> -1;
+      if pidx >= 0 && pidx < sv_final.len {
+        sv = sv_final[pidx] else #outOfBounds -> taint_val_clean();
+        val' = taint_set_join(val, taint_val_effective(sv));
+        pmask' = param_mask_union(pmask, sv.param_mask);
+        outer' = outer_captures_join(outer, sv.outer);
+      };
+    };
+    sec = taint_set_join(
+      sum.secret_taint,
+      if !param_mask_is_empty(ret_mask) then in_sec else taint_set_clean(),
+    );
+    apply_captured_outer(
+      b,
+      tid,
+      TaintVal(val: acc.val, domain: sum.domain_taint, secret: sec, param_mask: acc.pmask, outer: acc.outer),
+    )
+  }
+}

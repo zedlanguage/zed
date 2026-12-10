@@ -1,0 +1,289 @@
+//! Surface AST type parser for `Fixed(m, n)`, `UFixed(m, n)`, `Quant(elem, scale, rounding)`, and quantized
+//! tensor types `[QuantType]` (`design/04-05 §5–§6`).
+//!
+//! Mirrors: crates/zed-check/src/quant/parse_ty.rs
+
+import check.quant.guard_a.{e_quant_invalid_spec, quant_type_error_to_diag};
+
+import check.quant.parse_scale.{parse_quant_rounding_ty, parse_quant_scale_ty, parse_type_u16};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_ty, arena_type_span};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ty_pat.{TypeArg};
+
+import types.quant.elem.{QuantElem, quant_elem_parse};
+
+import types.quant.fixed.{FixedSpec, fixed_spec_new};
+
+import types.quant.scale.{QuantScale};
+
+import types.quant.spec.{QuantRounding, QuantSpec, quant_spec_new};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Parsed fixed-point or quantized carrier type from a surface AST type expression.
+///
+/// ## Variants
+/// - [#fixed]: Fixed-point scalar (`Fixed(m, n)` / `UFixed(m, n)`).
+/// - [#quant]: Scalar quantized carrier (`Quant(...)`).
+/// - [#quantTensor]: Quantized tensor/array carrier (`[Quant(...)]`).
+type QuantCarrierType = #fixed(FixedSpec) | #quant(QuantSpec) | #quantTensor(QuantSpec);
+
+/// Parses `Fixed(intBits:, fracBits:)` or `UFixed(intBits:, fracBits:)` arguments.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [args]: Type arguments.
+/// - [signed]: `true` for `Fixed`, `false` for `UFixed`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(FixedSpec)` or `#err(DiagDoc)`.
+local parse_fixed_args(
+  ast: AstArena,
+  interner: StringInterner,
+  args: [TypeArg],
+  signed: bool,
+  span: Span,
+) -> #ok(FixedSpec) | #err(DiagDoc) {
+  def_ta = TypeArg(name: #none, ty: 0);
+  scan = loop idx {
+    initial .acc: #ok((int | #none, int | #none)) | #err(DiagDoc) = #ok((#none, #none));
+    while idx < args.len && match acc { #ok(_) -> true, #err(_) -> false };
+    a = args[idx] else #outOfBounds -> def_ta;
+    lbl_opt = match a.name { #none -> #none, s -> interner_resolve(interner, s) };
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(pair) -> match parse_type_u16(ast, interner, a.ty, span) {
+        #err(d) -> #err(d),
+        #ok(val) -> match lbl_opt {
+          #none -> if idx == 0 { #ok((val, pair[1])) } else if idx == 1 { #ok((pair[0], val)) } else {
+            #err(
+              diag_error(
+                e_quant_invalid_spec(),
+                span,
+                "`Fixed` accepts exactly two arguments `(intBits:, fracBits:)`",
+              ),
+            )
+          },
+          "intBits" -> #ok((val, pair[1])),
+          "fracBits" -> #ok((pair[0], val)),
+          other -> #err(
+            diag_error(e_quant_invalid_spec(), span, "unknown `Fixed` parameter `" ++ other ++ "`"),
+          ),
+        },
+      },
+    };
+  }.acc;
+  match scan {
+    #err(d) -> #err(d),
+    #ok(pair) -> match pair[0] {
+      #none -> #err(
+        diag_error(
+          e_quant_invalid_spec(),
+          span,
+          "`Fixed` requires both `intBits:` and `fracBits:` integer literals",
+        ),
+      ),
+      m -> match pair[1] {
+        #none -> #err(
+          diag_error(
+            e_quant_invalid_spec(),
+            span,
+            "`Fixed` requires both `intBits:` and `fracBits:` integer literals",
+          ),
+        ),
+        n -> match fixed_spec_new(m, n, signed) {
+          #ok(spec) -> #ok(spec),
+          #err(e) -> #err(quant_type_error_to_diag(e, span)),
+        },
+      },
+    },
+  }
+}
+
+/// Parses a `QuantElem` atom from type handle [tid].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [tid]: Element type handle.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantElem)` or `#err(DiagDoc)`.
+local parse_quant_elem_ty(ast: AstArena, interner: StringInterner, tid: AstTypeId, span: Span) -> #ok(
+  QuantElem,
+)
+  | #err(DiagDoc) = match arena_ty(ast, tid) {
+  #atom(sym) -> {
+    nm = match interner_resolve(interner, sym) { #none -> "", s -> s };
+    match quant_elem_parse(nm) { #ok(e) -> #ok(e), #err(err) -> #err(quant_type_error_to_diag(err, span)) }
+  },
+  _ -> #err(
+    diag_error(
+      e_quant_invalid_spec(),
+      span,
+      "`Quant` `elem:` must be a carrier atom such as `#fp4_e2m1` or `#i8`",
+    ),
+  ),
+};
+
+/// Parses `Quant(elem:, scale:, rounding:)` type arguments.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [args]: Type arguments.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantSpec)` or `#err(DiagDoc)`.
+local parse_quant_args(ast: AstArena, interner: StringInterner, args: [TypeArg], span: Span) -> #ok(QuantSpec)
+  | #err(DiagDoc) {
+  def_ta = TypeArg(name: #none, ty: 0);
+  scan = loop idx {
+    initial .acc: #ok((QuantElem | #none, QuantScale, QuantRounding)) | #err(DiagDoc) = #ok(
+      (#none, #none, #nearestEven),
+    );
+    while idx < args.len && match acc { #ok(_) -> true, #err(_) -> false };
+    a = args[idx] else #outOfBounds -> def_ta;
+    lbl_opt = match a.name { #none -> #none, s -> interner_resolve(interner, s) };
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(st) -> match lbl_opt {
+        #none -> if idx == 0 {
+          match parse_quant_elem_ty(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(el) -> #ok((el, st[1], st[2])),
+          }
+        } else if idx == 1 {
+          match parse_quant_scale_ty(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(sc) -> #ok((st[0], sc, st[2])),
+          }
+        } else if idx == 2 {
+          match parse_quant_rounding_ty(ast, interner, a.ty, span) {
+            #err(d) -> #err(d),
+            #ok(rd) -> #ok((st[0], st[1], rd)),
+          }
+        } else {
+          #err(
+            diag_error(e_quant_invalid_spec(), span, "`Quant` accepts at most `(elem:, scale:, rounding:)`"),
+          )
+        },
+        "elem" -> match parse_quant_elem_ty(ast, interner, a.ty, span) {
+          #err(d) -> #err(d),
+          #ok(el) -> #ok((el, st[1], st[2])),
+        },
+        "scale" -> match parse_quant_scale_ty(ast, interner, a.ty, span) {
+          #err(d) -> #err(d),
+          #ok(sc) -> #ok((st[0], sc, st[2])),
+        },
+        "rounding" -> match parse_quant_rounding_ty(ast, interner, a.ty, span) {
+          #err(d) -> #err(d),
+          #ok(rd) -> #ok((st[0], st[1], rd)),
+        },
+        other -> #err(
+          diag_error(e_quant_invalid_spec(), span, "unknown `Quant` parameter `" ++ other ++ "`"),
+        ),
+      },
+    };
+  }.acc;
+  match scan {
+    #err(d) -> #err(d),
+    #ok(st) -> match st[0] {
+      #none -> #err(
+        diag_error(e_quant_invalid_spec(), span, "`Quant(...)` requires an explicit `elem:` carrier atom"),
+      ),
+      e -> match quant_spec_new(e, st[1], st[2]) {
+        #ok(spec) -> #ok(spec),
+        #err(err) -> #err(quant_type_error_to_diag(err, span)),
+      },
+    },
+  }
+}
+
+/// Parses a surface AST type expression into [QuantCarrierType], resolving known aliases.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [ty_id]: Surface type handle.
+/// - [interner]: AST interner.
+/// - [fixed_aliases]: Map from alias `SymId.raw` to `FixedSpec`.
+/// - [quant_aliases]: Map from alias `SymId.raw` to `QuantSpec`.
+///
+/// ## Returns
+/// `#ok(QuantCarrierType | #none)` or `#err(DiagDoc)`.
+parse_ast_quant_or_fixed_type(
+  ast: AstArena,
+  ty_id: AstTypeId,
+  interner: StringInterner,
+  fixed_aliases: Map(int, FixedSpec),
+  quant_aliases: Map(int, QuantSpec),
+) -> #ok(QuantCarrierType | #none) | #err(DiagDoc) {
+  unw = loop {
+    initial .cur = ty_id;
+    initial .wrapped = false;
+    initial done = false;
+    while !done;
+    match arena_ty(ast, cur) {
+      #array(elem_ty) -> {
+        wrapped' = true;
+        cur' = elem_ty;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  sp = match arena_type_span(ast, unw.cur) { #none -> span_synthetic(), s -> s };
+  inner_res: #ok(QuantCarrierType | #none) | #err(DiagDoc) = match arena_ty(ast, unw.cur) {
+    #name(path) -> if path.len == 1 {
+      s0 = path[0] else #outOfBounds -> SymId(raw: 0);
+      match fixed_aliases.get(s0.raw) {
+        #notFound -> match quant_aliases.get(s0.raw) { #notFound -> #ok(#none), qs -> #ok(#quant(qs)) },
+        fs -> #ok(#fixed(fs)),
+      }
+    } else { #ok(#none) },
+    #apply(ap) -> if ap.path.len == 1 {
+      s0 = ap.path[0] else #outOfBounds -> SymId(raw: 0);
+      match interner_resolve(interner, s0) {
+        "Fixed" -> match parse_fixed_args(ast, interner, ap.args, true, sp) {
+          #err(d) -> #err(d),
+          #ok(fs) -> #ok(#fixed(fs)),
+        },
+        "UFixed" -> match parse_fixed_args(ast, interner, ap.args, false, sp) {
+          #err(d) -> #err(d),
+          #ok(fs) -> #ok(#fixed(fs)),
+        },
+        "Quant" -> match parse_quant_args(ast, interner, ap.args, sp) {
+          #err(d) -> #err(d),
+          #ok(qs) -> #ok(#quant(qs)),
+        },
+        _ -> #ok(#none),
+      }
+    } else { #ok(#none) },
+    _ -> #ok(#none),
+  };
+  match inner_res {
+    #err(d) -> #err(d),
+    #ok(inner) -> if unw.wrapped {
+      match inner {
+        #quant(qs) -> #ok(#quantTensor(qs)),
+        #quantTensor(qs) -> #ok(#quantTensor(qs)),
+        _ -> #ok(#none),
+      }
+    } else { #ok(inner) },
+  }
+}

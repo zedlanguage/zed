@@ -1,0 +1,450 @@
+//! Surface AST lambda and key-extractor analysis for [OrderKeyId] and element-wise `.map` order propagation
+//! (`R3-02b2`). 100% iterative (zero native AST recursion).
+//!
+//! Mirrors: crates/zed-check/src/order/key_extract.rs
+
+import check.order.ast_walk.{expr_uses_param};
+
+import check.order.ast_walk_a.{OrderCheckInputs, contains_control_or_discarded_stmt};
+
+import check.order.field_alg_a.{ParamRef, matches_param, peel_field_path, unwrap_trivial_blocks};
+
+import check.order.key_extract_a.{
+  ExtractedOrderKey,
+  TupleKeyStep,
+  extract_direct_algebra_key,
+  extract_field_algebra_key,
+  extracted_key_direct,
+  extracted_key_opaque,
+  extracted_key_pos_dependent,
+  param_binder_key,
+  peel_tuple_indices,
+};
+
+import check.order.lattice_a.{
+  OrderKeyId,
+  OrderRelation,
+  SeqOrderFact,
+  order_key_as_field_path,
+  order_key_eq,
+  order_key_field_path,
+  order_key_from_canonical,
+  order_key_identity,
+  order_key_named_fn,
+  order_key_tuple_composite,
+  order_key_tuple_index,
+  seq_order_is_trivial,
+};
+
+import check.order.mono_alg.{Monotonicity, propagate_monotone_order};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{FieldUpdate, Param, RecordField};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Extracts one scalar sub-key inside a composite tuple key.
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [arena]: Semantic type arena.
+/// - [param]: Root parameter reference.
+/// - [body]: Sub-key expression handle.
+/// - [elem_ty]: Element semantic type.
+///
+/// ## Returns
+/// `(next_arena, OrderKeyId)` pair.
+local extract_scalar_subkey(
+  inputs: OrderCheckInputs,
+  arena: TypeArena,
+  param: ParamRef,
+  body: ExprId,
+  elem_ty: TypeId,
+) -> (TypeArena, OrderKeyId) = if matches_param(inputs, body, param) { (arena, order_key_identity()) } else {
+  match peel_field_path(inputs, body, param) {
+    #none -> match peel_tuple_indices(inputs, body, param) {
+      #none -> match extract_direct_algebra_key(inputs, arena, param, body, elem_ty) {
+        #none -> {
+          (ar1, fa) = extract_field_algebra_key(inputs, arena, param, body, elem_ty);
+          match fa {
+            #none -> (ar1, order_key_from_canonical("lambda:" ++ s1_int_to_str(body))),
+            ex -> (ar1, ex.key_id),
+          }
+        },
+        ex -> (arena, ex.key_id),
+      },
+      idxs -> (arena, order_key_tuple_index(idxs)),
+    },
+    path -> (arena, order_key_field_path(path)),
+  }
+};
+
+/// Extracts a composite lexicographic tuple key iteratively.
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [arena]: Semantic type arena.
+/// - [param]: Root parameter reference.
+/// - [root_elems]: Top-level tuple element expressions.
+/// - [elem_ty]: Element semantic type.
+///
+/// ## Returns
+/// `(next_arena, ExtractedOrderKey)` pair.
+local extract_tuple_key(
+  inputs: OrderCheckInputs,
+  arena: TypeArena,
+  param: ParamRef,
+  root_elems: [ExprId],
+  elem_ty: TypeId,
+) -> (TypeArena, ExtractedOrderKey) {
+  w0 = loop i {
+    initial .w: [TupleKeyStep] = [#join(root_elems.len)];
+    while i < root_elems.len;
+    w' = w.push(#eval(root_elems[root_elems.len - 1 - i] else #outOfBounds -> 0));
+  }.w;
+  run = loop {
+    initial .ar = arena;
+    initial work = w0;
+    initial .parts: [OrderKeyId] = [];
+    while work.len > 0;
+    step = work[work.len - 1] else #outOfBounds -> #join(0);
+    rest = work.slice(0, work.len - 1);
+    match step {
+      #join(n) -> {
+        start = if parts.len >= n then parts.len - n else 0;
+        comp = order_key_tuple_composite(parts.slice(start, parts.len));
+        parts' = parts.slice(0, start).push(comp);
+        work' = rest;
+      },
+      #eval(eid) -> {
+        cur = unwrap_trivial_blocks(inputs.ast, eid);
+        match arena_expr(inputs.ast, cur) {
+          #tuple(nested) -> if nested.len > 0 {
+            w1 = loop j {
+              initial .w = rest.push(#join(nested.len));
+              while j < nested.len;
+              w' = w.push(#eval(nested[nested.len - 1 - j] else #outOfBounds -> 0));
+            }.w;
+            work' = w1;
+          } else {
+            (ar2, sk) = extract_scalar_subkey(inputs, ar, param, cur, elem_ty);
+            ar' = ar2;
+            parts' = parts.push(sk);
+            work' = rest;
+          },
+          _ -> {
+            (ar2, sk) = extract_scalar_subkey(inputs, ar, param, cur, elem_ty);
+            ar' = ar2;
+            parts' = parts.push(sk);
+            work' = rest;
+          },
+        };
+      },
+    };
+  };
+  k = if run.parts.len > 0 { run.parts[run.parts.len - 1] else #outOfBounds -> order_key_identity() } else {
+    order_key_identity()
+  };
+  (run.ar, extracted_key_direct(k))
+}
+
+/// Extracts canonical [ExtractedOrderKey] from a lambda body expression [body].
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [arena]: Semantic type arena.
+/// - [param]: Value parameter reference.
+/// - [body]: Lambda body expression handle.
+/// - [elem_ty]: Element semantic type.
+///
+/// ## Returns
+/// `(next_arena, ExtractedOrderKey)` pair.
+local extract_body_order_key(
+  inputs: OrderCheckInputs,
+  arena: TypeArena,
+  param: ParamRef,
+  body: ExprId,
+  elem_ty: TypeId,
+) -> (TypeArena, ExtractedOrderKey) = if matches_param(inputs, body, param) {
+  (arena, extracted_key_direct(order_key_identity()))
+} else {
+  match peel_field_path(inputs, body, param) {
+    #none -> match peel_tuple_indices(inputs, body, param) {
+      #none -> match arena_expr(inputs.ast, body) {
+        #tuple(elems) -> if elems.len > 0 { extract_tuple_key(inputs, arena, param, elems, elem_ty) } else {
+          (arena, extracted_key_opaque(order_key_from_canonical("lambda:" ++ s1_int_to_str(body))))
+        },
+        _ -> match extract_direct_algebra_key(inputs, arena, param, body, elem_ty) {
+          #none -> {
+            (ar1, fa) = extract_field_algebra_key(inputs, arena, param, body, elem_ty);
+            match fa {
+              #none -> (
+                ar1,
+                extracted_key_opaque(order_key_from_canonical("lambda:" ++ s1_int_to_str(body))),
+              ),
+              ex -> (ar1, ex),
+            }
+          },
+          ex -> (arena, ex),
+        },
+      },
+      idxs -> (arena, extracted_key_direct(order_key_tuple_index(idxs))),
+    },
+    path -> (arena, extracted_key_direct(order_key_field_path(path))),
+  }
+};
+
+/// Extracts a canonical [ExtractedOrderKey] from key-extractor expression [key_expr].
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [arena]: Semantic type arena.
+/// - [binder_defs]: Binder `DefId` lookup map.
+/// - [key_expr]: Callback expression handle.
+/// - [elem_ty]: Element semantic type.
+/// - [two_arg]: `true` when invoked as a 2-arg `(key, val)` callback.
+///
+/// ## Returns
+/// `(next_arena, ExtractedOrderKey)` pair.
+extract_order_key(
+  inputs: OrderCheckInputs,
+  arena: TypeArena,
+  binder_defs: Map(Utf8String, DefId),
+  key_expr: ExprId,
+  elem_ty: TypeId,
+  two_arg: bool,
+) -> (TypeArena, ExtractedOrderKey) {
+  expr = unwrap_trivial_blocks(inputs.ast, key_expr);
+  match arena_expr(inputs.ast, expr) {
+    #name(sym) -> {
+      nm = match interner_resolve(inputs.interner, sym) { #none -> "?", s -> s };
+      kid = match resolved_expr_lookup(inputs.resolved, expr) {
+        #resSingle(d) -> order_key_from_canonical("fn:" ++ nm ++ "#" ++ s1_int_to_str(d.raw)),
+        _ -> order_key_named_fn(nm),
+      };
+      (arena, if two_arg then extracted_key_pos_dependent(kid, false) else extracted_key_direct(kid))
+    },
+    #lambda(lam) -> if lam.params.len == 0 {
+      (arena, extracted_key_opaque(order_key_from_canonical("const:unit")))
+    } else {
+      body = unwrap_trivial_blocks(inputs.ast, lam.body);
+      p0 = lam.params[0]
+        else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+      if lam.params.len == 2 {
+        kp = ParamRef(
+          sym: p0.name,
+          def: binder_defs.get(param_binder_key(p0.name, p0.span)) else #notFound -> #none,
+        );
+        if matches_param(inputs, body, kp) {
+          (arena, extracted_key_pos_dependent(order_key_from_canonical("map_key"), true))
+        } else if expr_uses_param(inputs, body, kp.sym, kp.def) {
+          (
+            arena,
+            extracted_key_pos_dependent(
+              order_key_from_canonical("pos_lambda:" ++ s1_int_to_str(body)),
+              false,
+            ),
+          )
+        } else {
+          p1 = lam.params[1] else #outOfBounds -> p0;
+          vp = ParamRef(
+            sym: p1.name,
+            def: binder_defs.get(param_binder_key(p1.name, p1.span)) else #notFound -> #none,
+          );
+          extract_body_order_key(inputs, arena, vp, body, elem_ty)
+        }
+      } else {
+        vp = ParamRef(
+          sym: p0.name,
+          def: binder_defs.get(param_binder_key(p0.name, p0.span)) else #notFound -> #none,
+        );
+        extract_body_order_key(inputs, arena, vp, body, elem_ty)
+      }
+    },
+    _ -> {
+      kid = order_key_from_canonical("expr:" ++ s1_int_to_str(expr));
+      (arena, if two_arg then extracted_key_pos_dependent(kid, false) else extracted_key_opaque(kid))
+    },
+  }
+}
+
+/// Extracts a canonical [ExtractedOrderKey] from the first expression in [arg_exprs], or identity.
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [arena]: Semantic type arena.
+/// - [binder_defs]: Binder `DefId` lookup map.
+/// - [arg_exprs]: Call argument expression handles.
+/// - [elem_ty]: Element semantic type.
+/// - [two_arg]: Two-arg callback flag.
+///
+/// ## Returns
+/// `(next_arena, ExtractedOrderKey)` pair.
+extract_first_arg_key(
+  inputs: OrderCheckInputs,
+  arena: TypeArena,
+  binder_defs: Map(Utf8String, DefId),
+  arg_exprs: [ExprId],
+  elem_ty: TypeId,
+  two_arg: bool,
+) -> (TypeArena, ExtractedOrderKey) = if arg_exprs.len > 0 {
+  extract_order_key(inputs, arena, binder_defs, arg_exprs[0] else #outOfBounds -> 0, elem_ty, two_arg)
+} else { (arena, extracted_key_direct(order_key_identity())) };
+
+/// Returns `true` iff update [u] overlaps field path [key_path].
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [u]: Field update item.
+/// - [key_path]: Preserved field path segments.
+///
+/// ## Returns
+/// `true` when [u] may overwrite [key_path].
+local update_touches_path(interner: StringInterner, u: FieldUpdate, key_path: [Utf8String]) -> bool {
+  mlen = min(u.path.len, key_path.len);
+  if mlen == 0 { true } else {
+    loop i {
+      initial .same = true;
+      while i < mlen && same;
+      seg = match interner_resolve(interner, u.path[i] else #outOfBounds -> SymId(raw: 0)) {
+        #none -> "",
+        s -> s,
+      };
+      if seg != (key_path[i] else #outOfBounds -> "") {
+        same' = false;
+      };
+    }.same
+  }
+}
+
+/// Returns `true` iff lambda [body] preserves field path [key_path] unchanged from [param].
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [param]: Lambda parameter reference.
+/// - [body]: Lambda body expression handle.
+/// - [key_path]: Field path segments.
+///
+/// ## Returns
+/// `true` for disjoint `with { ... }` or forwarding record construction.
+preserves_field_path(
+  inputs: OrderCheckInputs,
+  param: ParamRef,
+  body: ExprId,
+  key_path: [Utf8String],
+) -> bool = match arena_expr(inputs.ast, body) {
+  #with(w) -> matches_param(inputs, unwrap_trivial_blocks(inputs.ast, w.base), param)
+    && loop i {
+      initial .ok = true;
+      while i < w.updates.len && ok;
+      u = w.updates[i] else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
+      if update_touches_path(inputs.interner, u, key_path) {
+        ok' = false;
+      };
+    }.ok,
+  #record(fields) -> if key_path.len == 0 { false } else {
+    first = key_path[0] else #outOfBounds -> "";
+    loop i {
+      initial .hit = false;
+      while i < fields.len && !hit;
+      f = fields[i]
+        else #outOfBounds -> RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+      nm = match interner_resolve(inputs.interner, f.name) { #none -> "", s -> s };
+      if nm == first {
+        hit' = match f.value {
+          #none -> false,
+          ve -> match peel_field_path(inputs, ve, param) {
+            #none -> false,
+            p -> p.len == 1 && (p[0] else #outOfBounds -> "") == first,
+          },
+        };
+      };
+    }.hit
+  },
+  _ -> false,
+};
+
+/// Propagates [input_order] through a `.map(f)` lambda expression [map_fn].
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [arena]: Semantic type arena.
+/// - [binder_defs]: Binder `DefId` lookup map.
+/// - [input_order]: Input sequence order fact.
+/// - [map_fn]: Mapping lambda expression handle.
+/// - [elem_ty]: Input element type.
+///
+/// ## Returns
+/// `(next_arena, output_order, classified_monotonicity)` triple.
+propagate_map_lambda_order(
+  inputs: OrderCheckInputs,
+  arena: TypeArena,
+  binder_defs: Map(Utf8String, DefId),
+  input_order: SeqOrderFact,
+  map_fn: ExprId,
+  elem_ty: TypeId,
+) -> (TypeArena, SeqOrderFact, Monotonicity) = if seq_order_is_trivial(input_order) {
+  (arena, #trivial, #strictIncreasing)
+} else {
+  expr = unwrap_trivial_blocks(inputs.ast, map_fn);
+  match arena_expr(inputs.ast, expr) {
+    #lambda(lam) -> if lam.params.len != 1 { (arena, #unknown, #nonMonotone) } else {
+      p0 = lam.params[0]
+        else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+      param = ParamRef(
+        sym: p0.name,
+        def: binder_defs.get(param_binder_key(p0.name, p0.span)) else #notFound -> #none,
+      );
+      body = unwrap_trivial_blocks(inputs.ast, lam.body);
+      pres_hit = match input_order {
+        #ordered(rel) -> match order_key_as_field_path(rel.key_id) {
+          #none -> false,
+          kp -> !contains_control_or_discarded_stmt(inputs.ast, body)
+            && preserves_field_path(inputs, param, body, kp),
+        },
+        _ -> false,
+      };
+      if pres_hit { (arena, input_order, #strictIncreasing) } else {
+        (ar1, ext) = extract_body_order_key(inputs, arena, param, body, elem_ty);
+        match ext.derived_from {
+          #none -> (ar1, #unknown, #nonMonotone),
+          df -> {
+            base_key = df[0];
+            mono = df[1];
+            match mono {
+              #constant -> (ar1, propagate_monotone_order(input_order, mono), mono),
+              _ -> match input_order {
+                #ordered(rel) -> if order_key_eq(rel.key_id, base_key) {
+                  proj = #ordered(
+                    OrderRelation(
+                      key_id: order_key_identity(),
+                      dir: rel.dir,
+                      strict: rel.strict,
+                      stable: rel.stable,
+                    ),
+                  );
+                  (ar1, propagate_monotone_order(proj, mono), mono)
+                } else { (ar1, #unknown, #nonMonotone) },
+                _ -> (ar1, #unknown, #nonMonotone),
+              },
+            }
+          },
+        }
+      }
+    },
+    _ -> (arena, #unknown, #nonMonotone),
+  }
+};

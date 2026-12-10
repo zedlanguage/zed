@@ -1,0 +1,467 @@
+//! Step-reduction and scope/return/call finishing helpers for `inexact`.
+//!
+//! Mirrors: crates/zed-check/src/inexact/eval_finish.rs
+
+import check.inexact.ast_parse.{ast_type_is_float, type_float_kind};
+
+import check.inexact.ast_parse_a.{
+  ParsedPrecisionAnnot,
+  ast_type_is_quant,
+  extract_type_precision,
+  parsed_type_precision_default,
+};
+
+import check.inexact.diag.{diag_precision_invalid_approx, diag_precision_leak};
+
+import check.inexact.eval_stmt_a.{EvalState, pop_val, record_expr_val};
+
+import check.inexact.lattice.{PrecisionTable};
+
+import check.inexact.lattice_a.{
+  PrecisionLevel,
+  origin_arena_push_site,
+  precision_is_inexact,
+  precision_join,
+  precision_le,
+};
+
+import check.inexact.transfer_a.{TransferCtx, ValInfo, val_info_exact, val_info_join};
+
+import check.shared_s1.typed_ctx.{PunSite, typed_def_ty};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Emits `E_PRECISION_INVALID_APPROX` diagnostics when `ctx.emit_diags` is set.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [invalid]: List of `(span, detail)` invalid bound entries.
+///
+/// ## Returns
+/// Updated `PrecisionTable`.
+emit_invalid_bounds(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  invalid: [(Span, Utf8String)],
+) -> PrecisionTable = if !ctx.emit_diags { table } else {
+  loop i {
+    initial .t = table;
+    while i < invalid.len;
+    pair = invalid[i] else #outOfBounds -> (span_synthetic(), "");
+    t' = t with {
+      error_count = t.error_count + 1,
+      diagnostics = t.diagnostics.push(diag_precision_invalid_approx(pair[0], pair[1])),
+    };
+  }.t
+};
+
+/// Builds a parameter's initial `ValInfo` from its AST annotation and precomputed float flag.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [p]: Parameter declaration.
+/// - [is_f_ty]: Whether the semantic parameter type is a float carrier.
+/// - [slot]: Optional parameter slot index (`0..59`) for flow mask bit.
+///
+/// ## Returns
+/// Pair `(updated_table, ValInfo)`.
+local build_param_val_inner(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  p: Param,
+  is_f_ty: bool,
+  slot: int | #none,
+) -> (PrecisionTable, ValInfo) {
+  is_quant = match p.ty {
+    #none -> false,
+    tid -> ast_type_is_quant(ctx.ast, tid, ctx.interner, ctx.quant_aliases),
+  };
+  is_f_ast = match p.ty { #none -> false, tid -> ast_type_is_float(ctx.ast, tid, ctx.interner) };
+  parsed = match p.ty {
+    #none -> parsed_type_precision_default(),
+    tid -> extract_type_precision(ctx.ast, tid, ctx.interner),
+  };
+  t1 = emit_invalid_bounds(ctx, table, parsed.invalid_bounds);
+  pname = match interner_resolve(ctx.interner, p.name) { #none -> "param", s -> s };
+  pmask = match slot { #none -> 0, s -> if s >= 58 then shl(1, 58) else if s >= 0 then shl(1, s) else 0 };
+  if is_quant {
+    (origs, oid) = origin_arena_push_site(t1.origins, #quantizedOp, p.span, #quantized, pname, #none);
+    (
+      t1 with { origins = origs },
+      ValInfo(
+        level: #quantized,
+        origin: oid,
+        rounded_from_inexact: false,
+        is_float: is_f_ast || is_f_ty,
+        param_mask: pmask,
+      ),
+    )
+  } else if precision_is_inexact(parsed.seed_level) {
+    (origs, oid) = origin_arena_push_site(
+      t1.origins,
+      #paramAnnotation,
+      p.span,
+      parsed.seed_level,
+      pname,
+      #none,
+    );
+    (
+      t1 with { origins = origs },
+      ValInfo(
+        level: parsed.seed_level,
+        origin: oid,
+        rounded_from_inexact: false,
+        is_float: is_f_ast || is_f_ty,
+        param_mask: pmask,
+      ),
+    )
+  } else {
+    (
+      t1,
+      ValInfo(
+        level: #exact,
+        origin: #none,
+        rounded_from_inexact: false,
+        is_float: is_f_ast || is_f_ty,
+        param_mask: pmask,
+      ),
+    )
+  }
+}
+
+/// Builds a parameter's initial `ValInfo` from its AST annotation and optional typed carrier.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [p]: Parameter declaration.
+/// - [typed_ty]: Optional semantic parameter `TypeId`.
+/// - [slot]: Optional parameter slot index (`0..59`) for flow mask bit.
+///
+/// ## Returns
+/// Pair `(updated_table, ValInfo)`.
+build_param_val(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  p: Param,
+  typed_ty: TypeId | #none,
+  slot: int | #none,
+) -> (PrecisionTable, ValInfo) {
+  is_f_ty = match typed_ty {
+    #none -> false,
+    t -> match type_float_kind(ctx.typed, t) { #none -> false, _ -> true },
+  };
+  build_param_val_inner(ctx, table, p, is_f_ty, slot)
+}
+
+/// Applies local declaration precision annotations onto top of [st.vals].
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [span]: Declaration span.
+/// - [parsed]: Parsed annotations.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+finish_apply_local_annots(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  st: EvalState,
+  span: Span,
+  parsed: ParsedPrecisionAnnot,
+) -> (PrecisionTable, EvalState) {
+  t1 = emit_invalid_bounds(ctx, table, parsed.invalid_bounds);
+  (vs1, v0) = pop_val(st.vals);
+  match parsed.level {
+    #none -> (t1, st with { vals = vs1.push(v0) }),
+    lvl -> {
+      (origs, oid) = origin_arena_push_site(t1.origins, #approxAnnot, span, lvl, "@approx", v0.origin);
+      v1 = v0 with { level = precision_join(v0.level, lvl), origin = oid };
+      (t1 with { origins = origs }, st with { vals = vs1.push(v1) })
+    },
+  }
+}
+
+/// Evaluates a punned call argument or record field (`name:`).
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [sym]: Optional punned symbol.
+/// - [site]: Pun site descriptor.
+/// - [span]: Pun span.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+eval_pun_step(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  st: EvalState,
+  sym: SymId | #none,
+  site: PunSite,
+  span: Span,
+) -> (PrecisionTable, EvalState) {
+  _ = site;
+  loc_hit: ValInfo | #none = match sym { #none -> #none, s -> st.locals.get(s.raw) else #notFound -> #none };
+  match loc_hit {
+    #none -> {
+      def_opt: DefId | #none = match sym {
+        #none -> #none,
+        s -> ctx.def_by_name.get(s.raw) else #notFound -> #none,
+      };
+      match def_opt {
+        #none -> (table, st with { vals = st.vals.push(val_info_exact(false)) }),
+        did -> {
+          is_f = match typed_def_ty(ctx.typed, did) {
+            #none -> false,
+            tid -> match type_float_kind(ctx.typed, tid) { #none -> false, _ -> true },
+          };
+          lvl: PrecisionLevel = match table.def_precision.get(did.raw) {
+            #notFound -> if is_f then #ieee else #exact,
+            l -> l,
+          };
+          if precision_is_inexact(lvl) {
+            detail = match sym {
+              #none -> "pun",
+              s -> match interner_resolve(ctx.interner, s) { #none -> "pun", t -> t },
+            };
+            (origs, oid) = origin_arena_push_site(table.origins, #callReturn, span, lvl, detail, #none);
+            v = ValInfo(level: lvl, origin: oid, rounded_from_inexact: false, is_float: is_f, param_mask: 0);
+            (table with { origins = origs }, st with { vals = st.vals.push(v) })
+          } else {
+            v = ValInfo(
+              level: lvl,
+              origin: #none,
+              rounded_from_inexact: false,
+              is_float: is_f,
+              param_mask: 0,
+            );
+            (table, st with { vals = st.vals.push(v) })
+          }
+        },
+      }
+    },
+    v -> (table, st with { vals = st.vals.push(v) }),
+  }
+}
+
+/// Finishes binding a single local variable with optional type precision cap.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [sym]: Local variable symbol.
+/// - [ty_id]: Optional type annotation.
+/// - [def_id]: Optional resolved `DefId`.
+/// - [span]: Binding span.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+finish_bind_local(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  st: EvalState,
+  sym: SymId,
+  ty_id: AstTypeId | #none,
+  def_id: DefId | #none,
+  span: Span,
+) -> (PrecisionTable, EvalState) {
+  (vs1, val0) = pop_val(st.vals);
+  (t2, val2) = match ty_id {
+    #none -> (table, val0),
+    tid -> {
+      parsed = extract_type_precision(ctx.ast, tid, ctx.interner);
+      t0 = emit_invalid_bounds(ctx, table, parsed.invalid_bounds);
+      bname = match interner_resolve(ctx.interner, sym) { #none -> "local", s -> s };
+      t1 = if ctx.emit_diags {
+        match parsed.upper_bound {
+          #none -> t0,
+          req -> if !precision_le(val0.level, req) {
+            doc = diag_precision_leak(
+              span,
+              "local binding `" ++ bname ++ "`",
+              val0.level,
+              req,
+              t0.origins,
+              val0.origin,
+            );
+            t0 with { error_count = t0.error_count + 1, diagnostics = t0.diagnostics.push(doc) }
+          } else { t0 },
+        }
+      } else { t0 };
+      (ta, va) = if ast_type_is_quant(ctx.ast, tid, ctx.interner, ctx.quant_aliases) {
+        (t1, val0 with { level = #quantized })
+      } else if precision_is_inexact(parsed.seed_level) && !precision_is_inexact(val0.level) {
+        (origs, oid) = origin_arena_push_site(
+          t1.origins,
+          #paramAnnotation,
+          span,
+          parsed.seed_level,
+          bname,
+          val0.origin,
+        );
+        (
+          t1 with { origins = origs },
+          val0 with { level = precision_join(val0.level, parsed.seed_level), origin = oid },
+        )
+      } else { (t1, val0) };
+      vb = if ast_type_is_float(ctx.ast, tid, ctx.interner) then va with { is_float = true } else va;
+      (ta, vb)
+    },
+  };
+  t3 = match def_id {
+    #none -> t2,
+    did -> {
+      merged = match t2.def_precision.get(did.raw) {
+        #notFound -> val2.level,
+        prev -> precision_join(prev, val2.level),
+      };
+      t2 with { def_precision = t2.def_precision.set(did.raw, merged) }
+    },
+  };
+  prev_loc: ValInfo | #none = st.locals.get(sym.raw) else #notFound -> #none;
+  st1 = st with {
+    vals = vs1,
+    locals = st.locals.set(sym.raw, val2),
+    undo = st.undo.push((sym.raw, prev_loc)),
+  };
+  (t3, st1)
+}
+
+/// Binds multiple destructured names to the top of [st.vals].
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [syms]: Target variable symbols.
+///
+/// ## Returns
+/// Updated [EvalState].
+finish_bind_multi(st: EvalState, syms: [SymId]) -> EvalState {
+  (vs1, val) = pop_val(st.vals);
+  loop i {
+    initial .cur = st with { vals = vs1 };
+    while i < syms.len;
+    sym = syms[i] else #outOfBounds -> SymId(raw: 0);
+    prev: ValInfo | #none = cur.locals.get(sym.raw) else #notFound -> #none;
+    cur' = cur with { locals = cur.locals.set(sym.raw, val), undo = cur.undo.push((sym.raw, prev)) };
+  }.cur
+}
+
+/// Joins [count] return expressions into the enclosing callable's return slot.
+///
+/// ## Params
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [count]: Returned value count.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+finish_record_return(table: PrecisionTable, st: EvalState, count: int) -> (PrecisionTable, EvalState) {
+  start = if count >= st.vals.len then 0 else st.vals.len - count;
+  rest = st.vals.slice(0, start);
+  parts = st.vals.slice(start, st.vals.len);
+  j = loop i {
+    initial .t = table;
+    initial .acc = val_info_exact(false);
+    while i < parts.len;
+    p = parts[i] else #outOfBounds -> val_info_exact(false);
+    (t1, v1) = val_info_join(acc, p, t);
+    t' = t1;
+    acc' = v1;
+  };
+  match st.return_stack.pop() {
+    #empty -> (j.t, st with { vals = rest }),
+    pair -> {
+      (t2, merged) = match pair[1] { #none -> (j.t, j.acc), prev -> val_info_join(prev, j.acc, j.t) };
+      (t2, st with { vals = rest, return_stack = pair[0].push(merged) })
+    },
+  }
+}
+
+/// Pops lexical undo records back to [mark].
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [mark]: Target undo length.
+///
+/// ## Returns
+/// Restored [EvalState].
+exit_scope(st: EvalState, mark: int) -> EvalState = loop {
+  initial .cur = st;
+  while cur.undo.len > mark;
+  cur' = match cur.undo.pop() {
+    #empty -> cur,
+    pair -> {
+      (sr, prev) = pair[1];
+      loc1 = match prev { #none -> cur.locals.remove(sr), v -> cur.locals.set(sr, v) };
+      cur with { locals = loc1, undo = pair[0] }
+    },
+  };
+}.cur;
+
+/// Exits a block scope and records the block's tail precision.
+///
+/// ## Params
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [eid]: Block expression handle.
+/// - [mark]: Scope undo mark.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+finish_block(table: PrecisionTable, st: EvalState, eid: ExprId, mark: int) -> (PrecisionTable, EvalState) {
+  st1 = exit_scope(st, mark);
+  (vs1, v) = pop_val(st1.vals);
+  record_expr_val(table, st1 with { vals = vs1 }, eid, v)
+}
+
+/// Enters a lambda scope by pushing a return slot and seeding lambda parameters.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [params]: Lambda parameter list.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+enter_lambda(ctx: TransferCtx, table: PrecisionTable, st: EvalState, params: [Param]) -> (
+  PrecisionTable,
+  EvalState,
+) {
+  def_p: Param = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  no_ret: ValInfo | #none = #none;
+  st0 = st with { return_stack = st.return_stack.push(no_ret) };
+  res = loop i {
+    initial .t = table;
+    initial .cur = st0;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    (t1, v) = build_param_val_inner(ctx, t, p, false, #none);
+    prev: ValInfo | #none = cur.locals.get(p.name.raw) else #notFound -> #none;
+    t' = t1;
+    cur' = cur with { locals = cur.locals.set(p.name.raw, v), undo = cur.undo.push((p.name.raw, prev)) };
+  };
+  (res.t, res.cur)
+}

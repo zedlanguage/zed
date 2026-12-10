@@ -1,0 +1,120 @@
+//! Phase 1 of ordering/nonblocking/capability analysis: strictly iterative `$O(|AST|)$` collection of
+//! declarations, port parameters, `@nonblocking` / `@stateless` / `@foreign` flags, and `order(...)`.
+//!
+//! Mirrors: crates/zed-check/src/order_facet/collect.rs
+
+import check.order_facet.alias_resolve_a.{CapNodeMeta, OrderCapBuilder, cap_builder_intern_node};
+
+import check.order_facet.collect_a.{collect_decl, collect_stmt, extract_param_meta, push_param_defaults};
+
+import check.shared_s1.effects.{push_non_block_children};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Processes one expression [eid] during Phase-1 collection.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [eid]: Expression handle.
+/// - [decl_work]: Declaration worklist.
+/// - [expr_work]: Expression worklist.
+///
+/// ## Returns
+/// `(next_b, next_decl_work, next_expr_work)` triple.
+local collect_expr(b: OrderCapBuilder, eid: ExprId, decl_work: [(DeclId, bool)], expr_work: [ExprId]) -> (
+  OrderCapBuilder,
+  [(DeclId, bool)],
+  [ExprId],
+) = match arena_expr(b.ast, eid) {
+  #none -> (b, decl_work, expr_work),
+  #lambda(lam) -> {
+    sp = match arena_expr_span(b.ast, eid) { #none -> span_synthetic(), s -> s };
+    pnames = loop i {
+      initial .ns: [SymId] = [];
+      while i < lam.params.len;
+      p = lam.params[i]
+        else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+      ns' = ns.push(p.name);
+    }.ns;
+    (b1, pp, pd, pn, po) = extract_param_meta(b, lam.params);
+    meta = CapNodeMeta(
+      key: #lambdaKey(eid),
+      name: "<lambda>",
+      span: sp,
+      body: lam.body,
+      extra_exprs: [],
+      is_value_bind: false,
+      declared_nonblocking: false,
+      declared_ret_order: #unordered,
+      direct_nb: #nonblocking,
+      direct_caps: [],
+      passed_port_params: pp,
+      passed_port_defs: pd,
+      passed_port_names: pn,
+      param_names: pnames,
+      param_orders: po,
+    );
+    (b2, _nid) = cap_builder_intern_node(b1, meta);
+    (b2, decl_work, push_param_defaults(lam.params, expr_work).push(lam.body))
+  },
+  #block(blk) -> {
+    ew0 = match blk.tail { #none -> expr_work, t -> expr_work.push(t) };
+    step = loop i {
+      initial .cur = b;
+      initial .dw = decl_work;
+      initial .ew = ew0;
+      while i < blk.stmts.len;
+      sid = blk.stmts[i] else #outOfBounds -> 0;
+      (c2, d2, e2) = collect_stmt(cur, sid, dw, ew);
+      cur' = c2;
+      dw' = d2;
+      ew' = e2;
+    };
+    (step.cur, step.dw, step.ew)
+  },
+  expr -> (b, decl_work, push_non_block_children(expr, expr_work)),
+};
+
+/// Runs Phase-1 iterative `$O(|AST|)$` collection over [top_decls] into [b].
+///
+/// ## Params
+/// - [b]: Initial order/cap builder.
+/// - [top_decls]: Top-level declaration handles.
+///
+/// ## Returns
+/// Populated [OrderCapBuilder].
+collect_order_cap_unit(b: OrderCapBuilder, top_decls: [DeclId]) -> OrderCapBuilder {
+  dw0 = loop i {
+    initial .dw: [(DeclId, bool)] = [];
+    while i < top_decls.len;
+    dw' = dw.push((top_decls[top_decls.len - 1 - i] else #outOfBounds -> 0, true));
+  }.dw;
+  loop {
+    initial .cur = b;
+    initial dw = dw0;
+    initial ew: [ExprId] = [];
+    while dw.len > 0 || ew.len > 0;
+    if dw.len > 0 {
+      top = dw[dw.len - 1] else #outOfBounds -> (0, true);
+      dw' = dw.slice(0, dw.len - 1);
+      (c2, ew2) = collect_decl(cur, top[0], top[1], ew);
+      cur' = c2;
+      ew' = ew2;
+    } else {
+      eid = ew[ew.len - 1] else #outOfBounds -> 0;
+      ew_rest = ew.slice(0, ew.len - 1);
+      (c2, dw2, ew2) = collect_expr(cur, eid, dw, ew_rest);
+      cur' = c2;
+      dw' = dw2;
+      ew' = ew2;
+    };
+  }.cur
+}

@@ -1,0 +1,321 @@
+//! Strictly iterative unit walker for `@approx` checking (`O(V + E)`): tracks lexical `@cryptosafe` scopes,
+//! enclosing function owners, dead-branch exclusion, and enclosing branch conditions for secret-control
+//! checks (`design/04-05 §4`).
+//!
+//! Mirrors: crates/zed-check/src/approx/check.rs
+
+import check.approx.check_a.{
+  ApproxWork,
+  process_annot_list,
+  push_expr_kids_work,
+  push_indexed,
+  push_keys,
+  scan_approx_cs_annots,
+  visit_decl,
+};
+
+import check.approx.check_site_a.{ApproxChecker, ApproxCtx};
+
+import check.approx.compat_a.{collect_target_aliases};
+
+import check.approx.spec_a.{ApproxConfig, ApproxReport, approx_config_default, approx_report_empty};
+
+import check.shared_s1.effects.{effect_table_is_branch_dead, push_stmt_body_exprs};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [eid]: Expression handle.
+/// - [expr]: AST expression node.
+/// - [ctx]: Active context.
+/// - [stack]: Work stack.
+///
+/// ## Returns
+/// Extended work stack.
+local push_ctrl_expr_work(
+  ast: AstArena,
+  eid: ExprId,
+  expr: Expr,
+  ctx: ApproxCtx,
+  stack: [ApproxWork],
+) -> [ApproxWork] = match expr {
+  #if(ix) -> {
+    s0 = stack.push(#popCtrl);
+    s1 = match ix.else_branch { #none -> s0, eb -> s0.push(#wExpr(eb, ctx)) };
+    s1.push(#wExpr(ix.then_branch, ctx)).push(#pushCtrl(#condExpr(ix.cond))).push(#wExpr(ix.cond, ctx))
+  },
+  #match(mx) -> {
+    s1 = loop i {
+      initial .st = stack.push(#popCtrl);
+      while i < mx.arms.len;
+      arm = mx.arms[mx.arms.len - 1 - i]
+        else #outOfBounds -> MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+      st' = match arm.guard {
+        #none -> st.push(#wExpr(arm.body, ctx)),
+        g -> st.push(#popCtrl).push(#wExpr(arm.body, ctx)).push(#pushCtrl(#condExpr(g))).push(#wExpr(g, ctx)),
+      };
+    }.st;
+    s1.push(#pushCtrl(#condExpr(mx.scrutinee))).push(#wExpr(mx.scrutinee, ctx))
+  },
+  #binary(bn) -> match bn.op {
+    #and -> stack
+      .push(#popCtrl)
+      .push(#wExpr(bn.rhs, ctx))
+      .push(#pushCtrl(#condExpr(bn.lhs)))
+      .push(#wExpr(bn.lhs, ctx)),
+    #or -> stack
+      .push(#popCtrl)
+      .push(#wExpr(bn.rhs, ctx))
+      .push(#pushCtrl(#condExpr(bn.lhs)))
+      .push(#wExpr(bn.lhs, ctx)),
+    _ -> push_expr_kids_work(ast, expr, ctx, stack),
+  },
+  #parBool(pb) -> if pb.operands.len >= 2 {
+    loop i {
+      initial .st = stack;
+      while i < pb.operands.len;
+      own = pb.operands.len - 1 - i;
+      op_e = pb.operands[own] else #outOfBounds -> 0;
+      st' = st.push(#popCtrl).push(#wExpr(op_e, ctx)).push(#pushCtrl(#parSibling(eid, own)));
+    }.st
+  } else { push_expr_kids_work(ast, expr, ctx, stack) },
+  #for(fx) -> {
+    has_g = match fx.guard { #none -> false, _ -> true };
+    pops = fx.gens.len + (if has_g then 1 else 0);
+    s0 = loop i {
+      initial .st = stack;
+      while i < pops;
+      st' = st.push(#popCtrl);
+    }.st.push(#wExpr(fx.body, ctx));
+    s1: [ApproxWork] = match fx.guard {
+      #none -> s0,
+      g -> s0.push(#pushCtrl(#condExpr(g))).push(#wExpr(g, ctx)),
+    };
+    def_fg: ForGen = ForGen(binders: [], iter: 0, span: span_synthetic());
+    loop j {
+      initial .st = s1;
+      while j < fx.gens.len;
+      g = fx.gens[fx.gens.len - 1 - j] else #outOfBounds -> def_fg;
+      st' = st.push(#pushCtrl(#condExpr(g.iter))).push(#wExpr(g.iter, ctx));
+    }.st
+  },
+  #else(ex) -> {
+    s1 = loop i {
+      initial .st = stack.push(#popCtrl);
+      while i < ex.arms.len;
+      arm = ex.arms[ex.arms.len - 1 - i]
+        else #outOfBounds -> ElseArm(pat: #none, body: 0, span: span_synthetic());
+      st' = st.push(#wExpr(arm.body, ctx));
+    }.st;
+    s1.push(#pushCtrl(#condExpr(ex.expr))).push(#wExpr(ex.expr, ctx))
+  },
+  _ -> push_expr_kids_work(ast, expr, ctx, stack),
+};
+
+/// Pushes block statements, `while`/`until` control guards, and optional tail onto [stack].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [stmts]: Block statement handles.
+/// - [tail]: Optional tail expression handle.
+/// - [child]: Child context.
+/// - [stack]: Work stack.
+///
+/// ## Returns
+/// Extended work stack.
+local push_block_work(
+  ast: AstArena,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  child: ApproxCtx,
+  stack: [ApproxWork],
+) -> [ApproxWork] {
+  guards = loop i {
+    initial .gs: [ExprId] = [];
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> 0;
+    gs' = match arena_stmt(ast, sid) { #while(c) -> gs.push(c), #until(c) -> gs.push(c), _ -> gs };
+  }.gs;
+  s0 = loop i {
+    initial .st = stack;
+    while i < guards.len;
+    st' = st.push(#popCtrl);
+  }.st;
+  s1 = match tail { #none -> s0, t -> s0.push(#wExpr(t, child)) };
+  s2 = loop i {
+    initial .st = s1;
+    while i < stmts.len;
+    sid = stmts[stmts.len - 1 - i] else #outOfBounds -> 0;
+    st' = match arena_stmt(ast, sid) {
+      #decl(d) -> st.push(#wDecl(d, child)),
+      #while(c) -> st.push(#wExpr(c, child)),
+      #until(c) -> st.push(#wExpr(c, child)),
+      #indexedDef(ix) -> push_indexed(ix.keys, ix.value, ix.boundaries, child, st),
+      #initial(ini) -> match ini.target {
+        #indexed(it) -> push_keys(it.keys, child, st.push(#wExpr(ini.value, child))),
+        #frameBoundary(fb) -> push_keys(fb.keys, child, st.push(#wExpr(ini.value, child))),
+        _ -> st.push(#wExpr(ini.value, child)),
+      },
+      _ -> {
+        es = push_stmt_body_exprs(ast, sid, []);
+        loop j {
+          initial .sub = st;
+          while j < es.len;
+          sub' = sub.push(#wExpr(es[es.len - 1 - j] else #outOfBounds -> 0, child));
+        }.sub
+      },
+    };
+  }.st;
+  loop i {
+    initial .st = s2;
+    while i < guards.len;
+    st' = st.push(#pushCtrl(#condExpr(guards[i] else #outOfBounds -> 0)));
+  }.st
+}
+
+/// Visits one expression [eid], tracking `@cryptosafe`, `@approx`, and enclosing branch conditions.
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [eid]: Expression handle.
+/// - [ctx]: Active context.
+/// - [stack]: Work stack.
+///
+/// ## Returns
+/// `(next_c, next_stack)` pair. Schedules control-flow expressions (`if`, `match`, `&&`, `||`, `&&&`, `for`,
+/// `else`) with `CtrlCond`.
+local visit_expr(c: ApproxChecker, eid: ExprId, ctx: ApproxCtx, stack: [ApproxWork]) -> (
+  ApproxChecker,
+  [ApproxWork],
+) = if effect_table_is_branch_dead(c.typed.effects, eid) { (c, stack) } else {
+  match arena_expr(c.ast, eid) {
+    #none -> (c, stack),
+    expr -> match expr {
+      #annotated(a) -> {
+        (ap, cs) = scan_approx_cs_annots(c.interner, a.annots, [], ctx.in_cs);
+        child = ctx with { in_cs = cs };
+        c1 = process_annot_list(c, #exprSite(eid), ap, child, a.expr);
+        (c1, push_expr_kids_work(c1.ast, expr, child, stack))
+      },
+      #withFacet(wf) -> {
+        is_cs = match interner_resolve(c.interner, wf.facet) { #none -> false, s -> s == "cryptosafe" };
+        child = ctx with { in_cs = ctx.in_cs || is_cs };
+        (c, push_expr_kids_work(c.ast, expr, child, stack))
+      },
+      #block(blk) -> (c, push_block_work(c.ast, blk.stmts, blk.tail, ctx, stack)),
+      _ -> (c, push_ctrl_expr_work(c.ast, eid, expr, ctx, stack)),
+    },
+  }
+};
+
+/// Checks every live `@approx` site in a unit (`O(V + E)`, strictly iterative) with explicit [config].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Unit top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Checked typed unit context.
+/// - [interner]: String interner.
+/// - [config]: Active [ApproxConfig].
+///
+/// ## Returns
+/// Populated [ApproxReport].
+check_unit_approx_with_config(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  config: ApproxConfig,
+) -> ApproxReport {
+  root = ApproxCtx(in_cs: false, owner: #none);
+  aliases = collect_target_aliases(ast, top_decls, interner);
+  init_stack = loop i {
+    initial .st: [ApproxWork] = [];
+    while i < top_decls.len;
+    st' = st.push(#wDecl(top_decls[top_decls.len - 1 - i] else #outOfBounds -> 0, root));
+  }.st;
+  c0 = ApproxChecker(
+    ast:,
+    top_decls:,
+    resolved:,
+    typed:,
+    interner:,
+    config:,
+    aliases:,
+    owners: [],
+    taint: #none,
+    ctrl_conds: [],
+    par_secret_cache: Map(),
+    report: approx_report_empty(),
+  );
+  run = loop {
+    initial .c = c0;
+    initial stack = init_stack;
+    while stack.len > 0;
+    w = stack[stack.len - 1] else #outOfBounds -> #popCtrl;
+    rest = stack.slice(0, stack.len - 1);
+    match w {
+      #wDecl(d, ctx) -> {
+        (c2, s2) = visit_decl(c, d, ctx, rest);
+        c' = c2;
+        stack' = s2;
+      },
+      #wExpr(e, ctx) -> {
+        (c2, s2) = visit_expr(c, e, ctx, rest);
+        c' = c2;
+        stack' = s2;
+      },
+      #pushCtrl(cond) -> {
+        c' = c with { ctrl_conds = c.ctrl_conds.push(cond) };
+        stack' = rest;
+      },
+      #popCtrl -> {
+        nlen = if c.ctrl_conds.len > 0 then c.ctrl_conds.len - 1 else 0;
+        c' = c with { ctrl_conds = c.ctrl_conds.slice(0, nlen) };
+        stack' = rest;
+      },
+    };
+  };
+  run.c.report
+}
+
+/// Checks every live `@approx` site in a unit with default [ApproxConfig].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Unit top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Checked typed unit context.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Populated [ApproxReport].
+check_unit_approx(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+) -> ApproxReport = check_unit_approx_with_config(
+  ast,
+  top_decls,
+  resolved,
+  typed,
+  interner,
+  approx_config_default(),
+);

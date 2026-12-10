@@ -1,0 +1,327 @@
+//! Dead-branch-excluded structural capability summaries (`CapabilitySummary`), manifest-driven capability
+//! policy enforcement, structural port-parameter exemption, and `main` non-value checking
+//! (`design/04-04 §6.2`, `design/03-06 §6.2, §6.4 & §6.10`).
+//!
+//! Mirrors: crates/zed-check/src/order_facet/capability.rs
+
+import check.order_facet.capability_a.{
+  CapabilityPolicy,
+  CapabilityViolation,
+  MainMisuseKind,
+  capability_policy_suggest_grant_line,
+  expr_arg_text,
+  first_arg_text,
+};
+
+import check.order_facet.order_rules_a.{e_capability_denied, e_capability_main_value};
+
+import check.shared_s1.arr.{s1_join_strs};
+
+import check.shared_s1.effects.{is_builtin_or_unresolved_callee};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, resolved_expr_lookup};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.manifest_model.{Capability, capability_display, capability_parse};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Maps built-in ambient I/O function names to their required [Capability].
+///
+/// ## Params
+/// - [name]: Built-in callee identifier.
+///
+/// ## Returns
+/// Required [Capability] or `#none`.
+builtin_ambient_capability(name: Utf8String) -> Capability | #none = match name {
+  "now" -> #capPort("Clock"),
+  "wallTime" -> #capPort("Clock"),
+  "systemZone" -> #capPort("Clock"),
+  "clock" -> #capPort("Clock"),
+  "randomBytes" -> #capPort("Random"),
+  "spawn" -> #capPort("Process"),
+  "run" -> #capPort("Process"),
+  "osSpawn" -> #capPort("Process"),
+  "connect" -> #capPort("Socket"),
+  "listen" -> #capPort("Socket"),
+  "readFile" -> #capPort("Files"),
+  "writeFile" -> #capPort("Files"),
+  "deleteFile" -> #capPort("Files"),
+  "removeFile" -> #capPort("Files"),
+  "mkdir" -> #capPort("Files"),
+  "rmdir" -> #capPort("Files"),
+  "readDir" -> #capPort("Files"),
+  "print" -> #capNamed("stdio"),
+  "println" -> #capNamed("stdio"),
+  "eprint" -> #capNamed("stdio"),
+  "eprintln" -> #capNamed("stdio"),
+  "readLine" -> #capNamed("stdio"),
+  "getEnv" -> #capNamed("env"),
+  "envVar" -> #capNamed("env"),
+  _ -> #none,
+};
+
+/// Returns `true` iff [expr] is bare `Expr::Name(target)`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [expr]: Expression handle.
+/// - [interner]: String interner.
+/// - [target]: Expected identifier text.
+///
+/// ## Returns
+/// `true` when matching.
+local is_root_name(
+  ast: AstArena,
+  expr: ExprId,
+  interner: StringInterner,
+  target: Utf8String,
+) -> bool = match arena_expr(ast, expr) {
+  #name(s) -> match interner_resolve(interner, s) { #none -> false, n -> n == target },
+  _ -> false,
+};
+
+/// Parses capability arguments on `with capability(...)` / `with grants(...)`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [args]: Facet arguments.
+/// - [interner]: String interner.
+/// - [sp]: Expression span.
+/// - [out]: Accumulated capability sites.
+///
+/// ## Returns
+/// Extended capability sites array.
+local collect_facet_cap_args(
+  ast: AstArena,
+  args: [CallArg],
+  interner: StringInterner,
+  sp: Span,
+  out: [(Capability, Span)],
+) -> [(Capability, Span)] = loop i {
+  initial .acc = out;
+  while i < args.len;
+  ag = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: sp);
+  acc' = match ag.value {
+    #none -> acc,
+    v -> match expr_arg_text(ast, v, interner) {
+      #none -> acc,
+      txt -> match capability_parse(txt) { #capOk(c) -> acc.push((c, sp)), #capErr(_) -> acc },
+    },
+  };
+}.acc;
+
+/// Checks `fs.files` / `fs.dir` ambient field access while exempting passed-in ports.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [passed_port_defs]: Passed port parameter `DefId.raw` set.
+/// - [receiver]: Receiver expression handle.
+/// - [field]: Field symbol.
+/// - [interner]: String interner.
+/// - [sp]: Expression span.
+/// - [out]: Accumulated capability sites.
+///
+/// ## Returns
+/// Extended capability sites array.
+local check_ambient_fs_field(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  passed_port_defs: Set(int),
+  receiver: ExprId,
+  field: SymId,
+  interner: StringInterner,
+  sp: Span,
+  out: [(Capability, Span)],
+) -> [(Capability, Span)] {
+  is_passed = match resolved_expr_lookup(resolved, receiver) {
+    #resSingle(d) -> passed_port_defs.contains(d.raw),
+    _ -> false,
+  };
+  if is_passed { out } else if is_root_name(ast, receiver, interner, "fs") {
+    fnm = match interner_resolve(interner, field) { #none -> "", s -> s };
+    if fnm == "files" || fnm == "dir" then out.push((#capPort("Files"), sp)) else out
+  } else { out }
+}
+
+/// Extracts direct ambient capability demands on a single live expression while exempting passed ports.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [passed_port_defs]: Set of passed-in structural port parameter `DefId.raw` values.
+/// - [eid]: Expression handle.
+/// - [interner]: String interner.
+/// - [out]: Accumulated capability sites.
+///
+/// ## Returns
+/// Extended capability sites array.
+direct_expr_capabilities(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  passed_port_defs: Set(int),
+  eid: ExprId,
+  interner: StringInterner,
+  out: [(Capability, Span)],
+) -> [(Capability, Span)] {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, eid) {
+    #readFacet(rf) -> {
+      fname = match interner_resolve(interner, rf.facet) { #none -> "", s -> s };
+      if is_root_name(ast, rf.receiver, interner, "main") {
+        if fname == "args" { out.push((#capPort("MainArgs"), sp)) } else if fname == "files" {
+          out.push((#capPort("Files"), sp))
+        } else { out }
+      } else if is_root_name(ast, rf.receiver, interner, "fs") && (fname == "dir" || fname == "bytes") {
+        out.push((#capPort("Files"), sp))
+      } else { out }
+    },
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(sym) -> if is_builtin_or_unresolved_callee(
+        resolved_expr_lookup(resolved, c.callee),
+        resolved.def_kinds,
+      ) {
+        match interner_resolve(interner, sym) {
+          #none -> out,
+          nm -> match builtin_ambient_capability(nm) { #none -> out, cap -> out.push((cap, sp)) },
+        }
+      } else { out },
+      _ -> out,
+    },
+    #withFacet(wf) -> match interner_resolve(interner, wf.facet) {
+      "store" -> {
+        bk = match first_arg_text(ast, wf.args, interner) { #none -> "default", s -> s };
+        out.push((#capStore(bk), sp))
+      },
+      "capability" -> collect_facet_cap_args(ast, wf.args, interner, sp, out),
+      "grants" -> collect_facet_cap_args(ast, wf.args, interner, sp, out),
+      "cap" -> collect_facet_cap_args(ast, wf.args, interner, sp, out),
+      _ -> out,
+    },
+    #field(f) -> check_ambient_fs_field(
+      ast,
+      resolved,
+      passed_port_defs,
+      f.receiver,
+      f.field,
+      interner,
+      sp,
+      out,
+    ),
+    #safeField(f) -> check_ambient_fs_field(
+      ast,
+      resolved,
+      passed_port_defs,
+      f.receiver,
+      f.field,
+      interner,
+      sp,
+      out,
+    ),
+    _ -> out,
+  }
+}
+
+/// Extracts ambient capability demands on a push statement, exempting passed-in port parameters.
+///
+/// ## Params
+/// - [target]: Push target AST record.
+/// - [passed_port_names]: Set of passed port parameter `SymId.raw` values.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Required [Capability] or `#none`.
+push_target_ambient_capability(
+  target: PushTarget,
+  passed_port_names: Set(int),
+  interner: StringInterner,
+) -> Capability | #none = if target.path.len == 0 { #none } else {
+  first = target.path[0] else #outOfBounds -> SymId(raw: 0);
+  if passed_port_names.contains(first.raw) { #none } else {
+    fnm = match interner_resolve(interner, first) { #none -> "", s -> s };
+    if fnm == "fs" || fnm == "main" {
+      port_files = match target.port {
+        #none -> false,
+        ps -> {
+          pn = match interner_resolve(interner, ps) { #none -> "", s -> s };
+          pn == "files" || pn == "dir" || pn == "bytes"
+        },
+      };
+      if port_files || fnm == "fs" then #capPort("Files") else #none
+    } else { #none }
+  }
+};
+
+/// Builds a diagnostic for forbidden `main` invocation or first-class value use (`design/03-06 §6.4`).
+///
+/// ## Params
+/// - [kind]: Misuse classification.
+/// - [span]: Offending source span.
+///
+/// ## Returns
+/// Error [DiagDoc] carrying `E_CAPABILITY_MAIN_VALUE`.
+make_main_misuse_diag(kind: MainMisuseKind, span: Span) -> DiagDoc {
+  msg = match kind {
+    #calledAsFunction -> "`main` is never callable; extract shared logic into a helper function",
+    #usedAsValue -> "`main` cannot be used as a first-class value;"
+      ++ " only `main::args` and `main::files` are permitted",
+  };
+  diag_with_note(
+    diag_error(e_capability_main_value(), span, msg),
+    "see `design/03-06 §6.4`: `main` is strictly a program entry point",
+  )
+}
+
+/// Builds a [CapabilityViolation] with call-chain witness and canonical `grants` repair suggestion.
+///
+/// ## Params
+/// - [decl_name]: Enclosing declaration name.
+/// - [cap]: Missing capability.
+/// - [call_chain]: Live call chain to offending site.
+/// - [span]: Source span of offending site.
+/// - [policy]: Active capability policy.
+///
+/// ## Returns
+/// Populated [CapabilityViolation].
+make_capability_violation(
+  decl_name: Utf8String,
+  cap: Capability,
+  call_chain: [Utf8String],
+  span: Span,
+  policy: CapabilityPolicy,
+) -> CapabilityViolation {
+  suggested = capability_policy_suggest_grant_line(policy, cap);
+  cap_s = capability_display(cap);
+  chain_txt = s1_join_strs(call_chain, " -> ");
+  diag = diag_with_note(
+    diag_error(
+      e_capability_denied(),
+      span,
+      "ungranted capability `"
+        ++ cap_s
+        ++ "` reached from `"
+        ++ decl_name
+        ++ "` along live call path `"
+        ++ chain_txt
+        ++ "`",
+    ),
+    "grant `"
+      ++ cap_s
+      ++ "` explicitly in `zed.manifest` ("
+      ++ suggested
+      ++ ") or pass the port structurally as a parameter",
+  );
+  CapabilityViolation(decl_name:, capability: cap, call_chain:, span:, suggested_grant_line: suggested, diag:)
+}

@@ -1,0 +1,387 @@
+//! Iterative declaration-body evaluator and worklist dispatcher for precision-contamination flow analysis
+//! (`R6-01b/inexact-lat`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/eval.rs
+
+import check.inexact.ast_parse.{ast_type_is_float, type_float_kind};
+
+import check.inexact.ast_parse_a.{extract_type_precision, precision_from_annots};
+
+import check.inexact.diag.{diag_precision_leak};
+
+import check.inexact.eval_expr.{eval_expr_step};
+
+import check.inexact.eval_finish.{
+  finish_annotated,
+  finish_call,
+  finish_display_keys,
+  finish_index,
+  finish_join,
+  finish_lambda,
+  finish_method_call,
+  finish_with_facet,
+};
+
+import check.inexact.eval_finish_a.{
+  build_param_val,
+  emit_invalid_bounds,
+  enter_lambda,
+  eval_pun_step,
+  finish_apply_local_annots,
+  finish_bind_local,
+  finish_bind_multi,
+  finish_block,
+  finish_record_return,
+};
+
+import check.inexact.eval_stmt_a.{DeclItem, EvalState, FlowStep, pop_val, record_expr_val};
+
+import check.inexact.lattice.{PrecisionTable};
+
+import check.inexact.lattice_a.{
+  PrecisionLevel,
+  approx_bounds_unbounded,
+  origin_arena_push_site,
+  precision_eq,
+  precision_is_inexact,
+  precision_join,
+  precision_le,
+};
+
+import check.inexact.transfer.{transfer_binary};
+
+import check.inexact.transfer_a.{TransferCtx, ValInfo, transfer_unary, val_info_exact, val_info_join};
+
+import check.inexact.transfer_call.{transfer_infix_call};
+
+import check.shared_s1.arr.{s1_set_bool};
+
+import check.shared_s1.effects.{DeadBranchTable};
+
+import check.shared_s1.typed_ctx.{typed_def_ty};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.expr_ops.{Param};
+
+import types.arena_node.{TypeId, arena_get};
+
+/// Seeds parameter and method-receiver initial `ValInfo` entries into [st].
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [item]: Declaration item.
+/// - [table]: Precision table.
+/// - [st]: Initial evaluator state.
+///
+/// ## Returns
+/// Pair `(updated_table, seeded_state)`.
+local seed_params_into_locals(ctx: TransferCtx, item: DeclItem, table: PrecisionTable, st: EvalState) -> (
+  PrecisionTable,
+  EvalState,
+) {
+  param_tys: [TypeId] = match typed_def_ty(ctx.typed, item.def_id) {
+    #none -> [],
+    tid -> match arena_get(ctx.typed.arena, tid) { #fnTy(ps, _) -> ps, _ -> [] },
+  };
+  slot_offset = match item.receiver_sym { #none -> 0, _ -> 1 };
+  (t0, st0) = match item.receiver_sym {
+    #none -> (table, st),
+    rsym -> {
+      is_q = ctx.quant_aliases.contains(rsym.raw);
+      rnm = match interner_resolve(ctx.interner, rsym) { #none -> "", s -> s };
+      is_f_nm = rnm == "f64" || rnm == "f32" || rnm == "f16" || rnm == "bf16";
+      is_f_ty = match param_tys[0] else #outOfBounds -> #none {
+        #none -> false,
+        t -> match type_float_kind(ctx.typed, t) { #none -> false, _ -> true },
+      };
+      if is_q {
+        (origs, oid) = origin_arena_push_site(
+          table.origins,
+          #quantizedOp,
+          item.span,
+          #quantized,
+          "this",
+          #none,
+        );
+        tv = ValInfo(
+          level: #quantized,
+          origin: oid,
+          rounded_from_inexact: false,
+          is_float: is_f_nm || is_f_ty,
+          param_mask: 1,
+        );
+        (table with { origins = origs }, st with { this_val = tv })
+      } else {
+        tv = ValInfo(
+          level: #exact,
+          origin: #none,
+          rounded_from_inexact: false,
+          is_float: is_f_nm || is_f_ty,
+          param_mask: 1,
+        );
+        (table, st with { this_val = tv })
+      }
+    },
+  };
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  res = loop i {
+    initial .t = t0;
+    initial .cur = st0;
+    while i < item.params.len;
+    p = item.params[i] else #outOfBounds -> def_p;
+    slot = i + slot_offset;
+    pt_opt: TypeId | #none = param_tys[slot] else #outOfBounds -> #none;
+    (t1, v) = build_param_val(ctx, t, p, pt_opt, slot);
+    t' = t1;
+    cur' = cur with { locals = cur.locals.set(p.name.raw, v) };
+  };
+  (res.t, res.cur)
+}
+
+/// Dispatches one [FlowStep] on `(table, st)`.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [dead]: Dead branch table.
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [step]: Popped step.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+local run_flow_step(
+  ctx: TransferCtx,
+  dead: DeadBranchTable,
+  table: PrecisionTable,
+  st: EvalState,
+  step: FlowStep,
+) -> (PrecisionTable, EvalState) = match step {
+  #eval(eid) -> eval_expr_step(ctx, dead, table, st, eid),
+  #evalPun(sym, site, sp) -> eval_pun_step(ctx, table, st, sym, site, sp),
+  #pushExact -> (table, st with { vals = st.vals.push(val_info_exact(false)) }),
+  #discard -> {
+    (vs1, _) = pop_val(st.vals);
+    (table, st with { vals = vs1 })
+  },
+  #bindLocal(sym, tid, did, sp) -> finish_bind_local(ctx, table, st, sym, tid, did, sp),
+  #applyLocalAnnots(sp, parsed) -> finish_apply_local_annots(ctx, table, st, sp, parsed),
+  #bindMulti(syms) -> (table, finish_bind_multi(st, syms)),
+  #bindConst(sym, val) -> {
+    prev: ValInfo | #none = st.locals.get(sym.raw) else #notFound -> #none;
+    (table, st with { locals = st.locals.set(sym.raw, val), undo = st.undo.push((sym.raw, prev)) })
+  },
+  #recordReturn(n) -> finish_record_return(table, st, n),
+  #finishBlock(eid, mark) -> finish_block(table, st, eid, mark),
+  #enterLambda(params) -> enter_lambda(ctx, table, st, params),
+  #finishLambda(eid, mark) -> finish_lambda(table, st, eid, mark),
+  #finishUnary(eid, op) -> {
+    (vs1, v) = pop_val(st.vals);
+    record_expr_val(table, st with { vals = vs1 }, eid, transfer_unary(op, v))
+  },
+  #finishBinary(eid, op, lhs_id, rhs_id) -> {
+    (vs1, rhs) = pop_val(st.vals);
+    (vs2, lhs) = pop_val(vs1);
+    (t1, res) = transfer_binary(ctx, table, eid, op, lhs_id, rhs_id, lhs, rhs);
+    record_expr_val(t1, st with { vals = vs2 }, eid, res)
+  },
+  #finishShortCircuit(eid) -> {
+    (vs1, _) = pop_val(st.vals);
+    record_expr_val(table, st with { vals = vs1 }, eid, val_info_exact(false))
+  },
+  #finishIs(eid) -> {
+    (vs1, _) = pop_val(st.vals);
+    record_expr_val(table, st with { vals = vs1 }, eid, val_info_exact(false))
+  },
+  #finishParBool(eid, cnt) -> {
+    start = if cnt >= st.vals.len then 0 else st.vals.len - cnt;
+    record_expr_val(table, st with { vals = st.vals.slice(0, start) }, eid, val_info_exact(false))
+  },
+  #finishPassThrough(eid) -> {
+    (vs1, v) = pop_val(st.vals);
+    record_expr_val(table, st with { vals = vs1 }, eid, v)
+  },
+  #finishCall(eid, cid, specs) -> finish_call(ctx, table, st, eid, cid, specs),
+  #finishMethodCall(eid, m, rid, specs) -> finish_method_call(ctx, table, st, eid, m, rid, specs),
+  #finishInfixCall(eid, op, lhs_id, rhs_id) -> {
+    (vs1, rhs) = pop_val(st.vals);
+    (vs2, lhs) = pop_val(vs1);
+    (t1, res) = transfer_infix_call(ctx, table, eid, op, lhs_id, rhs_id, lhs, rhs);
+    record_expr_val(t1, st with { vals = vs2 }, eid, res)
+  },
+  #finishJoin(eid, cnt) -> finish_join(table, st, eid, cnt),
+  #finishWithFacet(eid, f, lvl) -> finish_with_facet(ctx, table, st, eid, f, lvl),
+  #finishAnnotated(eid, lvl) -> finish_annotated(ctx, table, st, eid, lvl),
+  #finishIndex(eid) -> finish_index(ctx, table, st, eid),
+  #finishDisplayKeys(eid, cnt, is_map) -> finish_display_keys(ctx, table, st, eid, cnt, is_map),
+};
+
+/// Applies declaration-level annotations and return-type precision caps onto [res].
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [item]: Declaration item.
+/// - [table]: Precision table.
+/// - [res]: Evaluated return value info.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_res)`.
+local apply_decl_annots_and_ret_facets(
+  ctx: TransferCtx,
+  item: DeclItem,
+  table: PrecisionTable,
+  res: ValInfo,
+) -> (PrecisionTable, ValInfo) {
+  (t1, r1) = if item.annots.len > 0 {
+    parsed = precision_from_annots(ctx.ast, ctx.interner, item.annots);
+    ta = emit_invalid_bounds(ctx, table, parsed.invalid_bounds);
+    match parsed.level {
+      #none -> (ta, res),
+      lvl -> {
+        (origs, oid) = origin_arena_push_site(
+          ta.origins,
+          #approxAnnot,
+          item.span,
+          lvl,
+          item.name,
+          res.origin,
+        );
+        (ta with { origins = origs }, res with { level = precision_join(res.level, lvl), origin = oid })
+      },
+    }
+  } else { (table, res) };
+  match item.ret_ty {
+    #none -> (t1, r1),
+    tid -> {
+      parsed = extract_type_precision(ctx.ast, tid, ctx.interner);
+      t2 = emit_invalid_bounds(ctx, t1, parsed.invalid_bounds);
+      t3 = if ctx.emit_diags {
+        match parsed.upper_bound {
+          #none -> t2,
+          req -> if !precision_le(r1.level, req) {
+            doc = diag_precision_leak(
+              item.span,
+              "return value of `" ++ item.name ++ "`",
+              r1.level,
+              req,
+              t2.origins,
+              r1.origin,
+            );
+            t2 with { error_count = t2.error_count + 1, diagnostics = t2.diagnostics.push(doc) }
+          } else { t2 },
+        }
+      } else { t2 };
+      (t4, r2) = if precision_is_inexact(parsed.seed_level) && !precision_is_inexact(r1.level) {
+        (origs, oid) = origin_arena_push_site(
+          t3.origins,
+          #paramAnnotation,
+          item.span,
+          parsed.seed_level,
+          item.name,
+          r1.origin,
+        );
+        (
+          t3 with { origins = origs },
+          r1 with { level = precision_join(r1.level, parsed.seed_level), origin = oid },
+        )
+      } else { (t3, r1) };
+      r3 = if ast_type_is_float(ctx.ast, tid, ctx.interner) then r2 with { is_float = true } else r2;
+      (t4, r3)
+    },
+  }
+}
+
+/// Evaluates one declaration body iteratively, updating [table] and returning
+/// `(updated_table, updated_approx_updates, changed)`.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [dead]: Dead branch table.
+/// - [item]: Declaration item.
+/// - [table]: Precision table.
+/// - [approx_updates]: Prior `#approx` update count in cyclic SCC.
+/// - [widen_approx]: `true` during cyclic SCC iteration.
+///
+/// ## Returns
+/// Triple `(PrecisionTable, int, bool)`.
+eval_decl_body(
+  ctx: TransferCtx,
+  dead: DeadBranchTable,
+  item: DeclItem,
+  table: PrecisionTable,
+  approx_updates: int,
+  widen_approx: bool,
+) -> (PrecisionTable, int, bool) {
+  init_st = EvalState(
+    locals: Map(),
+    undo: [],
+    this_val: #none,
+    return_stack: [#none],
+    stack: [#eval(item.body)],
+    vals: [],
+  );
+  (t0, st0) = seed_params_into_locals(ctx, item, table, init_st);
+  ran = loop {
+    initial .t = t0;
+    initial .s = st0;
+    while s.stack.len > 0;
+    match s.stack.pop() {
+      #empty -> {
+        s' = s with { stack = [] };
+      },
+      pair -> {
+        (t1, s1) = run_flow_step(ctx, dead, t, s with { stack = pair[0] }, pair[1]);
+        t' = t1;
+        s' = s1;
+      },
+    };
+  };
+  (_, tail_v) = pop_val(ran.s.vals);
+  (t1, res0) = match ran.s.return_stack.pop() {
+    #empty -> (ran.t, tail_v),
+    pair -> match pair[1] { #none -> (ran.t, tail_v), rv -> val_info_join(tail_v, rv, ran.t) },
+  };
+  (t2, res) = apply_decl_annots_and_ret_facets(ctx, item, t1, res0);
+  prev_opt: PrecisionLevel | #none = t2.def_precision.get(item.def_id.raw) else #notFound -> #none;
+  joined_lvl = match prev_opt { #none -> res.level, p -> precision_join(p, res.level) };
+  same_prev = match prev_opt { #none -> false, p -> precision_eq(p, joined_lvl) };
+  is_app = match joined_lvl { #approx(_) -> true, _ -> false };
+  (new_lvl, next_au) = if widen_approx && is_app && !same_prev {
+    au1 = approx_updates + 1;
+    (if au1 > 2 then #approx(approx_bounds_unbounded()) else joined_lvl, au1)
+  } else { (joined_lvl, approx_updates) };
+  chg0 = match prev_opt { #none -> true, p -> !precision_eq(p, new_lvl) };
+  t3 = t2 with { def_precision = t2.def_precision.set(item.def_id.raw, new_lvl) };
+  if !item.is_fn { (t3, next_au, chg0) } else {
+    match t3.def_summaries.get(item.def_id.raw) {
+      #notFound -> (t3, next_au, chg0),
+      sum -> {
+        up = loop i {
+          initial .ps = sum.propagates_param;
+          initial .chg = chg0;
+          while i < ps.len;
+          bit = shl(1, min(58, i));
+          if bitAnd(res.param_mask, bit) != 0 && !(ps[i] else #outOfBounds -> true) {
+            ps' = s1_set_bool(ps, i, true);
+            chg' = true;
+          };
+        };
+        rf_chg = res.is_float && !sum.returns_float;
+        next_orig = match res.origin { #none -> sum.return_origin, o -> o };
+        next_sum = sum with {
+          propagates_param = up.ps,
+          returns_float = sum.returns_float || res.is_float,
+          return_level = new_lvl,
+          return_origin = next_orig,
+        };
+        (
+          t3 with { def_summaries = t3.def_summaries.set(item.def_id.raw, next_sum) },
+          next_au,
+          up.chg || rf_chg,
+        )
+      },
+    }
+  }
+}

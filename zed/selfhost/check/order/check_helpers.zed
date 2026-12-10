@@ -1,0 +1,414 @@
+//! Bidirectional callback-parameter expectations, slice bound checking, constant integer array literal order
+//! classification, and `sortBy` plan selection (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/check_helpers.rs
+
+import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs};
+
+import check.order.discharge.{
+  SortPruningPlan,
+  SortRequest,
+  discharge_sort_pruning,
+  force_stable_sort_plan,
+  force_stable_sort_unknown_order,
+};
+
+import check.order.field_alg.{is_int_type_len_le_one};
+
+import check.order.lattice_a.{OrderKeyId, OrderRelation, SeqOrderFact, order_key_identity};
+
+import check.order.slice_diag.{widen_to_order_carrier};
+
+import check.shared_s1.lit.{parse_int_lexeme};
+
+import check.shared_s1.typed_ctx.{CollShape, ResolvedCallArg};
+
+import diag.bag.{diag_bag_push};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.int.{Int, int_cmp, int_zero};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_func};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{arena_is_subtype};
+
+/// Extracts a normalized [CollShape] from any single collection type (array, set, morphism, range).
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [ty]: Pure collection `TypeId`.
+///
+/// ## Returns
+/// [CollShape] or `#none`.
+extract_single_coll_shape(arena: TypeArena, ty: TypeId) -> CollShape | #none = match arena_get(arena, ty) {
+  #array(elem, _) -> CollShape(key_ty: arena.int_ty, val_ty: elem, is_array: true, is_finite: true),
+  #set(elem) -> CollShape(key_ty: elem, val_ty: elem, is_array: false, is_finite: true),
+  #morphism(_, perm, val, finite) -> CollShape(key_ty: perm, val_ty: val, is_array: false, is_finite: finite),
+  #range(elem, finite) -> CollShape(key_ty: arena.int_ty, val_ty: elem, is_array: false, is_finite: finite),
+  _ -> #none,
+};
+
+/// Extracts a normalized [CollShape] from any single collection type OR union of collection types.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [ty]: Pure collection `TypeId`.
+///
+/// ## Returns
+/// `(next_arena, CollShape | #none)` pair.
+extract_order_coll_shape(arena: TypeArena, ty: TypeId) -> (
+  TypeArena,
+  CollShape | #none,
+) = match extract_single_coll_shape(arena, ty) {
+  #none -> match arena_get(arena, ty) {
+    #union(members) -> if members.len == 0 { (arena, #none) } else {
+      scan = loop i {
+        initial .ks: [TypeId] = [];
+        initial .vs: [TypeId] = [];
+        initial .fin = true;
+        initial .arr = true;
+        initial .bad = false;
+        while i < members.len && !bad;
+        m = members[i] else #outOfBounds -> ty;
+        match extract_single_coll_shape(arena, m) {
+          #none -> {
+            bad' = true;
+          },
+          s -> {
+            ks' = ks.push(s.key_ty);
+            vs' = vs.push(s.val_ty);
+            fin' = fin && s.is_finite;
+            arr' = arr && s.is_array;
+          },
+        };
+      };
+      if scan.bad { (arena, #none) } else {
+        rk = arena_union(arena, scan.ks);
+        rv = arena_union(rk.arena, scan.vs);
+        (rv.arena, CollShape(key_ty: rk.id, val_ty: rv.id, is_array: scan.arr, is_finite: scan.fin))
+      }
+    },
+    _ -> (arena, #none),
+  },
+  s -> (arena, s),
+};
+
+/// Builds the expected callback function `TypeId` (unary or binary based on lambda arity).
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [ast]: Surface AST arena.
+/// - [args]: Method call arguments.
+/// - [shape]: Receiver collection shape.
+/// - [ret_ty]: Expected callback return type.
+///
+/// ## Returns
+/// `(next_arena, fn_type_id)` pair.
+local expected_cb_fn_ty(
+  arena: TypeArena,
+  ast: AstArena,
+  args: [CallArg],
+  shape: CollShape,
+  ret_ty: TypeId,
+) -> (TypeArena, TypeId) {
+  two_arg = if args.len > 0 {
+    a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    match a0.value {
+      #none -> false,
+      e -> match arena_expr(ast, e) { #lambda(lam) -> lam.params.len == 2, _ -> false },
+    }
+  } else { false };
+  res = if two_arg { arena_func(arena, [shape.key_ty, shape.val_ty], ret_ty) } else {
+    arena_func(arena, [shape.val_ty], ret_ty)
+  };
+  (res.arena, res.id)
+}
+
+/// Computes bidirectional expected lambda parameter types for built-in order methods.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [method]: Method name symbol.
+/// - [recv_ty]: Optional receiver type.
+/// - [args]: Method call arguments.
+///
+/// ## Returns
+/// `(next_env, [TypeId] | #none)` pair.
+expected_builtin_method_param_types(
+  env: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  method: SymId,
+  recv_ty: TypeId | #none,
+  args: [CallArg],
+) -> (OrderCheckEnv, [TypeId] | #none) = match interner_resolve(inputs.interner, method) {
+  #none -> (env, #none),
+  mname -> match recv_ty {
+    #none -> (env, #none),
+    rty -> {
+      ret_opt: TypeId | #none = match mname {
+        "sortBy" -> env.arena.any,
+        "sortByDesc" -> env.arena.any,
+        "chunkBy" -> env.arena.any,
+        "filter" -> env.arena.bool_ty,
+        "sliceByKey" -> if args.len > 0 {
+          a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+          match a0.value {
+            #none -> #none,
+            e -> match arena_expr(inputs.ast, e) { #lambda(_) -> env.arena.any, _ -> #none },
+          }
+        } else { #none },
+        _ -> #none,
+      };
+      match ret_opt {
+        #none -> (env, #none),
+        ret_ty -> {
+          r0 = without_atoms(env.arena, rty);
+          (ar1, sh_opt) = extract_order_coll_shape(r0.arena, r0.id);
+          match sh_opt {
+            #none -> (env with { arena = ar1 }, #none),
+            shape -> {
+              (ar2, fty) = expected_cb_fn_ty(ar1, inputs.ast, args, shape, ret_ty);
+              (env with { arena = ar2 }, [fty])
+            },
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Validates subtype compatibility of a `sliceByKey` bound against the widened ordered key carrier.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [found]: Bound argument type.
+/// - [expected]: Ordered key type.
+/// - [span]: Bound argument span.
+///
+/// ## Returns
+/// Updated [OrderCheckEnv].
+local check_bound_subtype(
+  env: OrderCheckEnv,
+  found: TypeId,
+  expected: TypeId,
+  span: Span,
+) -> OrderCheckEnv = if type_id_eq(found, env.arena.never) || type_id_eq(expected, env.arena.any) {
+  env
+} else {
+  (ar1, carrier) = widen_to_order_carrier(env.arena, expected);
+  env1 = env with { arena = ar1 };
+  if !arena_is_subtype(env1.arena, found.raw, carrier.raw) {
+    env1 with {
+      diags = diag_bag_push(
+        env1.diags,
+        diag_error("E_TYPE_MISMATCH", span, "`sliceByKey` bound type mismatch with ordered key"),
+      ),
+    }
+  } else { env1 }
+};
+
+/// Validates 1-arg (`lo..hi`) or 2-arg (`lo, hi`) bounds of `sliceByKey`.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [bound_args]: Bound call arguments.
+/// - [expected_key_ty]: Ordered key type.
+/// - [call_span]: Call site span.
+///
+/// ## Returns
+/// `(next_env, bound_atoms, range_empty, range_singleton, int_bounds)` tuple.
+check_key_slice_bounds(
+  env: OrderCheckEnv,
+  bound_args: [ResolvedCallArg],
+  expected_key_ty: TypeId,
+  call_span: Span,
+) -> (OrderCheckEnv, TypeId, bool, bool, bool) = if bound_args.len == 1 {
+  only = bound_args[0]
+    else #outOfBounds -> ResolvedCallArg(label: #none, expr: #none, ty: env.arena.never, span: call_span);
+  ra = extract_atoms(env.arena, only.ty);
+  rp = without_atoms(ra.arena, only.ty);
+  e0 = env with { arena = rp.arena };
+  match arena_get(e0.arena, rp.id) {
+    #range(elem, _) -> {
+      empty = type_id_eq(elem, e0.arena.never);
+      single = !empty && is_int_type_len_le_one(e0.arena, elem);
+      is_int = arena_is_subtype(e0.arena, elem.raw, e0.arena.int_ty.raw);
+      e1 = check_bound_subtype(e0, elem, expected_key_ty, only.span);
+      (e1, ra.id, empty, single, is_int)
+    },
+    _ -> if type_id_eq(rp.id, e0.arena.never) { (e0, ra.id, false, false, false) } else {
+      e1 = e0 with {
+        diags = diag_bag_push(
+          e0.diags,
+          diag_error(
+            "E_INVALID_OP",
+            only.span,
+            "1-bound `sliceByKey(lo..hi)` expects a range expression (or pass two bounds `(lo, hi)`)",
+          ),
+        ),
+      };
+      (e1, ra.id, false, false, false)
+    },
+  }
+} else if bound_args.len == 2 {
+  lo = bound_args[0]
+    else #outOfBounds -> ResolvedCallArg(label: #none, expr: #none, ty: env.arena.never, span: call_span);
+  hi = bound_args[1] else #outOfBounds -> lo;
+  ra0 = extract_atoms(env.arena, lo.ty);
+  rp0 = without_atoms(ra0.arena, lo.ty);
+  ra1 = extract_atoms(rp0.arena, hi.ty);
+  rp1 = without_atoms(ra1.arena, hi.ty);
+  ru = arena_union(rp1.arena, [ra0.id, ra1.id]);
+  e0 = env with { arena = ru.arena };
+  e1 = check_bound_subtype(
+    check_bound_subtype(e0, rp0.id, expected_key_ty, lo.span),
+    rp1.id,
+    expected_key_ty,
+    hi.span,
+  );
+  is_int = arena_is_subtype(e1.arena, rp0.id.raw, e1.arena.int_ty.raw)
+    && arena_is_subtype(e1.arena, rp1.id.raw, e1.arena.int_ty.raw);
+  (e1, ru.id, false, false, is_int)
+} else {
+  e1 = env with {
+    diags = diag_bag_push(
+      env.diags,
+      diag_error("E_ARITY", call_span, "`sliceByKey` expects 1 or 2 bound arguments"),
+    ),
+  };
+  (e1, e1.arena.never, false, false, false)
+};
+
+/// Extracts a signed integer literal constant from [eid] (`10`, `-5`).
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `Int` or `#none`.
+local extract_const_int(inputs: OrderCheckInputs, eid: ExprId) -> Int | #none = match arena_expr(
+  inputs.ast,
+  eid,
+) {
+  #int(sym) -> match interner_resolve(inputs.interner, sym) {
+    #none -> #none,
+    raw -> parse_int_lexeme(raw, false),
+  },
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(inputs.ast, u.operand) {
+      #int(sym) -> match interner_resolve(inputs.interner, sym) {
+        #none -> #none,
+        raw -> parse_int_lexeme(raw, true),
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Classifies the static order of a constant integer array literal (`[1, 2, 3]`, `[10, 5, 1]`, `len <= 1`).
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [elems]: Array literal element expressions.
+///
+/// ## Returns
+/// Proven [SeqOrderFact].
+propagate_array_lit_order(inputs: OrderCheckInputs, elems: [ExprId]) -> SeqOrderFact = if elems.len <= 1 {
+  #trivial
+} else {
+  scan = loop i {
+    initial .vals: [Int] = [];
+    initial .ok = true;
+    while i < elems.len && ok;
+    match extract_const_int(inputs, elems[i] else #outOfBounds -> 0) {
+      #none -> {
+        ok' = false;
+      },
+      v -> {
+        vals' = vals.push(v);
+      },
+    };
+  };
+  if !scan.ok { #unknown } else {
+    ord = loop i {
+      initial .asc_ok = true;
+      initial .strict_asc = true;
+      initial .desc_ok = true;
+      initial .strict_desc = true;
+      while i + 1 < scan.vals.len;
+      a = scan.vals[i] else #outOfBounds -> int_zero();
+      b = scan.vals[i + 1] else #outOfBounds -> int_zero();
+      match int_cmp(a, b) {
+        #lt -> {
+          desc_ok' = false;
+          strict_desc' = false;
+        },
+        #gt -> {
+          asc_ok' = false;
+          strict_asc' = false;
+        },
+        #eq -> {
+          strict_asc' = false;
+          strict_desc' = false;
+        },
+      };
+    };
+    if ord.asc_ok {
+      #ordered(OrderRelation(key_id: order_key_identity(), dir: #asc, strict: ord.strict_asc, stable: true))
+    } else if ord.desc_ok {
+      #ordered(OrderRelation(key_id: order_key_identity(), dir: #desc, strict: ord.strict_desc, stable: true))
+    } else { #unknown }
+  }
+};
+
+/// Selects the sound [SortPruningPlan] for `sortBy` accounting for position dependence and callback atoms.
+///
+/// ## Params
+/// - [input_order]: Observed receiver order fact.
+/// - [req]: Sort request.
+/// - [position_dependent]: `true` when 2-arg callback may depend on pre-sort key/index.
+/// - [has_cb_atoms]: `true` when callback carries failure atoms.
+///
+/// ## Returns
+/// Discharged or forced [SortPruningPlan].
+choose_sort_by_plan(
+  input_order: SeqOrderFact,
+  req: SortRequest,
+  position_dependent: bool,
+  has_cb_atoms: bool,
+) -> SortPruningPlan = if position_dependent {
+  force_stable_sort_unknown_order(
+    input_order,
+    req,
+    "2-arg sortBy callback may depend on pre-sort index/key; executing stable sort with unknown output order",
+  )
+} else if has_cb_atoms {
+  force_stable_sort_plan(
+    input_order,
+    req,
+    "sortBy callback carries failure atoms; executing stable sort to preserve atom evaluation",
+  )
+} else { discharge_sort_pruning(input_order, req) };

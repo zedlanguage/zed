@@ -1,0 +1,237 @@
+//! Iterative expression worklist backing `algebras.ast_check` (`O(|AST|)`, zero native recursion).
+//!
+//! Mirrors: crates/zed-check/src/algebras/ast_check_expr.rs
+
+import check.algebras.ast_check_calls.{finish_call, finish_with_facet};
+
+import check.algebras.ast_check_calls_a.{negate_interval};
+
+import check.algebras.ast_check_expr_a.{enter_expr, enter_local_decl, finish_binary_step};
+
+import check.algebras.ast_check_ops.{finish_array};
+
+import check.algebras.ast_check_walk_a.{
+  AstAlgebraCheckReport,
+  AstBindingType,
+  EvalStep,
+  ExprEvalCtx,
+  check_binding_annotation,
+  ctx_bind_scoped,
+  ctx_push_resolved,
+  ctx_restore_scope,
+};
+
+import check.algebras.ops.{check_algebra_unary};
+
+import check.algebras.ops_a.{opt_unit_eq};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import domains.interval.{Interval, iv_eq};
+
+import domains.units.ext_intern as unit_it_m;
+
+import intern.interner as ast_it_m;
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Structural equality for two [AstBindingType] values.
+///
+/// ## Params
+/// - [a]: Left binding type.
+/// - [b]: Right binding type.
+///
+/// ## Returns
+/// `true` iff both match.
+local binding_ty_eq(a: AstBindingType, b: AstBindingType) -> bool = match a {
+  #algebra(ta, ia) -> match b {
+    #algebra(tb, ib) -> ta.kind == tb.kind
+      && ta.carrier == tb.carrier
+      && opt_unit_eq(ta.unit, tb.unit)
+      && match ia {
+        #none -> match ib { #none -> true, _ -> false },
+        xa -> match ib { #none -> false, xb -> iv_eq(xa, xb) },
+      },
+    _ -> false,
+  },
+  #array(ta, la) -> match b {
+    #array(tb, lb) -> ta.kind == tb.kind
+      && ta.carrier == tb.carrier
+      && opt_unit_eq(ta.unit, tb.unit)
+      && la == lb,
+    _ -> false,
+  },
+};
+
+/// Finishes a unary algebra expression step on [ctx].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Expression handle.
+/// - [op]: Unary operator.
+/// - [sp]: Expression span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+local finish_unary_step(ctx: ExprEvalCtx, eid: ExprId, op: UnaryOp, sp: Span) -> ExprEvalCtx {
+  empty_vals: [AstBindingType | #none] = [];
+  (v1, arg) = match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p };
+  c1 = ctx with { vals = v1 };
+  if op != #neg { c1 with { vals = c1.vals.push(#none) } } else {
+    match arg {
+      #algebra(ty, iv) -> match check_algebra_unary(#neg, ty, c1.env, c1.unit_it, sp) {
+        #ok(out_ty) -> {
+          niv: Interval | #none = match iv { #none -> #none, x -> negate_interval(x) };
+          ctx_push_resolved(c1, eid, #algebra(out_ty, niv))
+        },
+        #err(d) -> c1 with {
+          report = c1.report with { diagnostics = c1.report.diagnostics.push(d) },
+          vals = c1.vals.push(#none),
+        },
+      },
+      _ -> c1 with { vals = c1.vals.push(#none) },
+    }
+  }
+}
+
+/// Dispatches one non-enter finishing step on [ctx].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [step]: Popped `EvalStep`.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`. Finishes unary/binary algebra operations during [step_eval].
+local step_eval(
+  ctx: ExprEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  step: EvalStep,
+) -> ExprEvalCtx = match step {
+  #enter(eid) -> enter_expr(ctx, ast, ast_it, eid),
+  #enterLocalDecl(did) -> enter_local_decl(ctx, ast, ast_it, did),
+  #bindLocal(sym, ann, sp) -> {
+    empty_vals: [AstBindingType | #none] = [];
+    (vs1, val) = match ctx.vals.pop() { #empty -> (empty_vals, #none), pair -> pair };
+    rep1 = check_binding_annotation(ctx.env, ctx.unit_it, ann, val, sp, ctx.report);
+    c1 = ctx with { vals = vs1, report = rep1 };
+    chosen = match ann { #none -> val, a -> a };
+    match chosen { #none -> c1, bty -> ctx_bind_scoped(c1, sym, bty) }
+  },
+  #dropValue -> {
+    empty_vals: [AstBindingType | #none] = [];
+    (vs1, _v) = match ctx.vals.pop() { #empty -> (empty_vals, #none), pair -> pair };
+    ctx with { vals = vs1 }
+  },
+  #dropCount(cnt) -> {
+    st = if cnt >= ctx.vals.len then 0 else ctx.vals.len - cnt;
+    ctx with { vals = ctx.vals.slice(0, st).push(#none) }
+  },
+  #finishBlock(has_tail, ul) -> {
+    c1 = ctx_restore_scope(ctx, ul);
+    if !has_tail then c1 with { vals = c1.vals.push(#none) } else c1
+  },
+  #finishLocalFn(ul) -> {
+    empty_vals: [AstBindingType | #none] = [];
+    (vs1, _v) = match ctx.vals.pop() { #empty -> (empty_vals, #none), pair -> pair };
+    ctx_restore_scope(ctx with { vals = vs1 }, ul)
+  },
+  #finishLambda(ul) -> {
+    empty_vals: [AstBindingType | #none] = [];
+    (vs1, _v) = match ctx.vals.pop() { #empty -> (empty_vals, #none), pair -> pair };
+    c1 = ctx_restore_scope(ctx with { vals = vs1 }, ul);
+    c1 with { vals = c1.vals.push(#none) }
+  },
+  #finishIf(eid, has_else) -> {
+    empty_vals: [AstBindingType | #none] = [];
+    (v1, ev) = if has_else { match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p } } else {
+      (ctx.vals, #none)
+    };
+    (v2, tv) = match v1.pop() { #empty -> (empty_vals, #none), p -> p };
+    (v3, _cond) = match v2.pop() { #empty -> (empty_vals, #none), p -> p };
+    c1 = ctx with { vals = v3 };
+    match tv {
+      #none -> c1 with { vals = c1.vals.push(#none) },
+      a -> match ev {
+        #none -> if !has_else then ctx_push_resolved(c1, eid, a) else c1 with { vals = c1.vals.push(#none) },
+        b -> if binding_ty_eq(a, b) then ctx_push_resolved(c1, eid, a) else c1 with {
+          vals = c1.vals.push(#none),
+        },
+      },
+    }
+  },
+  #finishElse(eid, arm_count) -> {
+    empty_vals: [AstBindingType | #none] = [];
+    st = if arm_count >= ctx.vals.len then 0 else ctx.vals.len - arm_count;
+    v1 = ctx.vals.slice(0, st);
+    (v2, base) = match v1.pop() { #empty -> (empty_vals, #none), p -> p };
+    c1 = ctx with { vals = v2 };
+    match base { #none -> c1 with { vals = c1.vals.push(#none) }, b -> ctx_push_resolved(c1, eid, b) }
+  },
+  #finishUnary(eid, op, sp) -> finish_unary_step(ctx, eid, op, sp),
+  #finishBinary(eid, op, rhs_id, sp) -> finish_binary_step(ctx, ast, ast_it, eid, op, rhs_id, sp),
+  #finishArray(eid, cnt, sp) -> finish_array(ctx, eid, cnt, sp),
+  #finishCall(eid, csym, cname, ac, sp) -> finish_call(ctx, eid, csym, cname, ac, sp),
+  #finishWithFacet(eid, fnm, utxt, reals, sp) -> finish_with_facet(ctx, eid, fnm, utxt, reals, sp),
+};
+
+/// Evaluates one declaration body root iteratively in $O(|\text{AST}|)$ time.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [root]: Body expression handle.
+/// - [locals]: Initial lexical binding map.
+/// - [fn_rets]: Top-level function return map.
+/// - [ast_it]: AST interner.
+/// - [report]: Current algebra check report.
+///
+/// ## Returns
+/// 4-tuple `(updated_env, updated_unit_it, result_binding, updated_report)`.
+eval_decl_body_iter(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  root: ExprId,
+  locals: Map(int, AstBindingType),
+  fn_rets: Map((int, int), AstBindingType | #none),
+  ast_it: AstInterner,
+  report: AstAlgebraCheckReport,
+) -> (UnitCheckEnv, UnitInterner, AstBindingType | #none, AstAlgebraCheckReport) {
+  init_ctx = ExprEvalCtx(
+    env:,
+    unit_it:,
+    locals:,
+    fn_rets:,
+    scope_undo: [],
+    report:,
+    work: [#enter(root)],
+    vals: [],
+  );
+  done = loop {
+    initial .c = init_ctx;
+    while c.work.len > 0;
+    c' = match c.work.pop() {
+      #empty -> c,
+      pair -> step_eval(c with { work = pair[0] }, ast, ast_it, pair[1]),
+    };
+  }.c;
+  c_clean = ctx_restore_scope(done, 0);
+  (_, top_val) = match c_clean.vals.pop() { #empty -> ([], #none), p -> p };
+  (c_clean.env, c_clean.unit_it, top_val, c_clean.report)
+}

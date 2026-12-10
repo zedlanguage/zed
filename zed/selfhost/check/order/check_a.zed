@@ -1,0 +1,462 @@
+//! Surface method and field checking for `sort`, `sortBy`, `sortByDesc`, `chunkBy`, `reverse`, `filter`, and
+//! `.orderedValues` (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/check.rs
+
+import check.order.ast_walk.{callback_body_has_atoms};
+
+import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs};
+
+import check.order.check_helpers.{choose_sort_by_plan, extract_order_coll_shape};
+
+import check.order.check_slice_a.{OrderCallCtx, resolve_receiver_order, wrap_order_atoms};
+
+import check.order.chunk.{synthesize_chunk_by_cert};
+
+import check.order.discharge.{SortRequest, discharge_sort_pruning, sort_request_stable};
+
+import check.order.field_alg.{
+  array_len_bounds,
+  bytes_shape,
+  parse_dir_arg,
+  preserve_array_len_type,
+  preserve_recv_key_type,
+};
+
+import check.order.key_extract.{extract_first_arg_key};
+
+import check.order.lattice.{seq_order_meet, seq_order_reverse};
+
+import check.order.lattice_a.{OrderDir, order_key_identity, order_rel_strict_asc};
+
+import check.shared_s1.typed_ctx.{ResolvedCallArg};
+
+import diag.bag.{diag_bag_push};
+
+import diag.model.{diag_error};
+
+import domains.congruence.{cong_top};
+
+import domains.interval.{iv_at_least};
+
+import domains.product.{idom_reduce};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_array_exact_len, arena_array_len, arena_set};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{arena_is_subtype};
+
+/// Collects present value expressions from call arguments [args].
+///
+/// ## Params
+/// - [args]: Call argument list.
+///
+/// ## Returns
+/// Present `[ExprId]` list.
+local collect_arg_exprs(args: [CallArg]) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [];
+  while i < args.len;
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  out' = match a.value { #none -> out, v -> out.push(v) };
+}.out;
+
+/// Extracts `(recv_expr, non_recv_arg_exprs)` from a call or method-call expression [call_id].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [call_id]: Call expression handle.
+///
+/// ## Returns
+/// `(ExprId | #none, [ExprId])` pair.
+extract_call_arg_exprs(ast: AstArena, call_id: ExprId) -> (ExprId | #none, [ExprId]) = match arena_expr(
+  ast,
+  call_id,
+) {
+  #methodCall(mc) -> (mc.receiver, collect_arg_exprs(mc.args)),
+  #mutMethodCall(mc) -> (mc.receiver, collect_arg_exprs(mc.args)),
+  #call(c) -> {
+    es = collect_arg_exprs(c.args);
+    if es.len > 0 { (es[0] else #outOfBounds -> #none, es.slice(1, es.len)) } else { (#none, []) }
+  },
+  _ -> (#none, []),
+};
+
+/// Checks zero-arg order-related properties (`.orderedValues` and `.reverse`).
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [id]: Field expression handle.
+/// - [field]: Field symbol.
+/// - [recv_ty]: Receiver type.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// `(next_env, TypeId | #none)` pair.
+try_check_order_field(
+  env: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  id: ExprId,
+  field: SymId,
+  recv_ty: TypeId,
+  span: Span,
+) -> (OrderCheckEnv, TypeId | #none) = match interner_resolve(inputs.interner, field) {
+  #none -> (env, #none),
+  fname -> if fname != "orderedValues" && fname != "reverse" { (env, #none) } else {
+    ra = extract_atoms(env.arena, recv_ty);
+    rp = without_atoms(ra.arena, recv_ty);
+    is_bytes = fname == "reverse" && match arena_get(rp.arena, rp.id) { #bytes -> true, _ -> false };
+    is_set = match arena_get(rp.arena, rp.id) { #set(_) -> true, _ -> false };
+    (ar1, sh_opt) = if is_bytes {
+      (ax, sh) = bytes_shape(rp.arena);
+      (ax, sh)
+    } else { extract_order_coll_shape(rp.arena, rp.id) };
+    match sh_opt {
+      #none -> (env with { arena = ar1 }, #none),
+      shape -> {
+        e0 = env with { arena = ar1 };
+        recv_expr: ExprId | #none = match arena_expr(inputs.ast, id) {
+          #field(f) -> f.receiver,
+          #safeField(f) -> f.receiver,
+          _ -> #none,
+        };
+        e1 = if !shape.is_finite {
+          e0 with {
+            diags = diag_bag_push(
+              e0.diags,
+              diag_error("E_INFINITE_COLL", span, "`." ++ fname ++ "` requires finite collection"),
+            ),
+          }
+        } else { e0 };
+        input_order = resolve_receiver_order(e1, recv_expr, rp.id, false);
+        (ar2, out_ty) = if is_bytes { (e1.arena, e1.arena.bytes_ty) } else {
+          preserve_array_len_type(e1.arena, rp.id, shape.val_ty)
+        };
+        (output_order, plan) = if fname == "reverse" {
+          out = seq_order_reverse(input_order);
+          (out, #reversePlan(input_order, out))
+        } else {
+          is_rng = match arena_get(ar2, rp.id) { #range(_, _) -> true, _ -> false };
+          out = if is_set || is_rng {
+            seq_order_meet(input_order, #ordered(order_rel_strict_asc(order_key_identity())))
+          } else { input_order };
+          (out, #orderedValuesPlan(input_order, out))
+        };
+        e2 = preserve_recv_key_type(e1 with { arena = ar2 }, recv_expr, id, output_order);
+        e3 = e2 with {
+          orders = e2.orders with {
+            expr_facts = e2.orders.expr_facts.set(id, output_order),
+            plans = e2.orders.plans.set(id, plan),
+          },
+        };
+        (ar3, fin_ty) = wrap_order_atoms(e3.arena, out_ty, ra.id);
+        (e3 with { arena = ar3 }, fin_ty)
+      },
+    }
+  },
+};
+
+/// Checks `.sort([#asc | #desc])` and discharges its `SortPruningPlan`.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [ctx]: Order call context.
+/// - [rest]: Non-receiver arguments.
+///
+/// ## Returns
+/// `(next_env, result_type_id)` pair.
+check_sort_method(
+  env: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  ctx: OrderCallCtx,
+  rest: [ResolvedCallArg],
+) -> (OrderCheckEnv, TypeId) = if rest.len > 1 {
+  e1 = env with {
+    diags = diag_bag_push(env.diags, diag_error("E_ARITY", ctx.span, "`sort` expects 0 or 1 argument")),
+  };
+  r = arena_array(e1.arena, ctx.shape.val_ty);
+  (e1 with { arena = r.arena }, r.id)
+} else {
+  (e1, dir) = if rest.len == 1 {
+    parse_dir_arg(
+      env,
+      inputs.interner,
+      rest[0]
+        else #outOfBounds -> ResolvedCallArg(label: #none, expr: #none, ty: env.arena.never, span: ctx.span),
+    )
+  } else { (env, #asc) };
+  input_order = resolve_receiver_order(e1, ctx.recv_expr, ctx.pure_r, false);
+  plan = discharge_sort_pruning(input_order, sort_request_stable(order_key_identity(), dir));
+  e2 = e1 with {
+    orders = e1.orders with {
+      expr_key_types = e1.orders.expr_key_types.set(ctx.call_id, ctx.shape.val_ty),
+      expr_facts = e1.orders.expr_facts.set(ctx.call_id, plan.output_order),
+      plans = e1.orders.plans.set(ctx.call_id, #sortPlan(plan)),
+    },
+  };
+  (ar2, out_ty) = preserve_array_len_type(e2.arena, ctx.pure_r, ctx.shape.val_ty);
+  (e2 with { arena = ar2 }, out_ty)
+};
+
+/// Checks `.sortBy(keyFn [, #asc | #desc])` and `.sortByDesc(keyFn)`.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [ctx]: Order call context.
+/// - [rest]: Non-receiver arguments.
+/// - [arg_exprs]: Non-receiver argument expressions.
+/// - [forced_dir]: Optional forced `#desc` direction.
+///
+/// ## Returns
+/// `(next_env, result_type_id)` pair.
+check_sort_by_method(
+  env: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  ctx: OrderCallCtx,
+  rest: [ResolvedCallArg],
+  arg_exprs: [ExprId],
+  forced_dir: OrderDir | #none,
+) -> (OrderCheckEnv, TypeId) {
+  is_desc = match forced_dir { #none -> false, _ -> true };
+  max_args = if is_desc then 1 else 2;
+  if rest.len == 0 || rest.len > max_args {
+    e1 = env with {
+      diags = diag_bag_push(env.diags, diag_error("E_ARITY", ctx.span, "`sortBy` arity mismatch")),
+    };
+    r = arena_array(e1.arena, ctx.shape.val_ty);
+    (e1 with { arena = r.arena }, r.id)
+  } else {
+    a0 = rest[0]
+      else #outOfBounds -> ResolvedCallArg(label: #none, expr: #none, ty: env.arena.never, span: ctx.span);
+    rfa = extract_atoms(env.arena, a0.ty);
+    rfp = without_atoms(rfa.arena, a0.ty);
+    (two_arg, key_ret) = match arena_get(rfp.arena, rfp.id) {
+      #fnTy(ps, ret) -> (ps.len == 2, ret),
+      _ -> (false, rfp.arena.any),
+    };
+    rka = extract_atoms(rfp.arena, key_ret);
+    rkp = without_atoms(rka.arena, key_ret);
+    e0 = env with {
+      arena = rkp.arena,
+      orders = if !type_id_eq(rkp.id, rkp.arena.never) {
+        env.orders with { expr_key_types = env.orders.expr_key_types.set(ctx.call_id, rkp.id) }
+      } else { env.orders },
+    };
+    (e1, dir) = match forced_dir {
+      #none -> if rest.len >= 2 {
+        parse_dir_arg(
+          e0,
+          inputs.interner,
+          rest[1]
+            else #outOfBounds -> ResolvedCallArg(
+              label: #none,
+              expr: #none,
+              ty: e0.arena.never,
+              span: ctx.span,
+            ),
+        )
+      } else { (e0, #asc) },
+      fd -> (e0, fd),
+    };
+    (ar_k, ext) = extract_first_arg_key(
+      inputs,
+      e1.arena,
+      e1.binder_defs,
+      arg_exprs,
+      ctx.shape.val_ty,
+      two_arg,
+    );
+    e2 = e1 with { arena = ar_k };
+    req = SortRequest(key_id: ext.key_id, dir:, require_stable: true, derived_from: ext.derived_from);
+    input_order = resolve_receiver_order(e2, ctx.recv_expr, ctx.pure_r, false);
+    (e3, body_at) = if arg_exprs.len > 0 {
+      callback_body_has_atoms(e2, inputs.ast, arg_exprs[0] else #outOfBounds -> 0)
+    } else { (e2, false) };
+    has_cb_atoms = !type_id_eq(rfa.id, e3.arena.never) || !type_id_eq(rka.id, e3.arena.never) || body_at;
+    plan = choose_sort_by_plan(input_order, req, ext.position_dependent, has_cb_atoms);
+    e4 = e3 with {
+      orders = e3.orders with {
+        expr_facts = e3.orders.expr_facts.set(ctx.call_id, plan.output_order),
+        plans = e3.orders.plans.set(ctx.call_id, #sortPlan(plan)),
+      },
+    };
+    (ar_out, out_ty) = preserve_array_len_type(e4.arena, ctx.pure_r, ctx.shape.val_ty);
+    ru = arena_union(ar_out, [rfa.id, rka.id]);
+    (ar_fin, fin_ty) = wrap_order_atoms(ru.arena, out_ty, ru.id);
+    (e4 with { arena = ar_fin }, fin_ty)
+  }
+}
+
+/// Checks `.chunkBy(keyFn)` and synthesizes its content-addressed `ChunkByCertificate`.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [ctx]: Order call context.
+/// - [rest]: Non-receiver arguments.
+/// - [arg_exprs]: Non-receiver argument expressions.
+///
+/// ## Returns
+/// `(next_env, result_type_id)` pair.
+check_chunk_by_method(
+  env: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  ctx: OrderCallCtx,
+  rest: [ResolvedCallArg],
+  arg_exprs: [ExprId],
+) -> (OrderCheckEnv, TypeId) = if rest.len != 1 {
+  e1 = env with {
+    diags = diag_bag_push(env.diags, diag_error("E_ARITY", ctx.span, "`chunkBy` expects 1 argument")),
+  };
+  r0 = arena_array(e1.arena, ctx.shape.val_ty);
+  r1 = arena_array(r0.arena, r0.id);
+  (e1 with { arena = r1.arena }, r1.id)
+} else {
+  a0 = rest[0]
+    else #outOfBounds -> ResolvedCallArg(label: #none, expr: #none, ty: env.arena.never, span: ctx.span);
+  rfa = extract_atoms(env.arena, a0.ty);
+  rfp = without_atoms(rfa.arena, a0.ty);
+  (two_arg, key_ret) = match arena_get(rfp.arena, rfp.id) {
+    #fnTy(ps, ret) -> (ps.len == 2, ret),
+    _ -> (false, rfp.arena.any),
+  };
+  rka = extract_atoms(rfp.arena, key_ret);
+  rkp = without_atoms(rka.arena, key_ret);
+  (ar_k, ext) = extract_first_arg_key(
+    inputs,
+    rkp.arena,
+    env.binder_defs,
+    arg_exprs,
+    ctx.shape.val_ty,
+    two_arg,
+  );
+  e0 = env with {
+    arena = ar_k,
+    orders = if !type_id_eq(rkp.id, ar_k.never) {
+      env.orders with { expr_key_types = env.orders.expr_key_types.set(ctx.call_id, rkp.id) }
+    } else { env.orders },
+  };
+  input_order = resolve_receiver_order(e0, ctx.recv_expr, ctx.pure_r, false);
+  eff_in = if ext.position_dependent then #unknown else input_order;
+  cert = synthesize_chunk_by_cert(eff_in, ext.key_id, ext.derived_from);
+  e1 = e0 with {
+    orders = e0.orders with {
+      expr_facts = e0.orders.expr_facts.set(ctx.call_id, cert.output_order),
+      plans = e0.orders.plans.set(ctx.call_id, #chunkByPlan(cert)),
+    },
+  };
+  at_least_1 = idom_reduce(iv_at_least(1), cong_top(), #none);
+  rc = match at_least_1 {
+    #none -> arena_array(e1.arena, ctx.shape.val_ty),
+    dom -> arena_array_len(e1.arena, ctx.shape.val_ty, dom),
+  };
+  ro = match array_len_bounds(rc.arena, ctx.pure_r) {
+    #none -> arena_array(rc.arena, rc.id),
+    b -> if b[1] == 0 { arena_array_exact_len(rc.arena, rc.id, 0) } else if b[0] >= 1 {
+      match at_least_1 { #none -> arena_array(rc.arena, rc.id), dom -> arena_array_len(rc.arena, rc.id, dom) }
+    } else { arena_array(rc.arena, rc.id) },
+  };
+  ru = arena_union(ro.arena, [rfa.id, rka.id]);
+  (ar_fin, fin_ty) = wrap_order_atoms(ru.arena, ro.id, ru.id);
+  (e1 with { arena = ar_fin }, fin_ty)
+};
+
+/// Checks `.reverse()` flipping order direction and preserving strictness.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [ctx]: Order call context.
+/// - [rest]: Non-receiver arguments (must be empty).
+///
+/// ## Returns
+/// `(next_env, result_type_id)` pair.
+check_reverse_method(env: OrderCheckEnv, ctx: OrderCallCtx, rest: [ResolvedCallArg]) -> (
+  OrderCheckEnv,
+  TypeId,
+) {
+  e0 = if rest.len != 0 {
+    env with {
+      diags = diag_bag_push(env.diags, diag_error("E_ARITY", ctx.span, "`reverse` expects 0 arguments")),
+    }
+  } else { env };
+  input_order = resolve_receiver_order(e0, ctx.recv_expr, ctx.pure_r, false);
+  output_order = seq_order_reverse(input_order);
+  e1 = preserve_recv_key_type(e0, ctx.recv_expr, ctx.call_id, output_order);
+  e2 = e1 with {
+    orders = e1.orders with {
+      expr_facts = e1.orders.expr_facts.set(ctx.call_id, output_order),
+      plans = e1.orders.plans.set(ctx.call_id, #reversePlan(input_order, output_order)),
+    },
+  };
+  if ctx.is_bytes { (e2, e2.arena.bytes_ty) } else {
+    (ar2, out_ty) = preserve_array_len_type(e2.arena, ctx.pure_r, ctx.shape.val_ty);
+    (e2 with { arena = ar2 }, out_ty)
+  }
+}
+
+/// Checks `.filter(pred)` preserving sequence order as a subsequence.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [ctx]: Order call context.
+/// - [rest]: Non-receiver arguments (length 1).
+///
+/// ## Returns
+/// `(next_env, result_type_id)` pair.
+check_filter_method(env: OrderCheckEnv, ctx: OrderCallCtx, rest: [ResolvedCallArg]) -> (
+  OrderCheckEnv,
+  TypeId,
+) = if rest.len != 1 {
+  e1 = env with {
+    diags = diag_bag_push(env.diags, diag_error("E_ARITY", ctx.span, "`filter` expects 1 argument")),
+  };
+  r = arena_array(e1.arena, ctx.shape.val_ty);
+  (e1 with { arena = r.arena }, r.id)
+} else {
+  a0 = rest[0]
+    else #outOfBounds -> ResolvedCallArg(label: #none, expr: #none, ty: env.arena.never, span: ctx.span);
+  rfa = extract_atoms(env.arena, a0.ty);
+  rfp = without_atoms(rfa.arena, a0.ty);
+  pred_ret = match arena_get(rfp.arena, rfp.id) { #fnTy(_, ret) -> ret, _ -> rfp.arena.bool_ty };
+  rpa = extract_atoms(rfp.arena, pred_ret);
+  rpp = without_atoms(rpa.arena, pred_ret);
+  e0 = env with { arena = rpp.arena };
+  e1 = if !type_id_eq(rpp.id, e0.arena.never)
+    && !arena_is_subtype(e0.arena, rpp.id.raw, e0.arena.bool_ty.raw) {
+    e0 with {
+      diags = diag_bag_push(
+        e0.diags,
+        diag_error("E_INVALID_OP", a0.span, "filter predicate must return `bool`"),
+      ),
+    }
+  } else { e0 };
+  input_order = resolve_receiver_order(e1, ctx.recv_expr, ctx.pure_r, false);
+  e2 = preserve_recv_key_type(e1, ctx.recv_expr, ctx.call_id, input_order);
+  e3 = e2 with {
+    orders = e2.orders with {
+      expr_facts = e2.orders.expr_facts.set(ctx.call_id, input_order),
+      plans = e2.orders.plans.set(ctx.call_id, #filterOrderPlan(input_order, input_order)),
+    },
+  };
+  ro = if ctx.is_set then arena_set(e3.arena, ctx.shape.val_ty) else arena_array(e3.arena, ctx.shape.val_ty);
+  ru = arena_union(ro.arena, [rfa.id, rpa.id]);
+  (ar_fin, fin_ty) = wrap_order_atoms(ru.arena, ro.id, ru.id);
+  (e3 with { arena = ar_fin }, fin_ty)
+};

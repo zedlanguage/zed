@@ -1,0 +1,160 @@
+//! `O(1)` amortized path-keyed value-flow maps (`[SymId] -> [T]`) with deterministic insertion order,
+//! first-symbol bucket indexing, excluded-path algebra, and iterative `FlowWork` scheduling.
+//!
+//! Mirrors: crates/zed-check/src/taint/path_map.rs
+
+import check.taint.path_map_a.{
+  PathIntEntry,
+  PathIntMap,
+  merge_ints,
+  path_int_map_empty,
+  path_is_excluded,
+  sym_path_eq,
+  sym_path_key,
+  sym_path_starts_with,
+  sym_path_tail,
+};
+
+import intern.interner.{SymId};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Merges `(path, vals)` into [m] in `$O(1)` amortized time, returning `(next_m, changed)`.
+///
+/// ## Params
+/// - [m]: Int path map.
+/// - [path]: Target path.
+/// - [vals]: Incoming node IDs.
+///
+/// ## Returns
+/// `(next_m, changed)` pair.
+path_int_map_merge_one(m: PathIntMap, path: [SymId], vals: [int]) -> (PathIntMap, bool) = if vals.len == 0 {
+  (m, false)
+} else {
+  k = sym_path_key(path);
+  match m.index.get(k) {
+    #notFound -> {
+      (dedup, _) = merge_ints([], vals);
+      slot = m.entries.len;
+      bf = if path.len > 0 {
+        f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
+        prev: [int] = m.by_first.get(f0) else #notFound -> [];
+        m.by_first.set(f0, prev.push(slot))
+      } else { m.by_first };
+      (
+        PathIntMap(
+          entries: m.entries.push(PathIntEntry(path:, vals: dedup)),
+          index: m.index.set(k, slot),
+          by_first: bf,
+        ),
+        true,
+      )
+    },
+    slot -> {
+      ent = m.entries[slot] else #outOfBounds -> PathIntEntry(path:, vals: []);
+      (merged, chg) = merge_ints(ent.vals, vals);
+      if !chg { (m, false) } else {
+        ents = if slot >= 0 && slot < m.entries.len {
+          m.entries.set(slot, ent with { vals = merged }) else #outOfBounds -> []
+        } else { m.entries };
+        (m with { entries = ents }, true)
+      }
+    },
+  }
+};
+
+/// Merges all entries from [src] into [dst], returning `(next_dst, changed)`.
+///
+/// ## Params
+/// - [dst]: Destination map.
+/// - [src]: Source map.
+///
+/// ## Returns
+/// `(next_dst, changed)` pair.
+path_int_map_merge(dst: PathIntMap, src: PathIntMap) -> (PathIntMap, bool) {
+  res = loop i {
+    initial .cur = dst;
+    initial .chg = false;
+    while i < src.entries.len;
+    e = src.entries[i] else #outOfBounds -> PathIntEntry(path: [], vals: []);
+    (n, c) = path_int_map_merge_one(cur, e.path, e.vals);
+    cur' = n;
+    chg' = chg || c;
+  };
+  (res.cur, res.chg)
+}
+
+/// Projects entries of [src] along [path] into `(direct_out, sub_out)`.
+///
+/// ## Params
+/// - [src]: Source int path map.
+/// - [path]: Projection path.
+/// - [direct_out]: Existing direct ints.
+/// - [sub_out]: Existing sub-path map.
+///
+/// ## Returns
+/// `(next_direct, next_sub)` pair.
+project_int_entries_by_path(src: PathIntMap, path: [SymId], direct_out: [int], sub_out: PathIntMap) -> (
+  [int],
+  PathIntMap,
+) = if path.len == 0 { (direct_out, sub_out) } else {
+  f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
+  slots: [int] = src.by_first.get(f0) else #notFound -> [];
+  res = loop i {
+    initial .dir = direct_out;
+    initial .sub = sub_out;
+    while i < slots.len;
+    slot = slots[i] else #outOfBounds -> 0;
+    e = src.entries[slot] else #outOfBounds -> PathIntEntry(path: [], vals: []);
+    if sym_path_eq(e.path, path) {
+      (d2, _) = merge_ints(dir, e.vals);
+      dir' = d2;
+    } else if sym_path_starts_with(e.path, path) {
+      (s2, _) = path_int_map_merge_one(sub, sym_path_tail(e.path, path.len), e.vals);
+      sub' = s2;
+    };
+  };
+  (res.dir, res.sub)
+};
+
+/// Filters [m] removing any entry whose path is covered by [excluded].
+///
+/// ## Params
+/// - [m]: Source map.
+/// - [excluded]: Overwritten paths.
+///
+/// ## Returns
+/// Filtered `PathIntMap`.
+filter_int_map_excluded(m: PathIntMap, excluded: [[SymId]]) -> PathIntMap = loop i {
+  initial .out = path_int_map_empty();
+  while i < m.entries.len;
+  e = m.entries[i] else #outOfBounds -> PathIntEntry(path: [], vals: []);
+  if !path_is_excluded(excluded, e.path) {
+    (n, _) = path_int_map_merge_one(out, e.path, e.vals);
+    out' = n;
+  };
+}.out;
+
+/// Explicit stack frame kind for iterative expression value-flow evaluation.
+///
+/// ## Variants
+/// - [#visit]: Visit expression handle.
+/// - [#pushVal]: Push precomputed value-slot index.
+/// - [#finishCall]: Finalize call `(call_eid, callee)`.
+/// - [#finishCallArgs]: Finalize call args `(call_eid, cnids, arg_count, param_offset)`.
+/// - [#finishCtor]: Finalize struct ctor `(struct_decl, fields, omitted)`.
+/// - [#finishRecord]: Finalize record literal `[field_syms]`.
+/// - [#finishFieldsAndRoots]: Finalize Form-2 block/loop `(fields, root_count)`.
+/// - [#finishField]: Finalize field read `(field_sym, allow_fallback)`.
+/// - [#finishWith]: Finalize `with` update `[[path_syms]]`.
+/// - [#merge]: Merge top `n` values on stack.
+type FlowWork = #visit(ExprId)
+  | #pushVal(int)
+  | #finishCall(ExprId, ExprId)
+  | #finishCallArgs(ExprId, [int], int, int)
+  | #finishCtor(DeclId, [SymId], [SymId])
+  | #finishRecord([SymId])
+  | #finishFieldsAndRoots([SymId], int)
+  | #finishField(SymId, bool)
+  | #finishWith([[SymId]])
+  | #merge(int);

@@ -1,0 +1,157 @@
+//! Call, entrywise binary, and structured-matrix constructor dispatch helpers for `linalg.ast_eval` with
+//! sound $O(\text{rank})$ local solving and cross-call constraint recording.
+//!
+//! Mirrors: crates/zed-check/src/linalg/ast_dispatch.rs
+
+import check.linalg.ast_dispatch_a.{dispatch_binary_linalg, dispatch_unary_linalg};
+
+import check.linalg.ast_enter_a.{AstLinalgType, LinalgEvalCtx, extract_str_expr};
+
+import check.linalg.ast_unify.{tracker_record_einsum_eqs};
+
+import check.linalg.ast_unify_a.{
+  call_unifier_commit_and_unmap,
+  call_unifier_map_new,
+  call_unifier_remap_tensor,
+};
+
+import check.linalg.contraction_a.{CheckedLinalgResult};
+
+import check.linalg.einsum.{check_einsum};
+
+import check.linalg.einsum_a.{einsum_spec_parse};
+
+import check.tensor.units_a.{TensorType};
+
+import diag.model.{DiagDoc};
+
+import intern.interner as ast_it_m;
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId};
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Dispatches `einsum(spec_str, op0, ...)` calls.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [arg_exprs]: Argument expression handles.
+/// - [args]: Evaluated call arguments.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// `#none`, `#ok((LinalgEvalCtx, CheckedLinalgResult))`, or `#err(DiagDoc)`.
+local dispatch_einsum_call(
+  ctx: LinalgEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  arg_exprs: [ExprId],
+  args: [AstLinalgType | #none],
+  span: Span,
+) -> #none | #ok((LinalgEvalCtx, CheckedLinalgResult)) | #err(DiagDoc) = if arg_exprs.len == 0 {
+  #none
+} else {
+  e0 = arg_exprs[0] else #outOfBounds -> 0;
+  match extract_str_expr(ast, e0, ast_it) {
+    #none -> #none,
+    spec_str -> match einsum_spec_parse(spec_str, span) {
+      #err(d) -> #err(d),
+      #ok(spec) -> {
+        collect = loop k {
+          initial .m = call_unifier_map_new();
+          initial .orig: [TensorType] = [];
+          initial .ops: [TensorType] = [];
+          initial .ok = true;
+          while k + 1 < args.len && ok;
+          a_opt = args[k + 1] else #outOfBounds -> #none;
+          match a_opt {
+            #none -> {
+              ok' = false;
+            },
+            a -> {
+              (m1, rt) = call_unifier_remap_tensor(m, a.tensor, ctx.constraints.resolved_consts);
+              m' = m1;
+              orig' = orig.push(a.tensor);
+              ops' = ops.push(rt);
+            },
+          };
+        };
+        if !collect.ok { #none } else {
+          match check_einsum(collect.m.local_u, ctx.env, spec, collect.ops, ctx.unit_it, span) {
+            #err(d) -> #err(d),
+            #ok(pair) -> {
+              m2 = collect.m with { local_u = pair[0] };
+              chk = pair[1];
+              match call_unifier_commit_and_unmap(m2, chk.tensor, ctx.constraints.resolved_consts, span) {
+                #err(d) -> #err(d),
+                #ok(cu) -> {
+                  (tr1, u1) = tracker_record_einsum_eqs(
+                    ctx.constraints with { resolved_consts = cu[1] },
+                    ctx.unifier,
+                    spec,
+                    collect.orig,
+                    span,
+                  );
+                  #ok(
+                    (
+                      ctx with { constraints = tr1, unifier = u1 },
+                      CheckedLinalgResult(tensor: cu[0], dispatch: chk.dispatch),
+                    ),
+                  )
+                },
+              }
+            },
+          }
+        }
+      },
+    },
+  }
+};
+
+/// Top-level linear-algebra call dispatcher invoked by `linalg.ast_eval`.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [name]: Callee name.
+/// - [arg_exprs]: Argument expression handles.
+/// - [args]: Evaluated call arguments.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// `#none`, `#ok((LinalgEvalCtx, CheckedLinalgResult))`, or `#err(DiagDoc)`.
+dispatch_linalg_call(
+  ctx: LinalgEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  name: Utf8String,
+  arg_exprs: [ExprId],
+  args: [AstLinalgType | #none],
+  span: Span,
+) -> #none | #ok((LinalgEvalCtx, CheckedLinalgResult)) | #err(DiagDoc) = match name {
+  "matmul" -> dispatch_binary_linalg(ctx, name, args, span),
+  "matvec" -> dispatch_binary_linalg(ctx, name, args, span),
+  "dot" -> dispatch_binary_linalg(ctx, name, args, span),
+  "outer" -> dispatch_binary_linalg(ctx, name, args, span),
+  "cross" -> dispatch_binary_linalg(ctx, name, args, span),
+  "cross3" -> dispatch_binary_linalg(ctx, name, args, span),
+  "cross7" -> dispatch_binary_linalg(ctx, name, args, span),
+  "solve" -> dispatch_binary_linalg(ctx, name, args, span),
+  "inv" -> dispatch_unary_linalg(ctx, name, args, span),
+  "cholesky" -> dispatch_unary_linalg(ctx, name, args, span),
+  "transpose" -> dispatch_unary_linalg(ctx, name, args, span),
+  "trace" -> dispatch_unary_linalg(ctx, name, args, span),
+  "det" -> dispatch_unary_linalg(ctx, name, args, span),
+  "norm2" -> dispatch_unary_linalg(ctx, name, args, span),
+  "frobeniusNorm" -> dispatch_unary_linalg(ctx, name, args, span),
+  "einsum" -> dispatch_einsum_call(ctx, ast, ast_it, arg_exprs, args, span),
+  _ -> #none,
+};

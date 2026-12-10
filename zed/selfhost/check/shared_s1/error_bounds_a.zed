@@ -1,0 +1,400 @@
+//! Frontend numeric carrier, `@approx` error-bound specification, lowered DAG bridge to `verify.fptaylor`,
+//! and fixed-point exact-constant checks shared by `approx`, `inexact`, and `quant`.
+//!
+//! Imports `verify.fptaylor`, `num.int`, `num.rat`, `syntax.ast`, `diag.model`, and `span.types` directly
+//! with zero shadow copies (`PortCaps = []`).
+
+import check.shared_s1.lit.{parse_int_lexeme, parse_rat_lit};
+
+import check.shared_s1.rat_fmt.{nrat_or_zero};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import num.int.{Int, int_from_zed, int_mul, int_one, int_sub};
+
+import num.rat.{Rat, rat_from_int, rat_new, rat_zero};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import verify.fptaylor.{
+  FpFormat,
+  fixed_format_signed,
+  fixed_format_unsigned,
+  fp_format_abs_floor,
+  fp_format_unit_roundoff,
+};
+
+import verify.fptaylor.format.{is_exact_const_in_format};
+
+/// Permanent diagnostic code for invalid `@approx` budgets (`design/04-05 §4.1`).
+e_approx_invalid_budget() -> Utf8String = "E_APPROX_INVALID_BUDGET";
+
+/// Permanent diagnostic code for unbounded inputs under `@approx` (`design/04-05 §4.3`).
+e_approx_unbounded_input() -> Utf8String = "E_APPROX_UNBOUNDED_INPUT";
+
+/// Permanent diagnostic code for singularities under `@approx` (`design/04-05 §4.3`).
+e_approx_singularity() -> Utf8String = "E_APPROX_SINGULARITY";
+
+/// Permanent diagnostic code when proved symbolic Taylor error exceeds `@approx` budget (`§4.3`).
+e_approx_budget_exceeded() -> Utf8String = "E_APPROX_BUDGET_EXCEEDED";
+
+/// Permanent diagnostic code when `Fixed(m, n)` overflows (`design/04-05 §5`).
+e_fixed_overflow() -> Utf8String = "E_FIXED_OVERFLOW";
+
+/// Payload for fixed-point numeric carriers (`Fixed(int_bits, frac_bits)` / `UFixed`).
+///
+/// ## Fields
+/// - [int_bits]: Integer bits `m`.
+/// - [frac_bits]: Fractional bits `n`.
+/// - [signed]: `true` for signed `Fixed`, `false` for unsigned `UFixed`.
+struct FixedCarrierInfo { int_bits: int, frac_bits: int, signed: bool }
+
+/// Numeric carrier and rounding model for frontend error-bound checking.
+///
+/// ## Variants
+/// - [#exact]: Arbitrary-precision exact `int`/`rat`.
+/// - [#f16], [#bf16], [#f32], [#f64]: IEEE 754 floating-point carriers.
+/// - [#fixed]: Fixed-point `Fixed(m, n)` or `UFixed(m, n)`.
+type NumericCarrier = #exact | #f16 | #bf16 | #f32 | #f64 | #fixed(FixedCarrierInfo);
+
+/// Maps a [NumericCarrier] to its `verify.fptaylor` [FpFormat].
+///
+/// ## Params
+/// - [c]: Numeric carrier.
+///
+/// ## Returns
+/// Corresponding `FpFormat`.
+carrier_to_fp_format(c: NumericCarrier) -> FpFormat = match c {
+  #exact -> #fmtExact,
+  #f16 -> #fmtF16,
+  #bf16 -> #fmtBf16,
+  #f32 -> #fmtF32,
+  #f64 -> #fmtF64,
+  #fixed(fi) -> if fi.signed { #fmtFixed(fixed_format_signed(fi.int_bits, fi.frac_bits)) } else {
+    #fmtFixed(fixed_format_unsigned(fi.int_bits, fi.frac_bits))
+  },
+};
+
+/// Returns the exact rational unit roundoff $u$ of [c].
+///
+/// ## Params
+/// - [c]: Numeric carrier.
+///
+/// ## Returns
+/// Exact `Rat` unit roundoff (`0` for `#exact` and `#fixed`).
+carrier_unit_roundoff(c: NumericCarrier) -> Rat = fp_format_unit_roundoff(carrier_to_fp_format(c));
+
+/// Returns the exact subnormal underflow / quantization floor $\eta$ of [c].
+///
+/// ## Params
+/// - [c]: Numeric carrier.
+///
+/// ## Returns
+/// Exact `Rat` floor.
+carrier_abs_floor(c: NumericCarrier) -> Rat = fp_format_abs_floor(carrier_to_fp_format(c));
+
+/// Returns the canonical surface label of [c].
+///
+/// ## Params
+/// - [c]: Numeric carrier.
+///
+/// ## Returns
+/// Human-readable carrier label (`"f64"`, `"f32"`, `"f16"`, `"bf16"`, `"exact"`, or `"Fixed"`).
+carrier_label(c: NumericCarrier) -> Utf8String = match c {
+  #exact -> "exact",
+  #f16 -> "f16",
+  #bf16 -> "bf16",
+  #f32 -> "f32",
+  #f64 -> "f64",
+  #fixed(fi) -> if fi.signed then "Fixed" else "UFixed",
+};
+
+/// Returns `true` iff exact rational [val] is represented without rounding in [c].
+///
+/// ## Params
+/// - [val]: Exact rational constant.
+/// - [c]: Target numeric carrier.
+///
+/// ## Returns
+/// `true` when [val] is exactly representable in [c].
+is_exact_const_in_carrier(val: Rat, c: NumericCarrier) -> bool = is_exact_const_in_format(
+  val,
+  carrier_to_fp_format(c),
+);
+
+/// Computes $2^k$ as an exact `Int` for $k \ge 0$.
+///
+/// ## Params
+/// - [k]: Non-negative power of two exponent.
+///
+/// ## Returns
+/// Exact `Int` equal to $2^k$.
+pow2_int(k: int) -> Int = loop {
+  initial rem = k;
+  initial base = int_from_zed(2);
+  initial .acc = int_one();
+  while rem > 0;
+  if rem mod 2 == 1 {
+    acc' = int_mul(acc, base);
+  };
+  base' = int_mul(base, base);
+  rem' = rem div 2;
+}.acc;
+
+/// Returns the largest finite magnitude $(2^p - 1) \cdot 2^{e_{\max} - p + 1}$ for float carriers.
+///
+/// ## Params
+/// - [c]: Numeric carrier.
+///
+/// ## Returns
+/// Exact `Rat` max finite value, or `#none` for `#exact`/`#fixed`.
+carrier_max_finite(c: NumericCarrier) -> Rat | #none = match c {
+  #f16 -> rat_from_int(int_mul(int_sub(pow2_int(11), int_one()), pow2_int(5))),
+  #bf16 -> rat_from_int(int_mul(int_sub(pow2_int(8), int_one()), pow2_int(120))),
+  #f32 -> rat_from_int(int_mul(int_sub(pow2_int(24), int_one()), pow2_int(104))),
+  #f64 -> rat_from_int(int_mul(int_sub(pow2_int(53), int_one()), pow2_int(971))),
+  #exact -> #none,
+  #fixed(_) -> #none,
+};
+
+/// Closed `prefer:` mode for frontend error-bound annotations.
+///
+/// ## Variants
+/// - [#default]: Standard target carrier.
+/// - [#fixed]: Auto-integerization into `Fixed(m, n)`.
+type ApproxPrefer = #default | #fixed;
+
+/// Parsed `@approx(...)` specification from `error_bounds::annot`.
+///
+/// ## Fields
+/// - [abs_err]: Optional absolute error budget.
+/// - [rel_err]: Optional relative error budget.
+/// - [prefer]: Lowering preference.
+/// - [strategy]: Optional strategy atom name.
+/// - [span]: Annotation source span.
+struct ApproxSpec {
+  abs_err: Rat | #none,
+  rel_err: Rat | #none,
+  prefer: ApproxPrefer,
+  strategy: Utf8String | #none,
+  span: Span,
+}
+
+/// Closed rational input interval `[lo, hi]` for symbolic Taylor error verification.
+///
+/// ## Fields
+/// - [lo]: Lower rational endpoint.
+/// - [hi]: Upper rational endpoint.
+struct BoundInterval { lo: Rat, hi: Rat }
+
+/// Deterministic refusal reason from frontend symbolic Taylor error-bound checking.
+///
+/// ## Variants
+/// - [#invalidBudget]: Malformed or below-roundoff budget.
+/// - [#unboundedInput]: Unbounded or NaN-admitting input parameter.
+/// - [#singularity]: Domain or derivative singularity.
+/// - [#budgetExceeded]: Proved total error exceeded budget.
+/// - [#fixedOverflow]: Fixed-point container overflow.
+/// - [#unsupportedExpr]: Expression form outside symbolic Taylor fragment.
+type ErrorBoundRefusal = #invalidBudget(Span, Utf8String)
+  | #unboundedInput(Span, Utf8String)
+  | #singularity(Span, Utf8String)
+  | #budgetExceeded(Span, Utf8String)
+  | #fixedOverflow(Span, Utf8String)
+  | #unsupportedExpr(Span, Utf8String);
+
+/// Renders an [ErrorBoundRefusal] into its canonical diagnostic document.
+///
+/// ## Params
+/// - [refusal]: Refusal payload.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+refusal_to_diag(refusal: ErrorBoundRefusal) -> DiagDoc = match refusal {
+  #invalidBudget(sp, detail) -> diag_error(e_approx_invalid_budget(), sp, detail),
+  #unboundedInput(sp, param) -> diag_error(
+    e_approx_unbounded_input(),
+    sp,
+    "`@approx` parameter `" ++ param ++ "` lacks a finite bounded domain",
+  ),
+  #singularity(sp, detail) -> diag_error(e_approx_singularity(), sp, detail),
+  #budgetExceeded(sp, detail) -> diag_error(e_approx_budget_exceeded(), sp, detail),
+  #fixedOverflow(sp, detail) -> diag_error(e_fixed_overflow(), sp, detail),
+  #unsupportedExpr(sp, detail) -> diag_error(e_approx_invalid_budget(), sp, detail),
+};
+
+/// Evaluates a constant rational or integer literal AST expression.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [eid]: Expression handle.
+/// - [span]: Fallback diagnostic span.
+///
+/// ## Returns
+/// `#ok(Rat)` or `#err(ErrorBoundRefusal)`.
+local eval_const_rat_expr(ast: AstArena, interner: StringInterner, eid: ExprId, span: Span) -> #ok(Rat)
+  | #err(ErrorBoundRefusal) {
+  walk = loop {
+    initial cur = eid;
+    initial .neg = false;
+    initial done = false;
+    initial .res: #ok(Rat) | #err(ErrorBoundRefusal) = #err(
+      #invalidBudget(span, "`@approx` tolerance must be a compile-time numeric constant"),
+    );
+    while !done;
+    match arena_expr(ast, cur) {
+      #unary(u) -> match u.op {
+        #neg -> {
+          neg' = !neg;
+          cur' = u.operand;
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+      #int(sym) -> {
+        res' = match interner_resolve(interner, sym) {
+          #none -> #err(#invalidBudget(span, "invalid integer tolerance")),
+          txt -> match parse_int_lexeme(txt, neg) {
+            #none -> #err(#invalidBudget(span, "invalid integer tolerance")),
+            iv -> #ok(rat_from_int(iv)),
+          },
+        };
+        done' = true;
+      },
+      #rat(sym) -> {
+        res' = match interner_resolve(interner, sym) {
+          #none -> #err(#invalidBudget(span, "invalid rational tolerance")),
+          txt -> match parse_rat_lit(txt, neg) {
+            #none -> #err(#invalidBudget(span, "invalid rational tolerance")),
+            rv -> #ok(rv),
+          },
+        };
+        done' = true;
+      },
+      #float(sym) -> {
+        res' = match interner_resolve(interner, sym) {
+          #none -> #err(#invalidBudget(span, "invalid float tolerance")),
+          txt -> match parse_rat_lit(txt, neg) {
+            #none -> #err(#invalidBudget(span, "invalid float tolerance")),
+            rv -> #ok(rv),
+          },
+        };
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  walk.res
+}
+
+/// Parses an `@approx(absErr:, relErr:, prefer:, strategy:)` annotation (`design/04-05 §4.1`).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [annot]: Annotation AST record.
+///
+/// ## Returns
+/// `#ok(ApproxSpec)` or `#err(ErrorBoundRefusal)`.
+parse_approx_annot(ast: AstArena, interner: StringInterner, annot: Annot) -> #ok(ApproxSpec)
+  | #err(ErrorBoundRefusal) {
+  scan = loop i {
+    initial .abs_e: Rat | #none = #none;
+    initial .rel_e: Rat | #none = #none;
+    initial .pref: ApproxPrefer = #default;
+    initial .strat: Utf8String | #none = #none;
+    initial .err: ErrorBoundRefusal | #none = #none;
+    while i < annot.args.len && match err { #none -> true, _ -> false };
+    arg = annot.args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    lbl = match arg.label { #none -> "", s -> match interner_resolve(interner, s) { #none -> "", t -> t } };
+    match arg.value {
+      #none -> {
+        err' = #invalidBudget(arg.span, "`@approx` argument `" ++ lbl ++ "` is missing a value");
+      },
+      val_eid -> match lbl {
+        "absErr" -> match eval_const_rat_expr(ast, interner, val_eid, arg.span) {
+          #ok(r) -> {
+            abs_e' = r;
+          },
+          #err(e) -> {
+            err' = e;
+          },
+        },
+        "relErr" -> match eval_const_rat_expr(ast, interner, val_eid, arg.span) {
+          #ok(r) -> {
+            rel_e' = r;
+          },
+          #err(e) -> {
+            err' = e;
+          },
+        },
+        "prefer" -> match arena_expr(ast, val_eid) {
+          #atom(s) -> {
+            nm = match interner_resolve(interner, s) { #none -> "", t -> t };
+            if nm == "fixed" {
+              pref' = #fixed;
+            } else {
+              pref' = #default;
+            };
+          },
+          _ -> {
+            err' = #invalidBudget(arg.span, "`prefer:` expects an atom literal");
+          },
+        },
+        "strategy" -> match arena_expr(ast, val_eid) {
+          #atom(s) -> {
+            strat' = match interner_resolve(interner, s) { #none -> "", t -> t };
+          },
+          _ -> {
+            err' = #invalidBudget(arg.span, "`strategy:` expects an atom literal");
+          },
+        },
+        _ -> {
+          err' = #invalidBudget(arg.span, "unknown `@approx` parameter `" ++ lbl ++ "`");
+        },
+      },
+    };
+  };
+  match scan.err {
+    #none -> #ok(
+      ApproxSpec(
+        abs_err: scan.abs_e,
+        rel_err: scan.rel_e,
+        prefer: scan.pref,
+        strategy: scan.strat,
+        span: annot.span,
+      ),
+    ),
+    e -> #err(e),
+  }
+}
+
+/// Verified `@approx` numeric DAG summary bridged to `verify.fptaylor`.
+///
+/// ## Fields
+/// - [total_abs_error]: Proved total absolute error bound.
+/// - [node_count]: Number of DAG nodes verified.
+struct CheckedApproxSite { total_abs_error: Rat, node_count: int }
+
+/// Returns the exact rational $2^{-\text{bits}}$ for $\text{bits} \ge 0$.
+///
+/// ## Params
+/// - [bits]: Non-negative precision bit count.
+///
+/// ## Returns
+/// Exact `Rat` equal to $1 / 2^{\text{bits}}$.
+rat_inv_pow2(bits: int) -> Rat = nrat_or_zero(rat_new(int_one(), pow2_int(bits)));

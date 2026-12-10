@@ -1,0 +1,245 @@
+//! Post-order evaluation steps and work-stack items for `unit_check.bidir_eval`.
+//!
+//! Mirrors: crates/zed-check/src/unit_check/bidir_finish.rs
+
+import check.unit_check.attach.{
+  UnitDeclAnnotation,
+  check_decl_unit_spec,
+  check_with_units,
+  check_without_units,
+};
+
+import check.unit_check.bidir.{
+  UnitArena,
+  UnitCheckContext,
+  check_strict_unit_match,
+  format_const_num,
+  pop_n,
+  pop_qty,
+  unit_arena_span,
+};
+
+import check.unit_check.bidir_finish_a.{
+  EvalState,
+  WorkItem,
+  finish_call_concrete,
+  finish_call_poly,
+  finish_if,
+  finish_single_rescale,
+  finish_struct_init,
+};
+
+import check.unit_check.convert.{check_unit_comparison};
+
+import check.unit_check.convert_a.{check_explicit_to};
+
+import check.unit_check.model_a.{
+  QuantityType,
+  qty_effective_unit,
+  qty_unitless,
+  unit_env_format_diag,
+  unit_env_format_interp,
+};
+
+import check.unit_check.ops.{check_len_refinement, check_range_bounds, check_ternary_op, check_unary_op};
+
+import check.unit_check.ops_bin.{check_binary_op_plan};
+
+import diag.model.{DiagDoc};
+
+/// Finishes `let`, scope restore, `if`, `::units`, interpolation, and opaque nodes.
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [arena]: Expression arena.
+/// - [step]: Work item.
+///
+/// ## Returns
+/// `#ok(EvalState)` or `#err(DiagDoc)`.
+local finish_scope_or_meta_step(st: EvalState, arena: UnitArena, step: WorkItem) -> #ok(EvalState)
+  | #err(DiagDoc) = match step {
+  #bindLetInit(bl) -> {
+    (vs1, init_q) = pop_qty(st.vals);
+    sp = unit_arena_span(arena, bl.id);
+    spec = UnitDeclAnnotation(
+      units_text: bl.declared_units,
+      assumed_units_text: bl.declared_assumed,
+      position: #localBinding,
+      span: sp,
+    );
+    match check_decl_unit_spec(st.env, spec, st.interner) {
+      #err(d) -> #err(d),
+      #ok(res) -> {
+        (env1, it1, decl_u) = res;
+        bound_res = match decl_u {
+          #none -> #ok(init_q),
+          exp_g -> check_strict_unit_match(env1, init_q, exp_g, init_q.numeric, it1, sp),
+        };
+        match bound_res {
+          #err(d) -> #err(d),
+          #ok(bound) -> {
+            prev: QuantityType | #none = st.scope.get(bl.name.raw) else #notFound -> #none;
+            next_scope = st.scope.set(bl.name.raw, bound);
+            next_work = st.work.push(#popLetScope(bl.name, prev)).push(#enter(bl.body));
+            #ok(st with { env = env1, interner = it1, scope = next_scope, work = next_work, vals = vs1 })
+          },
+        }
+      },
+    }
+  },
+  #popLetScope(name, prev) -> {
+    next_scope = match prev { #none -> st.scope.remove(name.raw), old -> st.scope.set(name.raw, old) };
+    #ok(st with { scope = next_scope })
+  },
+  #finishIf(id) -> finish_if(st, arena, id),
+  #finishReadUnits(id) -> {
+    (vs1, inner) = pop_qty(st.vals);
+    rendered = unit_env_format_diag(st.env, qty_effective_unit(inner), st.interner);
+    #ok(
+      st with {
+        vals = vs1.push(qty_unitless(#int)),
+        out = st.out with { unit_reads = st.out.unit_reads.push((id, rendered)) },
+      },
+    )
+  },
+  #finishInterpolate(id) -> {
+    (vs1, inner) = pop_qty(st.vals);
+    num_s = format_const_num(inner.const_val);
+    formatted = unit_env_format_interp(st.env, num_s, inner, st.interner);
+    #ok(
+      st with {
+        vals = vs1.push(qty_unitless(#int)),
+        out = st.out with { interpolations = st.out.interpolations.push((id, formatted)) },
+      },
+    )
+  },
+  #finishOpaque(argc, result) -> {
+    (vs1, _) = pop_n(st.vals, argc);
+    #ok(st with { vals = vs1.push(result) })
+  },
+  _ -> #ok(st),
+};
+
+/// Handles comparisons, ternary ops, ranges, calls, structs, indexing, and annotation args.
+///
+/// ## Params
+/// - [st]: Current evaluator state.
+/// - [arena]: Expression arena.
+/// - [ctx]: Ambient checking context.
+/// - [step]: Work item.
+///
+/// ## Returns
+/// `#ok(EvalState)` or `#err(DiagDoc)`.
+local finish_op_or_call_step(st: EvalState, arena: UnitArena, ctx: UnitCheckContext, step: WorkItem) -> #ok(
+  EvalState,
+)
+  | #err(DiagDoc) = match step {
+  #finishCmp(id, op) -> {
+    (vs1, rhs) = pop_qty(st.vals);
+    (vs2, lhs) = pop_qty(vs1);
+    match check_unit_comparison(st.env, lhs, rhs, op, st.interner, unit_arena_span(arena, id)) {
+      #err(d) -> #err(d),
+      #ok(cmp) -> #ok(
+        st with {
+          vals = vs2.push(qty_unitless(#int)),
+          out = st.out with { comparisons = st.out.comparisons.push((id, cmp)) },
+        },
+      ),
+    }
+  },
+  #finishTernary(id, op) -> {
+    (vs1, c) = pop_qty(st.vals);
+    (vs2, b) = pop_qty(vs1);
+    (vs3, a) = pop_qty(vs2);
+    match check_ternary_op(st.env, op, a, b, c, st.interner, unit_arena_span(arena, id)) {
+      #err(d) -> #err(d),
+      #ok(q) -> #ok(st with { vals = vs3.push(q) }),
+    }
+  },
+  #finishRange(id) -> {
+    (vs1, high) = pop_qty(st.vals);
+    (vs2, low) = pop_qty(vs1);
+    match check_range_bounds(st.env, low, high, st.interner, unit_arena_span(arena, id)) {
+      #err(d) -> #err(d),
+      #ok(q) -> #ok(st with { vals = vs2.push(q) }),
+    }
+  },
+  #finishLenRef(id) -> {
+    (vs1, bound) = pop_qty(st.vals);
+    (vs2, len_q) = pop_qty(vs1);
+    match check_len_refinement(st.env, len_q, bound, st.interner, unit_arena_span(arena, id)) {
+      #err(d) -> #err(d),
+      #ok(q) -> #ok(st with { vals = vs2.push(q) }),
+    }
+  },
+  #finishCallConcrete(id, callee, argc) -> finish_call_concrete(st, arena, ctx, id, callee, argc),
+  #finishCallPoly(id, callee, argc) -> finish_call_poly(st, arena, ctx, id, callee, argc),
+  #finishStructInit(id, sname, fnames) -> finish_struct_init(st, arena, ctx, id, sname, fnames),
+  #finishMorphismIndex(id, kn, ku) -> finish_single_rescale(st, arena, id, kn, ku, #morphismKey),
+  #finishAnnotArg(id, en, eu) -> finish_single_rescale(st, arena, id, en, eu, #annotationArg),
+  other -> finish_scope_or_meta_step(st, arena, other),
+};
+
+/// Dispatches one post-order [WorkItem] step on [st].
+///
+/// ## Params
+/// - [st]: Current evaluator state.
+/// - [arena]: Expression arena.
+/// - [ctx]: Ambient checking context.
+/// - [step]: Post-order work item.
+///
+/// ## Returns
+/// `#ok(EvalState)` or `#err(DiagDoc)`.
+finish_step(st: EvalState, arena: UnitArena, ctx: UnitCheckContext, step: WorkItem) -> #ok(EvalState)
+  | #err(DiagDoc) = match step {
+  #finishWithUnits(id, unit_text) -> {
+    (vs1, base) = pop_qty(st.vals);
+    match check_with_units(st.env, base, unit_text, st.interner, unit_arena_span(arena, id)) {
+      #err(d) -> #err(d),
+      #ok(res) -> #ok(st with { env = res[0], interner = res[1], vals = vs1.push(res[2]) }),
+    }
+  },
+  #finishWithoutUnits(id, unit_text) -> {
+    (vs1, base) = pop_qty(st.vals);
+    match check_without_units(st.env, base, unit_text, false, st.interner, unit_arena_span(arena, id)) {
+      #err(d) -> #err(d),
+      #ok(res) -> #ok(st with { env = res[0], interner = res[1], vals = vs1.push(res[2]) }),
+    }
+  },
+  #finishTo(id, target_text) -> {
+    (vs1, base) = pop_qty(st.vals);
+    match check_explicit_to(st.env, base, target_text, st.interner, unit_arena_span(arena, id)) {
+      #err(d) -> #err(d),
+      #ok(res) -> #ok(
+        st with {
+          env = res[0],
+          interner = res[1],
+          vals = vs1.push(res[2].result),
+          out = st.out with { conversions = st.out.conversions.push((id, res[2])) },
+        },
+      ),
+    }
+  },
+  #finishUnary(id, op) -> {
+    (vs1, arg) = pop_qty(st.vals);
+    match check_unary_op(st.env, op, arg, st.interner, unit_arena_span(arena, id)) {
+      #err(d) -> #err(d),
+      #ok(q) -> #ok(st with { vals = vs1.push(q) }),
+    }
+  },
+  #finishBinary(id, op) -> {
+    (vs1, rhs) = pop_qty(st.vals);
+    (vs2, lhs) = pop_qty(vs1);
+    match check_binary_op_plan(st.env, op, lhs, rhs, st.interner, unit_arena_span(arena, id)) {
+      #err(d) -> #err(d),
+      #ok(chk) -> {
+        next_ps = match chk.point_scale {
+          #none -> st.out.point_scales,
+          sc -> st.out.point_scales.push((id, sc)),
+        };
+        #ok(st with { vals = vs2.push(chk.ty), out = st.out with { point_scales = next_ps } })
+      },
+    }
+  },
+  other -> finish_op_or_call_step(st, arena, ctx, other),
+};

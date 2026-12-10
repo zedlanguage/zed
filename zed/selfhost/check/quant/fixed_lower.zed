@@ -1,0 +1,154 @@
+//! Strictly iterative AST-to-`FixedExpr` DAG lowering with lazy parameter seeding,
+//! block/branch/float/`abs`/`min`/`max` support, and topological root compaction (`design/04-05 §5`).
+//!
+//! Mirrors: crates/zed-check/src/quant/fixed_lower.rs
+
+import check.quant.ast_call_a.{QuantWalkCtx, quant_ctx_this_fixed};
+
+import check.quant.fixed_lower_a.{LowerState, LowerStep, push_pair_node, push_unary_node, sched_lower_expr};
+
+import check.quant.fixed_site.{ParamBound, collect_param_bounds};
+
+import check.quant.fixed_witness.{FixedExpr, compact_fixed_dag};
+
+import check.quant.parse_ty.{QuantCarrierType};
+
+import check.shared_s1.effects.{DeadBranchTable};
+
+import intern.interner.{SymId};
+
+import syntax.ast.ids.{ExprId};
+
+import types.quant.fixed.{fixed_spec_max_rat, fixed_spec_min_rat};
+
+/// Executes one popped `LowerStep` on [s1].
+///
+/// ## Params
+/// - [ctx]: Quant walk context.
+/// - [dead]: Dead branch table.
+/// - [s1]: Lowering state with step popped.
+/// - [step]: Popped step.
+///
+/// ## Returns
+/// Updated [LowerState].
+local step_lower_item(
+  ctx: QuantWalkCtx,
+  dead: DeadBranchTable,
+  s1: LowerState,
+  step: LowerStep,
+) -> LowerState = match step {
+  #eval(eid) -> sched_lower_expr(ctx, dead, s1, eid),
+  #pushNone -> s1 with { vals = s1.vals.push(#none) },
+  #bindLocal(sym) -> {
+    empty_vs: [int | #none] = [];
+    (vs1, v) = match s1.vals.pop() { #empty -> (empty_vs, #none), p -> p };
+    had = s1.locals.contains(sym.raw);
+    prev: int | #none = s1.locals.get(sym.raw) else #notFound -> #none;
+    s1 with { vals = vs1, locals = s1.locals.set(sym.raw, v), undo = s1.undo.push((sym.raw, prev, had)) }
+  },
+  #shadow(syms) -> loop i {
+    initial .cur = s1;
+    while i < syms.len;
+    sym = syms[i] else #outOfBounds -> SymId(raw: 0);
+    had = cur.locals.contains(sym.raw);
+    prev: int | #none = cur.locals.get(sym.raw) else #notFound -> #none;
+    cur' = cur with { locals = cur.locals.set(sym.raw, #none), undo = cur.undo.push((sym.raw, prev, had)) };
+  }.cur,
+  #exitScope(mark) -> loop {
+    initial .cur = s1;
+    while cur.undo.len > mark;
+    cur' = match cur.undo.pop() {
+      #empty -> cur,
+      up -> {
+        (sr, prev, had) = up[1];
+        loc1 = if had then cur.locals.set(sr, prev) else cur.locals.remove(sr);
+        cur with { locals = loc1, undo = up[0] }
+      },
+    };
+  }.cur,
+  #recordReturn -> {
+    empty_vs: [int | #none] = [];
+    (vs1, v) = match s1.vals.pop() { #empty -> (empty_vs, #none), p -> p };
+    match v {
+      #none -> s1 with { vals = vs1, unlowerable_return = true },
+      id -> s1 with { vals = vs1, return_nodes = s1.return_nodes.push(id) },
+    }
+  },
+  #unaryNeg -> push_unary_node(s1, false),
+  #absOp -> push_unary_node(s1, true),
+  #binary(op) -> match op {
+    #add -> push_pair_node(s1, 0),
+    #sub -> push_pair_node(s1, 1),
+    #mul -> push_pair_node(s1, 2),
+    _ -> {
+      empty_vs: [int | #none] = [];
+      (v1, _r) = match s1.vals.pop() { #empty -> (empty_vs, #none), p -> p };
+      (v2, _l) = match v1.pop() { #empty -> (empty_vs, #none), p -> p };
+      s1 with { vals = v2.push(#none) }
+    },
+  },
+  #minOp -> push_pair_node(s1, 3),
+  #maxOp -> push_pair_node(s1, 4),
+  #join -> push_pair_node(s1, 5),
+};
+
+/// Lowers a fixed-point body expression [body] iteratively into a compacted `[FixedExpr]` DAG.
+///
+/// ## Params
+/// - [ctx]: Quant walk context.
+/// - [dead]: Dead branch table.
+/// - [env_keys]: Known keys in [env].
+/// - [env]: Active carrier environment.
+/// - [body]: Root expression handle.
+///
+/// ## Returns
+/// Compacted `[FixedExpr]` or `#none` when unlowerable.
+lower_fixed_body_dag(
+  ctx: QuantWalkCtx,
+  dead: DeadBranchTable,
+  env_keys: [SymId],
+  env: Map(int, QuantCarrierType),
+  body: ExprId,
+) -> [FixedExpr] | #none {
+  pbounds = collect_param_bounds(ctx.typed, ctx.interner, ctx.fn_params, ctx.fn_param_tys, env_keys, env);
+  tbound: ParamBound | #none = match quant_ctx_this_fixed(ctx) {
+    #none -> #none,
+    fs -> ParamBound(name: "this", lo: fixed_spec_min_rat(fs), hi: fixed_spec_max_rat(fs), spec: fs),
+  };
+  init_st = LowerState(
+    nodes: [],
+    locals: Map(),
+    undo: [],
+    param_bounds: pbounds,
+    this_bound: tbound,
+    this_node: #none,
+    return_nodes: [],
+    unlowerable_return: false,
+    stack: [#eval(body)],
+    vals: [],
+  );
+  done = loop {
+    initial .st = init_st;
+    while st.stack.len > 0;
+    st' = match st.stack.pop() {
+      #empty -> st,
+      pair -> step_lower_item(ctx, dead, st with { stack = pair[0] }, pair[1]),
+    };
+  }.st;
+  if done.unlowerable_return { #none } else {
+    (_, tail_opt) = match done.vals.pop() { #empty -> ([], #none), p -> p };
+    roots = match tail_opt { #none -> done.return_nodes, t -> done.return_nodes.push(t) };
+    if roots.len == 0 { #none } else {
+      r0 = roots[0] else #outOfBounds -> 0;
+      joined = loop i {
+        initial .nds = done.nodes;
+        initial .rt = r0;
+        while i + 1 < roots.len;
+        nid = nds.len;
+        nds' = nds.push(#join(rt, roots[i + 1] else #outOfBounds -> 0));
+        rt' = nid;
+      };
+      compact_fixed_dag(joined.nds, joined.rt)
+    }
+  }
+}

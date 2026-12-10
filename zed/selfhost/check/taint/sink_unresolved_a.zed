@@ -1,0 +1,453 @@
+//! Unresolved/external higher-order sink/wrapper dispatch, canonical receiver/argument slot mapping, omitted
+//! parameter-default evaluation, and HOF callback contract/return evaluation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/sink_unresolved.rs
+
+import check.taint.env_arena_a.{MappedArgSlot, ResolvedCallArg, mapped_arg_slot_plain};
+
+import check.taint.hof_carry.{apply_captured_outer, lambda_param_key};
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_eq, taint_set_is_clean, taint_set_join};
+
+import check.taint.param_mask.{
+  outer_captures_empty,
+  outer_captures_join,
+  param_mask_bits,
+  param_mask_empty,
+  param_mask_is_empty,
+  param_mask_union,
+};
+
+import check.taint.sink_demand_a.{
+  check_target_param_slot,
+  map_labels_to_meta_indices,
+  map_sink_or_meta_slots,
+  record_and_report_sink,
+  sink_slot_demands_clean,
+  sink_slot_val,
+};
+
+import check.taint.sink_flow.{TaintBuilder, find_sink_decl_nid_by_name, taint_builder_node};
+
+import check.taint.sink_flow_a.{
+  CallableMeta,
+  TaintSummary,
+  sentinel_param_taint_info,
+  taint_node_key_str,
+  taint_summary_clean,
+  taint_summary_effective,
+};
+
+import check.taint.sink_nested.{collect_slot_fn_targets, collect_slot_sinks};
+
+import check.taint.sink_val.{resolve_pun_def};
+
+import check.taint.sinks_a.{
+  TaintSinkRule,
+  TaintViolation,
+  taint_config_find_sink,
+  taint_sink_rule_demands_clean_slot,
+};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Records observed argument taint [t] flowing into lambda [lam_eid] parameter [slot].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [lam_eid]: Lambda expression handle.
+/// - [slot]: Parameter index.
+/// - [t]: Observed argument taint.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+record_lambda_param_taint(
+  b: TaintBuilder,
+  lam_eid: ExprId,
+  slot: int,
+  t: TaintSet,
+) -> TaintBuilder = if taint_set_is_clean(t) { b } else {
+  k = lambda_param_key(lam_eid, slot);
+  prev = b.lambda_param_taint.get(k) else #notFound -> taint_set_clean();
+  joined = taint_set_join(prev, t);
+  if taint_set_eq(joined, prev) { b } else {
+    dirty = match b.node_idx.get(taint_node_key_str(#lambdaKey(lam_eid))) {
+      #notFound -> b.dirty_nodes,
+      lnid -> b.dirty_nodes.push(lnid),
+    };
+    b with { lambda_param_taint = b.lambda_param_taint.set(k, joined), dirty_nodes = dirty }
+  }
+};
+
+/// Evaluates an omitted parameter default node [dnid] against preceding [prev_vals] in
+/// `$O(\text{popcount})$`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [dnid]: Synthetic default node index.
+/// - [summaries]: Converged callable summaries.
+/// - [prev_vals]: Preceding parameter slot values.
+///
+/// ## Returns
+/// Evaluated [TaintVal].
+eval_omitted_param_default(
+  b: TaintBuilder,
+  dnid: int,
+  summaries: [TaintSummary],
+  prev_vals: [TaintVal],
+) -> TaintVal {
+  sum = summaries[dnid] else #outOfBounds -> taint_summary_clean();
+  ret_mask = b.node_ret_pmask[dnid] else #outOfBounds -> param_mask_empty();
+  base_val = if sum.is_sanitizer {
+    match sum.declared_return_taint { #none -> taint_set_clean(), t -> t }
+  } else { taint_summary_effective(sum) };
+  acc = if !sum.is_sanitizer && !param_mask_is_empty(ret_mask) {
+    bits = param_mask_bits(ret_mask);
+    loop i {
+      initial .val = base_val;
+      initial .pmask = param_mask_empty();
+      initial .outer = outer_captures_empty();
+      initial .in_sec = taint_set_clean();
+      while i < bits.len;
+      idx = bits[i] else #outOfBounds -> -1;
+      if idx >= 0 && idx < prev_vals.len {
+        pv = prev_vals[idx] else #outOfBounds -> taint_val_clean();
+        val' = taint_set_join(val, taint_val_effective(pv));
+        pmask' = param_mask_union(pmask, pv.param_mask);
+        outer' = outer_captures_join(outer, pv.outer);
+        in_sec' = taint_set_join(in_sec, pv.secret);
+      };
+    }
+  } else {
+    { val: base_val, pmask: param_mask_empty(), outer: outer_captures_empty(), in_sec: taint_set_clean() }
+  };
+  tv = TaintVal(
+    val: acc.val,
+    domain: sum.domain_taint,
+    secret: taint_set_join(sum.secret_taint, acc.in_sec),
+    param_mask: acc.pmask,
+    outer: acc.outer,
+  );
+  apply_captured_outer(b, dnid, tv)
+}
+
+/// Checks omitted parameter defaults of declared sink [decl_nid] against [rule]'s clean slots.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [rule]: Sink rule.
+/// - [decl_nid]: Optional declared sink node index.
+/// - [supplied_vals]: Supplied argument values indexed by parameter slot.
+/// - [skip]: Leading receiver skip count.
+/// - [slot_offset]: Starting positional slot offset.
+/// - [call_span]: Call expression span.
+/// - [summaries]: Converged callable summaries.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+check_omitted_sink_defaults(
+  b: TaintBuilder,
+  rule: TaintSinkRule,
+  decl_nid: int | #none,
+  supplied_vals: [TaintVal | #none],
+  skip: int,
+  slot_offset: int,
+  call_span: Span,
+  summaries: [TaintSummary],
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) = match decl_nid {
+  #none -> (b, violations),
+  nid -> {
+    meta = taint_builder_node(b, nid);
+    params = meta.params;
+    run = loop pidx {
+      initial .cur = b;
+      initial .vs = violations;
+      initial prev_vals: [TaintVal] = [];
+      while pidx < params.len;
+      p = params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+      sup_opt: TaintVal | #none = if pidx < supplied_vals.len {
+        supplied_vals[pidx] else #outOfBounds -> #none
+      } else { #none };
+      (c2, v2, pv_item) = match sup_opt {
+        #none -> if pidx < skip { (cur, vs, taint_val_clean()) } else {
+          match p.default_nid {
+            #none -> (cur, vs, taint_val_clean()),
+            dnid -> {
+              dtv = eval_omitted_param_default(cur, dnid, summaries, prev_vals);
+              slot = pidx - skip + slot_offset;
+              (cx, vx) = if sink_slot_demands_clean(rule, meta, cur.interner, slot, p.name, slot_offset) {
+                record_and_report_sink(cur, rule, slot, dtv, call_span, vs)
+              } else { (cur, vs) };
+              (cx, vx, dtv)
+            },
+          }
+        },
+        sv -> (cur, vs, sv),
+      };
+      cur' = c2;
+      vs' = v2;
+      prev_vals' = prev_vals.push(pv_item);
+    };
+    (run.cur, run.vs)
+  },
+};
+
+/// Checks a clean-only sink invoked through a higher-order callback slot.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [sink_name]: Sink name.
+/// - [labels]: Argument labels.
+/// - [resolved_args]: Resolved call arguments.
+/// - [call_span]: Call site span.
+/// - [summaries]: Converged callable summaries.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+check_hof_sink_call(
+  b: TaintBuilder,
+  sink_name: Utf8String,
+  labels: [SymId | #none],
+  resolved_args: [ResolvedCallArg],
+  call_span: Span,
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) = match taint_config_find_sink(b.config, sink_name, false) {
+  #none -> (b, violations),
+  rule -> {
+    decl_nid = find_sink_decl_nid_by_name(b, sink_name);
+    decl_meta: CallableMeta | #none = match decl_nid { #none -> #none, i -> taint_builder_node(b, i) };
+    plen = match decl_meta { #none -> 0, m -> m.params.len };
+    sup0 = loop i {
+      initial .s: [TaintVal | #none] = [];
+      while i < plen;
+      s' = s.push(#none);
+    }.s;
+    slots = map_sink_or_meta_slots(decl_meta, rule, b.interner, labels, 0);
+    run = loop k {
+      initial .cur = b;
+      initial .vs = violations;
+      initial .sup = sup0;
+      while k < resolved_args.len;
+      r = resolved_args[k]
+        else #outOfBounds -> ResolvedCallArg(
+          label: #none,
+          slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), call_span),
+        );
+      slot = slots[k] else #outOfBounds -> k;
+      sup1 = if slot >= 0 && slot < sup.len { sup.set(slot, r.slot.val) else #outOfBounds -> [] } else {
+        sup
+      };
+      (c2, v2) = if sink_slot_demands_clean(rule, decl_meta, cur.interner, slot, r.label, 0) {
+        (tv, sp) = sink_slot_val(cur, rule, r.slot.expr, r.slot.val, r.slot.span, expr_vals);
+        record_and_report_sink(cur, rule, slot, tv, sp, vs)
+      } else { (cur, vs) };
+      cur' = c2;
+      vs' = v2;
+      sup' = sup1;
+    };
+    check_omitted_sink_defaults(run.cur, rule, decl_nid, run.sup, 0, 0, call_span, summaries, run.vs)
+  },
+};
+
+/// Checks a resolved concrete HOF callback target's parameter sink/bound contracts.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [tid]: Target callable node index.
+/// - [labels]: Argument labels.
+/// - [resolved_args]: Resolved call arguments.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+check_hof_target_contract(
+  b: TaintBuilder,
+  tid: int,
+  labels: [SymId | #none],
+  resolved_args: [ResolvedCallArg],
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  meta = taint_builder_node(b, tid);
+  slot_indices = map_labels_to_meta_indices(meta, labels, 0);
+  lam_eid: ExprId | #none = match meta.key { #lambdaKey(e) -> e, _ -> #none };
+  is_lam = match lam_eid { #none -> false, _ -> true };
+  run = loop k {
+    initial .cur = b;
+    initial .vs = violations;
+    while k < resolved_args.len;
+    r = resolved_args[k]
+      else #outOfBounds -> ResolvedCallArg(
+        label: #none,
+        slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+      );
+    pidx = slot_indices[k] else #outOfBounds -> k;
+    c1 = match lam_eid {
+      #none -> cur,
+      le -> record_lambda_param_taint(cur, le, pidx, taint_val_effective(r.slot.val)),
+    };
+    (c2, v2) = check_target_param_slot(c1, tid, is_lam, pidx, r.slot.val, r.slot.span, vs);
+    cur' = c2;
+    vs' = v2;
+  };
+  (run.cur, run.vs)
+}
+
+/// Checks callable targets extracted from operand [i] against all other operands in [operands].
+///
+/// ## Params
+/// - [b0]: Taint builder.
+/// - [operands]: Unresolved HOF operand slots.
+/// - [i]: Callback operand index.
+/// - [op]: Callback operand slot.
+/// - [sinks]: Sink names already checked on [op].
+/// - [v0]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+local check_unresolved_hof_fn_targets(
+  b0: TaintBuilder,
+  operands: [MappedArgSlot],
+  i: int,
+  op: MappedArgSlot,
+  sinks: [Utf8String],
+  v0: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  fn_nodes = collect_slot_fn_targets(b0, op, []);
+  res = loop fi {
+    initial .c = b0;
+    initial .v = v0;
+    while fi < fn_nodes.len;
+    tid = fn_nodes[fi] else #outOfBounds -> -1;
+    tmeta = taint_builder_node(c, tid);
+    dup_sink = loop k {
+      initial .hit = false;
+      while k < sinks.len && !hit;
+      if (sinks[k] else #outOfBounds -> "") == tmeta.name {
+        hit' = true;
+      };
+    }.hit;
+    if !dup_sink {
+      lam_eid: ExprId | #none = match tmeta.key { #lambdaKey(e) -> e, _ -> #none };
+      is_lam = match lam_eid { #none -> false, _ -> true };
+      sub = loop j {
+        initial .cx = c;
+        initial .vx = v;
+        while j < operands.len;
+        if j != i {
+          other = operands[j] else #outOfBounds -> op;
+          inner = loop pidx {
+            initial .cy = cx;
+            initial .vy = vx;
+            while pidx < tmeta.params.len;
+            cz = match lam_eid {
+              #none -> cy,
+              le -> record_lambda_param_taint(cy, le, pidx, taint_val_effective(other.val)),
+            };
+            (cw, vw) = check_target_param_slot(cz, tid, is_lam, pidx, other.val, other.span, vy);
+            cy' = cw;
+            vy' = vw;
+          };
+          cx' = inner.cy;
+          vx' = inner.vy;
+        };
+      };
+      c' = sub.cx;
+      v' = sub.vx;
+    };
+  };
+  (res.c, res.v)
+}
+
+/// Conservatively checks sink and callable arguments passed to an unresolved HOF call site.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [receiver]: Optional `(recv_expr, recv_val)` pair.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+check_unresolved_hof_sink_args(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  receiver: (ExprId, TaintVal) | #none,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  ops0: [MappedArgSlot] = match receiver {
+    #none -> [],
+    r -> {
+      rsp = match arena_expr_span(b.ast, r[0]) { #none -> span_synthetic(), s -> s };
+      [mapped_arg_slot_plain(r[0], #none, r[1], rsp)]
+    },
+  };
+  def_ca = CallArg(label: #none, value: #none, span: span_synthetic());
+  operands = loop i {
+    initial .acc = ops0;
+    while i < args.len;
+    arg = args[i] else #outOfBounds -> def_ca;
+    av = arg_vals[i] else #outOfBounds -> taint_val_clean();
+    acc' = acc.push(
+      mapped_arg_slot_plain(arg.value, resolve_pun_def(b.resolved, call_eid, i, arg), av, arg.span),
+    );
+  }.acc;
+  def_op = mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic());
+  run = loop i {
+    initial .cur = b;
+    initial .vs = violations;
+    while i < operands.len;
+    op = operands[i] else #outOfBounds -> def_op;
+    sinks = collect_slot_sinks(cur, op, []);
+    s_step = loop si {
+      initial .c = cur;
+      initial .v = vs;
+      while si < sinks.len;
+      (c2, v2) = match taint_config_find_sink(c.config, sinks[si] else #outOfBounds -> "", false) {
+        #none -> (c, v),
+        rule -> if !taint_sink_rule_demands_clean_slot(rule, 0) { (c, v) } else {
+          sub = loop j {
+            initial .cx = c;
+            initial .vx = v;
+            while j < operands.len;
+            if j != i {
+              other = operands[j] else #outOfBounds -> op;
+              (tv, sp) = sink_slot_val(cx, rule, other.expr, other.val, other.span, expr_vals);
+              (cy, vy) = record_and_report_sink(cx, rule, 0, tv, sp, vx);
+              cx' = cy;
+              vx' = vy;
+            };
+          };
+          (sub.cx, sub.vx)
+        },
+      };
+      c' = c2;
+      v' = v2;
+    };
+    (c3, v3) = check_unresolved_hof_fn_targets(s_step.c, operands, i, op, sinks, s_step.v);
+    cur' = c3;
+    vs' = v3;
+  };
+  (run.cur, run.vs)
+}

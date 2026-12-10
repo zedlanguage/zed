@@ -1,0 +1,272 @@
+//! Deterministic reference-oracle verdicts for `@approx` results (`design/04-05 §4.1` rule 2): exact rational
+//! comparison `|v - y| <= absErr + relErr * |y|`, strict IEEE agreement at NaN, infinities, and signed zeros,
+//! IEEE 754 `totalOrder` keys, and canonical value-token decoding.
+//!
+//! Mirrors: crates/zed-check/src/approx/oracle.rs
+
+import check.approx.spec_a.{ApproxAnnotSpec, approx_spec_allowed_error};
+
+import check.shared_s1.error_bounds_a.{pow2_int};
+
+import check.shared_s1.rat_fmt.{nrat_or_zero};
+
+import num.int.{Int, int_add, int_from_zed, int_mul, int_neg, int_one, int_zero};
+
+import num.rat.{Rat, rat_abs, rat_cmp, rat_from_int, rat_is_zero, rat_neg, rat_new, rat_sub, rat_zero};
+
+/// Exact classification of a numeric value for oracle comparison.
+///
+/// ## Variants
+/// - [#finite(Rat)]: Finite non-zero exact rational value.
+/// - [#zero(bool)]: Signed zero (`negative`).
+/// - [#infinity(bool)]: Signed infinity (`negative`).
+/// - [#nan]: Not-a-number.
+type OracleValue = #finite(Rat) | #zero(bool) | #infinity(bool) | #nan;
+
+/// Wraps an exact rational reference (`0` becomes `+0.0`).
+///
+/// ## Params
+/// - [r]: Exact rational value.
+///
+/// ## Returns
+/// [OracleValue].
+oracle_value_from_rat(r: Rat) -> OracleValue = if rat_is_zero(r) then #zero(false) else #finite(r);
+
+/// Extracts the finite rational value from [v], or `#none` for infinity/NaN.
+///
+/// ## Params
+/// - [v]: Oracle value.
+///
+/// ## Returns
+/// `Rat` or `#none`.
+local oracle_finite_value(v: OracleValue) -> Rat | #none = match v {
+  #finite(r) -> r,
+  #zero(_) -> rat_zero(),
+  #infinity(_) -> #none,
+  #nan -> #none,
+};
+
+/// Oracle failure category.
+///
+/// ## Variants
+/// - [#budgetBreach]: `|v - y| > absErr + relErr * |y|`.
+/// - [#nanMismatch]: NaN mismatch.
+/// - [#infinityMismatch]: Signed infinity mismatch.
+/// - [#signedZeroMismatch]: Signed zero mismatch.
+/// - [#nonFiniteResult]: Finite exact result vs non-finite approximation.
+type OracleFailure = #budgetBreach
+  | #nanMismatch
+  | #infinityMismatch
+  | #signedZeroMismatch
+  | #nonFiniteResult;
+
+/// Verdict of comparing one approximate result against its exact reference.
+///
+/// ## Variants
+/// - [#pass(Rat, Rat)]: `(observed_error, allowed_error)`.
+/// - [#fail(OracleFailure, Rat | #none, Rat)]: `(failure, optional_observed_error, allowed_error)`.
+type ApproxOracleVerdict = #pass(Rat, Rat) | #fail(OracleFailure, Rat | #none, Rat);
+
+/// Returns `true` iff [v] is `#pass`.
+///
+/// ## Params
+/// - [v]: Oracle verdict.
+///
+/// ## Returns
+/// `true` on pass.
+approx_oracle_verdict_is_pass(v: ApproxOracleVerdict) -> bool = match v {
+  #pass(_, _) -> true,
+  #fail(_, _, _) -> false,
+};
+
+/// Decides `|approx - exact| <= absErr + relErr * |exact|` exactly over rationals, requiring strict IEEE
+/// agreement at NaN, infinities, and signed zeros (fail-closed).
+///
+/// ## Params
+/// - [approx]: Approximate result value.
+/// - [exact]: Exact reference value.
+/// - [spec]: Validated `@approx` contract.
+///
+/// ## Returns
+/// Exact [ApproxOracleVerdict].
+check_approx_oracle(
+  approx: OracleValue,
+  exact: OracleValue,
+  spec: ApproxAnnotSpec,
+) -> ApproxOracleVerdict = match exact {
+  #nan -> match approx { #nan -> #pass(rat_zero(), rat_zero()), _ -> #fail(#nanMismatch, #none, rat_zero()) },
+  #infinity(neg) -> match approx {
+    #infinity(n) -> if n == neg then #pass(rat_zero(), rat_zero()) else #fail(
+      #infinityMismatch,
+      #none,
+      rat_zero(),
+    ),
+    _ -> #fail(#infinityMismatch, #none, rat_zero()),
+  },
+  #zero(neg) -> match approx {
+    #zero(n) -> if n == neg then #pass(rat_zero(), rat_zero()) else #fail(
+      #signedZeroMismatch,
+      rat_zero(),
+      rat_zero(),
+    ),
+    _ -> {
+      obs: Rat | #none = match oracle_finite_value(approx) { #none -> #none, v -> rat_abs(v) };
+      #fail(#signedZeroMismatch, obs, rat_zero())
+    },
+  },
+  #finite(y) -> {
+    allowed = approx_spec_allowed_error(spec, y);
+    match oracle_finite_value(approx) {
+      #none -> #fail(#nonFiniteResult, #none, allowed),
+      v -> {
+        err = rat_abs(rat_sub(v, y));
+        match rat_cmp(err, allowed) { #gt -> #fail(#budgetBreach, err, allowed), _ -> #pass(err, allowed) }
+      },
+    }
+  },
+};
+
+/// IEEE 754 `totalOrder` key for 64-bit IEEE bit patterns (`-NaN < -inf < ... < -0 < +0 < ... < +NaN`).
+///
+/// ## Params
+/// - [bits]: Unsigned 64-bit IEEE binary64 representation (`0 <= bits < 2^64`).
+///
+/// ## Returns
+/// Monotone signed 64-bit `totalOrder` key.
+total_order_key_f64(bits: int) -> int {
+  sign_bit = shl(1, 63);
+  mag_mask = sign_bit - 1;
+  if bitAnd(bits, sign_bit) != 0 {
+    signed = bits - shl(1, 64);
+    bitXor(signed, mag_mask)
+  } else { bits }
+}
+
+/// IEEE 754 `totalOrder` key for 32-bit IEEE bit patterns.
+///
+/// ## Params
+/// - [bits]: Unsigned 32-bit IEEE binary32 representation (`0 <= bits < 2^32`).
+///
+/// ## Returns
+/// Monotone signed 32-bit `totalOrder` key.
+total_order_key_f32(bits: int) -> int {
+  sign_bit = shl(1, 31);
+  mag_mask = sign_bit - 1;
+  if bitAnd(bits, sign_bit) != 0 {
+    signed = bits - shl(1, 32);
+    bitXor(signed, mag_mask)
+  } else { bits }
+}
+
+/// Decodes IEEE binary64 bit pattern [bits] into an exact [OracleValue].
+///
+/// ## Params
+/// - [bits]: Unsigned 64-bit IEEE bit pattern.
+///
+/// ## Returns
+/// Exact [OracleValue].
+oracle_value_from_f64_bits(bits: int) -> OracleValue {
+  neg = bitAnd(shr(bits, 63), 1) != 0;
+  exp = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, 4503599627370495);
+  if exp == 2047 { if frac != 0 then #nan else #infinity(neg) } else if exp == 0 && frac == 0 {
+    #zero(neg)
+  } else {
+    (sig, shift) = if exp == 0 { (frac, -1074) } else { (frac + 4503599627370496, exp - 1075) };
+    r_pos = if shift >= 0 { rat_from_int(int_mul(int_from_zed(sig), pow2_int(shift))) } else {
+      nrat_or_zero(rat_new(int_from_zed(sig), pow2_int(0 - shift)))
+    };
+    #finite(if neg then rat_neg(r_pos) else r_pos)
+  }
+}
+
+/// Decodes IEEE binary32 bit pattern [bits] into an exact [OracleValue].
+///
+/// ## Params
+/// - [bits]: Unsigned 32-bit IEEE bit pattern.
+///
+/// ## Returns
+/// Exact [OracleValue].
+oracle_value_from_f32_bits(bits: int) -> OracleValue {
+  neg = bitAnd(shr(bits, 31), 1) != 0;
+  exp = bitAnd(shr(bits, 23), 255);
+  frac = bitAnd(bits, 8388607);
+  if exp == 255 { if frac != 0 then #nan else #infinity(neg) } else if exp == 0 && frac == 0 {
+    #zero(neg)
+  } else {
+    (sig, shift) = if exp == 0 { (frac, -149) } else { (frac + 8388608, exp - 150) };
+    r_pos = if shift >= 0 { rat_from_int(int_mul(int_from_zed(sig), pow2_int(shift))) } else {
+      nrat_or_zero(rat_new(int_from_zed(sig), pow2_int(0 - shift)))
+    };
+    #finite(if neg then rat_neg(r_pos) else r_pos)
+  }
+}
+
+/// Parses hexadecimal digits [hex] into a non-negative integer (`#none` on invalid char or empty).
+///
+/// ## Params
+/// - [hex]: Raw hexadecimal string.
+///
+/// ## Returns
+/// Non-negative integer or `#none`.
+local parse_hex_u64(hex: Utf8String) -> int | #none = if hex.byte_len == 0 || hex.byte_len > 16 {
+  #none
+} else {
+  scan = loop i {
+    initial .acc = 0;
+    initial .ok = true;
+    while i < hex.byte_len && ok;
+    b = hex.byte_at(i) else #outOfBounds -> 0;
+    d = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 {
+      b - 55
+    } else { -1 };
+    if d < 0 {
+      ok' = false;
+    } else {
+      acc' = acc * 16 + d;
+    };
+  };
+  if scan.ok then scan.acc else #none
+};
+
+/// Decodes a `zed-kernel` canonical scalar token (`f64:0x…`, `f32:0x…`, `int:…`).
+///
+/// ## Params
+/// - [token]: Canonical scalar token string.
+///
+/// ## Returns
+/// Exact [OracleValue] or `#none`.
+parse_canonical_float_token(token: Utf8String) -> OracleValue | #none {
+  t = token.trim;
+  n = t.byte_len;
+  if n > 6 && t.slice(0, 6) == "f64:0x" {
+    match parse_hex_u64(t.slice(6, n)) { #none -> #none, b -> oracle_value_from_f64_bits(b) }
+  } else if n > 6 && t.slice(0, 6) == "f32:0x" {
+    match parse_hex_u64(t.slice(6, n)) { #none -> #none, b -> oracle_value_from_f32_bits(b) }
+  } else if n > 4 && t.slice(0, 4) == "int:" {
+    raw = t.slice(4, n);
+    (neg, start) = if raw.byte_len > 0 && (raw.byte_at(0) else #outOfBounds -> 0) == 45 { (true, 1) } else {
+      (false, 0)
+    };
+    if start >= raw.byte_len { #none } else {
+      ten = int_from_zed(10);
+      scan = loop i {
+        initial idx = start;
+        initial .acc = int_zero();
+        initial .ok = true;
+        while idx < raw.byte_len && ok;
+        b = raw.byte_at(idx) else #outOfBounds -> 0;
+        if b >= 48 && b <= 57 {
+          acc' = int_add(int_mul(acc, ten), int_from_zed(b - 48));
+          idx' = idx + 1;
+        } else {
+          ok' = false;
+        };
+      };
+      if !scan.ok { #none } else {
+        v = if neg then int_neg(scan.acc) else scan.acc;
+        oracle_value_from_rat(rat_from_int(v))
+      }
+    }
+  } else { #none }
+}

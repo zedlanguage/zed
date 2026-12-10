@@ -1,0 +1,495 @@
+//! Exact lossless argument rescaling (`§4.7`), explicit `.to(t)` conversions (`§4.9`, `§4.10`, `§4.12.6`),
+//! and exact cross-unit comparisons (`§4.10.4`, `§4.11`, `§4.12.3`) with verified closed repair menus.
+//!
+//! Mirrors: crates/zed-check/src/unit_check/convert.rs
+
+import check.shared_s1.rat_fmt.{s1_ext_rat_to_string};
+
+import check.unit_check.model.{RescaleSite, attach_text_repairs, rescale_site_label, unit_env_resolve_text};
+
+import check.unit_check.model_a.{
+  QuantityType,
+  UnitCheckEnv,
+  e_unit_conversion_rejected,
+  e_unit_rescale_rejected,
+  qty_effective_unit,
+  qty_is_unitless,
+  unit_env_format_base,
+  unit_env_format_diag,
+};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{RepairOption, RepairSafety, TextEdit};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{
+  GradedUnit,
+  Unit,
+  graded_unit_strict,
+  unit_is_dimensionless_unkinded,
+  unit_is_log,
+  unit_is_point,
+  unit_one,
+};
+
+import domains.units_affine.cmp.{CrossUnitCmpPlan};
+
+import domains.units_affine.convert.{plan_implicit_rescale};
+
+import domains.units_affine.convert_apply.{apply_conversion};
+
+import domains.units_affine.convert_explicit.{plan_explicit_conversion};
+
+import domains.units_affine.convert_types.{ConversionPlan, ConversionTransform, RescalePlan};
+
+import domains.units_affine.types.{NumericKind, UnitsAffineError, nkind_name, opt_cval_none, opt_cval_some};
+
+import span.types.{Span};
+
+/// Result of a verified implicit lossless argument rescale (`§4.7`).
+///
+/// ## Fields
+/// - [plan]: Compiled rescaling plan.
+/// - [result]: Resulting quantity type after adopting/rescaling to target unit.
+struct CheckedRescale { plan: RescalePlan, result: QuantityType }
+
+/// Result of a verified explicit `.to(t)` conversion (`§4.9`, `§4.10`, `§4.12.6`).
+///
+/// ## Fields
+/// - [plan]: Compiled conversion plan.
+/// - [result]: Resulting quantity type (`assumed = false`).
+struct CheckedConversion { plan: ConversionPlan, result: QuantityType }
+
+/// Result of a verified exact cross-unit comparison (`§4.10.4`, `§4.11`, `§4.12.3`).
+///
+/// ## Fields
+/// - [plan]: Exact cross-unit comparison plan.
+/// - [folded_bool]: Compile-time boolean result when both operands are constant.
+struct CheckedComparison { plan: CrossUnitCmpPlan, folded_bool: bool | #none }
+
+/// Rescales static integer bounds `(lo, hi)` through an exact integer affine transform.
+///
+/// ## Params
+/// - [bounds]: Optional `(lo, hi)` bounds.
+/// - [transform]: Compiled `ConversionTransform`.
+///
+/// ## Returns
+/// Rescaled `(lo, hi)` bounds or `#none`.
+local rescale_int_bounds(bounds: (int, int) | #none, transform: ConversionTransform) -> (int, int)
+  | #none = match bounds {
+  #none -> #none,
+  pair -> match transform {
+    #identity -> pair,
+    #linear(tr) -> match tr {
+      #exactInt(se) -> {
+        (scale, offset) = se;
+        a = pair[0] * scale + offset;
+        b = pair[1] * scale + offset;
+        (min(a, b), max(a, b))
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+};
+
+/// Constructs an identity unitless [CheckedRescale] for [arg].
+///
+/// ## Params
+/// - [arg]: Argument quantity type.
+///
+/// ## Returns
+/// Unitless identity [CheckedRescale].
+local unitless_identity_rescale(arg: QuantityType) -> CheckedRescale {
+  copt = match arg.const_val { #none -> opt_cval_none(), v -> opt_cval_some(v) };
+  CheckedRescale(
+    plan: RescalePlan(
+      conversion: ConversionPlan(numeric_kind: arg.numeric, dst_unit: unit_one(), transform: #identity),
+      folded_const: copt,
+    ),
+    result: QuantityType(
+      numeric: arg.numeric,
+      unit: #none,
+      origin: #unitless,
+      written: #none,
+      const_val: arg.const_val,
+      int_bounds: arg.int_bounds,
+    ),
+  )
+}
+
+/// Checks rescaling [arg] into a unitless target site.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [arg]: Argument quantity type.
+/// - [site]: Target site kind.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedRescale)` or `#err(DiagDoc)`.
+local check_rescale_into_unitless(
+  env: UnitCheckEnv,
+  arg: QuantityType,
+  site: RescaleSite,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(CheckedRescale) | #err(DiagDoc) = match arg.unit {
+  #none -> #ok(unitless_identity_rescale(arg)),
+  src_g -> if !unit_is_dimensionless_unkinded(src_g.unit) {
+    src_diag = unit_env_format_diag(env, src_g.unit, interner);
+    src_base = unit_env_format_base(env, src_g.unit, interner);
+    d0 = diag_error(
+      e_unit_rescale_rejected(),
+      span,
+      rescale_site_label(site)
+        ++ " expects a unitless `"
+        ++ nkind_name(arg.numeric)
+        ++ "` value, found `"
+        ++ src_diag
+        ++ "`",
+    );
+    has_kind = match src_g.unit.kind { #none -> false, _ -> true };
+    d1 = if has_kind && src_g.unit.vec.entries.len == 0 {
+      diag_with_repair(
+        d0,
+        RepairOption(
+          description: "drop unit kind via `.to(\"1\")`",
+          edits: [TextEdit(span:, replacement: ".to(\"1\")")],
+          safety: #behaviorPreserving,
+        ),
+      )
+    } else {
+      d_a = diag_with_repair(
+        d0,
+        RepairOption(
+          description: "strip unit explicitly via `without units(\"" ++ src_base ++ "\")`",
+          edits: [TextEdit(span:, replacement: "without units(\"" ++ src_base ++ "\")")],
+          safety: #behaviorPreserving,
+        ),
+      );
+      diag_with_repair(
+        d_a,
+        RepairOption(
+          description: "declare target "
+            ++ rescale_site_label(site)
+            ++ " with `units(\""
+            ++ src_base
+            ++ "\")`",
+          edits: [TextEdit(span:, replacement: "with units(\"" ++ src_base ++ "\")")],
+          safety: #apiChanging,
+        ),
+      )
+    };
+    #err(d1)
+  } else { #ok(unitless_identity_rescale(arg)) },
+};
+
+/// Resolves comparison operand units applying `§4.6` `assumedUnits` adoption for unitless counterparts.
+///
+/// ## Params
+/// - [lhs]: Left quantity.
+/// - [rhs]: Right quantity.
+///
+/// ## Returns
+/// Pair `(lhs_unit, rhs_unit)`.
+resolve_cmp_units(lhs: QuantityType, rhs: QuantityType) -> (Unit, Unit) = match lhs.unit {
+  #none -> match rhs.unit {
+    #none -> (qty_effective_unit(lhs), qty_effective_unit(rhs)),
+    rg -> if rg.assumed && !unit_is_point(rg.unit) && !unit_is_log(rg.unit) { (rg.unit, rg.unit) } else {
+      (qty_effective_unit(lhs), qty_effective_unit(rhs))
+    },
+  },
+  lg -> match rhs.unit {
+    #none -> if lg.assumed && !unit_is_point(lg.unit) && !unit_is_log(lg.unit) { (lg.unit, lg.unit) } else {
+      (qty_effective_unit(lhs), qty_effective_unit(rhs))
+    },
+    _ -> (qty_effective_unit(lhs), qty_effective_unit(rhs)),
+  },
+};
+
+/// Converts a `UnitsAffineError` into a structured diagnostic with closed repair options.
+///
+/// Renders secondary affine conversion/point/log errors to `DiagDoc`.
+///
+/// ## Params
+/// - [code]: Diagnostic code string.
+/// - [err]: Domain affine error.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Structured `DiagDoc`.
+local affine_secondary_error_to_diag(
+  code: Utf8String,
+  err: UnitsAffineError,
+  span: Span,
+) -> DiagDoc = match err {
+  #irrationalConversion(p) -> {
+    (src, dst, factor_desc, repairs) = p;
+    attach_text_repairs(
+      diag_with_note(
+        diag_error(code, span, "irrational conversion from `" ++ src ++ "` to `" ++ dst ++ "`"),
+        "irrational conversion factor: `" ++ factor_desc ++ "`",
+      ),
+      span,
+      repairs,
+      #precisionOrOrderRelaxing,
+    )
+  },
+  #nonIntegerConversion(p) -> {
+    (src, dst, ratio, repairs) = p;
+    attach_text_repairs(
+      diag_with_note(
+        diag_error(code, span, "non-integer `int` conversion from `" ++ src ++ "` to `" ++ dst ++ "`"),
+        "exact ratio `"
+          ++ s1_ext_rat_to_string(ratio)
+          ++ "` is not an integer on `int` (only `bit -> B` rounds up)",
+      ),
+      span,
+      repairs,
+      #behaviorPreserving,
+    )
+  },
+  #pointUnitError(p) -> attach_text_repairs(
+    diag_error(code, span, "invalid point-unit `" ++ p[0] ++ "`: " ++ p[1]),
+    span,
+    p[2],
+    #behaviorPreserving,
+  ),
+  #crossUnitCmpError(p) -> attach_text_repairs(diag_error(code, span, p[0]), span, p[1], #behaviorPreserving),
+  #numericTypeMismatch(p) -> attach_text_repairs(
+    diag_error(
+      code,
+      span,
+      "numeric carrier mismatch: `" ++ nkind_name(p[0]) ++ "` vs `" ++ nkind_name(p[1]) ++ "`",
+    ),
+    span,
+    p[2],
+    #behaviorPreserving,
+  ),
+  #logUnitError(p) -> attach_text_repairs(
+    diag_error(code, span, "invalid logarithmic-unit `" ++ p[0] ++ "`: " ++ p[1]),
+    span,
+    p[2],
+    #behaviorPreserving,
+  ),
+  _ -> diag_error(code, span, "unit affine error"),
+};
+
+/// Translates a `UnitsAffineError` into a structured `DiagDoc` with code [code].
+///
+/// ## Params
+/// - [code]: Diagnostic code string.
+/// - [err]: Domain affine error.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Structured `DiagDoc`.
+affine_error_to_diag(code: Utf8String, err: UnitsAffineError, span: Span) -> DiagDoc = match err {
+  #incompatibleDimensions(p) -> {
+    (src, dst, missing_ratio) = p;
+    diag_with_note(
+      diag_error(code, span, "incompatible unit dimensions: `" ++ src ++ "` vs `" ++ dst ++ "`"),
+      "source `"
+        ++ src
+        ++ "` and target `"
+        ++ dst
+        ++ "` differ by base dimension factor `"
+        ++ missing_ratio
+        ++ "`",
+    )
+  },
+  #lossyImplicitRescale(p) -> {
+    (src, dst, repairs) = p;
+    attach_text_repairs(
+      diag_with_note(
+        diag_error(code, span, "lossy implicit unit rescale from `" ++ src ++ "` to `" ++ dst ++ "`"),
+        "implicit argument rescaling is permitted only when exact and lossless (§4.7)",
+      ),
+      span,
+      repairs,
+      #precisionOrOrderRelaxing,
+    )
+  },
+  #implicitKindChange(p) -> {
+    (src, dst, repairs) = p;
+    attach_text_repairs(
+      diag_error(code, span, "cannot implicitly change unit kind from `" ++ src ++ "` to `" ++ dst ++ "`"),
+      span,
+      repairs,
+      #behaviorPreserving,
+    )
+  },
+  #implicitIntoPointUnit(p) -> {
+    (src, dst, repairs) = p;
+    attach_text_repairs(
+      diag_error(
+        code,
+        span,
+        "cannot implicitly rescale non-point `" ++ src ++ "` into point unit `" ++ dst ++ "`",
+      ),
+      span,
+      repairs,
+      #behaviorPreserving,
+    )
+  },
+  #unitlessToStrictUnits(p) -> {
+    (dst, repairs) = p;
+    base = diag_error(code, span, "unitless argument passed to strict `units(\"" ++ dst ++ "\")` parameter");
+    loop i {
+      initial .cur = base;
+      while i < repairs.len;
+      r = repairs[i] else #outOfBounds -> "";
+      safety: RepairSafety = if i == 0 then #apiChanging else #behaviorPreserving;
+      cur' = diag_with_repair(
+        cur,
+        RepairOption(description: "use `" ++ r ++ "`", edits: [TextEdit(span:, replacement: r)], safety:),
+      );
+    }.cur
+  },
+  #unitVariableRescaleForbidden -> diag_with_note(
+    diag_error(code, span, "unit-variable parameter cannot implicitly rescale"),
+    "a parameter whose unit is a polymorphic unit variable never implicitly rescales (§4.7)",
+  ),
+  other -> affine_secondary_error_to_diag(code, other, span),
+};
+
+/// Checks exact lossless implicit argument rescaling (`§4.7`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [arg]: Argument quantity type.
+/// - [target_unit]: Optional expected parameter/field unit.
+/// - [target_numeric]: Expected scalar numeric kind.
+/// - [target_is_unit_var]: `true` when target unit is a polymorphic unit variable.
+/// - [site]: Target rescaling site.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedRescale)` or `#err(DiagDoc)`.
+check_arg_rescale(
+  env: UnitCheckEnv,
+  arg: QuantityType,
+  target_unit: GradedUnit | #none,
+  target_numeric: NumericKind,
+  target_is_unit_var: bool,
+  site: RescaleSite,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(CheckedRescale) | #err(DiagDoc) = if arg.numeric != target_numeric {
+  #err(
+    diag_with_repair(
+      diag_error(
+        e_unit_rescale_rejected(),
+        span,
+        rescale_site_label(site)
+          ++ " numeric type mismatch: expected `"
+          ++ nkind_name(target_numeric)
+          ++ "`, found `"
+          ++ nkind_name(arg.numeric)
+          ++ "`",
+      ),
+      RepairOption(
+        description: "cast argument to `" ++ nkind_name(target_numeric) ++ "`",
+        edits: [TextEdit(span:, replacement: nkind_name(target_numeric) ++ "(arg)")],
+        safety: #behaviorPreserving,
+      ),
+    ),
+  )
+} else {
+  match target_unit {
+    #none -> check_rescale_into_unitless(env, arg, site, interner, span),
+    dst_graded -> {
+      src_unit = qty_effective_unit(arg);
+      allow_assumed = qty_is_unitless(arg) && dst_graded.assumed;
+      copt = match arg.const_val { #none -> opt_cval_none(), v -> opt_cval_some(v) };
+      match plan_implicit_rescale(
+        env.registry,
+        interner,
+        src_unit,
+        dst_graded.unit,
+        arg.numeric,
+        copt,
+        allow_assumed,
+        target_is_unit_var,
+      ) {
+        #err(err) -> #err(affine_error_to_diag(e_unit_rescale_rejected(), err, span)),
+        #ok(plan) -> {
+          scaled_bounds = rescale_int_bounds(arg.int_bounds, plan.conversion.transform);
+          fc = if qty_is_unitless(arg) && dst_graded.assumed { arg.const_val } else if plan.folded_const.has {
+            plan.folded_const.val
+          } else { #none };
+          result = QuantityType(
+            numeric: target_numeric,
+            unit: graded_unit_strict(dst_graded.unit),
+            origin: #derived,
+            written: #none,
+            const_val: fc,
+            int_bounds: scaled_bounds,
+          );
+          #ok(CheckedRescale(plan:, result:))
+        },
+      }
+    },
+  }
+};
+
+/// Checks an explicit `.to(target_text)` conversion (`§4.9`, `§4.10`, `§4.12.6`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [src]: Source quantity type.
+/// - [target_text]: Compile-time target `UnitText`.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, CheckedConversion))` or `#err(DiagDoc)`.
+check_explicit_to(
+  env: UnitCheckEnv,
+  src: QuantityType,
+  target_text: Utf8String,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((UnitCheckEnv, StringInterner, CheckedConversion)) | #err(DiagDoc) = match unit_env_resolve_text(
+  env,
+  target_text,
+  interner,
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok(res) -> {
+    (env1, it1, dst_unit) = res;
+    src_unit = qty_effective_unit(src);
+    match plan_explicit_conversion(env1.registry, it1, src_unit, dst_unit, src.numeric) {
+      #err(err) -> #err(affine_error_to_diag(e_unit_conversion_rejected(), err, span)),
+      #ok(plan) -> {
+        folded = match src.const_val {
+          #none -> #ok(#none),
+          cv -> match apply_conversion(plan, cv) {
+            #ok(val) -> #ok(val),
+            #err(err) -> #err(affine_error_to_diag(e_unit_conversion_rejected(), err, span)),
+          },
+        };
+        match folded {
+          #err(d) -> #err(d),
+          #ok(fc) -> {
+            result = QuantityType(
+              numeric: src.numeric,
+              unit: graded_unit_strict(dst_unit),
+              origin: #written,
+              written: target_text,
+              const_val: fc,
+              int_bounds: #none,
+            );
+            #ok((env1, it1, CheckedConversion(plan:, result:)))
+          },
+        }
+      },
+    }
+  },
+};

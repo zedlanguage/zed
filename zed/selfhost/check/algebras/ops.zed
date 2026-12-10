@@ -1,0 +1,103 @@
+//! Division-algebra binary/unary operator and whole-algebra physical-unit grading checks (`§8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras/ops.rs
+
+import check.algebras.model.{
+  AlgebraType,
+  AlgebraUnaryOp,
+  div_alg_display,
+  e_alg_invalid_op,
+  scalar_carrier_display,
+  scalar_carrier_is_float,
+  scalar_carrier_supports_div,
+};
+
+import check.algebras.ops_a.{normalize_algebra_unit};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.ext_rat.{rat_from_int};
+
+import domains.units.types.{Unit, unit_linear};
+
+import domains.units.vec.{uvec_div, uvec_is_one, uvec_one, uvec_pow};
+
+import span.types.{Span};
+
+/// Checks a unary operation (`-`, `conj`, `re`, `im`, `abs`, `normSq`, `inv`) on a division algebra (`§8.1`).
+///
+/// ## Params
+/// - [op]: Unary operator.
+/// - [arg]: Operand algebra type.
+/// - [env]: Unit checking environment.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(AlgebraType)` or `#err(DiagDoc)`.
+check_algebra_unary(
+  op: AlgebraUnaryOp,
+  arg: AlgebraType,
+  env: UnitCheckEnv,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(AlgebraType) | #err(DiagDoc) = match normalize_algebra_unit(arg.unit, env, interner, span) {
+  #err(d) -> #err(d),
+  #ok(u) -> match op {
+    #neg -> #ok(AlgebraType(kind: arg.kind, carrier: arg.carrier, unit: u)),
+    #conj -> #ok(AlgebraType(kind: arg.kind, carrier: arg.carrier, unit: u)),
+    #re -> #ok(AlgebraType(kind: #real, carrier: arg.carrier, unit: u)),
+    #im -> #ok(AlgebraType(kind: #real, carrier: arg.carrier, unit: u)),
+    #abs -> if !scalar_carrier_is_float(arg.carrier) && arg.kind != #real {
+      #err(
+        diag_with_note(
+          diag_error(
+            e_alg_invalid_op(),
+            span,
+            "`abs` on `"
+              ++ div_alg_display(arg.kind)
+              ++ "` requires a float carrier, found `"
+              ++ scalar_carrier_display(arg.carrier)
+              ++ "`",
+          ),
+          "use `normSq(x)` for exact `int`/`rat` squared norm",
+        ),
+      )
+    } else { #ok(AlgebraType(kind: #real, carrier: arg.carrier, unit: u)) },
+    #normSq -> {
+      sq_u: Unit | #none = match u {
+        #none -> #none,
+        unit -> {
+          v = uvec_pow(unit.vec, rat_from_int(2));
+          if uvec_is_one(v) then #none else unit_linear(v, #none)
+        },
+      };
+      #ok(AlgebraType(kind: #real, carrier: arg.carrier, unit: sq_u))
+    },
+    #inv -> if !scalar_carrier_supports_div(arg.carrier) {
+      #err(
+        diag_with_note(
+          diag_error(
+            e_alg_invalid_op(),
+            span,
+            "`inv` requires `rat` or float carrier, found `int` on `" ++ div_alg_display(arg.kind) ++ "`",
+          ),
+          "convert the carrier to `rat` or `f64` before inverting",
+        ),
+      )
+    } else {
+      inv_u: Unit | #none = match u {
+        #none -> #none,
+        unit -> {
+          v = uvec_div(uvec_one(), unit.vec);
+          if uvec_is_one(v) then #none else unit_linear(v, #none)
+        },
+      };
+      #ok(AlgebraType(kind: arg.kind, carrier: arg.carrier, unit: inv_u))
+    },
+  },
+};

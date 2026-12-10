@@ -1,0 +1,83 @@
+//! Frontend numeric carrier, `@approx` error-bound specification, lowered DAG bridge to `verify.fptaylor`,
+//! and fixed-point exact-constant checks shared by `approx`, `inexact`, and `quant`.
+//!
+//! Imports `verify.fptaylor`, `num.int`, `num.rat`, `syntax.ast`, `diag.model`, and `span.types` directly
+//! with zero shadow copies (`PortCaps = []`).
+
+import check.shared_s1.error_bounds_a.{CheckedApproxSite, ErrorBoundRefusal};
+
+import num.error.{int_dec_str};
+
+import num.rat.{Rat, rat_is_negative, rat_is_zero};
+
+import span.types.{Span};
+
+import verify.fptaylor.{
+  ErrorBudget,
+  FpFormat,
+  FpTaylorDag,
+  fp_node_new,
+  fp_taylor_dag_new,
+  fp_taylor_dag_push,
+  verify_fptaylor_dag,
+};
+
+import verify.fptaylor.interval_base.{rat_iv_new};
+
+import verify.fptaylor.model.{FpInputOp};
+
+/// Verifies a lowered `FpTaylorDag` against [budget] via `verify.fptaylor.verify_fptaylor_dag`.
+///
+/// ## Params
+/// - [dag]: Lowered expression DAG.
+/// - [budget]: Declared error budget.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedApproxSite)` or `#err(ErrorBoundRefusal)`.
+check_lowered_dag(dag: FpTaylorDag, budget: ErrorBudget, span: Span) -> #ok(CheckedApproxSite)
+  | #err(ErrorBoundRefusal) = match verify_fptaylor_dag(dag, budget) {
+  #ok(rep) -> #ok(CheckedApproxSite(total_abs_error: rep.total_abs_error, node_count: dag.nodes.len)),
+  #err(e) -> match e {
+    #invalidParameter(ip) -> #err(#invalidBudget(span, ip.reason)),
+    #divisionByZero(dz) -> #err(#singularity(span, "division by zero at node#" ++ int_dec_str(dz.node))),
+    #domainViolation(dv) -> #err(
+      #singularity(span, dv.op ++ " domain violation at node#" ++ int_dec_str(dv.node)),
+    ),
+    #derivativeSingularity(ds) -> #err(
+      #singularity(span, ds.op ++ " derivative singularity at node#" ++ int_dec_str(ds.node)),
+    ),
+    #budgetExceeded(_) -> #err(#budgetExceeded(span, "proved Taylor error exceeds `@approx` budget")),
+    #fixedOverflow(fo) -> #err(#fixedOverflow(span, "fixed-point overflow at node#" ++ int_dec_str(fo.node))),
+    #fixedSynthesisFailed(_) -> #err(
+      #fixedOverflow(span, "auto-integerization into `Fixed` failed for requested budget"),
+    ),
+    _ -> #err(#unsupportedExpr(span, "symbolic Taylor verification failed")),
+  },
+};
+
+/// Builds a trivial verified single-input `FpTaylorDag` helper to confirm `verify.fptaylor` wiring.
+///
+/// ## Params
+/// - [lo]: Lower bound.
+/// - [hi]: Upper bound.
+/// - [fmt]: Target `FpFormat`.
+///
+/// ## Returns
+/// Single-node `FpTaylorDag` or `#none` when `lo > hi`.
+make_singleton_dag(lo: Rat, hi: Rat, fmt: FpFormat) -> FpTaylorDag | #none = match rat_iv_new(lo, hi) {
+  #none -> #none,
+  #some(iv) -> {
+    d0 = fp_taylor_dag_new();
+    fp_taylor_dag_push(d0, fp_node_new(#opInput(FpInputOp(index: 0, domain: iv)), fmt)).dag
+  },
+};
+
+/// Returns `true` iff exact rational [r] is strictly positive (`r > 0`).
+///
+/// ## Params
+/// - [r]: Rational value.
+///
+/// ## Returns
+/// `!rat_is_zero(r) && !rat_is_negative(r)`.
+rat_is_strictly_pos(r: Rat) -> bool = !rat_is_zero(r) && !rat_is_negative(r);

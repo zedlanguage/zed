@@ -1,0 +1,205 @@
+//! Call and facet-attachment handlers backing `algebras.ast_check_expr`.
+//!
+//! Mirrors: crates/zed-check/src/algebras/ast_check_calls.rs
+
+import check.algebras.ast_check_calls_a.{
+  finish_ctor_call,
+  finish_elem_call,
+  finish_exact_int_call,
+  finish_unary_call,
+};
+
+import check.algebras.ast_check_walk_a.{AstBindingType, ExprEvalCtx, ctx_push_resolved};
+
+import check.algebras.elem_ops_a.{elem_fn_arity, elem_fn_from_name};
+
+import check.algebras.int_ops.{exact_int_op_arity, exact_int_op_from_name};
+
+import check.algebras.laws.{check_reassociation_allowed, check_reduction_op};
+
+import check.algebras.model.{ReductionKind, ReductionOp, alg_type_with_unit};
+
+import check.algebras.ops_a.{normalize_algebra_unit};
+
+import check.unit_check.model.{unit_env_resolve_text};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+///
+/// ## Params
+/// - [ctx1]: Evaluator context with args popped.
+/// - [eid]: Call expression handle.
+/// - [name]: Callee name.
+/// - [args]: Popped argument types.
+/// - [shadowed]: Shadowed user-function return type, if any.
+/// - [has_shadow]: `true` when user function shadows [name] at `args.len`.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+local finish_fallback_call(
+  ctx1: ExprEvalCtx,
+  eid: ExprId,
+  name: Utf8String,
+  args: [AstBindingType | #none],
+  shadowed: AstBindingType | #none,
+  has_shadow: bool,
+  span: Span,
+) -> ExprEvalCtx {
+  push_shadow = () -> match shadowed {
+    #none -> ctx1 with { vals = ctx1.vals.push(#none) },
+    ret -> ctx_push_resolved(ctx1, eid, ret),
+  };
+  match exact_int_op_from_name(name) {
+    #none -> match elem_fn_from_name(name) {
+      #none -> push_shadow(),
+      efn -> if args.len == elem_fn_arity(efn) || !has_shadow {
+        finish_elem_call(ctx1, eid, efn, args, span)
+      } else { push_shadow() },
+    },
+    op -> if args.len == exact_int_op_arity(op) || !has_shadow {
+      finish_exact_int_call(ctx1, eid, op, args, span)
+    } else { push_shadow() },
+  }
+}
+
+/// Dispatches one call expression finishing step on [ctx].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Call expression handle.
+/// - [callee_sym]: Optional callee symbol.
+/// - [name]: Callee text.
+/// - [arg_count]: Number of popped arguments.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`. Finishes exact-int, elementary, or shadowed user-function call dispatch.
+finish_call(
+  ctx: ExprEvalCtx,
+  eid: ExprId,
+  callee_sym: SymId | #none,
+  name: Utf8String,
+  arg_count: int,
+  span: Span,
+) -> ExprEvalCtx {
+  start = if arg_count >= ctx.vals.len then 0 else ctx.vals.len - arg_count;
+  rest = ctx.vals.slice(0, start);
+  args = ctx.vals.slice(start, ctx.vals.len);
+  ctx1 = ctx with { vals = rest };
+  shadowed: AstBindingType | #none = match callee_sym {
+    #none -> #none,
+    sym -> ctx1.fn_rets.get((sym.raw, args.len)) else #notFound -> #none,
+  };
+  has_shadow = match callee_sym { #none -> false, sym -> ctx1.fn_rets.contains((sym.raw, args.len)) };
+  if name == "complex" || name == "quat" || name == "quat4" || name == "oct" || name == "oct8" {
+    finish_ctor_call(ctx1, eid, name, args, span)
+  } else if name == "conj"
+    || name == "normSq"
+    || name == "abs"
+    || name == "alg_abs"
+    || name == "inv"
+    || name == "re"
+    || name == "im" { finish_unary_call(ctx1, eid, name, args, span) } else if name == "foldl"
+    || name == "foldr" {
+    a0 = args[0] else #outOfBounds -> #none;
+    match a0 {
+      #array(elem, _) -> {
+        rk: ReductionKind = if name == "foldl" then #orderedFoldL else #orderedFoldR;
+        dec = match check_reduction_op(elem, rk, #mul, false, span) {
+          #ok(d) -> d,
+          #err(_) -> #sequentialFoldOnly,
+        };
+        ctx_push_resolved(
+          ctx1 with {
+            report = ctx1.report with { reduction_decisions = ctx1.report.reduction_decisions.set(eid, dec) },
+          },
+          eid,
+          #algebra(elem, #none),
+        )
+      },
+      _ -> ctx1 with { vals = ctx1.vals.push(#none) },
+    }
+  } else if name == "reassociate_add" || name == "reassociate_mul" {
+    a0 = args[0] else #outOfBounds -> #none;
+    match a0 {
+      #algebra(ty, _) -> {
+        rop: ReductionOp = if name == "reassociate_add" then #add else #mul;
+        match check_reassociation_allowed(ty, rop, false, span) {
+          #ok -> ctx_push_resolved(ctx1, eid, #algebra(ty, #none)),
+          #err(d) -> ctx1 with {
+            report = ctx1.report with { diagnostics = ctx1.report.diagnostics.push(d) },
+            vals = ctx1.vals.push(#none),
+          },
+        }
+      },
+      _ -> ctx1 with { vals = ctx1.vals.push(#none) },
+    }
+  } else { finish_fallback_call(ctx1, eid, name, args, shadowed, has_shadow, span) }
+}
+
+/// Finishes `expr with facet(...)` for `units`/`assumedUnits` and `laws: #reals`.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Expression handle.
+/// - [facet_name]: Facet name.
+/// - [unit_text]: Optional string unit text.
+/// - [has_reals_law]: `true` when `laws(#reals)` was written.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+finish_with_facet(
+  ctx: ExprEvalCtx,
+  eid: ExprId,
+  facet_name: Utf8String,
+  unit_text: Utf8String | #none,
+  has_reals_law: bool,
+  span: Span,
+) -> ExprEvalCtx {
+  empty_vals: [AstBindingType | #none] = [];
+  (vs1, inner) = match ctx.vals.pop() { #empty -> (empty_vals, #none), pair -> pair };
+  ctx1 = ctx with { vals = vs1 };
+  match inner {
+    #algebra(ty, iv) -> if (facet_name == "units" || facet_name == "assumedUnits")
+      && match unit_text { #none -> false, _ -> true } {
+      txt = match unit_text { #none -> "", s -> s };
+      match unit_env_resolve_text(ctx1.env, txt, ctx1.unit_it, span) {
+        #err(d) -> ctx1 with {
+          report = ctx1.report with { diagnostics = ctx1.report.diagnostics.push(d) },
+          vals = ctx1.vals.push(#none),
+        },
+        #ok(r) -> {
+          ctx2 = ctx1 with { env = r[0], unit_it = r[1] };
+          if ty.kind == #real {
+            ctx_push_resolved(ctx2, eid, #algebra(alg_type_with_unit(ty, r[2]), iv))
+          } else {
+            match normalize_algebra_unit(r[2], ctx2.env, ctx2.unit_it, span) {
+              #ok(norm) -> ctx_push_resolved(ctx2, eid, #algebra(alg_type_with_unit(ty, norm), iv)),
+              #err(d) -> ctx2 with {
+                report = ctx2.report with { diagnostics = ctx2.report.diagnostics.push(d) },
+                vals = ctx2.vals.push(#none),
+              },
+            }
+          }
+        },
+      }
+    } else {
+      ctx2 = if has_reals_law {
+        match check_reassociation_allowed(ty, #add, true, span) {
+          #ok -> ctx1,
+          #err(d) -> ctx1 with {
+            report = ctx1.report with { diagnostics = ctx1.report.diagnostics.push(d) },
+          },
+        }
+      } else { ctx1 };
+      ctx_push_resolved(ctx2, eid, #algebra(ty, iv))
+    },
+    _ -> ctx1 with { vals = ctx1.vals.push(inner) },
+  }
+}

@@ -1,0 +1,288 @@
+//! Power, reduction, and array-literal finishing helpers backing `algebras.ast_check_expr`.
+//!
+//! Mirrors: crates/zed-check/src/algebras/ast_check_ops.rs
+
+import check.algebras.ast_check_walk_a.{
+  AstBindingType,
+  ExprEvalCtx,
+  binding_as_algebra,
+  ctx_push_resolved,
+  ctx_record_alg_result,
+};
+
+import check.algebras.elem_ops.{check_elementary_call};
+
+import check.algebras.laws.{check_reduction_op};
+
+import check.algebras.model.{
+  AlgebraType,
+  ReductionOp,
+  div_alg_display,
+  e_alg_invalid_op,
+  e_alg_unit_mismatch,
+  scalar_carrier_display,
+  scalar_carrier_is_float,
+  scalar_carrier_supports_div,
+};
+
+import check.algebras.ops_a.{check_algebra_binary, fmt_opt_unit, normalize_algebra_unit};
+
+import check.shared_s1.lit.{eval_const_small_int};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.interval.{Interval, iv_lo};
+
+import intern.interner as ast_it_m;
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Finishes exponentiation `lhs ^ rhs` for constant integer, float, or runtime integer exponents.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [eid]: Power expression handle.
+/// - [lt]: Left algebra type.
+/// - [l_iv]: Left optional static interval.
+/// - [rhs]: Optional right binding type.
+/// - [rhs_id]: Right expression handle.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+finish_pow(
+  ctx: ExprEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  eid: ExprId,
+  lt: AlgebraType,
+  l_iv: Interval | #none,
+  rhs: AstBindingType | #none,
+  rhs_id: ExprId,
+  span: Span,
+) -> ExprEvalCtx = match rhs {
+  #algebra(rt, r_iv) -> match normalize_algebra_unit(rt.unit, ctx.env, ctx.unit_it, span) {
+    #err(d) -> ctx with {
+      report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+      vals = ctx.vals.push(#none),
+    },
+    #ok(ru) -> match ru {
+      #none -> {
+        const_exp = if rt.kind == #real && rt.carrier == #int {
+          eval_const_small_int(ast, ast_it, rhs_id)
+        } else { #none };
+        match const_exp {
+          #none -> finish_runtime_pow(ctx, eid, lt, l_iv, rt, r_iv, span),
+          exp -> ctx_record_alg_result(
+            ctx,
+            eid,
+            check_algebra_binary(#powInt(exp), lt, rt, ctx.env, ctx.unit_it, span),
+          ),
+        }
+      },
+      _ -> {
+        d = diag_error(
+          e_alg_unit_mismatch(),
+          span,
+          "power exponent must be dimensionless `1`, found `"
+            ++ fmt_opt_unit(ru, ctx.env, ctx.unit_it)
+            ++ "`",
+        );
+        ctx with {
+          report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+          vals = ctx.vals.push(#none),
+        }
+      },
+    },
+  },
+  _ -> ctx with { vals = ctx.vals.push(#none) },
+};
+
+/// Finishes runtime exponentiation (float `pow` or non-negative integer exponent).
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Expression handle.
+/// - [lt]: Left algebra type.
+/// - [l_iv]: Left optional interval.
+/// - [rt]: Right algebra type.
+/// - [r_iv]: Right optional interval.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+local finish_runtime_pow(
+  ctx: ExprEvalCtx,
+  eid: ExprId,
+  lt: AlgebraType,
+  l_iv: Interval | #none,
+  rt: AlgebraType,
+  r_iv: Interval | #none,
+  span: Span,
+) -> ExprEvalCtx = if lt.kind == #real
+  && scalar_carrier_is_float(lt.carrier)
+  && scalar_carrier_is_float(rt.carrier) {
+  res = match check_elementary_call(#pow, [lt, rt], [l_iv, r_iv], ctx.env, ctx.unit_it, span) {
+    #ok(r) -> #ok(r.ty),
+    #err(d) -> #err(d),
+  };
+  ctx_record_alg_result(ctx, eid, res)
+} else if rt.kind != #real || rt.carrier != #int {
+  d = diag_error(
+    e_alg_invalid_op(),
+    span,
+    "power exponent on `"
+      ++ div_alg_display(lt.kind)
+      ++ "` must be scalar `int`, found `"
+      ++ div_alg_display(rt.kind)
+      ++ "` ("
+      ++ scalar_carrier_display(rt.carrier)
+      ++ ")",
+  );
+  ctx with {
+    report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+    vals = ctx.vals.push(#none),
+  }
+} else {
+  match normalize_algebra_unit(lt.unit, ctx.env, ctx.unit_it, span) {
+    #err(d) -> ctx with {
+      report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+      vals = ctx.vals.push(#none),
+    },
+    #ok(lu) -> match lu {
+      #none -> {
+        nonneg = match r_iv { #none -> false, iv -> match iv_lo(iv) { #finite(v) -> v >= 0, _ -> false } };
+        if !scalar_carrier_supports_div(lt.carrier) && !nonneg {
+          d = diag_error(
+            e_alg_invalid_op(),
+            span,
+            "potentially negative runtime integer exponent requires `rat` or float carrier, not `int`",
+          );
+          ctx with {
+            report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+            vals = ctx.vals.push(#none),
+          }
+        } else {
+          ctx_push_resolved(
+            ctx,
+            eid,
+            #algebra(AlgebraType(kind: lt.kind, carrier: lt.carrier, unit: #none), #none),
+          )
+        }
+      },
+      _ -> {
+        d = diag_error(
+          e_alg_unit_mismatch(),
+          span,
+          "runtime exponent requires dimensionless base `1`, found `"
+            ++ fmt_opt_unit(lu, ctx.env, ctx.unit_it)
+            ++ "`",
+        );
+        ctx with {
+          report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+          vals = ctx.vals.push(#none),
+        }
+      },
+    },
+  }
+};
+
+/// Finishes `xs >< (+)` / `xs >< (*)` reduction ordering verification.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [eid]: Reduction expression handle.
+/// - [lhs]: Left operand binding type.
+/// - [rhs_id]: Operator expression handle.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+finish_reduce(
+  ctx: ExprEvalCtx,
+  ast: AstArena,
+  eid: ExprId,
+  lhs: AstBindingType | #none,
+  rhs_id: ExprId,
+  span: Span,
+) -> ExprEvalCtx = match lhs {
+  #array(elem, _) -> {
+    op_opt: ReductionOp | #none = match arena_expr(ast, rhs_id) {
+      #opFunc(bop) -> match bop { #add -> #add, #mul -> #mul, _ -> #none },
+      _ -> #none,
+    };
+    match op_opt {
+      #none -> ctx with { vals = ctx.vals.push(#none) },
+      red_op -> match check_reduction_op(elem, #unorderedReduce, red_op, false, span) {
+        #ok(dec) -> ctx_push_resolved(
+          ctx with {
+            report = ctx.report with { reduction_decisions = ctx.report.reduction_decisions.set(eid, dec) },
+          },
+          eid,
+          #algebra(elem, #none),
+        ),
+        #err(d) -> ctx with {
+          report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+          vals = ctx.vals.push(#none),
+        },
+      },
+    }
+  },
+  _ -> ctx with { vals = ctx.vals.push(#none) },
+};
+
+/// Finishes homogeneous array literal `[e0, ..., ek]` type checking.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Array literal expression handle.
+/// - [count]: Element count.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+finish_array(ctx: ExprEvalCtx, eid: ExprId, count: int, span: Span) -> ExprEvalCtx {
+  start = if count >= ctx.vals.len then 0 else ctx.vals.len - count;
+  rest = ctx.vals.slice(0, start);
+  elems = ctx.vals.slice(start, ctx.vals.len);
+  scan = loop i {
+    initial .acc: #ok(AlgebraType | #none) | #err(DiagDoc) = #ok(#none);
+    while i < elems.len && match acc { #ok(_) -> true, #err(_) -> false };
+    b_opt = elems[i] else #outOfBounds -> #none;
+    ty_opt: AlgebraType | #none = match b_opt { #none -> #none, b -> binding_as_algebra(b) };
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(first) -> match ty_opt {
+        #none -> #ok(first),
+        ty -> match first {
+          #none -> #ok(ty),
+          base -> match check_algebra_binary(#add, base, ty, ctx.env, ctx.unit_it, span) {
+            #ok(_) -> #ok(base),
+            #err(d) -> #err(d),
+          },
+        },
+      },
+    };
+  }.acc;
+  ctx1 = ctx with { vals = rest };
+  match scan {
+    #err(d) -> ctx1 with {
+      report = ctx1.report with { diagnostics = ctx1.report.diagnostics.push(d) },
+      vals = ctx1.vals.push(#none),
+    },
+    #ok(first_opt) -> match first_opt {
+      #none -> ctx1 with { vals = ctx1.vals.push(#none) },
+      elem -> ctx_push_resolved(ctx1, eid, #array(elem, count)),
+    },
+  }
+}

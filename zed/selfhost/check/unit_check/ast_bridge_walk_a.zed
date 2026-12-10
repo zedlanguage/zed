@@ -1,0 +1,374 @@
+//! Exhaustive iterative AST child-queue push helpers for `unit_check.ast_bridge`.
+//!
+//! Mirrors: crates/zed-check/src/unit_check/ast_bridge_walk.rs
+
+import check.unit_check.model_a.{AssumedUnitPosition};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.decl_item.{Decl, InterfaceMember, StructField, TestCase};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import syntax.ast.ty_pat.{ArrowParam, Type, TypeArg, TypeField};
+
+/// Iterative work queues drained by the surface AST unit-facet bridge.
+///
+/// ## Fields
+/// - [decls]: Pending declaration handles.
+/// - [types]: Pending `(TypeId, AssumedUnitPosition)` pairs.
+/// - [exprs]: Pending expression handles.
+struct AstWorkQueues { decls: [DeclId], types: [(TypeId, AssumedUnitPosition)], exprs: [ExprId] }
+
+/// Returns `true` iff all three queues in [q] are empty.
+///
+/// ## Params
+/// - [q]: Work queues.
+///
+/// ## Returns
+/// `true` when empty.
+ast_queues_is_empty(q: AstWorkQueues) -> bool = q.decls.len == 0 && q.types.len == 0 && q.exprs.len == 0;
+
+/// Appends [items] onto [dst] in reverse order.
+///
+/// ## Params
+/// - [dst]: Existing expression queue.
+/// - [items]: Source expression handles.
+///
+/// ## Returns
+/// Extended queue.
+push_exprs_rev(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop {
+  initial i = items.len - 1;
+  initial .out = dst;
+  while i >= 0;
+  out' = out.push(items[i] else #outOfBounds -> 0);
+  i' = i - 1;
+}.out;
+
+/// Appends present call-argument value expressions in reverse order followed by [callee].
+///
+/// ## Params
+/// - [dst]: Existing expression queue.
+/// - [callee]: Receiver or callee expression.
+/// - [args]: Call argument array.
+///
+/// ## Returns
+/// Extended queue.
+push_callee_and_args(dst: [ExprId], callee: ExprId, args: [CallArg]) -> [ExprId] {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  o1 = loop {
+    initial i = args.len - 1;
+    initial .out = dst;
+    while i >= 0;
+    a = args[i] else #outOfBounds -> def_a;
+    out' = match a.value { #none -> out, v -> out.push(v) };
+    i' = i - 1;
+  }.out;
+  o1.push(callee)
+}
+
+/// Pushes parameter type annotations and default expressions onto [q].
+///
+/// ## Params
+/// - [params]: Parameter declarations.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+push_params(params: [Param], q: AstWorkQueues) -> AstWorkQueues {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop {
+    initial i = params.len - 1;
+    initial .cur = q;
+    while i >= 0;
+    p = params[i] else #outOfBounds -> def_p;
+    ts = match p.ty { #none -> cur.types, tid -> cur.types.push((tid, #paramOrStructField)) };
+    es = match p.default { #none -> cur.exprs, def_e -> cur.exprs.push(def_e) };
+    cur' = cur with { types = ts, exprs = es };
+    i' = i - 1;
+  }.cur
+}
+
+/// Pushes index-key expressions in reverse order onto [dst].
+///
+/// ## Params
+/// - [keys]: Index keys.
+/// - [dst]: Expression queue.
+///
+/// ## Returns
+/// Extended queue.
+push_index_keys(keys: [IndexKey], dst: [ExprId]) -> [ExprId] {
+  def_k: IndexKey = #expr(IndexKeyExpr(expr: 0, span: span_synthetic()));
+  loop {
+    initial i = keys.len - 1;
+    initial .out = dst;
+    while i >= 0;
+    k = keys[i] else #outOfBounds -> def_k;
+    out' = match k { #bound(b) -> out.push(b.iter), #expr(e) -> out.push(e.expr) };
+    i' = i - 1;
+  }.out
+}
+
+/// Pushes indexed-definition keys, value, and boundary equations onto [dst].
+///
+/// ## Params
+/// - [keys]: Index keys.
+/// - [value]: Element expression.
+/// - [boundaries]: Boundary items.
+/// - [dst]: Expression queue.
+///
+/// ## Returns
+/// Extended queue.
+push_indexed_def(keys: [IndexKey], value: ExprId, boundaries: [BoundaryItem], dst: [ExprId]) -> [ExprId] {
+  def_b = BoundaryItem(name: SymId(raw: 0), keys: [], value: 0, span: span_synthetic());
+  o1 = push_index_keys(keys, dst).push(value);
+  loop {
+    initial i = boundaries.len - 1;
+    initial .out = o1;
+    while i >= 0;
+    b = boundaries[i] else #outOfBounds -> def_b;
+    out' = push_index_keys(b.keys, out).push(b.value);
+    i' = i - 1;
+  }.out
+}
+
+/// Pushes function/method params, return type, body, and inline tests onto [q].
+///
+/// ## Params
+/// - [params]: Parameter declarations.
+/// - [ret_ty]: Optional return type.
+/// - [body]: Body expression.
+/// - [tests]: Inline test cases.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+local push_fn_or_method(
+  params: [Param],
+  ret_ty: TypeId | #none,
+  body: ExprId,
+  tests: [TestCase],
+  q: AstWorkQueues,
+) -> AstWorkQueues {
+  q1 = push_params(params, q);
+  ts = match ret_ty { #none -> q1.types, rt -> q1.types.push((rt, #resultType)) };
+  def_tc = TestCase(input: 0, expected: 0, span: span_synthetic());
+  es = loop {
+    initial i = tests.len - 1;
+    initial .out = q1.exprs.push(body);
+    while i >= 0;
+    tc = tests[i] else #outOfBounds -> def_tc;
+    out' = out.push(tc.expected).push(tc.input);
+    i' = i - 1;
+  }.out;
+  q1 with { types = ts, exprs = es }
+}
+
+/// Pushes struct fields and imported struct type arguments onto [q].
+///
+/// ## Params
+/// - [fields]: Struct fields.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+local push_struct_fields(fields: [StructField], q: AstWorkQueues) -> AstWorkQueues {
+  def_ta = TypeArg(name: #none, ty: 0);
+  loop {
+    initial i = fields.len - 1;
+    initial .cur = q;
+    while i >= 0;
+    f_opt = fields[i] else #outOfBounds -> #none;
+    cur' = match f_opt {
+      #none -> cur,
+      #typed(tf) -> {
+        ts = cur.types.push((tf.ty, #paramOrStructField));
+        es = match tf.default { #none -> cur.exprs, de -> cur.exprs.push(de) };
+        cur with { types = ts, exprs = es }
+      },
+      #import(im) -> {
+        ts = loop {
+          initial j = im.args.len - 1;
+          initial .out = cur.types;
+          while j >= 0;
+          ta = im.args[j] else #outOfBounds -> def_ta;
+          out' = out.push((ta.ty, #compoundTypeArg));
+          j' = j - 1;
+        }.out;
+        cur with { types = ts }
+      },
+    };
+    i' = i - 1;
+  }.cur
+}
+
+/// Pushes interface members onto [q].
+///
+/// ## Params
+/// - [members]: Interface member list.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+local push_interface_members(members: [InterfaceMember], q: AstWorkQueues) -> AstWorkQueues {
+  def_ta = TypeArg(name: #none, ty: 0);
+  loop {
+    initial i = members.len - 1;
+    initial .cur = q;
+    while i >= 0;
+    m_opt = members[i] else #outOfBounds -> #none;
+    cur' = match m_opt {
+      #none -> cur,
+      #field(mf) -> cur with { types = cur.types.push((mf.ty, #paramOrStructField)) },
+      #import(im) -> {
+        ts = loop {
+          initial j = im.args.len - 1;
+          initial .out = cur.types;
+          while j >= 0;
+          ta = im.args[j] else #outOfBounds -> def_ta;
+          out' = out.push((ta.ty, #compoundTypeArg));
+          j' = j - 1;
+        }.out;
+        cur with { types = ts }
+      },
+      #law(ml) -> {
+        q1 = push_params(ml.params, cur);
+        q1 with { exprs = q1.exprs.push(ml.body) }
+      },
+    };
+    i' = i - 1;
+  }.cur
+}
+
+/// Pushes child declarations, types, and expressions of [decl] onto [q].
+///
+/// ## Params
+/// - [decl]: Surface AST declaration.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+push_decl_children(decl: Decl, q: AstWorkQueues) -> AstWorkQueues = match decl {
+  #annotated(a) -> q with { decls = q.decls.push(a.decl) },
+  #function(f) -> push_fn_or_method(f.params, f.ret_ty, f.body, f.tests, q),
+  #method(m) -> push_fn_or_method(m.params, m.ret_ty, m.body, m.tests, q),
+  #struct(s) -> push_struct_fields(s.fields, q),
+  #typeAlias(ta) -> q with { types = q.types.push((ta.ty, #typeAlias)) },
+  #bind(b) -> {
+    ts = match b.ty { #none -> q.types, tid -> q.types.push((tid, #localBinding)) };
+    q with { types = ts, exprs = q.exprs.push(b.value) }
+  },
+  #indexedDef(ix) -> q with { exprs = push_indexed_def(ix.keys, ix.value, ix.boundaries, q.exprs) },
+  #push(p) -> q with { exprs = push_exprs_rev(q.exprs, p.target.keys).push(p.value) },
+  #signature(sg) -> q with { types = q.types.push((sg.ty, #localBinding)) },
+  #interface(iface) -> push_interface_members(iface.members, q),
+  #law(l) -> {
+    q1 = push_params(l.params, q);
+    e1 = match l.proof_expr { #none -> q1.exprs, pe -> q1.exprs.push(pe) };
+    q1 with { exprs = e1.push(l.body) }
+  },
+  #proof(pr) -> {
+    q1 = push_params(pr.params, q);
+    q1 with { exprs = q1.exprs.push(pr.body) }
+  },
+  #expr(e) -> q with { exprs = q.exprs.push(e) },
+  _ -> q,
+};
+
+/// Pushes [args] type arguments onto [q] as `#compoundTypeArg`.
+///
+/// ## Params
+/// - [args]: Type arguments.
+/// - [q]: Work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+local push_type_args(args: [TypeArg], q: AstWorkQueues) -> AstWorkQueues {
+  def_ta = TypeArg(name: #none, ty: 0);
+  ts = loop {
+    initial i = args.len - 1;
+    initial .out = q.types;
+    while i >= 0;
+    a = args[i] else #outOfBounds -> def_ta;
+    out' = out.push((a.ty, #compoundTypeArg));
+    i' = i - 1;
+  }.out;
+  q with { types = ts }
+}
+
+/// Pushes [xs] type handles onto [q] as `#compoundTypeArg`.
+///
+/// ## Params
+/// - [xs]: Type handles.
+/// - [q]: Work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+local push_type_list(xs: [TypeId], q: AstWorkQueues) -> AstWorkQueues {
+  ts = loop {
+    initial i = xs.len - 1;
+    initial .out = q.types;
+    while i >= 0;
+    out' = out.push((xs[i] else #outOfBounds -> 0, #compoundTypeArg));
+    i' = i - 1;
+  }.out;
+  q with { types = ts }
+}
+
+/// Pushes child types and expressions of surface AST type [ty] onto [q].
+///
+/// ## Params
+/// - [ty]: Surface AST `Type`.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+push_type_children(ty: Type, q: AstWorkQueues) -> AstWorkQueues = match ty {
+  #apply(a) -> push_type_args(a.args, q),
+  #atomApply(a) -> push_type_args(a.args, q),
+  #arrow(arr) -> {
+    def_ap = ArrowParam(name: #none, ty: 0);
+    ts = loop {
+      initial i = arr.params.len - 1;
+      initial .out = q.types.push((arr.ret, #resultType));
+      while i >= 0;
+      p = arr.params[i] else #outOfBounds -> def_ap;
+      out' = out.push((p.ty, #parenthesizedMorphismKey));
+      i' = i - 1;
+    }.out;
+    q with { types = ts }
+  },
+  #range(r) -> {
+    ts = q.types.push((r.base, #compoundTypeArg));
+    e1 = match r.high { #none -> q.exprs, hi -> q.exprs.push(hi) };
+    e2 = match r.low { #none -> e1, lo -> e1.push(lo) };
+    q with { types = ts, exprs = e2 }
+  },
+  #array(inner) -> q with { types = q.types.push((inner, #compoundTypeArg)) },
+  #not(inner) -> q with { types = q.types.push((inner, #compoundTypeArg)) },
+  #tuple(xs) -> push_type_list(xs, q),
+  #and(xs) -> push_type_list(xs, q),
+  #or(xs) -> push_type_list(xs, q),
+  #record(fields) -> {
+    def_tf = TypeField(name: SymId(raw: 0), ty: 0, span: span_synthetic());
+    ts = loop {
+      initial i = fields.len - 1;
+      initial .out = q.types;
+      while i >= 0;
+      f = fields[i] else #outOfBounds -> def_tf;
+      out' = out.push((f.ty, #paramOrStructField));
+      i' = i - 1;
+    }.out;
+    q with { types = ts }
+  },
+  #diff(d) -> q with {
+    types = q.types.push((d.without_ty, #compoundTypeArg)).push((d.base, #compoundTypeArg)),
+  },
+  _ -> q,
+};

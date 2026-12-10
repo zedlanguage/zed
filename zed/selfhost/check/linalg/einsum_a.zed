@@ -1,0 +1,416 @@
+//! Explicit-index Einstein-summation (`einsum`) contraction parser and $O((V + E) \log V)$ shape/unit checker
+//! (`R6-02a/linalg-ops`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/linalg/einsum.rs
+
+import check.linalg.contraction_a.{check_same_carrier, unify_axis_pair};
+
+import check.linalg.structure.{e_linalg_contract_index, e_linalg_shape_mismatch};
+
+import check.shared_s1.arr.{s1_int_to_str, s1_set_bool, s1_sort_ints};
+
+import check.tensor.ops_a.{shape_error_to_diag};
+
+import check.tensor.units.{check_uniform_single_map};
+
+import check.tensor.units_a.{LevelUnitMap, TensorType, tensor_validate_level_units, unit_mul};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.shape_type.{
+  ShapeAxis,
+  opt_sym_none,
+  shape_rank,
+  shape_scalar,
+  shape_validate_static_nonneg,
+};
+
+import domains.shapes.size_expr.{size_from_int};
+
+import domains.shapes.unify.{ShapeUnifier};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{Unit, unit_one};
+
+import span.types.{Span};
+
+/// Parsed explicit-index contraction specification (e.g. `"bij,bjk->bik"`).
+///
+/// ## Fields
+/// - [input_labels]: ASCII letter byte arrays for each input operand.
+/// - [output_labels]: Retained output ASCII letter bytes in output axis order.
+struct EinsumSpec { input_labels: [[int]], output_labels: [int] }
+
+/// Returns `true` iff unsigned byte [b] is an ASCII letter (`A-Z` or `a-z`).
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` for ASCII alphabetic bytes.
+local is_ascii_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+
+/// Finds the first occurrence of `"->"` in [s], or `-1` when absent.
+///
+/// ## Params
+/// - [s]: Notation string.
+///
+/// ## Returns
+/// Byte offset of `"->"` or `-1`.
+local find_arrow(s: Utf8String) -> int = loop i {
+  initial .pos = -1;
+  while i + 1 < s.byte_len && pos < 0;
+  b0 = s.byte_at(i) else #outOfBounds -> 0;
+  b1 = s.byte_at(i + 1) else #outOfBounds -> 0;
+  if b0 == 45 && b1 == 62 {
+    pos' = i;
+  };
+}.pos;
+
+/// Allocates a 128-entry `false` boolean lookup table for ASCII label tracking.
+///
+/// ## Returns
+/// 128-element `[bool]` filled with `false`.
+local ascii_flags_false() -> [bool] = loop i {
+  initial .out: [bool] = [];
+  while i < 128;
+  out' = out.push(false);
+}.out;
+
+/// Parses the comma-separated LHS operand index labels of an einsum specification.
+///
+/// ## Params
+/// - [lhs_part]: Substring before `->`.
+/// - [notation]: Full notation for diagnostics.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(([[int]], [bool]))` or `#err(DiagDoc)`.
+local parse_einsum_inputs(lhs_part: Utf8String, notation: Utf8String, span: Span) -> #ok(([[int]], [bool]))
+  | #err(DiagDoc) {
+  parts = lhs_part.split(",");
+  loop p {
+    initial .acc: #ok(([[int]], [bool])) | #err(DiagDoc) = #ok(([], ascii_flags_false()));
+    while p < parts.len && match acc { #ok(_) -> true, #err(_) -> false };
+    trimmed = (parts[p] else #outOfBounds -> "").trim;
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(st) -> {
+        item = loop i {
+          initial .inner: #ok(([int], [bool])) | #err(DiagDoc) = #ok(([], st[1]));
+          while i < trimmed.byte_len && match inner { #ok(_) -> true, #err(_) -> false };
+          b = trimmed.byte_at(i) else #outOfBounds -> 0;
+          inner' = match inner {
+            #err(d) -> #err(d),
+            #ok(ist) -> if !is_ascii_alpha(b) {
+              #err(
+                diag_error(
+                  e_linalg_contract_index(),
+                  span,
+                  "invalid einsum index label in `" ++ notation ++ "`",
+                ),
+              )
+            } else { #ok((ist[0].push(b), s1_set_bool(ist[1], b, true))) },
+          };
+        }.inner;
+        match item { #err(d) -> #err(d), #ok(ist) -> #ok((st[0].push(ist[0]), ist[1])) }
+      },
+    };
+  }.acc
+}
+
+/// Parses explicit Einstein-summation notation `"lhs0,lhs1,...->out"` (ASCII letters).
+///
+/// ## Params
+/// - [notation]: Einsum notation string.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(EinsumSpec)` or `#err(DiagDoc)`.
+einsum_spec_parse(notation: Utf8String, span: Span) -> #ok(EinsumSpec) | #err(DiagDoc) {
+  arrow = find_arrow(notation);
+  if arrow < 0 {
+    #err(
+      diag_error(
+        e_linalg_contract_index(),
+        span,
+        "einsum specification `" ++ notation ++ "` must contain explicit `->` output arrow",
+      ),
+    )
+  } else {
+    lhs_part = notation.slice(0, arrow);
+    rhs_part = notation.slice(arrow + 2, notation.byte_len);
+    if find_arrow(rhs_part) >= 0 || lhs_part.byte_len == 0 {
+      #err(diag_error(e_linalg_contract_index(), span, "malformed einsum specification `" ++ notation ++ "`"))
+    } else {
+      match parse_einsum_inputs(lhs_part, notation, span) {
+        #err(d) -> #err(d),
+        #ok(in_st) -> {
+          (in_labels, seen_in) = in_st;
+          rhs_trim = rhs_part.trim;
+          out_res = loop i {
+            initial .acc: #ok(([int], [bool])) | #err(DiagDoc) = #ok(([], ascii_flags_false()));
+            while i < rhs_trim.byte_len && match acc { #ok(_) -> true, #err(_) -> false };
+            b = rhs_trim.byte_at(i) else #outOfBounds -> 0;
+            acc' = match acc {
+              #err(d) -> #err(d),
+              #ok(st) -> if !is_ascii_alpha(b) {
+                #err(
+                  diag_error(
+                    e_linalg_contract_index(),
+                    span,
+                    "invalid einsum output label in `" ++ notation ++ "`",
+                  ),
+                )
+              } else if !(seen_in[b] else #outOfBounds -> false) {
+                #err(
+                  diag_error(
+                    e_linalg_contract_index(),
+                    span,
+                    "einsum output label does not appear in any input",
+                  ),
+                )
+              } else if st[1][b] else #outOfBounds -> false {
+                #err(
+                  diag_error(
+                    e_linalg_contract_index(),
+                    span,
+                    "duplicate einsum output label in `" ++ notation ++ "`",
+                  ),
+                )
+              } else { #ok((st[0].push(b), s1_set_bool(st[1], b, true))) },
+            };
+          }.acc;
+          match out_res {
+            #err(d) -> #err(d),
+            #ok(ost) -> #ok(EinsumSpec(input_labels: in_labels, output_labels: ost[0])),
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Multiplies a non-empty list of aligned `LevelUnitMap` entries elementwise.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [maps]: Non-empty list of level unit maps.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LevelUnitMap)` or `#err(DiagDoc)`.
+multiply_level_map_list(env: UnitCheckEnv, maps: [LevelUnitMap], span: Span) -> #ok(LevelUnitMap)
+  | #err(DiagDoc) {
+  def_m: LevelUnitMap = LevelUnitMap(axis_name: #none, key_units: []);
+  m0 = maps[0] else #outOfBounds -> def_m;
+  loop k {
+    initial .acc: #ok(LevelUnitMap) | #err(DiagDoc) = #ok(m0);
+    while k + 1 < maps.len && match acc { #ok(_) -> true, #err(_) -> false };
+    nxt = maps[k + 1] else #outOfBounds -> def_m;
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(cur) -> {
+        ku_res = loop j {
+          initial .inner: #ok([Unit]) | #err(DiagDoc) = #ok([]);
+          while j < cur.key_units.len && match inner { #ok(_) -> true, #err(_) -> false };
+          u1 = cur.key_units[j] else #outOfBounds -> unit_one();
+          u2 = nxt.key_units[j] else #outOfBounds -> unit_one();
+          inner' = match inner {
+            #err(d) -> #err(d),
+            #ok(xs) -> match unit_mul(env, u1, u2, span) { #err(d) -> #err(d), #ok(u) -> #ok(xs.push(u)) },
+          };
+        }.inner;
+        match ku_res { #err(d) -> #err(d), #ok(ku) -> #ok(cur with { key_units = ku }) }
+      },
+    };
+  }.acc
+}
+
+/// Accumulated state while unifying einsum operand axes and units.
+///
+/// ## Fields
+/// - [unifier]: Shape unifier.
+/// - [leaf_unit]: Running product of operand leaf units.
+/// - [label_axis]: Map from label byte to unified `ShapeAxis`.
+/// - [label_units]: Map from label byte to collected `[LevelUnitMap]`.
+/// - [seen_labels]: Unique label bytes seen across inputs.
+local struct EinsumState {
+  unifier: ShapeUnifier,
+  leaf_unit: Unit,
+  label_axis: Map(int, ShapeAxis),
+  label_units: Map(int, [LevelUnitMap]),
+  seen_labels: [int],
+}
+
+/// Unifies all axes of one einsum operand [op] with label list [labels] into [st].
+///
+/// ## Params
+/// - [st]: Running einsum state.
+/// - [op]: Operand tensor.
+/// - [labels]: Operand index labels.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(EinsumState)` or `#err(DiagDoc)`.
+local collect_one_einsum_axes(st: EinsumState, op: TensorType, labels: [int], span: Span) -> #ok(EinsumState)
+  | #err(DiagDoc) {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  loop ai {
+    initial .inner: #ok(EinsumState) | #err(DiagDoc) = #ok(st);
+    while ai < labels.len && match inner { #ok(_) -> true, #err(_) -> false };
+    lbl = labels[ai] else #outOfBounds -> 0;
+    cur_ax = op.shape.axes[ai] else #outOfBounds -> def_ax;
+    cur_m = op.level_units[ai] else #outOfBounds -> #none;
+    inner' = match inner {
+      #err(d) -> #err(d),
+      #ok(ist) -> {
+        ax_res = match ist.label_axis.get(lbl) {
+          #notFound -> #ok((ist.unifier, cur_ax, ist.seen_labels.push(lbl))),
+          prev -> match unify_axis_pair(ist.unifier, ai, prev, cur_ax, span) {
+            #err(d) -> #err(d),
+            #ok(up) -> #ok((up[0], up[1], ist.seen_labels)),
+          },
+        };
+        match ax_res {
+          #err(d) -> #err(d),
+          #ok(ar) -> {
+            next_lu = match cur_m {
+              #none -> ist.label_units,
+              m -> {
+                prev_ms: [LevelUnitMap] = ist.label_units.get(lbl) else #notFound -> [];
+                ist.label_units.set(lbl, prev_ms.push(m))
+              },
+            };
+            #ok(
+              ist with {
+                unifier = ar[0],
+                label_axis = ist.label_axis.set(lbl, ar[1]),
+                label_units = next_lu,
+                seen_labels = ar[2],
+              },
+            )
+          },
+        }
+      },
+    };
+  }.inner
+}
+
+/// Collects and unifies all input operand axes and per-level units for [spec].
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [spec]: Parsed [EinsumSpec].
+/// - [operands]: Input operand tensor types.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(EinsumState)` or `#err(DiagDoc)`.
+collect_einsum_operands(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  spec: EinsumSpec,
+  operands: [TensorType],
+  span: Span,
+) -> #ok(EinsumState) | #err(DiagDoc) {
+  def_t = TensorType(carrier: #f64, shape: shape_scalar(), leaf_unit: unit_one(), level_units: []);
+  carrier = (operands[0] else #outOfBounds -> def_t).carrier;
+  init_st = EinsumState(
+    unifier:,
+    leaf_unit: unit_one(),
+    label_axis: Map(),
+    label_units: Map(),
+    seen_labels: [],
+  );
+  loop idx {
+    initial .acc: #ok(EinsumState) | #err(DiagDoc) = #ok(init_st);
+    while idx < operands.len && match acc { #ok(_) -> true, #err(_) -> false };
+    op = operands[idx] else #outOfBounds -> def_t;
+    labels = spec.input_labels[idx] else #outOfBounds -> [];
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(st) -> match check_same_carrier(carrier, op.carrier, "einsum", span) {
+        #err(d) -> #err(d),
+        #ok -> match shape_validate_static_nonneg(op.shape) {
+          #err(err) -> #err(shape_error_to_diag(err, span)),
+          #ok -> match tensor_validate_level_units(op, span) {
+            #err(d) -> #err(d),
+            #ok -> if shape_rank(op.shape) != labels.len {
+              #err(
+                diag_error(
+                  e_linalg_shape_mismatch(),
+                  span,
+                  "`einsum` operand "
+                    ++ s1_int_to_str(idx)
+                    ++ " has rank `"
+                    ++ s1_int_to_str(shape_rank(op.shape))
+                    ++ "`, but specification lists `"
+                    ++ s1_int_to_str(labels.len)
+                    ++ "` index labels",
+                ),
+              )
+            } else {
+              match unit_mul(env, st.leaf_unit, op.leaf_unit, span) {
+                #err(d) -> #err(d),
+                #ok(lu1) -> collect_one_einsum_axes(st with { leaf_unit = lu1 }, op, labels, span),
+              }
+            },
+          },
+        },
+      },
+    };
+  }.acc
+}
+
+/// Multiplies contracted (non-output) einsum level units into [st.leaf_unit].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [spec]: Parsed [EinsumSpec].
+/// - [st]: Collected [EinsumState].
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Unit)` or `#err(DiagDoc)`.
+fold_einsum_contracted_units(
+  env: UnitCheckEnv,
+  spec: EinsumSpec,
+  st: EinsumState,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(Unit) | #err(DiagDoc) {
+  is_out = loop i {
+    initial .bs = ascii_flags_false();
+    while i < spec.output_labels.len;
+    bs' = s1_set_bool(bs, spec.output_labels[i] else #outOfBounds -> 0, true);
+  }.bs;
+  sorted_seen = s1_sort_ints(st.seen_labels);
+  loop i {
+    initial .acc: #ok(Unit) | #err(DiagDoc) = #ok(st.leaf_unit);
+    while i < sorted_seen.len && match acc { #ok(_) -> true, #err(_) -> false };
+    lbl = sorted_seen[i] else #outOfBounds -> 0;
+    if !(is_out[lbl] else #outOfBounds -> false) {
+      acc' = match acc {
+        #err(d) -> #err(d),
+        #ok(cur) -> match st.label_units.get(lbl) {
+          #notFound -> #ok(cur),
+          maps -> if maps.len == 0 { #ok(cur) } else {
+            match multiply_level_map_list(env, maps, span) {
+              #err(d) -> #err(d),
+              #ok(comb) -> match check_uniform_single_map(env, comb, "einsum", interner, span) {
+                #err(d) -> #err(d),
+                #ok(fac) -> unit_mul(env, cur, fac, span),
+              },
+            }
+          },
+        },
+      };
+    };
+  }.acc
+}

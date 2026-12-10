@@ -1,0 +1,265 @@
+//! Compile-time-finite host-domain classification and `with units([...])` argument parsing for
+//! `tensor.ast_bridge` (`design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/tensor/ast_domain.rs
+
+import check.shared_s1.lit.{eval_const_small_int};
+
+import domains.units.parse_num_utf8.{str_ends_with, str_starts_with};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.expr_ops.{CallArg, RangeKind};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.ty_pat.{Type};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Classification of the host domain of a `with units([...])` facet.
+///
+/// ## Variants
+/// - [#exact]: Statically known positive finite cardinality.
+/// - [#finiteNominal]: Non-builtin nominal domain (user-defined finite enum).
+/// - [#invalid]: Non-finite, symbolic, empty, or invalid domain.
+type DomainFiniteness = #exact(int) | #finiteNominal | #invalid(Utf8String);
+
+/// Parsed argument form of a `with units(...)` type facet.
+///
+/// ## Variants
+/// - [#scalarOrOther]: Scalar `with units("m")` or non-array facet.
+/// - [#list]: Array per-level unit map `with units(["u0", ...])`.
+/// - [#invalid]: Malformed array-form or empty `with units(...)` facet.
+type UnitsFacetArg = #scalarOrOther | #list([Utf8String]) | #invalid(Utf8String);
+
+/// Returns `true` when AST type [ty_opt] is a singleton literal or bare atom type.
+///
+/// ## Params
+/// - [ty_opt]: Optional AST type node.
+///
+/// ## Returns
+/// `true` for `#atom`, `#litInt`, `#litBool`, `#litString`.
+local is_singleton_type(ty_opt: Type | #none) -> bool = match ty_opt {
+  #atom(_) -> true,
+  #litInt(_) -> true,
+  #litBool(_) -> true,
+  #litString(_) -> true,
+  _ -> false,
+};
+
+/// Evaluates finite cardinality of a range type `lo..=hi` or `lo..<hi`.
+///
+/// ## Params
+/// - [low]: Lower bound expression handle.
+/// - [kind]: Range exclusivity kind.
+/// - [high]: Upper bound expression handle.
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST string interner.
+///
+/// ## Returns
+/// `#ok(int)` cardinality or `#err(Utf8String)`.
+local classify_range(
+  low: ExprId | #none,
+  kind: RangeKind,
+  high: ExprId | #none,
+  ast: AstArena,
+  interner: StringInterner,
+) -> #ok(int) | #err(Utf8String) = match low {
+  #none -> #err("open or unbounded range is not compile-time-finite for per-level unit map"),
+  lo_id -> match high {
+    #none -> #err("open or unbounded range is not compile-time-finite for per-level unit map"),
+    hi_id -> match eval_const_small_int(ast, interner, lo_id) {
+      #none -> #err("symbolic range bound is not compile-time-finite for per-level unit map"),
+      lo -> match eval_const_small_int(ast, interner, hi_id) {
+        #none -> #err("symbolic range bound is not compile-time-finite for per-level unit map"),
+        hi -> {
+          len = match kind { #through -> hi - lo + 1, #below -> hi - lo, #open -> hi - lo };
+          if len <= 0 { #err("empty or negative range cannot carry a per-level unit map") } else { #ok(len) }
+        },
+      },
+    },
+  },
+};
+
+/// Returns `true` iff [name] is an infinite or non-finite built-in type name.
+///
+/// ## Params
+/// - [name]: Single-segment type name.
+///
+/// ## Returns
+/// `true` when non-finite built-in.
+local is_nonfinite_builtin(name: Utf8String) -> bool = match name {
+  "int" -> true,
+  "rat" -> true,
+  "f64" -> true,
+  "f32" -> true,
+  "f16" -> true,
+  "bf16" -> true,
+  "String" -> true,
+  "Utf8String" -> true,
+  "Bytes" -> true,
+  "str" -> true,
+  "never" -> true,
+  "Never" -> true,
+  _ -> false,
+};
+
+/// State threaded through [classify_level_domain].
+///
+/// ## Fields
+/// - [stack]: Remaining type handles to classify.
+/// - [prod]: Running exact cardinality product.
+/// - [saw_nom]: `true` when any user nominal domain was encountered.
+/// - [err]: First invalidity message, or `#none`.
+local struct DomainScanState { stack: [AstTypeId], prod: int, saw_nom: bool, err: Utf8String | #none }
+
+/// Steps one popped [tid] in [classify_level_domain].
+///
+/// ## Params
+/// - [st]: Current scan state (with [tid] popped).
+/// - [tid]: Popped type handle.
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST string interner.
+///
+/// ## Returns
+/// Updated [DomainScanState].
+local step_level_domain(
+  st: DomainScanState,
+  tid: AstTypeId,
+  ast: AstArena,
+  interner: StringInterner,
+) -> DomainScanState = match arena_ty(ast, tid) {
+  #none -> st with { err = "malformed host domain for per-level unit map" },
+  #tuple(elems) -> {
+    s2 = loop {
+      initial i = elems.len - 1;
+      initial .out = st.stack;
+      while i >= 0;
+      out' = out.push(elems[i] else #outOfBounds -> 0);
+      i' = i - 1;
+    }.out;
+    st with { stack = s2 }
+  },
+  #range(r) -> match classify_range(r.low, r.kind, r.high, ast, interner) {
+    #ok(k) -> st with { prod = st.prod * k },
+    #err(msg) -> st with { err = msg },
+  },
+  #name(segs) -> {
+    single = if segs.len == 1 {
+      sym = segs[0] else #outOfBounds -> SymId(raw: 0);
+      match interner_resolve(interner, sym) { #none -> "", t -> t }
+    } else { "" };
+    if single == "bool" { st with { prod = st.prod * 2 } } else if is_nonfinite_builtin(single) {
+      st with { err = "infinite or non-finite built-in domain cannot attach per-level unit map" }
+    } else { st with { saw_nom = true } }
+  },
+  #or(alts) -> {
+    all_sing = alts.len > 0
+      && loop i {
+        initial .ok = true;
+        while i < alts.len && ok;
+        ok' = is_singleton_type(arena_ty(ast, alts[i] else #outOfBounds -> 0));
+      }.ok;
+    if !all_sing { st with { err = "non-finite union domain cannot attach per-level unit map" } } else {
+      st with { prod = st.prod * alts.len }
+    }
+  },
+  #atom(_) -> st,
+  #litInt(_) -> st,
+  #litBool(_) -> st,
+  #litString(_) -> st,
+  _ -> st with { err = "host domain is not compile-time-finite for per-level unit map" },
+};
+
+/// Iteratively classifies whether [root] is a compile-time-finite key domain for `with units([...])`.
+///
+/// ## Params
+/// - [root]: Host domain `AstTypeId`.
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST string interner.
+///
+/// ## Returns
+/// [DomainFiniteness] verdict.
+classify_level_domain(root: AstTypeId, ast: AstArena, interner: StringInterner) -> DomainFiniteness {
+  scan = loop {
+    initial .st = DomainScanState(stack: [root], prod: 1, saw_nom: false, err: #none);
+    while st.stack.len > 0 && match st.err { #none -> true, _ -> false };
+    st' = match st.stack.pop() {
+      #empty -> st,
+      pair -> step_level_domain(st with { stack = pair[0] }, pair[1], ast, interner),
+    };
+  }.st;
+  match scan.err { #none -> if scan.saw_nom then #finiteNominal else #exact(scan.prod), msg -> #invalid(msg) }
+}
+
+/// Strips surrounding quotes from a string literal token.
+///
+/// ## Params
+/// - [raw]: Raw token spelling.
+///
+/// ## Returns
+/// Unquoted string contents.
+local unquote_str(raw: Utf8String) -> Utf8String = if raw.byte_len >= 2
+  && str_starts_with(raw, "\"")
+  && str_ends_with(raw, "\"") { raw.slice(1, raw.byte_len - 1) } else { raw };
+
+/// Classifies the argument list of `with units(...)`, distinguishing scalar from array-form maps.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [args]: Call arguments on the facet.
+/// - [interner]: AST string interner.
+///
+/// ## Returns
+/// [UnitsFacetArg] classification.
+extract_units_facet_arg(ast: AstArena, args: [CallArg], interner: StringInterner) -> UnitsFacetArg {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  if args.len == 0 { #invalid("`with units(...)` requires a unit argument") } else if args.len > 1 {
+    has_arr = loop i {
+      initial .hit = false;
+      while i < args.len && !hit;
+      a = args[i] else #outOfBounds -> def_a;
+      hit' = match a.value {
+        #none -> false,
+        eid -> match arena_expr(ast, eid) { #array(_) -> true, _ -> false },
+      };
+    }.hit;
+    if has_arr then #invalid("`with units([...])` expects a single array argument") else #scalarOrOther
+  } else {
+    a0 = args[0] else #outOfBounds -> def_a;
+    match a0.value {
+      #none -> #scalarOrOther,
+      vid -> match arena_expr(ast, vid) {
+        #array(items) -> {
+          scan = loop i {
+            initial .out: [Utf8String] = [];
+            initial .bad = false;
+            while i < items.len && !bad;
+            iid = items[i] else #outOfBounds -> 0;
+            match arena_expr(ast, iid) {
+              #string(sym) -> {
+                raw = match interner_resolve(interner, sym) { #none -> "", s -> s };
+                out' = out.push(unquote_str(raw));
+              },
+              _ -> {
+                bad' = true;
+              },
+            };
+          };
+          if scan.bad { #invalid("`with units([...])` array elements must be string unit literals") } else {
+            #list(scan.out)
+          }
+        },
+        _ -> #scalarOrOther,
+      },
+    }
+  }
+}

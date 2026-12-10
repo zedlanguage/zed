@@ -1,0 +1,406 @@
+//! Sensitive taint sinks (SQL query text, command executables, markup templates, regex patterns), auditable
+//! `@sanitizer` trust-point reporting, `without taint` rejection, and diagnostic synthesis
+//! (`design/04-04 §2.3.5 & §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/sinks.rs
+
+import check.shared_s1.arr.{s1_contains_int, s1_contains_str, s1_int_to_str};
+
+import check.shared_s1.facet_ops_a.{apply_without_checked};
+
+import check.taint.lattice.{taint_lattice_format_set};
+
+import check.taint.lattice_a.{TaintLattice, TaintSet, taint_lattice_standard, taint_set_clean};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_new};
+
+import types.facet.facet_set.{facet_set_new};
+
+import types.facet.registry.{facet_registry_id_by_name, facet_registry_with_prelude};
+
+/// Permanent diagnostic code emitted when tainted data reaches a clean-only sink.
+e_taint_sink_violation() -> Utf8String = "E_TAINT_SINK_VIOLATION";
+
+/// Permanent diagnostic code emitted when a non-`@sanitizer` function lowers taint on return.
+e_taint_return_violation() -> Utf8String = "E_TAINT_RETURN_VIOLATION";
+
+/// Permanent diagnostic code emitted when a tainted argument violates a parameter taint bound.
+e_taint_param_violation() -> Utf8String = "E_TAINT_PARAM_VIOLATION";
+
+/// Permanent diagnostic code emitted when attempting `without taint(...)` (`design/04-04 §2.3.5`).
+e_taint_not_removable() -> Utf8String = "E_TAINT_NOT_REMOVABLE";
+
+/// Permanent diagnostic code emitted for malformed `taint(...)` facet arguments.
+e_taint_invalid_facet() -> Utf8String = "E_TAINT_INVALID_FACET";
+
+/// Framed BLAKE3 tag for quiescent `TaintSummary` content digests (`design/05-02 §2.10`).
+taint_summary_hash_tag() -> Utf8String = "zed.check.taint.summary.v1";
+
+/// Category of sensitive taint sink enforced by [TaintConfig] (`design/04-04 §6.1(3)`).
+///
+/// ## Variants
+/// - [#sqlQuery]: SQL query text sink.
+/// - [#commandExec]: Child-process executable path sink.
+/// - [#markupTemplate]: HTML / markup template sink.
+/// - [#regexPattern]: Compiled regular-expression pattern sink.
+/// - [#custom]: User-configured clean sink.
+type TaintSinkKind = #sqlQuery | #commandExec | #markupTemplate | #regexPattern | #custom;
+
+/// Concise category label for diagnostics.
+///
+/// ## Params
+/// - [kind]: Sink category.
+///
+/// ## Returns
+/// Human-readable sink category string.
+taint_sink_kind_label(kind: TaintSinkKind) -> Utf8String = match kind {
+  #sqlQuery -> "SQL query sink",
+  #commandExec -> "command executable sink",
+  #markupTemplate -> "markup template sink",
+  #regexPattern -> "regex pattern sink",
+  #custom -> "clean taint sink",
+};
+
+/// Declarative rule describing which argument slots of a sink demand `#clean` (`§6.1(3)`).
+///
+/// ## Fields
+/// - [name]: Function or method name matched at call sites.
+/// - [kind]: Semantic sink category.
+/// - [clean_arg_slots]: Positional argument indices demanding `#clean`.
+/// - [clean_arg_labels]: Named argument labels demanding `#clean`.
+/// - [check_first_array_elem]: When `true`, an array literal `[exe, args...]` checks only index `0`.
+/// - [allow_method_call]: `true` iff this rule applies to UFCS/method calls.
+struct TaintSinkRule {
+  name: Utf8String,
+  kind: TaintSinkKind,
+  clean_arg_slots: [int],
+  clean_arg_labels: [Utf8String],
+  check_first_array_elem: bool,
+  allow_method_call: bool,
+}
+
+/// Returns `true` iff [lbl] is a known non-clean structured parameter label for [kind].
+///
+/// ## Params
+/// - [kind]: Sink category.
+/// - [lbl]: Argument label text.
+///
+/// ## Returns
+/// `true` for recognized non-clean parameter labels.
+local is_known_non_clean_label(kind: TaintSinkKind, lbl: Utf8String) -> bool = match kind {
+  #sqlQuery -> lbl == "params" || lbl == "bindings" || lbl == "values",
+  #commandExec -> lbl == "env" || lbl == "cwd" || lbl == "stdin",
+  #markupTemplate -> lbl == "data" || lbl == "ctx" || lbl == "context" || lbl == "params" || lbl == "values",
+  #regexPattern -> lbl == "subject" || lbl == "text" || lbl == "input" || lbl == "haystack",
+  #custom -> false,
+};
+
+/// Returns `true` when positional slot [slot] of [rule] demands a `#clean` argument.
+///
+/// ## Params
+/// - [rule]: Sink rule.
+/// - [slot]: Positional slot index.
+///
+/// ## Returns
+/// `true` when `#clean` is required.
+taint_sink_rule_demands_clean_slot(rule: TaintSinkRule, slot: int) -> bool = s1_contains_int(
+  rule.clean_arg_slots,
+  slot,
+);
+
+/// Returns `true` iff positional index [slot] or optional label [label] demands `#clean` (fail-closed).
+///
+/// ## Params
+/// - [rule]: Sink rule.
+/// - [slot]: Positional slot index.
+/// - [label]: Optional named argument label.
+///
+/// ## Returns
+/// `true` when `#clean` is required.
+taint_sink_rule_demands_clean_arg(
+  rule: TaintSinkRule,
+  slot: int,
+  label: Utf8String | #none,
+) -> bool = match label {
+  #none -> s1_contains_int(rule.clean_arg_slots, slot),
+  lbl -> if s1_contains_str(rule.clean_arg_labels, lbl) { true } else {
+    !is_known_non_clean_label(rule.kind, lbl)
+  },
+};
+
+/// Returns `true` for handle-receiver methods (`db.query`, `db.exec`, `proc.run`, `proc.spawn`, `osSpawn`).
+///
+/// ## Params
+/// - [rule]: Sink rule.
+///
+/// ## Returns
+/// `true` iff receiver is a handle.
+taint_sink_is_handle_receiver_method(rule: TaintSinkRule) -> bool = rule.name == "query"
+  || rule.name == "exec"
+  || rule.name == "run"
+  || rule.name == "spawn"
+  || rule.name == "osSpawn";
+
+/// Configuration controlling sink rules, prelude sanitizers, and `@cryptosafe` secret preservation.
+///
+/// ## Fields
+/// - [sinks]: Registered sensitive clean-only sink rules.
+/// - [prelude_sanitizers]: Prelude sanitizer names accepted only when unresolved/prelude.
+/// - [strict_cryptosafe_secrets]: Preserve `#secret` across `@sanitizer` inside `@cryptosafe`.
+/// - [base_lattice]: Starting [TaintLattice].
+struct TaintConfig {
+  sinks: [TaintSinkRule],
+  prelude_sanitizers: [Utf8String],
+  strict_cryptosafe_secrets: bool,
+  base_lattice: TaintLattice,
+}
+
+/// Builds a standard single-slot sink rule helper.
+///
+/// ## Params
+/// - [name]: Sink name.
+/// - [kind]: Sink category.
+/// - [labels]: Clean label names.
+/// - [first_elem]: Check first array element only.
+///
+/// ## Returns
+/// Populated [TaintSinkRule].
+local mk_std_sink(
+  name: Utf8String,
+  kind: TaintSinkKind,
+  labels: [Utf8String],
+  first_elem: bool,
+) -> TaintSinkRule = TaintSinkRule(
+  name:,
+  kind:,
+  clean_arg_slots: [0],
+  clean_arg_labels: labels,
+  check_first_array_elem: first_elem,
+  allow_method_call: true,
+);
+
+/// Builds the normative standard taint configuration (`design/04-04 §6.1`).
+///
+/// ## Returns
+/// Standard [TaintConfig].
+taint_config_standard() -> TaintConfig = TaintConfig(
+  sinks: [
+    mk_std_sink("sqlQuery", #sqlQuery, ["sql", "query"], false),
+    mk_std_sink("executeSql", #sqlQuery, ["sql", "query"], false),
+    mk_std_sink("sqlExec", #sqlQuery, ["sql", "query"], false),
+    mk_std_sink("query", #sqlQuery, ["sql", "query"], false),
+    mk_std_sink("exec", #sqlQuery, ["sql", "query", "cmd"], false),
+    mk_std_sink("spawn", #commandExec, ["argv", "cmd", "exe", "program"], true),
+    mk_std_sink("run", #commandExec, ["argv", "cmd", "exe", "program"], true),
+    mk_std_sink("osSpawn", #commandExec, ["argv", "cmd", "exe", "program"], true),
+    mk_std_sink("renderHtml", #markupTemplate, ["html", "template", "markup"], false),
+    mk_std_sink("htmlTemplate", #markupTemplate, ["html", "template", "markup"], false),
+    mk_std_sink("compileRegex", #regexPattern, ["pattern", "regex"], false),
+    mk_std_sink("regex", #regexPattern, ["pattern", "regex"], false),
+  ],
+  prelude_sanitizers: ["sanitize", "htmlEscape", "escapeHtml"],
+  strict_cryptosafe_secrets: true,
+  base_lattice: taint_lattice_standard(),
+);
+
+/// Appends custom sink rule [rule] to [cfg].
+///
+/// ## Params
+/// - [cfg]: Existing configuration.
+/// - [rule]: Custom sink rule.
+///
+/// ## Returns
+/// Updated [TaintConfig].
+taint_config_with_sink(cfg: TaintConfig, rule: TaintSinkRule) -> TaintConfig = cfg with {
+  sinks = cfg.sinks.push(rule),
+};
+
+/// Replaces the starting lattice of [cfg].
+///
+/// ## Params
+/// - [cfg]: Existing configuration.
+/// - [lattice]: Custom [TaintLattice].
+///
+/// ## Returns
+/// Updated [TaintConfig].
+taint_config_with_lattice(cfg: TaintConfig, lattice: TaintLattice) -> TaintConfig = cfg with {
+  base_lattice = lattice,
+};
+
+/// Finds the first matching sink rule for [name] in [cfg] (filtering method calls).
+///
+/// ## Params
+/// - [cfg]: Taint configuration.
+/// - [name]: Callee or method name.
+/// - [is_method]: `true` when invoked via method/UFCS syntax.
+///
+/// ## Returns
+/// Matching [TaintSinkRule] or `#none`.
+taint_config_find_sink(cfg: TaintConfig, name: Utf8String, is_method: bool) -> TaintSinkRule
+  | #none = loop i {
+  initial .found: TaintSinkRule | #none = #none;
+  while i < cfg.sinks.len && match found { #none -> true, _ -> false };
+  r = cfg.sinks[i] else #outOfBounds -> mk_std_sink("", #custom, [], false);
+  if r.name == name && (!is_method || r.allow_method_call) {
+    found' = r;
+  };
+}.found;
+
+/// Returns `true` iff [name] is a configured prelude sanitizer in [cfg].
+///
+/// ## Params
+/// - [cfg]: Taint configuration.
+/// - [name]: Candidate callee name.
+///
+/// ## Returns
+/// `true` when [name] is in `cfg.prelude_sanitizers`.
+taint_config_is_prelude_sanitizer(cfg: TaintConfig, name: Utf8String) -> bool = s1_contains_str(
+  cfg.prelude_sanitizers,
+  name,
+);
+
+/// Auditable trust-point record emitted for every `@sanitizer` boundary (`§6.1(3)`).
+///
+/// ## Fields
+/// - [def_id]: Definition handle (`#none` for prelude sanitizers).
+/// - [name]: Canonical sanitizer name.
+/// - [span]: Declaration span or first live call span.
+/// - [observed_input_taint]: Joined taint across all live arguments entering this sanitizer.
+/// - [output_taint]: Declared lowered output taint (`#clean` by default).
+/// - [call_count]: Count of live call sites invoking this sanitizer.
+/// - [is_prelude]: `true` iff this entry represents a standard-prelude sanitizer.
+struct SanitizerAuditEntry {
+  def_id: DefId | #none,
+  name: Utf8String,
+  span: Span,
+  observed_input_taint: TaintSet,
+  output_taint: TaintSet,
+  call_count: int,
+  is_prelude: bool,
+}
+
+/// Classification of a statically detected taint safety violation.
+///
+/// ## Variants
+/// - [#sink]: `(sink_name, kind, arg_slot)` clean-only sink violation.
+/// - [#returnBound]: Enclosing function returned data more tainted than its return facet.
+/// - [#paramBound]: `(callee_name, param_idx)` call site violated parameter taint bound.
+/// - [#nonRemovableWithout]: Attempted `without taint(...)`.
+/// - [#invalidFacet]: Malformed or capacity-exceeding `taint(...)` facet.
+type TaintViolationKind = #sink(Utf8String, TaintSinkKind, int)
+  | #returnBound(Utf8String)
+  | #paramBound(Utf8String, int)
+  | #nonRemovableWithout
+  | #invalidFacet;
+
+/// Structured taint safety violation paired with its formatted [DiagDoc].
+///
+/// ## Fields
+/// - [kind]: Specific violation category.
+/// - [actual]: Computed live taint reaching the boundary.
+/// - [expected_max]: Maximum taint allowed at the boundary.
+/// - [span]: Primary offending source span.
+/// - [boundary_span]: Optional secondary span of the boundary declaration.
+/// - [diag]: Structured compiler diagnostic.
+struct TaintViolation {
+  kind: TaintViolationKind,
+  actual: TaintSet,
+  expected_max: TaintSet,
+  span: Span,
+  boundary_span: Span | #none,
+  diag: DiagDoc,
+}
+
+/// Validates and deterministically rejects `without taint(...)` (`design/04-04 §2.3.5`).
+///
+/// ## Params
+/// - [label_name]: Taint label written in `without taint(...)`.
+/// - [on_type]: `true` when written on a type expression.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Always `#err(DiagDoc)` with `E_TAINT_NOT_REMOVABLE`.
+check_taint_without_rejected(label_name: Utf8String, on_type: bool, span: Span) -> #err(DiagDoc) {
+  reg = facet_registry_with_prelude();
+  clean = if label_name.byte_len > 0 && (label_name.byte_at(0) else #outOfBounds -> 0) == 35 {
+    label_name.slice(1, label_name.len)
+  } else { label_name };
+  _chk = match facet_registry_id_by_name(reg, "taint") {
+    #none -> #ok(facet_set_new()),
+    tid -> apply_without_checked(reg, facet_set_new(), tid, #atom(clean), on_type, span),
+  };
+  doc = diag_with_note(
+    diag_error(
+      e_taint_not_removable(),
+      span,
+      "`without taint(#"
+        ++ clean
+        ++ ")` is forbidden: `taint` is non-removable and can be lowered only by a `@sanitizer` function",
+    ),
+    "pass the value through a `@sanitizer`-annotated boundary instead of `without taint(...)`",
+  );
+  #err(doc)
+}
+
+/// Builds a [TaintViolation] for a clean-only sink breach.
+///
+/// ## Params
+/// - [rule]: Violated sink rule.
+/// - [arg_slot]: Violating argument slot.
+/// - [actual]: Observed taint set.
+/// - [span]: Argument source span.
+/// - [lattice]: Active taint lattice.
+///
+/// ## Returns
+/// Populated [TaintViolation].
+make_sink_violation(
+  rule: TaintSinkRule,
+  arg_slot: int,
+  actual: TaintSet,
+  span: Span,
+  lattice: TaintLattice,
+) -> TaintViolation {
+  actual_str = taint_lattice_format_set(lattice, actual);
+  hint = match rule.kind {
+    #sqlQuery -> "pass tainted values in bound SQL parameter slots or sanitize through a `@sanitizer`",
+    #commandExec -> "keep the executable path `#clean` and pass user data as separate argv elements",
+    _ -> "pass tainted values through an explicit `@sanitizer` function (e.g. `sanitize(...)`)",
+  };
+  insert = span_new(span.file, span.start, span.start);
+  rep = repair_with_safety(
+    repair_single(insert, "sanitize(", "lower taint explicitly through a `@sanitizer` call"),
+    #localControlOrFallback,
+  );
+  diag = diag_with_repair(
+    diag_with_note(
+      diag_error(
+        e_taint_sink_violation(),
+        span,
+        taint_sink_kind_label(rule.kind)
+          ++ " `"
+          ++ rule.name
+          ++ "` argument "
+          ++ s1_int_to_str(arg_slot)
+          ++ " demands `taint(#clean)`, but received `taint("
+          ++ actual_str
+          ++ ")`",
+      ),
+      hint,
+    ),
+    rep,
+  );
+  TaintViolation(
+    kind: #sink(rule.name, rule.kind, arg_slot),
+    actual:,
+    expected_max: taint_set_clean(),
+    span:,
+    boundary_span: #none,
+    diag:,
+  )
+}

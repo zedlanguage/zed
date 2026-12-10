@@ -1,0 +1,186 @@
+//! Static domain verification and exact interval transfer for flooring integer root and logarithm primitives
+//! (`isqrt`, `iroot`, `ilog2`, `ilog`, `design/04-05 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras/int_ops.rs
+
+import check.algebras.eval.{exact_ilog, exact_ilog2, exact_iroot, exact_isqrt};
+
+import check.algebras.model.{e_alg_int_domain, e_alg_invalid_op};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import domains.bound.{Bound};
+
+import domains.interval.{Interval, iv_closed, iv_display, iv_hi, iv_lo, iv_top};
+
+import span.types.{Span};
+
+/// Exact flooring integer root and logarithm primitives (`§8.1`).
+///
+/// ## Variants
+/// - [#isqrt]: `isqrt(n: int[0..])`.
+/// - [#iroot]: `iroot(k: int[1..], n: int[0..])`.
+/// - [#ilog2]: `ilog2(n: int[1..])`.
+/// - [#ilog]: `ilog(b: int[2..], n: int[1..])`.
+type ExactIntOp = #isqrt | #iroot | #ilog2 | #ilog;
+
+/// Parses a Zed function identifier into an [ExactIntOp].
+///
+/// ## Params
+/// - [name]: Surface function name.
+///
+/// ## Returns
+/// Matching [ExactIntOp] or `#none`.
+exact_int_op_from_name(name: Utf8String) -> ExactIntOp | #none = match name {
+  "isqrt" -> #isqrt,
+  "iroot" -> #iroot,
+  "ilog2" -> #ilog2,
+  "ilog" -> #ilog,
+  _ -> #none,
+};
+
+/// Returns expected argument count (`1` or `2`).
+///
+/// ## Params
+/// - [op]: Exact integer op.
+///
+/// ## Returns
+/// Arity `1` or `2`.
+exact_int_op_arity(op: ExactIntOp) -> int = match op { #isqrt -> 1, #ilog2 -> 1, #iroot -> 2, #ilog -> 2 };
+
+/// Validates that interval [iv] has a static finite lower bound `>= min_val`.
+///
+/// ## Params
+/// - [iv]: Static integer interval.
+/// - [min_val]: Minimum required lower bound.
+/// - [fn_name]: Primitive name.
+/// - [param_name]: Parameter name.
+/// - [expected_ty]: Expected domain text (`"int[0..]"`, etc.).
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+local require_int_lower(
+  iv: Interval,
+  min_val: int,
+  fn_name: Utf8String,
+  param_name: Utf8String,
+  expected_ty: Utf8String,
+  span: Span,
+) -> #ok | #err(DiagDoc) {
+  ok = match iv_lo(iv) { #finite(v) -> v >= min_val, _ -> false };
+  if ok { #ok } else {
+    #err(
+      diag_with_note(
+        diag_error(
+          e_alg_int_domain(),
+          span,
+          "`"
+            ++ fn_name
+            ++ "` parameter `"
+            ++ param_name
+            ++ "` requires `"
+            ++ expected_ty
+            ++ "`, but static domain is `"
+            ++ iv_display(iv)
+            ++ "`",
+        ),
+        "out-of-domain arguments to exact integer roots/logarithms are static type errors",
+      ),
+    )
+  }
+}
+
+/// Evaluates exact $k$-th root when $k$ may exceed $\lfloor \log_2 n \rfloor$.
+///
+/// ## Params
+/// - [k]: Positive root degree.
+/// - [n]: Non-negative radicand.
+///
+/// ## Returns
+/// Exact floor $\lfloor n^{1/k} \rfloor$.
+local exact_iroot_big(k: int, n: int) -> int = if n <= 0 { 0 } else if n == 1 { 1 } else if k
+  > exact_ilog2(n) { 1 } else { exact_iroot(max(1, k), n) };
+
+/// Static domain verification and exact interval transfer for `isqrt`/`iroot`/`ilog2`/`ilog` (`§8.1`).
+///
+/// ## Params
+/// - [op]: Exact integer op.
+/// - [args]: Static argument intervals.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Interval)` or `#err(DiagDoc)`.
+check_exact_int_domain_call(op: ExactIntOp, args: [Interval], span: Span) -> #ok(Interval)
+  | #err(DiagDoc) = if args.len != exact_int_op_arity(op) {
+  #err(
+    diag_error(
+      e_alg_invalid_op(),
+      span,
+      "exact integer op expects "
+        ++ s1_int_to_str(exact_int_op_arity(op))
+        ++ " argument(s), found "
+        ++ s1_int_to_str(args.len),
+    ),
+  )
+} else {
+  a0 = args[0] else #outOfBounds -> iv_top();
+  a1 = args[1] else #outOfBounds -> iv_top();
+  match op {
+    #isqrt -> match require_int_lower(a0, 0, "isqrt", "n", "int[0..]", span) {
+      #err(d) -> #err(d),
+      #ok -> {
+        lo: Bound = match iv_lo(a0) { #finite(v) -> #finite(exact_isqrt(v)), _ -> #finite(0) };
+        hi: Bound = match iv_hi(a0) { #finite(v) -> #finite(exact_isqrt(v)), _ -> #posInf };
+        #ok(iv_closed(lo, hi))
+      },
+    },
+    #iroot -> match require_int_lower(a0, 1, "iroot", "k", "int[1..]", span) {
+      #err(d) -> #err(d),
+      #ok -> match require_int_lower(a1, 0, "iroot", "n", "int[0..]", span) {
+        #err(d) -> #err(d),
+        #ok -> {
+          lo: Bound = match iv_lo(a1) {
+            #finite(nl) -> match iv_hi(a0) {
+              #finite(kh) -> #finite(exact_iroot_big(kh, nl)),
+              _ -> #finite(if nl > 0 then 1 else 0),
+            },
+            _ -> #finite(0),
+          };
+          hi: Bound = match iv_lo(a0) {
+            #finite(kl) -> match iv_hi(a1) { #finite(nh) -> #finite(exact_iroot_big(kl, nh)), _ -> #posInf },
+            _ -> #posInf,
+          };
+          #ok(iv_closed(lo, hi))
+        },
+      },
+    },
+    #ilog2 -> match require_int_lower(a0, 1, "ilog2", "n", "int[1..]", span) {
+      #err(d) -> #err(d),
+      #ok -> {
+        lo: Bound = match iv_lo(a0) { #finite(v) -> #finite(exact_ilog2(v)), _ -> #finite(0) };
+        hi: Bound = match iv_hi(a0) { #finite(v) -> #finite(exact_ilog2(v)), _ -> #posInf };
+        #ok(iv_closed(lo, hi))
+      },
+    },
+    #ilog -> match require_int_lower(a0, 2, "ilog", "b", "int[2..]", span) {
+      #err(d) -> #err(d),
+      #ok -> match require_int_lower(a1, 1, "ilog", "n", "int[1..]", span) {
+        #err(d) -> #err(d),
+        #ok -> {
+          lo: Bound = match iv_hi(a0) {
+            #finite(bh) -> match iv_lo(a1) { #finite(nl) -> #finite(exact_ilog(bh, nl)), _ -> #finite(0) },
+            _ -> #finite(0),
+          };
+          hi: Bound = match iv_lo(a0) {
+            #finite(bl) -> match iv_hi(a1) { #finite(nh) -> #finite(exact_ilog(bl, nh)), _ -> #posInf },
+            _ -> #posInf,
+          };
+          #ok(iv_closed(lo, hi))
+        },
+      },
+    },
+  }
+};

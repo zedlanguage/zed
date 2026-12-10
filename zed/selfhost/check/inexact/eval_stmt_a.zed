@@ -1,0 +1,405 @@
+//! Shared worklist state (`FlowStep`, `EvalState`, `DeclItem`) and statement, block, loop/for, record,
+//! display, and interpolation scheduling helpers for `inexact`.
+//!
+//! Mirrors: crates/zed-check/src/inexact/eval_stmt.rs
+
+import check.inexact.ast_parse_a.{ParsedPrecisionAnnot};
+
+import check.inexact.lattice.{PrecisionTable};
+
+import check.inexact.lattice_a.{PrecisionLevel};
+
+import check.inexact.transfer_a.{ValInfo, val_info_exact};
+
+import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
+
+import check.shared_s1.typed_ctx.{PunSite};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.expr_ops.{BinOp, DisplayExpr, FieldUpdate, Param, RecordField, StringPart, UnaryOp};
+
+import syntax.ast.gen_keys.{IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{ExprId};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Compact descriptor for one scheduled call argument.
+///
+/// ## Fields
+/// - [label]: Optional named argument label.
+/// - [expr_id]: Optional expression handle (`#none` when punned).
+struct ArgSpec { label: SymId | #none, expr_id: ExprId | #none }
+
+/// Unit declaration record analyzed by `inexact.eval` and `inexact.flow`.
+///
+/// ## Fields
+/// - [def_id]: Resolved `DefId`.
+/// - [sym]: Optional name `SymId`.
+/// - [name]: Display name string.
+/// - [receiver_sym]: Optional receiver type symbol for methods.
+/// - [params]: Parameter declarations.
+/// - [ret_ty]: Optional return/binding type annotation.
+/// - [annots]: Leading declaration annotations.
+/// - [body]: Body/initializer expression handle.
+/// - [is_fn]: `true` for functions/methods, `false` for top-level bindings.
+/// - [span]: Declaration source span.
+struct DeclItem {
+  def_id: DefId,
+  sym: SymId | #none,
+  name: Utf8String,
+  receiver_sym: SymId | #none,
+  params: [Param],
+  ret_ty: AstTypeId | #none,
+  annots: [Annot],
+  body: ExprId,
+  is_fn: bool,
+  span: Span,
+}
+
+/// Iterative worklist step for `inexact.eval`.
+///
+/// ## Variants
+/// - [#eval], [#evalPun], [#pushExact], [#discard], [#bindLocal], [#applyLocalAnnots], [#bindMulti],
+///   [#bindConst], [#recordReturn], [#finishBlock], [#enterLambda], [#finishLambda], [#finishUnary],
+///   [#finishBinary], [#finishShortCircuit], [#finishParBool], [#finishPassThrough], [#finishCall],
+///   [#finishMethodCall], [#finishInfixCall], [#finishJoin], [#finishWithFacet], [#finishAnnotated],
+///   [#finishIndex], [#finishDisplayKeys], [#finishIs].
+type FlowStep = #eval(ExprId)
+  | #evalPun(SymId | #none, PunSite, Span)
+  | #pushExact
+  | #discard
+  | #bindLocal(SymId, AstTypeId | #none, DefId | #none, Span)
+  | #applyLocalAnnots(Span, ParsedPrecisionAnnot)
+  | #bindMulti([SymId])
+  | #bindConst(SymId, ValInfo)
+  | #recordReturn(int)
+  | #finishBlock(ExprId, int)
+  | #enterLambda([Param])
+  | #finishLambda(ExprId, int)
+  | #finishUnary(ExprId, UnaryOp)
+  | #finishBinary(ExprId, BinOp, ExprId, ExprId)
+  | #finishShortCircuit(ExprId)
+  | #finishParBool(ExprId, int)
+  | #finishPassThrough(ExprId)
+  | #finishCall(ExprId, ExprId, [ArgSpec])
+  | #finishMethodCall(ExprId, SymId, ExprId, [ArgSpec])
+  | #finishInfixCall(ExprId, SymId, ExprId, ExprId)
+  | #finishJoin(ExprId, int)
+  | #finishWithFacet(ExprId, SymId, PrecisionLevel | #none)
+  | #finishAnnotated(ExprId, PrecisionLevel | #none)
+  | #finishIndex(ExprId)
+  | #finishDisplayKeys(ExprId, int, bool)
+  | #finishIs(ExprId);
+
+/// Mutable-by-value state for iterative precision evaluation.
+///
+/// ## Fields
+/// - [locals]: Active lexical variable map `SymId.raw -> ValInfo`.
+/// - [undo]: Lexical scope undo log.
+/// - [this_val]: Optional `this` receiver precision value.
+/// - [return_stack]: Stack of accumulated `return` join slots per enclosing callable.
+/// - [stack]: Pending [FlowStep] worklist stack.
+/// - [vals]: Operand [ValInfo] stack.
+struct EvalState {
+  locals: Map(int, ValInfo),
+  undo: [(int, ValInfo | #none)],
+  this_val: ValInfo | #none,
+  return_stack: [ValInfo | #none],
+  stack: [FlowStep],
+  vals: [ValInfo],
+}
+
+/// Pops one `ValInfo` off [vals], returning `(rest, popped)`.
+///
+/// ## Params
+/// - [vals]: Value stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, ValInfo)`.
+pop_val(vals: [ValInfo]) -> ([ValInfo], ValInfo) = match vals.pop() {
+  #empty -> ([], val_info_exact(false)),
+  pair -> pair,
+};
+
+/// Records expression [eid]'s precision level into [table] and pushes [val] onto [st.vals].
+///
+/// ## Params
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [eid]: Expression handle.
+/// - [val]: Evaluated value info.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+record_expr_val(table: PrecisionTable, st: EvalState, eid: ExprId, val: ValInfo) -> (
+  PrecisionTable,
+  EvalState,
+) = (
+  table with { expr_precision = table.expr_precision.set(eid, val.level) },
+  st with { vals = st.vals.push(val) },
+);
+
+/// Schedules record literal fields onto [st.stack].
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [eid]: Record expression handle.
+/// - [fields]: Record fields.
+///
+/// ## Returns
+/// Updated [EvalState].
+eval_record_sched(st: EvalState, eid: ExprId, fields: [RecordField]) -> EvalState {
+  def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+  s1 = loop {
+    initial i = fields.len - 1;
+    initial .out = st.stack.push(#finishJoin(eid, fields.len));
+    while i >= 0;
+    f = fields[i] else #outOfBounds -> def_rf;
+    out' = match f.value {
+      #none -> out.push(#evalPun(f.name, PunSite(owner_expr: eid, field_sym: f.name.raw), f.span)),
+      v -> out.push(#eval(v)),
+    };
+    i' = i - 1;
+  }.out;
+  st with { stack = s1 }
+}
+
+/// Schedules functional update `base with { updates... }` onto [st.stack].
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [eid]: Update expression handle.
+/// - [base]: Base expression handle.
+/// - [updates]: Field updates.
+///
+/// ## Returns
+/// Updated [EvalState].
+eval_with_sched(st: EvalState, eid: ExprId, base: ExprId, updates: [FieldUpdate]) -> EvalState {
+  def_fu = FieldUpdate(path: [], value: 0, span: span_synthetic());
+  s1 = loop {
+    initial i = updates.len - 1;
+    initial .out = st.stack.push(#finishJoin(eid, 1 + updates.len));
+    while i >= 0;
+    u = updates[i] else #outOfBounds -> def_fu;
+    out' = out.push(#eval(u.value));
+    i' = i - 1;
+  }.out;
+  st with { stack = s1.push(#eval(base)) }
+}
+
+/// Schedules live parallel boolean operands onto [st.stack].
+///
+/// ## Params
+/// - [dead]: Dead branch table.
+/// - [st]: Evaluator state.
+/// - [eid]: Parallel boolean expression handle.
+/// - [operands]: Operand handles.
+///
+/// ## Returns
+/// Updated [EvalState].
+eval_par_bool_sched(dead: DeadBranchTable, st: EvalState, eid: ExprId, operands: [ExprId]) -> EvalState {
+  live = loop i {
+    initial .out: [ExprId] = [];
+    while i < operands.len;
+    e = operands[i] else #outOfBounds -> 0;
+    if !dead_branch_is_dead(dead, e) {
+      out' = out.push(e);
+    };
+  }.out;
+  s1 = loop {
+    initial i = live.len - 1;
+    initial .out = st.stack.push(#finishParBool(eid, live.len));
+    while i >= 0;
+    out' = out.push(#eval(live[i] else #outOfBounds -> 0));
+    i' = i - 1;
+  }.out;
+  st with { stack = s1 }
+}
+
+/// Schedules a `for` comprehension onto [st.stack].
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [eid]: `for` expression handle.
+/// - [gens]: Generator clauses.
+/// - [guard]: Optional filter guard.
+/// - [body]: Loop body handle.
+///
+/// ## Returns
+/// Updated [EvalState].
+eval_for_sched(st: EvalState, eid: ExprId, gens: [ForGen], guard: ExprId | #none, body: ExprId) -> EvalState {
+  def_fg: ForGen = ForGen(binders: [], iter: 0, span: span_synthetic());
+  s0 = st.stack.push(#finishBlock(eid, st.undo.len)).push(#eval(body));
+  s1 = match guard { #none -> s0, g -> s0.push(#discard).push(#eval(g)) };
+  s2 = loop {
+    initial i = gens.len - 1;
+    initial .out = s1;
+    while i >= 0;
+    g = gens[i] else #outOfBounds -> def_fg;
+    syms = loop j {
+      initial .ss: [SymId] = [];
+      while j < g.binders.len;
+      b_opt = g.binders[j] else #outOfBounds -> #none;
+      ss' = match b_opt { #name(sym) -> ss.push(sym), _ -> ss };
+    }.ss;
+    out' = out.push(#bindMulti(syms)).push(#eval(g.iter));
+    i' = i - 1;
+  }.out;
+  st with { stack = s2 }
+}
+
+/// Schedules a `loop` expression onto [st.stack].
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [eid]: `loop` expression handle.
+/// - [step_var]: Optional explicit step variable.
+/// - [body]: Loop body expression handle.
+///
+/// ## Returns
+/// Updated [EvalState].
+eval_loop_sched(st: EvalState, eid: ExprId, step_var: SymId | #none, body: ExprId) -> EvalState {
+  s0 = st.stack.push(#finishBlock(eid, st.undo.len)).push(#eval(body));
+  s1 = match step_var { #none -> s0, sv -> s0.push(#bindConst(sv, val_info_exact(false))) };
+  st with { stack = s1 }
+}
+
+/// Schedules string interpolation holes onto [st.stack] (non-numeric boundary -> `#exact`).
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [eid]: String interpolation handle.
+/// - [parts]: Literal and hole segments.
+///
+/// ## Returns
+/// Updated [EvalState].
+eval_interp_sched(st: EvalState, eid: ExprId, parts: [StringPart]) -> EvalState {
+  holes = loop i {
+    initial .out: [ExprId] = [];
+    while i < parts.len;
+    p = parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+    out' = match p { #hole(h) -> out.push(h), #literal(_) -> out };
+  }.out;
+  s1 = loop {
+    initial i = holes.len - 1;
+    initial .out = st.stack.push(#finishParBool(eid, holes.len));
+    while i >= 0;
+    out' = out.push(#eval(holes[i] else #outOfBounds -> 0));
+    i' = i - 1;
+  }.out;
+  st with { stack = s1 }
+}
+
+/// Schedules set/map display entries onto [st.stack] for key-precision checking.
+///
+/// ## Params
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [eid]: Display expression handle.
+/// - [disp]: Display expression payload.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+eval_display_sched(table: PrecisionTable, st: EvalState, eid: ExprId, disp: DisplayExpr) -> (
+  PrecisionTable,
+  EvalState,
+) = match disp {
+  #empty -> record_expr_val(table, st, eid, val_info_exact(false)),
+  #set(xs) -> {
+    s1 = loop {
+      initial i = xs.len - 1;
+      initial .out = st.stack.push(#finishDisplayKeys(eid, xs.len, false));
+      while i >= 0;
+      out' = out.push(#eval(xs[i] else #outOfBounds -> 0));
+      i' = i - 1;
+    }.out;
+    (table, st with { stack = s1 })
+  },
+  #map(pairs) -> {
+    s1 = loop {
+      initial i = pairs.len - 1;
+      initial .out = st.stack.push(#finishDisplayKeys(eid, pairs.len, true));
+      while i >= 0;
+      p = pairs[i] else #outOfBounds -> (0, 0);
+      out' = out.push(#eval(p[1])).push(#eval(p[0]));
+      i' = i - 1;
+    }.out;
+    (table, st with { stack = s1 })
+  },
+};
+
+/// Pushes index-key expression evaluations (discarded) onto [stack].
+///
+/// ## Params
+/// - [stack]: Work stack.
+/// - [keys]: Index keys.
+///
+/// ## Returns
+/// Extended work stack.
+push_index_key_evals(stack: [FlowStep], keys: [IndexKey]) -> [FlowStep] {
+  def_k: IndexKey = #expr(IndexKeyExpr(expr: 0, span: span_synthetic()));
+  loop {
+    initial i = keys.len - 1;
+    initial .out = stack;
+    while i >= 0;
+    k = keys[i] else #outOfBounds -> def_k;
+    e = match k { #bound(b) -> b.iter, #expr(ex) -> ex.expr };
+    out' = out.push(#discard).push(#eval(e));
+    i' = i - 1;
+  }.out
+}
+
+/// Schedules a binding with optional local annotations onto [stack].
+///
+/// ## Params
+/// - [stack]: Work stack.
+/// - [targets]: Binding targets.
+/// - [ty_id]: Optional declared type.
+/// - [value]: Initializer expression.
+/// - [def_id]: Optional resolved `DefId`.
+/// - [span]: Binding span.
+/// - [parsed_annots]: Optional parsed precision annotations.
+///
+/// ## Returns
+/// Extended work stack.
+sched_bind_with_annots(
+  stack: [FlowStep],
+  targets: [BindTarget],
+  ty_id: AstTypeId | #none,
+  value: ExprId,
+  def_id: DefId | #none,
+  span: Span,
+  parsed_annots: ParsedPrecisionAnnot | #none,
+) -> [FlowStep] {
+  empty_syms: [SymId] = [];
+  s1 = if targets.len == 1 {
+    t0_opt = targets[0] else #outOfBounds -> #none;
+    match t0_opt {
+      #name(sym) -> stack.push(#bindLocal(sym, ty_id, def_id, span)),
+      _ -> stack.push(#bindMulti(empty_syms)),
+    }
+  } else {
+    syms = loop i {
+      initial .ss: [SymId] = [];
+      while i < targets.len;
+      t_opt = targets[i] else #outOfBounds -> #none;
+      ss' = match t_opt { #name(s) -> ss.push(s), _ -> ss };
+    }.ss;
+    stack.push(#bindMulti(syms))
+  };
+  s2 = match parsed_annots { #none -> s1, p -> s1.push(#applyLocalAnnots(span, p)) };
+  s2.push(#eval(value))
+}

@@ -1,0 +1,465 @@
+//! Call, entrywise binary, and structured-matrix constructor dispatch helpers for `linalg.ast_eval` with
+//! sound $O(\text{rank})$ local solving and cross-call constraint recording.
+//!
+//! Mirrors: crates/zed-check/src/linalg/ast_dispatch.rs
+
+import check.linalg.ast_enter_a.{AstLinalgType, LinalgEvalCtx, ast_linalg_structured};
+
+import check.linalg.ast_unify.{tracker_record_unary_eqs};
+
+import check.linalg.ast_unify_a.{
+  call_unifier_commit_and_unmap,
+  call_unifier_commit_solution,
+  call_unifier_map_new,
+  call_unifier_remap_tensor,
+  tracker_record_binary_eqs,
+  tracker_record_entrywise_eqs,
+  tracker_record_eq,
+};
+
+import check.linalg.contraction.{
+  check_dot_op,
+  check_frobenius_norm_op,
+  check_hurwitz_cross,
+  check_hurwitz_cross_exact,
+  check_matvec,
+  check_norm2_op,
+  check_outer,
+};
+
+import check.linalg.contraction_a.{CheckedLinalgResult, check_spec_matmul};
+
+import check.linalg.matrix_ops.{check_cholesky, check_inv_op, check_solve_op};
+
+import check.linalg.matrix_ops_a.{check_det, check_trace, check_transpose};
+
+import check.linalg.structure.{
+  StructuredMatrixKind,
+  closure_add,
+  e_linalg_structure_error,
+  structured_kind_as_str,
+  structured_kind_requires_square,
+};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.lit.{eval_const_small_int};
+
+import check.tensor.ops_a.{EntrywiseOp, check_tensor_entrywise};
+
+import check.tensor.units_a.{TensorType};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, shape_rank};
+
+import domains.shapes.size_expr.{size_from_int};
+
+import domains.shapes.unify.{unifier_solve, unifier_unify_size};
+
+import intern.interner as ast_it_m;
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Parses a non-negative banded-matrix bandwidth constant or records `E_LINALG_STRUCTURE_ERROR`.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [eid]: Bandwidth expression handle.
+/// - [label]: `"lower_bw"` or `"upper_bw"`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, bandwidth)`.
+local parse_nonneg_bw(
+  ctx: LinalgEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  eid: ExprId,
+  label: Utf8String,
+  span: Span,
+) -> (LinalgEvalCtx, int) = match eval_const_small_int(ast, ast_it, eid) {
+  #none -> (ctx, 1),
+  n -> if n >= 0 { (ctx, min(65535, n)) } else {
+    d = diag_error(
+      e_linalg_structure_error(),
+      span,
+      "`Banded` " ++ label ++ " must be a non-negative integer",
+    );
+    (ctx with { report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) } }, 0)
+  },
+};
+
+/// Validates structured matrix constructor payload shape and squareness. Validates and commits squareness
+/// constraints on a rank-2 structured matrix payload.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eff]: Effective `StructuredMatrixKind`.
+/// - [tensor]: Rank-2 tensor type.
+/// - [span]: Constructor span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, TensorType | #none)`.
+local check_structured_square(
+  ctx: LinalgEvalCtx,
+  eff: StructuredMatrixKind,
+  tensor: TensorType,
+  span: Span,
+) -> (LinalgEvalCtx, TensorType | #none) {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  (m1, ta) = call_unifier_remap_tensor(call_unifier_map_new(), tensor, ctx.constraints.resolved_consts);
+  a0 = (ta.shape.axes[0] else #outOfBounds -> def_ax).extent;
+  a1 = (ta.shape.axes[1] else #outOfBounds -> def_ax).extent;
+  err_d = diag_error(
+    e_linalg_structure_error(),
+    span,
+    "`" ++ structured_kind_as_str(eff) ++ "` requires a square matrix",
+  );
+  chk = match unifier_unify_size(m1.local_u, 0, a0, a1) {
+    #err(_) -> #err(err_d),
+    #ok(u1) -> match unifier_solve(u1) {
+      #err(_) -> #err(err_d),
+      #ok(sol) -> #ok((m1 with { local_u = u1 }, sol)),
+    },
+  };
+  match chk {
+    #err(d) -> (
+      ctx with { report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) } },
+      #none,
+    ),
+    #ok(pair) -> {
+      (out_t, next_res) = call_unifier_commit_solution(pair[0], pair[1], ta, ctx.constraints.resolved_consts);
+      oa0 = (tensor.shape.axes[0] else #outOfBounds -> def_ax).extent;
+      oa1 = (tensor.shape.axes[1] else #outOfBounds -> def_ax).extent;
+      (tr1, u1) = tracker_record_eq(
+        ctx.constraints with { resolved_consts = next_res },
+        ctx.unifier,
+        oa0,
+        oa1,
+        span,
+      );
+      (ctx with { constraints = tr1, unifier = u1 }, out_t)
+    },
+  }
+}
+
+/// Validates a structured-matrix payload tensor and constructs the structured `TensorType`.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eff]: Effective `StructuredMatrixKind`.
+/// - [base]: Payload `AstLinalgType`.
+/// - [span]: Constructor span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, TensorType | #none)`.
+local build_structured_tensor(
+  ctx: LinalgEvalCtx,
+  eff: StructuredMatrixKind,
+  base: AstLinalgType,
+  span: Span,
+) -> (LinalgEvalCtx, TensorType | #none) {
+  rank = shape_rank(base.tensor.shape);
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  match eff {
+    #diagonal(_) -> if rank != 1 {
+      d = diag_error(
+        e_linalg_structure_error(),
+        span,
+        "`Diagonal` requires a rank-1 diagonal vector, found rank `" ++ s1_int_to_str(rank) ++ "`",
+      );
+      (ctx with { report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) } }, #none)
+    } else {
+      ext = base.tensor.shape.axes[0] else #outOfBounds -> def_ax;
+      lu0 = base.tensor.level_units[0] else #outOfBounds -> #none;
+      t = TensorType(
+        carrier: base.tensor.carrier,
+        shape: TensorShape(axes: [ext, ext]),
+        leaf_unit: base.tensor.leaf_unit,
+        level_units: [lu0, #none],
+      );
+      (ctx, t)
+    },
+    _ -> if rank != 2 {
+      d = diag_error(
+        e_linalg_structure_error(),
+        span,
+        "`"
+          ++ structured_kind_as_str(eff)
+          ++ "` requires a rank-2 matrix payload, found rank `"
+          ++ s1_int_to_str(rank)
+          ++ "`",
+      );
+      (ctx with { report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) } }, #none)
+    } else if structured_kind_requires_square(eff) {
+      check_structured_square(ctx, eff, base.tensor, span)
+    } else { (ctx, base.tensor) },
+  }
+}
+
+/// Checks a structured-matrix constructor call (`Diagonal(...)`, `Spd(...)`, `Banded(...)`, ...).
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [structure]: Default prelude `StructuredMatrixKind`.
+/// - [arg_exprs]: Argument expression handles.
+/// - [arg_names]: Optional named labels per argument.
+/// - [arg_vals]: Evaluated argument `AstLinalgType | #none` values.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, AstLinalgType | #none)`.
+check_struct_ctor(
+  ctx: LinalgEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  structure: StructuredMatrixKind,
+  arg_exprs: [ExprId],
+  arg_names: [Utf8String | #none],
+  arg_vals: [AstLinalgType | #none],
+  span: Span,
+) -> (LinalgEvalCtx, AstLinalgType | #none) {
+  scan = loop idx {
+    initial .acc = (ctx, 1, 1, #none);
+    while idx < arg_vals.len;
+    val = arg_vals[idx] else #outOfBounds -> #none;
+    nm: Utf8String | #none = arg_names[idx] else #outOfBounds -> #none;
+    ae = arg_exprs[idx] else #outOfBounds -> 0;
+    acc' = match nm {
+      "lower_bw" -> {
+        (c1, bw) = parse_nonneg_bw(acc[0], ast, ast_it, ae, "lower_bw", span);
+        (c1, bw, acc[2], acc[3])
+      },
+      "upper_bw" -> {
+        (c1, bw) = parse_nonneg_bw(acc[0], ast, ast_it, ae, "upper_bw", span);
+        (c1, acc[1], bw, acc[3])
+      },
+      "diag" -> match acc[3] { #none -> (acc[0], acc[1], acc[2], val), _ -> acc },
+      "rows" -> match acc[3] { #none -> (acc[0], acc[1], acc[2], val), _ -> acc },
+      #none -> match acc[3] { #none -> (acc[0], acc[1], acc[2], val), _ -> acc },
+      _ -> acc,
+    };
+  }.acc;
+  eff: StructuredMatrixKind = match structure { #banded(_, _) -> #banded(scan[1], scan[2]), other -> other };
+  match scan[3] {
+    #none -> (scan[0], #none),
+    base -> {
+      (c2, t_opt) = build_structured_tensor(scan[0], eff, base, span);
+      match t_opt { #none -> (c2, #none), t -> (c2, ast_linalg_structured(t, eff)) }
+    },
+  }
+}
+
+/// Checks entrywise matrix/vector addition or subtraction (`+` / `-`) with structure closure.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [op]: Binary operator (`#add` or `#sub`).
+/// - [lhs]: Left linalg type.
+/// - [rhs]: Right linalg type.
+/// - [span]: Binary expression span.
+///
+/// ## Returns
+/// `#ok((LinalgEvalCtx, AstLinalgType))` or `#err(DiagDoc)`.
+dispatch_entrywise_binary(
+  ctx: LinalgEvalCtx,
+  op: BinOp,
+  lhs: AstLinalgType,
+  rhs: AstLinalgType,
+  span: Span,
+) -> #ok((LinalgEvalCtx, AstLinalgType)) | #err(DiagDoc) {
+  (m1, tl) = call_unifier_remap_tensor(call_unifier_map_new(), lhs.tensor, ctx.constraints.resolved_consts);
+  (m2, tr) = call_unifier_remap_tensor(m1, rhs.tensor, ctx.constraints.resolved_consts);
+  ew_op: EntrywiseOp = if op == #sub then #sub else #add;
+  match check_tensor_entrywise(m2.local_u, ctx.env, ew_op, tl, tr, ctx.unit_it, span) {
+    #err(d) -> #err(d),
+    #ok(res) -> {
+      m3 = m2 with { local_u = res[0] };
+      match call_unifier_commit_and_unmap(m3, res[1], ctx.constraints.resolved_consts, span) {
+        #err(d) -> #err(d),
+        #ok(cu) -> {
+          (tr1, u1) = tracker_record_entrywise_eqs(
+            ctx.constraints with { resolved_consts = cu[1] },
+            ctx.unifier,
+            lhs.tensor,
+            rhs.tensor,
+            span,
+          );
+          structure: StructuredMatrixKind = if op == #sub && lhs.structure == #spd && rhs.structure == #spd {
+            #symmetric
+          } else { closure_add(lhs.structure, rhs.structure) };
+          #ok((ctx with { constraints = tr1, unifier = u1 }, ast_linalg_structured(cu[0], structure)))
+        },
+      }
+    },
+  }
+}
+
+/// Dispatches binary linear-algebra calls (`matmul`, `matvec`, `dot`, `outer`, `cross*`, `solve`).
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [name]: Callee name.
+/// - [args]: Evaluated call arguments.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// `#none` (unrecognized/incomplete), `#ok((LinalgEvalCtx, CheckedLinalgResult))`, or `#err(DiagDoc)`.
+dispatch_binary_linalg(
+  ctx: LinalgEvalCtx,
+  name: Utf8String,
+  args: [AstLinalgType | #none],
+  span: Span,
+) -> #none | #ok((LinalgEvalCtx, CheckedLinalgResult)) | #err(DiagDoc) {
+  a0 = args[0] else #outOfBounds -> #none;
+  a1 = args[1] else #outOfBounds -> #none;
+  match a0 {
+    #none -> #none,
+    a -> match a1 {
+      #none -> #none,
+      b -> {
+        (m1, ta) = call_unifier_remap_tensor(
+          call_unifier_map_new(),
+          a.tensor,
+          ctx.constraints.resolved_consts,
+        );
+        (m2, tb) = call_unifier_remap_tensor(m1, b.tensor, ctx.constraints.resolved_consts);
+        res = match name {
+          "matmul" -> check_spec_matmul(
+            m2.local_u,
+            ctx.env,
+            ta,
+            tb,
+            a.structure,
+            b.structure,
+            ctx.unit_it,
+            span,
+          ),
+          "matvec" -> check_matvec(m2.local_u, ctx.env, ta, tb, a.structure, ctx.unit_it, span),
+          "dot" -> check_dot_op(m2.local_u, ctx.env, ta, tb, ctx.unit_it, span),
+          "outer" -> match check_outer(ctx.env, ta, tb, span) {
+            #ok(r) -> #ok((m2.local_u, r)),
+            #err(d) -> #err(d),
+          },
+          "cross" -> check_hurwitz_cross(m2.local_u, ctx.env, ta, tb, ctx.unit_it, span),
+          "cross3" -> check_hurwitz_cross_exact(m2.local_u, ctx.env, ta, tb, 3, ctx.unit_it, span),
+          "cross7" -> check_hurwitz_cross_exact(m2.local_u, ctx.env, ta, tb, 7, ctx.unit_it, span),
+          "solve" -> check_solve_op(m2.local_u, ctx.env, ta, tb, a.structure, ctx.unit_it, span),
+          _ -> #err(diag_error(e_linalg_structure_error(), span, "unknown binary linalg op")),
+        };
+        match res {
+          #err(d) -> #err(d),
+          #ok(pair) -> {
+            m3 = m2 with { local_u = pair[0] };
+            chk = pair[1];
+            match call_unifier_commit_and_unmap(m3, chk.tensor, ctx.constraints.resolved_consts, span) {
+              #err(d) -> #err(d),
+              #ok(cu) -> {
+                (tr1, u1) = tracker_record_binary_eqs(
+                  ctx.constraints with { resolved_consts = cu[1] },
+                  ctx.unifier,
+                  name,
+                  a.tensor,
+                  b.tensor,
+                  span,
+                );
+                #ok(
+                  (
+                    ctx with { constraints = tr1, unifier = u1 },
+                    CheckedLinalgResult(tensor: cu[0], dispatch: chk.dispatch),
+                  ),
+                )
+              },
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Dispatches unary linear-algebra calls (`inv`, `cholesky`, `transpose`, `trace`, `det`, `norm2`,
+/// `frobeniusNorm`).
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [name]: Callee name.
+/// - [args]: Evaluated call arguments.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// `#none`, `#ok((LinalgEvalCtx, CheckedLinalgResult))`, or `#err(DiagDoc)`.
+dispatch_unary_linalg(
+  ctx: LinalgEvalCtx,
+  name: Utf8String,
+  args: [AstLinalgType | #none],
+  span: Span,
+) -> #none | #ok((LinalgEvalCtx, CheckedLinalgResult)) | #err(DiagDoc) {
+  a0 = args[0] else #outOfBounds -> #none;
+  match a0 {
+    #none -> #none,
+    a -> {
+      (m1, ta) = call_unifier_remap_tensor(call_unifier_map_new(), a.tensor, ctx.constraints.resolved_consts);
+      if name == "inv" && shape_rank(ta.shape) == 0 { #none } else {
+        res = match name {
+          "inv" -> check_inv_op(m1.local_u, ctx.env, ta, a.structure, span),
+          "cholesky" -> check_cholesky(m1.local_u, ctx.env, ta, a.structure, ctx.unit_it, span),
+          "transpose" -> match check_transpose(ta, a.structure, span) {
+            #ok(r) -> #ok((m1.local_u, r)),
+            #err(d) -> #err(d),
+          },
+          "trace" -> check_trace(m1.local_u, ctx.env, ta, a.structure, ctx.unit_it, span),
+          "det" -> check_det(m1.local_u, ctx.env, ta, a.structure, span),
+          "norm2" -> match check_norm2_op(ctx.env, ta, ctx.unit_it, span) {
+            #ok(r) -> #ok((m1.local_u, r)),
+            #err(d) -> #err(d),
+          },
+          "frobeniusNorm" -> match check_frobenius_norm_op(ctx.env, ta, ctx.unit_it, span) {
+            #ok(r) -> #ok((m1.local_u, r)),
+            #err(d) -> #err(d),
+          },
+          _ -> #err(diag_error(e_linalg_structure_error(), span, "unknown unary linalg op")),
+        };
+        match res {
+          #err(d) -> #err(d),
+          #ok(pair) -> {
+            m2 = m1 with { local_u = pair[0] };
+            chk = pair[1];
+            match call_unifier_commit_and_unmap(m2, chk.tensor, ctx.constraints.resolved_consts, span) {
+              #err(d) -> #err(d),
+              #ok(cu) -> {
+                (tr1, u1) = tracker_record_unary_eqs(
+                  ctx.constraints with { resolved_consts = cu[1] },
+                  ctx.unifier,
+                  name,
+                  a.tensor,
+                  span,
+                );
+                #ok(
+                  (
+                    ctx with { constraints = tr1, unifier = u1 },
+                    CheckedLinalgResult(tensor: cu[0], dispatch: chk.dispatch),
+                  ),
+                )
+              },
+            }
+          },
+        }
+      }
+    },
+  }
+}

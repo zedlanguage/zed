@@ -1,0 +1,462 @@
+//! Automatic per-expression and inter-binding [SeqOrderFact] propagation across literals, ranges, blocks,
+//! `if`/`match`/`else` joins, bindings, `.where`/`.discard`, `.map`, 2-arg `.slice`, `.keys`, `Set(...)`, and
+//! callee return summaries (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/propagate.rs
+
+import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs, order_table_expr_fact};
+
+import check.order.check_a.{extract_call_arg_exprs};
+
+import check.order.check_helpers.{extract_single_coll_shape};
+
+import check.order.check_slice_a.{intrinsic_type_order};
+
+import check.order.field_alg.{is_type_len_le_one, preserve_recv_key_type};
+
+import check.order.key_extract.{propagate_map_lambda_order};
+
+import check.order.lattice.{seq_order_join};
+
+import check.order.lattice_a.{
+  SeqOrderFact,
+  order_key_as_field_path,
+  order_key_from_canonical,
+  order_key_identity,
+  order_rel_strict_asc,
+  seq_order_is_trivial,
+};
+
+import check.order.slice_diag.{range_slice_plan_positional};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{without_atoms};
+
+/// Returns `true` iff [id] has checked type `#never` in `env.expr_types`.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// `true` when expression type is `never`.
+is_never_expr(env: OrderCheckEnv, id: ExprId) -> bool = match env.expr_types.get(id) {
+  #notFound -> false,
+  ty -> type_id_eq(ty, env.arena.never),
+};
+
+/// Joins tracked sort-key `TypeId`s across ordered branch expressions [exprs].
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [exprs]: Live branch expressions.
+///
+/// ## Returns
+/// `(next_env, TypeId | #none)` pair.
+join_expr_key_types(env: OrderCheckEnv, exprs: [ExprId]) -> (OrderCheckEnv, TypeId | #none) {
+  scan = loop i {
+    initial .ktys: [TypeId] = [];
+    initial .ok = true;
+    while i < exprs.len && ok;
+    eid = exprs[i] else #outOfBounds -> 0;
+    (k2, ok2) = match order_table_expr_fact(env.orders, eid) {
+      #ordered(_) -> match env.orders.expr_key_types.get(eid) {
+        #notFound -> (ktys, false),
+        k -> (ktys.push(k), ok),
+      },
+      _ -> (ktys, ok),
+    };
+    ktys' = k2;
+    ok' = ok2;
+  };
+  if !scan.ok || scan.ktys.len == 0 { (env, #none) } else if scan.ktys.len == 1 {
+    (env, scan.ktys[0] else #outOfBounds -> #none)
+  } else {
+    ru = arena_union(env.arena, scan.ktys);
+    (env with { arena = ru.arena }, ru.id)
+  }
+}
+
+/// Joins [SeqOrderFact]s across live branches [live] and propagates key type onto [dst_id].
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [dst_id]: Destination expression handle.
+/// - [live]: Live branch expressions.
+///
+/// ## Returns
+/// `(next_env, joined_fact)` pair.
+local join_branch_facts(env: OrderCheckEnv, dst_id: ExprId, live: [ExprId]) -> (OrderCheckEnv, SeqOrderFact) {
+  scan = loop i {
+    initial .acc: SeqOrderFact | #none = #none;
+    initial .any_arr = false;
+    while i < live.len;
+    eid = live[i] else #outOfBounds -> 0;
+    f = order_table_expr_fact(env.orders, eid);
+    any_arr' = any_arr || env.orders.array_derived_exprs.contains(eid);
+    acc' = match acc { #none -> f, prev -> seq_order_join(prev, f) };
+  };
+  e1 = if scan.any_arr {
+    env with {
+      orders = env.orders with { array_derived_exprs = env.orders.array_derived_exprs.insert(dst_id) },
+    }
+  } else { env };
+  out: SeqOrderFact = match scan.acc { #none -> #trivial, f -> f };
+  is_non_map_ord = match out { #ordered(r) -> r.key_id.canonical != "map_key", _ -> false };
+  if is_non_map_ord {
+    (e2, kopt) = join_expr_key_types(e1, live);
+    e3 = match kopt {
+      #none -> e2,
+      kty -> e2 with {
+        orders = e2.orders with { expr_key_types = e2.orders.expr_key_types.set(dst_id, kty) },
+      },
+    };
+    (e3, out)
+  } else { (e1, out) }
+}
+
+/// Suppresses `map_key` ordering when a collection is treated as an array sequence.
+///
+/// ## Params
+/// - [fact]: Receiver order fact.
+///
+/// ## Returns
+/// `#unknown` for `map_key`, else [fact].
+local suppress_map_key_fact(fact: SeqOrderFact) -> SeqOrderFact = match fact {
+  #ordered(r) -> if r.key_id.canonical == "map_key" then #unknown else fact,
+  _ -> fact,
+};
+
+/// Returns `map_key` strict ascending order (or `#trivial` when receiver is trivial).
+///
+/// ## Params
+/// - [recv_fact]: Receiver order fact.
+///
+/// ## Returns
+/// Genuine map order fact.
+local map_key_order_fact(recv_fact: SeqOrderFact) -> SeqOrderFact = if seq_order_is_trivial(recv_fact) {
+  #trivial
+} else { #ordered(order_rel_strict_asc(order_key_from_canonical("map_key"))) };
+
+/// Returns `true` iff expression [id] has a pure `#morphism` type in [env].
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// `(next_env, bool)` pair.
+local is_morphism_expr(env: OrderCheckEnv, id: ExprId) -> (OrderCheckEnv, bool) = match env.expr_types.get(
+  id,
+) {
+  #notFound -> (env, false),
+  rt -> {
+    rp = without_atoms(env.arena, rt);
+    is_m = match arena_get(rp.arena, rp.id) { #morphism(_, _, _, _) -> true, _ -> false };
+    (env with { arena = rp.arena }, is_m)
+  },
+};
+
+/// Propagates closed callable return order for a selected call site [call_id].
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [call_id]: Call expression handle.
+/// - [pure]: Pure result type.
+///
+/// ## Returns
+/// `(next_env, SeqOrderFact)` pair.
+propagate_selected_fn_order(env: OrderCheckEnv, call_id: ExprId, pure: TypeId) -> (
+  OrderCheckEnv,
+  SeqOrderFact,
+) = match env.selected_calls.get(call_id) {
+  #notFound -> (env, intrinsic_type_order(env.arena, pure)),
+  def_id -> {
+    ad = if env.orders.array_derived_fn_rets.contains(def_id.raw) {
+      env.orders.array_derived_exprs.insert(call_id)
+    } else { env.orders.array_derived_exprs };
+    ek = match env.orders.fn_ret_key_types.get(def_id.raw) {
+      #notFound -> env.orders.expr_key_types,
+      kty -> env.orders.expr_key_types.set(call_id, kty),
+    };
+    e1 = env with { orders = env.orders with { array_derived_exprs = ad, expr_key_types = ek } };
+    fact = e1.orders.fn_ret_facts.get(def_id.raw) else #notFound -> intrinsic_type_order(e1.arena, pure);
+    (e1, fact)
+  },
+};
+
+/// Propagates static sequence order onto finished expression [id] (inferred type `ty`).
+///
+/// Propagates order facts across control-flow (`if`, `else`, `match`) expressions.
+///
+/// ## Params
+/// - [e0]: Order check environment.
+/// - [id]: Expression handle.
+/// - [expr]: Control-flow expression node.
+///
+/// ## Returns
+/// Triple `(next_env, SeqOrderFact, pin_unknown)`.
+propagate_ctrl_order(e0: OrderCheckEnv, id: ExprId, expr: Expr) -> (
+  OrderCheckEnv,
+  SeqOrderFact,
+  bool,
+) = match expr {
+  #if(ix) -> {
+    then_dead = is_never_expr(e0, ix.then_branch);
+    pin = e0.orders.expr_facts.contains(ix.then_branch)
+      || match ix.else_branch { #none -> false, eb -> e0.orders.expr_facts.contains(eb) };
+    match ix.else_branch {
+      #none -> (e0, if then_dead then #trivial else #unknown, pin),
+      eb -> {
+        l0: [ExprId] = if !then_dead then [ix.then_branch] else [];
+        live = if !is_never_expr(e0, eb) then l0.push(eb) else l0;
+        (ex, f) = join_branch_facts(e0, id, live);
+        (ex, f, pin)
+      },
+    }
+  },
+  #else(ex_n) -> {
+    live = loop i {
+      initial .ls: [ExprId] = [ex_n.expr];
+      while i < ex_n.arms.len;
+      a = ex_n.arms[i] else #outOfBounds -> ElseArm(pat: #none, body: 0, span: span_synthetic());
+      if !is_never_expr(e0, a.body) {
+        ls' = ls.push(a.body);
+      };
+    }.ls;
+    (ex, f) = join_branch_facts(e0, id, live);
+    (ex, f, ex.orders.expr_facts.contains(ex_n.expr))
+  },
+  #match(mx) -> {
+    live = loop i {
+      initial .ls: [ExprId] = [];
+      while i < mx.arms.len;
+      a = mx.arms[i] else #outOfBounds -> MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+      if !is_never_expr(e0, a.body) {
+        ls' = ls.push(a.body);
+      };
+    }.ls;
+    (ex, f) = join_branch_facts(e0, id, live);
+    (ex, f, false)
+  },
+  _ -> (e0, #unknown, false),
+};
+
+/// Propagates order across built-in method calls (`.where`, `.discard`, `.map`, 2-arg `.slice`).
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [call_id]: Call expression handle.
+/// - [receiver]: Receiver expression handle. Propagates order across a non-map `.map(fn)` method call.
+///
+/// ## Params
+/// - [e1]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [call_id]: Call expression handle.
+/// - [receiver]: Receiver expression handle.
+/// - [recv_fact]: Receiver order fact.
+/// - [map_fn]: Callback expression handle.
+/// - [arr_der]: `true` when array-derived.
+///
+/// ## Returns
+/// `(next_env, SeqOrderFact, pin_unknown)` triple.
+local propagate_seq_map_order(
+  e1: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  call_id: ExprId,
+  receiver: ExprId,
+  recv_fact: SeqOrderFact,
+  map_fn: ExprId,
+  arr_der: bool,
+) -> (OrderCheckEnv, SeqOrderFact, bool) {
+  seq_r = suppress_map_key_fact(recv_fact);
+  (e2, elem_ty) = match e1.expr_types.get(receiver) {
+    #notFound -> (e1, e1.arena.any),
+    rt -> {
+      rp = without_atoms(e1.arena, rt);
+      et = match extract_single_coll_shape(rp.arena, rp.id) { #none -> rp.arena.any, s -> s.val_ty };
+      (e1 with { arena = rp.arena }, et)
+    },
+  };
+  (ar2, out, mono) = propagate_map_lambda_order(inputs, e2.arena, e2.binder_defs, seq_r, map_fn, elem_ty);
+  e3 = e2 with { arena = ar2 };
+  has_fp = match out {
+    #ordered(r) -> match order_key_as_field_path(r.key_id) { #none -> false, _ -> true },
+    _ -> false,
+  };
+  e4 = if has_fp then preserve_recv_key_type(e3, receiver, call_id, out) else e3;
+  e5 = e4 with {
+    orders = e4.orders with { plans = e4.orders.plans.set(call_id, #mapOrderPlan(mono, seq_r, out)) },
+  };
+  (e5, out, arr_der || e5.orders.expr_facts.contains(receiver))
+}
+
+/// Propagates order across built-in method calls (`.where`, `.discard`, `.map`, 2-arg `.slice`).
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [call_id]: Call expression handle.
+/// - [receiver]: Receiver expression handle.
+/// - [method]: Method symbol.
+/// - [pure]: Pure result type.
+///
+/// ## Returns
+/// `(next_env, SeqOrderFact, pin_unknown)` triple.
+propagate_method_call_order(
+  env: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  call_id: ExprId,
+  receiver: ExprId,
+  method: SymId,
+  pure: TypeId,
+) -> (OrderCheckEnv, SeqOrderFact, bool) = if env.selected_calls.contains(call_id) {
+  (e1, f) = propagate_selected_fn_order(env, call_id, pure);
+  (e1, f, false)
+} else if env.map_keys_ops.contains(call_id) {
+  (env, #ordered(order_rel_strict_asc(order_key_identity())), false)
+} else {
+  match interner_resolve(inputs.interner, method) {
+    #none -> (env, intrinsic_type_order(env.arena, pure), false),
+    mname -> {
+      recv_fact = order_table_expr_fact(env.orders, receiver);
+      (e0, recv_is_map) = is_morphism_expr(env, receiver);
+      out_is_map = match arena_get(e0.arena, pure) { #morphism(_, _, _, _) -> true, _ -> false };
+      arr_der = e0.array_remap_ops.contains(call_id)
+        || e0.orders.array_derived_exprs.contains(receiver)
+        || out_is_map && !recv_is_map;
+      e1 = if arr_der {
+        e0 with {
+          orders = e0.orders with { array_derived_exprs = e0.orders.array_derived_exprs.insert(call_id) },
+        }
+      } else { e0 };
+      genuine_map = recv_is_map && out_is_map && !arr_der;
+      (_recv_e, arg_exprs) = extract_call_arg_exprs(inputs.ast, call_id);
+      if mname == "where" || mname == "discard" || mname == "discardTopDown" {
+        if genuine_map { (e1, map_key_order_fact(recv_fact), false) } else {
+          seq_r = suppress_map_key_fact(recv_fact);
+          e2 = preserve_recv_key_type(e1, receiver, call_id, seq_r);
+          e3 = e2 with {
+            orders = e2.orders with { plans = e2.orders.plans.set(call_id, #filterOrderPlan(seq_r, seq_r)) },
+          };
+          (e3, seq_r, arr_der || e3.orders.expr_facts.contains(receiver))
+        }
+      } else if mname == "map" {
+        if genuine_map { (e1, map_key_order_fact(recv_fact), false) } else if arg_exprs.len == 0 {
+          (e1, #unknown, arr_der || e1.orders.expr_facts.contains(receiver))
+        } else {
+          a0 = arg_exprs[0] else #outOfBounds -> 0;
+          propagate_seq_map_order(e1, inputs, call_id, receiver, recv_fact, a0, arr_der)
+        }
+      } else if mname == "slice" {
+        seq_r = suppress_map_key_fact(recv_fact);
+        plan = range_slice_plan_positional(
+          seq_r,
+          is_type_len_le_one(e1.arena, pure),
+          "positional `slice(lo, hi)` preserves source order relation",
+        );
+        e2 = preserve_recv_key_type(e1, receiver, call_id, plan.output_order);
+        e3 = e2 with {
+          orders = e2.orders with { plans = e2.orders.plans.set(call_id, #rangeSlicePlan(plan)) },
+        };
+        (e3, plan.output_order, true)
+      } else { (e1, intrinsic_type_order(e1.arena, pure), false) }
+    },
+  }
+};
+
+/// Propagates order across free-function `discard(xs, ...)` / `discardTopDown(xs, ...)`.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [call_id]: Call expression handle.
+/// - [args]: Call AST arguments.
+/// - [pure]: Pure result type.
+///
+/// ## Returns
+/// `(next_env, SeqOrderFact, pin_unknown)` triple.
+local propagate_free_discard_order(env: OrderCheckEnv, call_id: ExprId, args: [CallArg], pure: TypeId) -> (
+  OrderCheckEnv,
+  SeqOrderFact,
+  bool,
+) = if args.len == 0 { (env, intrinsic_type_order(env.arena, pure), false) } else {
+  a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  match a0.value {
+    #none -> (env, intrinsic_type_order(env.arena, pure), false),
+    recv -> {
+      recv_fact = order_table_expr_fact(env.orders, recv);
+      (e0, recv_is_map) = is_morphism_expr(env, recv);
+      out_is_map = match arena_get(e0.arena, pure) { #morphism(_, _, _, _) -> true, _ -> false };
+      arr_der = e0.array_remap_ops.contains(call_id)
+        || e0.orders.array_derived_exprs.contains(recv)
+        || out_is_map && !recv_is_map;
+      e1 = if arr_der {
+        e0 with {
+          orders = e0.orders with { array_derived_exprs = e0.orders.array_derived_exprs.insert(call_id) },
+        }
+      } else { e0 };
+      if recv_is_map && out_is_map && !arr_der { (e1, map_key_order_fact(recv_fact), false) } else {
+        seq_r = suppress_map_key_fact(recv_fact);
+        e2 = preserve_recv_key_type(e1, recv, call_id, seq_r);
+        e3 = e2 with {
+          orders = e2.orders with { plans = e2.orders.plans.set(call_id, #filterOrderPlan(seq_r, seq_r)) },
+        };
+        (e3, seq_r, arr_der || e3.orders.expr_facts.contains(recv))
+      }
+    },
+  }
+};
+
+/// Propagates order across `Set(...)` and free-function `discard`/`discardTopDown` calls.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [inputs]: Order check inputs.
+/// - [call_id]: Call expression handle.
+/// - [callee]: Callee expression handle.
+/// - [args]: Call AST arguments.
+/// - [pure]: Pure result type.
+///
+/// ## Returns
+/// `(next_env, SeqOrderFact, pin_unknown)` triple.
+propagate_call_order(
+  env: OrderCheckEnv,
+  inputs: OrderCheckInputs,
+  call_id: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+  pure: TypeId,
+) -> (OrderCheckEnv, SeqOrderFact, bool) = if env.selected_calls.contains(call_id) {
+  (e1, f) = propagate_selected_fn_order(env, call_id, pure);
+  (e1, f, false)
+} else {
+  match arena_expr(inputs.ast, callee) {
+    #name(sym) -> match interner_resolve(inputs.interner, sym) {
+      "Set" -> (
+        env,
+        if args.len <= 1 then #trivial else #ordered(order_rel_strict_asc(order_key_identity())),
+        false,
+      ),
+      "discard" -> propagate_free_discard_order(env, call_id, args, pure),
+      "discardTopDown" -> propagate_free_discard_order(env, call_id, args, pure),
+      _ -> (env, intrinsic_type_order(env.arena, pure), false),
+    },
+    _ -> (env, intrinsic_type_order(env.arena, pure), false),
+  }
+};

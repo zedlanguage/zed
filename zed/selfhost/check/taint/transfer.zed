@@ -1,0 +1,310 @@
+//! Iterative taint-facet AST extraction, port-source classification, and zero-allocation [TaintVal] transfer
+//! algebra (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/transfer.rs
+
+import check.shared_s1.effects.{EffectTable, effect_table_expr_effects, is_builtin_or_unresolved_callee};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, resolved_expr_lookup};
+
+import check.taint.lattice_a.{
+  TaintLabelId,
+  TaintLattice,
+  TaintSet,
+  taint_label_untrusted,
+  taint_lattice_label_set_or_top,
+  taint_set_clean,
+  taint_set_join,
+  taint_set_untrusted,
+};
+
+import check.taint.transfer_a.{
+  TaintVal,
+  extract_secret_subset,
+  is_external_port_field,
+  is_external_read_facet,
+  is_external_source_call,
+  parse_taint_call_args,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_pat_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+/// Classifies direct external port reads as `#untrusted` taint sources (`design/04-04 §6.1(1)`).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [effects]: Unit external-effect table.
+/// - [port_defs]: Set of port-bound `DefId.raw` values.
+/// - [eid]: Expression handle.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#untrusted` or `#clean`.
+direct_external_source_taint(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  effects: EffectTable,
+  port_defs: Set(int),
+  eid: ExprId,
+  interner: StringInterner,
+) -> TaintSet {
+  reads_ext = effect_table_expr_effects(effects, eid).reads_external;
+  match arena_expr(ast, eid) {
+    #field(f) -> {
+      nm = match interner_resolve(interner, f.field) { #none -> "", s -> s };
+      if reads_ext && is_external_port_field(nm) then taint_set_untrusted() else taint_set_clean()
+    },
+    #safeField(f) -> {
+      nm = match interner_resolve(interner, f.field) { #none -> "", s -> s };
+      if reads_ext && is_external_port_field(nm) then taint_set_untrusted() else taint_set_clean()
+    },
+    #readFacet(rf) -> {
+      nm = match interner_resolve(interner, rf.facet) { #none -> "", s -> s };
+      if reads_ext && is_external_read_facet(nm) then taint_set_untrusted() else taint_set_clean()
+    },
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(sym) -> {
+        nm = match interner_resolve(interner, sym) { #none -> "", s -> s };
+        is_bi = is_builtin_or_unresolved_callee(resolved_expr_lookup(resolved, c.callee), resolved.def_kinds);
+        if is_bi && is_external_source_call(nm) then taint_set_untrusted() else taint_set_clean()
+      },
+      _ -> taint_set_clean(),
+    },
+    #name(_) -> match resolved_expr_lookup(resolved, eid) {
+      #resSingle(d) -> if port_defs.contains(d.raw) then taint_set_untrusted() else taint_set_clean(),
+      _ -> taint_set_clean(),
+    },
+    _ -> taint_set_clean(),
+  }
+}
+
+/// Pushes pattern fields' sub-patterns or shorthand binders onto work stacks.
+///
+/// ## Params
+/// - [fields]: Pattern fields list.
+/// - [stack]: Pattern worklist.
+/// - [out]: Collected `(SymId, Span)` binders.
+///
+/// ## Returns
+/// `(next_stack, next_out)` pair.
+local collect_pat_field_binders(fields: [PatField], stack: [PatId], out: [(SymId, Span)]) -> (
+  [PatId],
+  [(SymId, Span)],
+) {
+  scan = loop i {
+    initial .st = stack;
+    initial .acc = out;
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+    match f.pat {
+      #none -> {
+        acc' = acc.push((f.name, f.span));
+      },
+      p -> {
+        st' = st.push(p);
+      },
+    };
+  };
+  (scan.st, scan.acc)
+}
+
+/// Iteratively collects all variable binder `(SymId, Span)` pairs from pattern [root].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [root]: Root pattern handle.
+///
+/// ## Returns
+/// Collected binder pairs.
+collect_pat_binders(ast: AstArena, root: PatId) -> [(SymId, Span)] = loop {
+  initial stack: [PatId] = [root];
+  initial .out: [(SymId, Span)] = [];
+  while stack.len > 0;
+  pid = stack[stack.len - 1] else #outOfBounds -> 0;
+  rest = stack.slice(0, stack.len - 1);
+  sp = match arena_pat_span(ast, pid) { #none -> span_synthetic(), s -> s };
+  (ns, no) = match arena_pat(ast, pid) {
+    #name(sym) -> (rest, out.push((sym, sp))),
+    #is(ix) -> match ix.binder { #none -> (rest, out), sym -> (rest, out.push((sym, sp))) },
+    #tuple(items) -> (rest.concat(items), out),
+    #or(items) -> (rest.concat(items), out),
+    #list(lx) -> {
+      s1 = rest.concat(lx.items);
+      o1 = match lx.rest {
+        #none -> out,
+        r -> {
+          rs = if lx.items.len == 0 then sp else span_new(sp.file, sp.end, sp.end);
+          out.push((r, rs))
+        },
+      };
+      (s1, o1)
+    },
+    #atom(ax) -> collect_pat_field_binders(ax.fields, rest.concat(ax.ordered), out),
+    #ctor(cx) -> collect_pat_field_binders(cx.fields, rest, out),
+    #record(fields) -> collect_pat_field_binders(fields, rest, out),
+    _ -> (rest, out),
+  };
+  stack' = ns;
+  out' = no;
+}.out;
+
+/// Returns `true` for collection operations whose lambda contributes to collection domain taint (`§6.1(2)`).
+///
+/// ## Params
+/// - [name]: Method name.
+///
+/// ## Returns
+/// `true` for domain-taint methods.
+is_domain_taint_method(name: Utf8String) -> bool = name == "where"
+  || name == "filter"
+  || name == "rekey"
+  || name == "reindex"
+  || name == "group"
+  || name == "groupBy"
+  || name == "keyBy"
+  || name == "classes"
+  || name == "discard"
+  || name == "discardTopDown";
+
+/// Returns `true` for collection metadata `::` reads inheriting domain taint.
+///
+/// ## Params
+/// - [name]: Facet name.
+///
+/// ## Returns
+/// `true` for `len`, `card`, `domain`.
+is_domain_read_facet(name: Utf8String) -> bool = name == "len" || name == "card" || name == "domain";
+
+/// Returns `true` for collection metadata method reads inheriting domain taint.
+///
+/// ## Params
+/// - [name]: Method name.
+///
+/// ## Returns
+/// `true` for `len`, `count`, `contains`, `isEmpty`.
+is_domain_read_method(name: Utf8String) -> bool = name == "len"
+  || name == "count"
+  || name == "contains"
+  || name == "isEmpty";
+
+/// Returns `true` for higher-order element-transforming collection methods.
+///
+/// ## Params
+/// - [name]: Method name.
+///
+/// ## Returns
+/// `true` for `map`, `flatMap`, `fold`, `foldl`, `foldr`, `reduce`, `scan`, `any`, `all`, `find`, `sort`,
+/// `sortBy`.
+is_elem_transform_method(name: Utf8String) -> bool = name == "map"
+  || name == "flatMap"
+  || name == "fold"
+  || name == "foldl"
+  || name == "foldr"
+  || name == "reduce"
+  || name == "scan"
+  || name == "any"
+  || name == "all"
+  || name == "find"
+  || name == "sort"
+  || name == "sortBy";
+
+/// Returns `true` iff [root] is wrapped with a built-in external port facet (`inStream`, `pull`, `store`).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [root]: Root expression handle.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `true` when [root] constructs a port source.
+is_taint_label_builtin_port(ast: AstArena, root: ExprId, interner: StringInterner) -> bool = loop {
+  initial cur = root;
+  initial .found = false;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #withFacet(wf) -> {
+      nm = match interner_resolve(interner, wf.facet) { #none -> "", s -> s };
+      if nm == "inStream" || nm == "pull" || nm == "store" {
+        found' = true;
+        done' = true;
+      } else {
+        cur' = wf.base;
+      };
+    },
+    #without(wo) -> {
+      cur' = wo.base;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;
+
+/// Applies `with taint(...)` / `with secret()` to a live [TaintVal].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [tv]: Base taint value.
+/// - [facet]: Facet name symbol.
+/// - [args]: Facet arguments.
+/// - [interner]: String interner.
+/// - [lattice]: Current taint lattice.
+///
+/// ## Returns
+/// `(next_lattice, next_tv)` pair.
+apply_with_facet_taint(
+  ast: AstArena,
+  tv: TaintVal,
+  facet: SymId,
+  args: [CallArg],
+  interner: StringInterner,
+  lattice: TaintLattice,
+) -> (TaintLattice, TaintVal) {
+  nm = match interner_resolve(interner, facet) { #none -> "", s -> s };
+  if nm == "taint" {
+    (lat2, ts_opt) = parse_taint_call_args(ast, args, interner, lattice);
+    next_tv = match ts_opt {
+      #none -> tv,
+      ts -> tv with {
+        val = taint_set_join(tv.val, ts),
+        secret = taint_set_join(tv.secret, extract_secret_subset(ts, lat2)),
+      },
+    };
+    (lat2, next_tv)
+  } else if nm == "secret" {
+    (lat2, s) = taint_lattice_label_set_or_top(lattice, "secret");
+    (lat2, tv with { val = taint_set_join(tv.val, s), secret = taint_set_join(tv.secret, s) })
+  } else { (lattice, tv) }
+}
+
+/// Applies a metadata `::` read facet (`::len`, `::card`, `::domain`) inheriting domain taint.
+///
+/// ## Params
+/// - [rv]: Receiver taint value.
+/// - [facet]: Facet symbol.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Result [TaintVal].
+apply_read_facet_taint(rv: TaintVal, facet: SymId, interner: StringInterner) -> TaintVal {
+  nm = match interner_resolve(interner, facet) { #none -> "", s -> s };
+  if is_domain_read_facet(nm) { rv with { val = rv.domain } } else { rv }
+}
+
+/// Returns the prelude `#untrusted` label identifier.
+///
+/// ## Returns
+/// `taint_label_untrusted()`.
+untrusted_id() -> TaintLabelId = taint_label_untrusted();

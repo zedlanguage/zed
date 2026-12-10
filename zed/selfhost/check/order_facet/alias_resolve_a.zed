@@ -1,0 +1,436 @@
+//! Core `order_facet` builder types ([OrderCapConfig], [OrderCapSummary], [OrderCapTable],
+//! [OrderCapBuilder]), `$O(N + E)` alias worklist resolver, call resolution, and reverse-BFS helpers.
+//!
+//! Mirrors: crates/zed-check/src/order_facet/alias_resolve.rs
+
+import check.order.ast_walk_a.{OrderTable};
+
+import check.order_facet.capability.{builtin_ambient_capability};
+
+import check.order_facet.capability_a.{
+  CapabilityPolicy,
+  CapabilitySummary,
+  CapabilityViolation,
+  capability_policy_collect_only,
+  capability_summary_empty,
+};
+
+import check.order_facet.nonblocking.{
+  NonblockingStatus,
+  NonblockingViolation,
+  is_blocking_builtin_name,
+  nonblocking_write_hash,
+};
+
+import check.order_facet.order_rules_a.{OrderLevelFacet, order_cap_summary_hash_tag, order_facet_write_hash};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.effects.{EffectTable, ExternalEffects, effects_pure, is_builtin_or_unresolved_callee};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_expr_lookup};
+
+import diag.bag.{DiagBag};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.manifest_model.{Capability};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Configuration for `analyze_unit_order_cap_with_config`.
+///
+/// ## Fields
+/// - [capability_policy]: Ambient capability grant policy.
+/// - [strict_nonblocking]: Reject assumed foreign `@nonblocking` claims under `--strict`.
+struct OrderCapConfig { capability_policy: CapabilityPolicy, strict_nonblocking: bool }
+
+/// Default [OrderCapConfig] (collect-only capability policy, non-strict FFI `@nonblocking`).
+///
+/// ## Returns
+/// Default `OrderCapConfig`.
+order_cap_config_default() -> OrderCapConfig = OrderCapConfig(
+  capability_policy: capability_policy_collect_only(),
+  strict_nonblocking: false,
+);
+
+/// Quiescent, dead-branch-excluded summary combining external effects, level ordering, `@nonblocking` status,
+/// and structural capability demands (`design/05-02 §2.1 & §2.10`).
+///
+/// ## Fields
+/// - [effects]: Dead-branch-excluded external effects.
+/// - [order]: Preserved or declared collection/port level ordering facet.
+/// - [nonblocking]: Transitive live `@nonblocking` status.
+/// - [capabilities]: Transitive live structural capability demands.
+/// - [digest]: Framed BLAKE3 digest for quiescent early cutoff.
+struct OrderCapSummary {
+  effects: ExternalEffects,
+  order: OrderLevelFacet,
+  nonblocking: NonblockingStatus,
+  capabilities: CapabilitySummary,
+  digest: Digest,
+}
+
+/// Pure, unordered, nonblocking, grant-free bottom [OrderCapSummary].
+///
+/// ## Returns
+/// Empty `OrderCapSummary`.
+order_cap_summary_empty() -> OrderCapSummary = OrderCapSummary(
+  effects: effects_pure(),
+  order: #unordered,
+  nonblocking: #nonblocking,
+  capabilities: capability_summary_empty(),
+  digest: digest_zero(),
+);
+
+/// Computes an interner-independent framed BLAKE3 digest over [summary] matching Rust bit-for-bit.
+///
+/// ## Params
+/// - [summary]: Order/capability summary.
+///
+/// ## Returns
+/// 256-bit `Digest`.
+compute_order_cap_digest(summary: OrderCapSummary) -> Digest {
+  h0 = hasher_new(#zir)
+    .write_str(order_cap_summary_hash_tag())
+    .write_bool(summary.effects.reads_external)
+    .write_bool(summary.effects.writes_external);
+  h1 = order_facet_write_hash(summary.order, h0);
+  h2 = nonblocking_write_hash(summary.nonblocking, h1);
+  h2.write_digest(summary.capabilities.digest).finish
+}
+
+/// Dense unit-wide table of quiescent [OrderCapSummary] facts and violations.
+///
+/// ## Fields
+/// - [def_summaries]: Map from `DefId.raw` to [OrderCapSummary].
+/// - [expr_summaries]: Map from `ExprId` to [OrderCapSummary].
+/// - [lambda_summaries]: Map from lambda `ExprId` to [OrderCapSummary].
+/// - [def_summary_keys]: Ordered `DefId` keys present in `def_summaries`.
+/// - [nonblocking_violations]: Structured `@nonblocking` violations.
+/// - [capability_violations]: Structured capability-grant violations.
+/// - [diags]: Collected diagnostic bag.
+struct OrderCapTable {
+  def_summaries: Map(int, OrderCapSummary),
+  expr_summaries: Map(int, OrderCapSummary),
+  lambda_summaries: Map(int, OrderCapSummary),
+  def_summary_keys: [DefId],
+  nonblocking_violations: [NonblockingViolation],
+  capability_violations: [CapabilityViolation],
+  diags: DiagBag,
+}
+
+/// Unique key identifying a callable/top-level node inside [OrderCapBuilder].
+///
+/// ## Variants
+/// - [#defKey(DefId)], [#lambdaKey(ExprId)], [#topDeclKey(DeclId)].
+type CapNodeKey = #defKey(DefId) | #lambdaKey(ExprId) | #topDeclKey(DeclId);
+
+/// Canonical string key encoding [CapNodeKey] for `Map` lookup.
+///
+/// ## Params
+/// - [k]: Node key.
+///
+/// ## Returns
+/// Injective string key.
+cap_node_key_str(k: CapNodeKey) -> Utf8String = match k {
+  #defKey(d) -> "d:" ++ s1_int_to_str(d.raw),
+  #lambdaKey(e) -> "l:" ++ s1_int_to_str(e),
+  #topDeclKey(did) -> "t:" ++ s1_int_to_str(did),
+};
+
+/// Canonical string key encoding `(SymId, Span)` for binder lookups.
+///
+/// ## Params
+/// - [sym]: Binder symbol.
+/// - [span]: Binder span.
+///
+/// ## Returns
+/// Injective string key.
+cap_binder_key(sym: SymId, span: Span) -> Utf8String = s1_int_to_str(sym.raw)
+  ++ ":"
+  ++ s1_int_to_str(span.file.raw)
+  ++ ":"
+  ++ s1_int_to_str(span.start.raw)
+  ++ ":"
+  ++ s1_int_to_str(span.end.raw);
+
+/// Metadata for one callable, lambda, or top-level declaration node.
+///
+/// ## Fields
+/// - [key]: Unique [CapNodeKey].
+/// - [name]: Human-readable callable name.
+/// - [span]: Declaration span.
+/// - [body]: Optional body expression handle.
+/// - [extra_exprs]: Extra expressions evaluated under this node.
+/// - [is_value_bind]: `true` for top-level `x = e` value bindings.
+/// - [declared_nonblocking]: `true` when `@nonblocking` or `@stateless`.
+/// - [declared_ret_order]: Declared return `order(...)` facet.
+/// - [direct_nb]: Direct FFI `@nonblocking` / blocking status.
+/// - [direct_caps]: Direct declaration-annotation capability demands.
+/// - [passed_port_params]: Sorted passed structural port parameter symbols.
+/// - [passed_port_defs]: Set of passed structural port `DefId.raw` values.
+/// - [passed_port_names]: Set of passed structural port `SymId.raw` values.
+/// - [param_names]: All formal parameter symbols.
+/// - [param_orders]: Declared parameter `(DefId, OrderLevelFacet)` bindings.
+struct CapNodeMeta {
+  key: CapNodeKey,
+  name: Utf8String,
+  span: Span,
+  body: ExprId | #none,
+  extra_exprs: [ExprId],
+  is_value_bind: bool,
+  declared_nonblocking: bool,
+  declared_ret_order: OrderLevelFacet,
+  direct_nb: NonblockingStatus,
+  direct_caps: [(Capability, Span)],
+  passed_port_params: [SymId],
+  passed_port_defs: Set(int),
+  passed_port_names: Set(int),
+  param_names: [SymId],
+  param_orders: [(DefId, OrderLevelFacet)],
+}
+
+/// Sentinel [CapNodeMeta] for unreachable `#outOfBounds` fallbacks.
+///
+/// ## Returns
+/// Empty sentinel [CapNodeMeta].
+sentinel_cap_node_meta() -> CapNodeMeta = CapNodeMeta(
+  key: #topDeclKey(0),
+  name: "",
+  span: span_synthetic(),
+  body: #none,
+  extra_exprs: [],
+  is_value_bind: false,
+  declared_nonblocking: false,
+  declared_ret_order: #unordered,
+  direct_nb: #nonblocking,
+  direct_caps: [],
+  passed_port_params: [],
+  passed_port_defs: Set(),
+  passed_port_names: Set(),
+  param_names: [],
+  param_orders: [],
+);
+
+/// Full state threaded functionally through `order_facet` collection, SCC solving, and checking.
+///
+/// ## Fields
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Optional checked typed unit context.
+/// - [order_table]: Optional precomputed `order.OrderTable` from type checking.
+/// - [effects]: Unit external-effect and dead-branch table.
+/// - [interner]: String interner.
+/// - [config]: Active [OrderCapConfig].
+/// - [nodes]: Dense callable metadata array.
+/// - [node_idx]: Map from `cap_node_key_str` to node index.
+/// - [binder_defs]: Map from `cap_binder_key` to `DefId`.
+/// - [nonblocking_ports]: Set of nonblocking port `DefId.raw` values.
+/// - [top_nb_port_names]: Set of top-level nonblocking port `SymId.raw` values.
+/// - [raw_alias_binds]: Collected `(DefId, ExprId)` alias bindings.
+/// - [fn_aliases]: Map from `DefId.raw` to aliased callable node IDs.
+/// - [builtin_aliases]: Map from `DefId.raw` to aliased built-in `SymId`.
+/// - [def_orders]: Map from `DefId.raw` to [OrderLevelFacet].
+/// - [method_defs]: Map from method `SymId.raw` to candidate node IDs.
+/// - [direct_nb_sites]: Per-node direct blocking status before SCC propagation.
+/// - [direct_cap_sites]: Per-node direct capability demand sites before SCC propagation.
+struct OrderCapBuilder {
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx | #none,
+  order_table: OrderTable | #none,
+  effects: EffectTable,
+  interner: StringInterner,
+  config: OrderCapConfig,
+  nodes: [CapNodeMeta],
+  node_idx: Map(Utf8String, int),
+  binder_defs: Map(Utf8String, DefId),
+  nonblocking_ports: Set(int),
+  top_nb_port_names: Set(int),
+  raw_alias_binds: [(DefId, ExprId)],
+  fn_aliases: Map(int, [int]),
+  builtin_aliases: Map(int, SymId),
+  def_orders: Map(int, OrderLevelFacet),
+  def_order_keys: [DefId],
+  method_defs: Map(int, [int]),
+  direct_nb_sites: [NonblockingStatus],
+  direct_cap_sites: [[(Capability, Span)]],
+}
+
+/// Initializes a fresh [OrderCapBuilder].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Optional typed unit context.
+/// - [order_table]: Optional sequence order table.
+/// - [effects]: Unit external-effect table.
+/// - [interner]: String interner.
+/// - [config]: Active [OrderCapConfig].
+///
+/// ## Returns
+/// Initialized [OrderCapBuilder].
+order_cap_builder_new(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx | #none,
+  order_table: OrderTable | #none,
+  effects: EffectTable,
+  interner: StringInterner,
+  config: OrderCapConfig,
+) -> OrderCapBuilder {
+  bdefs = loop i {
+    initial .m: Map(Utf8String, DefId) = Map();
+    while i < resolved.def_ids.len;
+    did = resolved.def_ids[i] else #outOfBounds -> DefId(raw: 0);
+    kind = resolved.def_kinds.get(did.raw) else #notFound -> #dkFunc;
+    is_b = match kind { #dkParam -> true, #dkLocal -> true, #dkValue -> true, _ -> false };
+    if is_b {
+      nm = resolved.def_names.get(did.raw) else #notFound -> SymId(raw: 0);
+      sp = resolved.def_spans.get(did.raw) else #notFound -> span_synthetic();
+      m' = m.set(cap_binder_key(nm, sp), did);
+    };
+  }.m;
+  OrderCapBuilder(
+    ast:,
+    resolved:,
+    typed:,
+    order_table:,
+    effects:,
+    interner:,
+    config:,
+    nodes: [],
+    node_idx: Map(),
+    binder_defs: bdefs,
+    nonblocking_ports: Set(),
+    top_nb_port_names: Set(),
+    raw_alias_binds: [],
+    fn_aliases: Map(),
+    builtin_aliases: Map(),
+    def_orders: Map(),
+    def_order_keys: [],
+    method_defs: Map(),
+    direct_nb_sites: [],
+    direct_cap_sites: [],
+  )
+}
+
+/// Interns [meta] into [b], returning `(next_b, nid)`.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [meta]: Node metadata.
+///
+/// ## Returns
+/// `(next_b, nid)` pair.
+cap_builder_intern_node(b: OrderCapBuilder, meta: CapNodeMeta) -> (OrderCapBuilder, int) {
+  k = cap_node_key_str(meta.key);
+  match b.node_idx.get(k) {
+    #notFound -> {
+      id = b.nodes.len;
+      (b with { node_idx = b.node_idx.set(k, id), nodes = b.nodes.push(meta) }, id)
+    },
+    existing -> (b, existing),
+  }
+}
+
+/// Retrieves [CapNodeMeta] at [nid] or sentinel metadata.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [nid]: Node index.
+///
+/// ## Returns
+/// [CapNodeMeta].
+cap_builder_node(b: OrderCapBuilder, nid: int) -> CapNodeMeta = b.nodes[nid]
+  else #outOfBounds -> sentinel_cap_node_meta();
+
+/// Seeds direct alias edges and initial queue from `b.raw_alias_binds`.
+///
+/// ## Params
+/// - [b]: Order/cap builder after collection.
+///
+/// ## Returns
+/// Form-2 record `{ deps, fa, ba, fseen, q, inq }`.
+seed_alias_worklist(b: OrderCapBuilder) = loop i {
+  initial .deps: Map(int, [DefId]) = Map();
+  initial .fa = b.fn_aliases;
+  initial .ba = b.builtin_aliases;
+  initial .fseen: Set(Utf8String) = Set();
+  initial .q: [DefId] = [];
+  initial .inq: Set(int) = Set();
+  while i < b.raw_alias_binds.len;
+  (def_id, val) = b.raw_alias_binds[i] else #outOfBounds -> (DefId(raw: 0), 0);
+  (d2, fa2, ba2, fs2, q2, inq2) = match arena_expr(b.ast, val) {
+    #lambda(_) -> match b.node_idx.get(cap_node_key_str(#lambdaKey(val))) {
+      #notFound -> (deps, fa, ba, fseen, q, inq),
+      lnid -> {
+        sk = s1_int_to_str(def_id.raw) ++ ":" ++ s1_int_to_str(lnid);
+        if !fseen.contains(sk) {
+          prev: [int] = fa.get(def_id.raw) else #notFound -> [];
+          (nx_inq, nx_q) = if !inq.contains(def_id.raw) { (inq.insert(def_id.raw), q.push(def_id)) } else {
+            (inq, q)
+          };
+          (deps, fa.set(def_id.raw, prev.push(lnid)), ba, fseen.insert(sk), nx_q, nx_inq)
+        } else { (deps, fa, ba, fseen, q, inq) }
+      },
+    },
+    #name(sym) -> {
+      (dx, fax, fsx, qx, inqx, handled_fn) = match resolved_expr_lookup(b.resolved, val) {
+        #resSingle(tdef) -> match b.node_idx.get(cap_node_key_str(#defKey(tdef))) {
+          #notFound -> {
+            dp: [DefId] = deps.get(tdef.raw) else #notFound -> [];
+            (deps.set(tdef.raw, dp.push(def_id)), fa, fseen, q, inq, false)
+          },
+          nid -> if !cap_builder_node(b, nid).is_value_bind {
+            sk = s1_int_to_str(def_id.raw) ++ ":" ++ s1_int_to_str(nid);
+            if !fseen.contains(sk) {
+              prev: [int] = fa.get(def_id.raw) else #notFound -> [];
+              (nx_inq, nx_q) = if !inq.contains(def_id.raw) {
+                (inq.insert(def_id.raw), q.push(def_id))
+              } else { (inq, q) };
+              (deps, fa.set(def_id.raw, prev.push(nid)), fseen.insert(sk), nx_q, nx_inq, true)
+            } else { (deps, fa, fseen, q, inq, true) }
+          } else {
+            dp: [DefId] = deps.get(tdef.raw) else #notFound -> [];
+            (deps.set(tdef.raw, dp.push(def_id)), fa, fseen, q, inq, false)
+          },
+        },
+        _ -> (deps, fa, fseen, q, inq, false),
+      };
+      if !handled_fn
+        && is_builtin_or_unresolved_callee(resolved_expr_lookup(b.resolved, val), b.resolved.def_kinds) {
+        nm = match interner_resolve(b.interner, sym) { #none -> "", s -> s };
+        has_eff = is_blocking_builtin_name(nm)
+          || match builtin_ambient_capability(nm) { #none -> false, _ -> true };
+        old_b: SymId | #none = ba.get(def_id.raw) else #notFound -> #none;
+        same_b = match old_b { #none -> false, s -> s.raw == sym.raw };
+        if has_eff && !same_b {
+          qx_arr: [DefId] = qx;
+          (nx_inq, nx_q) = if !inqx.contains(def_id.raw) {
+            (inqx.insert(def_id.raw), qx_arr.push(def_id))
+          } else { (inqx, qx_arr) };
+          (dx, fax, ba.set(def_id.raw, sym), fsx, nx_q, nx_inq)
+        } else { (dx, fax, ba, fsx, qx, inqx) }
+      } else { (dx, fax, ba, fsx, qx, inqx) }
+    },
+    _ -> (deps, fa, ba, fseen, q, inq),
+  };
+  deps' = d2;
+  fa' = fa2;
+  ba' = ba2;
+  fseen' = fs2;
+  q' = q2;
+  inq' = inq2;
+};

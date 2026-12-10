@@ -1,0 +1,423 @@
+//! Field-sensitive closure environment propagation across non-call expressions, pattern-binder projection,
+//! indirect `Ty::Fn` call-site classification, and dense `TaintTable` finalization.
+//!
+//! Mirrors: crates/zed-check/src/taint/closure_env_prop.rs
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup, resolved_record_field_pun};
+
+import check.taint.closure_env_map.{
+  ClosureEnvMap,
+  cenv_copy_expr_to_expr,
+  cenv_copy_local_to_expr,
+  cenv_get_def,
+  cenv_merge_expr,
+  cenv_merge_local,
+  closure_env_map_is_empty,
+};
+
+import check.taint.env_arena.{arena_filter_excluded};
+
+import check.taint.env_arena_a.{
+  ClosureEnvArena,
+  EnvId,
+  arena_alloc_env,
+  arena_get_env,
+  env_id_is_empty,
+  path_closure_env_empty,
+};
+
+import check.taint.env_arena_b.{arena_project, path_closure_env_attach_under_path};
+
+import check.taint.param_flow_b.{collect_block_exposed_and_returns};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_flow_a.{binder_def_key};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr, ExprWith};
+
+import syntax.ast.expr_ops.{ElseArm, FieldUpdate, MatchArm, RecordField};
+
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+
+import syntax.ast.ty_pat.{PatField};
+
+/// Propagates closure environments across `#with` field updates onto [eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [cenv]: Active closure environment map.
+/// - [eid]: Target expression handle.
+/// - [w]: With-update expression node.
+///
+/// ## Returns
+/// `(next_b, next_cenv)` pair.
+local propagate_with_env(b: TaintBuilder, cenv: ClosureEnvMap, eid: ExprId, w: ExprWith) -> (
+  TaintBuilder,
+  ClosureEnvMap,
+) {
+  def_fu = FieldUpdate(path: [], value: 0, span: span_synthetic());
+  excluded = loop i {
+    initial .ex: [[SymId]] = [];
+    while i < w.updates.len;
+    ex' = ex.push((w.updates[i] else #outOfBounds -> def_fu).path);
+  }.ex;
+  (ar1, base_env) = match cenv.expr_env.get(w.base) {
+    #notFound -> (b.env_arena, path_closure_env_empty()),
+    bid -> {
+      (ax, filt) = arena_filter_excluded(b.env_arena, bid, excluded);
+      (ax, arena_get_env(ax, filt))
+    },
+  };
+  upd = loop j {
+    initial .ar = ar1;
+    initial .acc = base_env;
+    while j < w.updates.len;
+    u = w.updates[j] else #outOfBounds -> def_fu;
+    (a2, acc2) = match cenv.expr_env.get(u.value) {
+      #notFound -> (ar, acc),
+      uv -> {
+        (ax, acx, _) = path_closure_env_attach_under_path(ar, acc, u.path, uv);
+        (ax, acx)
+      },
+    };
+    ar' = a2;
+    acc' = acc2;
+  };
+  (ar2, nid) = arena_alloc_env(upd.ar, upd.acc);
+  (cm2, ar3) = cenv_merge_expr(cenv, ar2, eid, nid);
+  (b with { env_arena = ar3 }, cm2)
+}
+
+/// Propagates closure environments across `#record` literal fields onto [eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [cenv]: Active closure environment map.
+/// - [eid]: Target expression handle.
+/// - [fs]: Record fields.
+///
+/// ## Returns
+/// `(next_b, next_cenv)` pair.
+local propagate_record_env(b: TaintBuilder, cenv: ClosureEnvMap, eid: ExprId, fs: [RecordField]) -> (
+  TaintBuilder,
+  ClosureEnvMap,
+) {
+  def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+  run = loop pos {
+    initial .ar = b.env_arena;
+    initial .acc = path_closure_env_empty();
+    while pos < fs.len;
+    f = fs[pos] else #outOfBounds -> def_rf;
+    child: EnvId | #none = match f.value {
+      #none -> match resolved_record_field_pun(b.resolved, eid, pos) {
+        #resSingle(d) -> cenv_get_def(cenv, d, b.value_bind_nodes, b.node_ret_closure_env),
+        _ -> #none,
+      },
+      v -> cenv.expr_env.get(v) else #notFound -> #none,
+    };
+    (a2, acc2) = match child {
+      #none -> (ar, acc),
+      cid -> {
+        (ax, acx, _) = path_closure_env_attach_under_path(ar, acc, [f.name], cid);
+        (ax, acx)
+      },
+    };
+    ar' = a2;
+    acc' = acc2;
+  };
+  (ar2, nid) = arena_alloc_env(run.ar, run.acc);
+  (cm2, ar3) = cenv_merge_expr(cenv, ar2, eid, nid);
+  (b with { env_arena = ar3 }, cm2)
+}
+
+/// Copies closure environments from every item in [xs] onto [eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [cenv]: Closure environment map.
+/// - [eid]: Container expression handle.
+/// - [xs]: Element expression handles.
+///
+/// ## Returns
+/// `(next_b, next_cenv)` pair.
+local propagate_list_env(b: TaintBuilder, cenv: ClosureEnvMap, eid: ExprId, xs: [ExprId]) -> (
+  TaintBuilder,
+  ClosureEnvMap,
+) {
+  run = loop i {
+    initial .cm = cenv;
+    initial .ar = b.env_arena;
+    while i < xs.len;
+    x = xs[i] else #outOfBounds -> 0;
+    (c2, a2) = cenv_copy_expr_to_expr(cm, ar, x, eid);
+    cm' = c2;
+    ar' = a2;
+  };
+  (b with { env_arena = run.ar }, run.cm)
+}
+
+/// Propagates closure environments out of a block (tail or Form-2 exposed fields + returns).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [cenv]: Closure environment map.
+/// - [eid]: Block expression handle.
+/// - [stmts]: Block statement handles.
+/// - [tail]: Optional tail expression handle.
+///
+/// ## Returns
+/// `(next_b, next_cenv)` pair.
+local propagate_block_env(
+  b: TaintBuilder,
+  cenv: ClosureEnvMap,
+  eid: ExprId,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+) -> (TaintBuilder, ClosureEnvMap) = match tail {
+  #none -> {
+    (fields, roots) = collect_block_exposed_and_returns(b.ast, stmts);
+    fscan = loop i {
+      initial .ar = b.env_arena;
+      initial .acc = path_closure_env_empty();
+      while i < fields.len;
+      pair = fields[i] else #outOfBounds -> (SymId(raw: 0), 0);
+      (a2, acc2) = match cenv.expr_env.get(pair[1]) {
+        #notFound -> (ar, acc),
+        fe -> {
+          (ax, acx, _) = path_closure_env_attach_under_path(ar, acc, [pair[0]], fe);
+          (ax, acx)
+        },
+      };
+      ar' = a2;
+      acc' = acc2;
+    };
+    (ar2, nid) = arena_alloc_env(fscan.ar, fscan.acc);
+    (c1, ar3) = cenv_merge_expr(cenv, ar2, eid, nid);
+    propagate_list_env(b with { env_arena = ar3 }, c1, eid, roots)
+  },
+  t -> {
+    (c0, a0) = cenv_copy_expr_to_expr(cenv, b.env_arena, t, eid);
+    run = loop i {
+      initial .cm = c0;
+      initial .ar = a0;
+      while i < stmts.len;
+      sid = stmts[i] else #outOfBounds -> 0;
+      (c2, a2) = match arena_stmt(b.ast, sid) {
+        #return(es) -> {
+          sub = loop j {
+            initial .c = cm;
+            initial .a = ar;
+            while j < es.len;
+            re = es[j] else #outOfBounds -> 0;
+            (cx, ax) = cenv_copy_expr_to_expr(c, a, re, eid);
+            c' = cx;
+            a' = ax;
+          };
+          (sub.c, sub.a)
+        },
+        _ -> (cm, ar),
+      };
+      cm' = c2;
+      ar' = a2;
+    };
+    (b with { env_arena = run.ar }, run.cm)
+  },
+};
+
+/// Propagates closure environments across compound expressions (`with`, `if`, `match`, `else`, `block`,
+/// containers).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [cenv]: Active closure environment map.
+/// - [eid]: Target expression handle.
+/// - [expr]: AST expression node.
+///
+/// ## Returns
+/// `(next_b, next_cenv)` pair.
+local propagate_compound_env(b: TaintBuilder, cenv: ClosureEnvMap, eid: ExprId, expr: Expr) -> (
+  TaintBuilder,
+  ClosureEnvMap,
+) = match expr {
+  #with(w) -> propagate_with_env(b, cenv, eid, w),
+  #if(ix) -> {
+    (c1, a1) = cenv_copy_expr_to_expr(cenv, b.env_arena, ix.then_branch, eid);
+    (c2, a2) = match ix.else_branch { #none -> (c1, a1), eb -> cenv_copy_expr_to_expr(c1, a1, eb, eid) };
+    (b with { env_arena = a2 }, c2)
+  },
+  #match(mx) -> {
+    def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    run = loop i {
+      initial .cm = cenv;
+      initial .ar = b.env_arena;
+      while i < mx.arms.len;
+      (c2, a2) = cenv_copy_expr_to_expr(cm, ar, (mx.arms[i] else #outOfBounds -> def_ma).body, eid);
+      cm' = c2;
+      ar' = a2;
+    };
+    (b with { env_arena = run.ar }, run.cm)
+  },
+  #else(ex) -> {
+    def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
+    (c0, a0) = cenv_copy_expr_to_expr(cenv, b.env_arena, ex.expr, eid);
+    run = loop i {
+      initial .cm = c0;
+      initial .ar = a0;
+      while i < ex.arms.len;
+      (c2, a2) = cenv_copy_expr_to_expr(cm, ar, (ex.arms[i] else #outOfBounds -> def_ea).body, eid);
+      cm' = c2;
+      ar' = a2;
+    };
+    (b with { env_arena = run.ar }, run.cm)
+  },
+  #block(blk) -> propagate_block_env(b, cenv, eid, blk.stmts, blk.tail),
+  #tuple(xs) -> propagate_list_env(b, cenv, eid, xs),
+  #array(xs) -> propagate_list_env(b, cenv, eid, xs),
+  #record(fs) -> propagate_record_env(b, cenv, eid, fs),
+  _ -> (b, cenv),
+};
+
+/// Propagates field-sensitive closure capture environments across any non-call expression [eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [cenv]: Active closure environment map.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `(next_b, next_cenv)` pair.
+propagate_closure_env_non_call(b: TaintBuilder, cenv: ClosureEnvMap, eid: ExprId) -> (
+  TaintBuilder,
+  ClosureEnvMap,
+) = match arena_expr(b.ast, eid) {
+  #none -> (b, cenv),
+  expr -> match expr {
+    #name(_) -> match resolved_expr_lookup(b.resolved, eid) {
+      #resSingle(d) -> {
+        (c1, a1) = cenv_copy_local_to_expr(cenv, b.env_arena, d, eid);
+        (c2, a2) = match b.value_bind_nodes.get(d.raw) {
+          #notFound -> (c1, a1),
+          vnid -> {
+            ev = b.node_ret_closure_env[vnid] else #outOfBounds -> EnvId(raw: 0);
+            if !env_id_is_empty(ev) then cenv_merge_expr(c1, a1, eid, ev) else (c1, a1)
+          },
+        };
+        (b with { env_arena = a2 }, c2)
+      },
+      _ -> (b, cenv),
+    },
+    _ -> {
+      is_rec = match expr { #record(_) -> true, _ -> false };
+      if closure_env_map_is_empty(cenv) && (b.value_bind_nodes.len == 0 || !is_rec) { (b, cenv) } else {
+        match expr {
+          #field(f) -> match cenv.expr_env.get(f.receiver) {
+            #notFound -> (b, cenv),
+            env -> {
+              (a1, proj) = arena_project(b.env_arena, env, [f.field]);
+              (c1, a2) = cenv_merge_expr(cenv, a1, eid, proj);
+              (b with { env_arena = a2 }, c1)
+            },
+          },
+          #safeField(f) -> match cenv.expr_env.get(f.receiver) {
+            #notFound -> (b, cenv),
+            env -> {
+              (a1, proj) = arena_project(b.env_arena, env, [f.field]);
+              (c1, a2) = cenv_merge_expr(cenv, a1, eid, proj);
+              (b with { env_arena = a2 }, c1)
+            },
+          },
+          #annotated(a) -> {
+            (c1, a1) = cenv_copy_expr_to_expr(cenv, b.env_arena, a.expr, eid);
+            (b with { env_arena = a1 }, c1)
+          },
+          #withFacet(wf) -> {
+            (c1, a1) = cenv_copy_expr_to_expr(cenv, b.env_arena, wf.base, eid);
+            (b with { env_arena = a1 }, c1)
+          },
+          #without(wo) -> {
+            (c1, a1) = cenv_copy_expr_to_expr(cenv, b.env_arena, wo.base, eid);
+            (b with { env_arena = a1 }, c1)
+          },
+          #unary(u) -> {
+            (c1, a1) = cenv_copy_expr_to_expr(cenv, b.env_arena, u.operand, eid);
+            (b with { env_arena = a1 }, c1)
+          },
+          #index(ix) -> {
+            (c1, a1) = cenv_copy_expr_to_expr(cenv, b.env_arena, ix.receiver, eid);
+            (b with { env_arena = a1 }, c1)
+          },
+          _ -> propagate_compound_env(b, cenv, eid, expr),
+        }
+      }
+    },
+  },
+};
+
+/// Pushes `(p, path)` for every pattern in [ps] onto [stack].
+///
+/// ## Params
+/// - [ps]: Sub-patterns.
+/// - [path]: Shared field path.
+/// - [stack]: Pattern work stack.
+///
+/// ## Returns
+/// Extended stack.
+push_same_path_pats(ps: [PatId], path: [SymId], stack: [(PatId, [SymId])]) -> [(PatId, [SymId])] = loop i {
+  initial .st = stack;
+  while i < ps.len;
+  st' = st.push((ps[i] else #outOfBounds -> 0, path));
+}.st;
+
+/// Projects field pattern binders onto `cenv` and [stack].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [fields]: Pattern fields.
+/// - [path]: Base path.
+/// - [src_env]: Scrutinee environment handle.
+/// - [ar]: Closure environment arena.
+/// - [cm]: Closure environment map.
+/// - [stack]: Work stack.
+///
+/// ## Returns
+/// `(next_ar, next_cm, next_stack)` triple.
+push_field_pat_envs(
+  b: TaintBuilder,
+  fields: [PatField],
+  path: [SymId],
+  src_env: EnvId,
+  ar: ClosureEnvArena,
+  cm: ClosureEnvMap,
+  stack: [(PatId, [SymId])],
+) -> (ClosureEnvArena, ClosureEnvMap, [(PatId, [SymId])]) {
+  run = loop i {
+    initial .a = ar;
+    initial .c = cm;
+    initial .st = stack;
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+    sub = path.push(f.name);
+    (a2, c2, st2) = match f.pat {
+      #none -> match b.binder_defs.get(binder_def_key(f.name, f.span)) {
+        #notFound -> (a, c, st),
+        d -> {
+          (ax, proj) = arena_project(a, src_env, sub);
+          (cx, ax2) = cenv_merge_local(c, ax, d, proj);
+          (ax2, cx, st)
+        },
+      },
+      sp -> (a, c, st.push((sp, sub))),
+    };
+    a' = a2;
+    c' = c2;
+    st' = st2;
+  };
+  (run.a, run.c, run.st)
+}

@@ -1,0 +1,448 @@
+//! Static `storageOnly` carrier guard, AMD CDNA3 `fnuz` non-aliasing checks, deterministic
+//! `#stochastic(seed:)` enforcement, `QuantCheckReport`, and precision-lattice bridge (`design/04-05 §6`).
+//!
+//! Mirrors: crates/zed-check/src/quant/guard.rs
+
+import check.inexact.lattice_a.{PrecisionLevel};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.error_bounds_a.{e_fixed_overflow};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import types.quant.elem.{
+  QuantElem,
+  quant_elem_disc,
+  quant_elem_display,
+  quant_elem_info,
+  quant_elem_is_aliasing_compatible,
+  quant_elem_is_cdna3_fnuz,
+};
+
+import types.quant.error.{QuantTypeError, quant_type_error_display};
+
+import types.quant.fixed.{FixedSpec};
+
+import types.quant.scale.{quant_scale_display, quant_scale_eq};
+
+import types.quant.spec.{QuantSpec, quant_spec_is_storage_only};
+
+/// Permanent diagnostic code for scalar arithmetic on `storageOnly` quantized carriers (`§6.2`).
+e_quant_storage_only() -> Utf8String = "E_QUANT_STORAGE_ONLY";
+
+/// Permanent diagnostic code for incompatible or non-aliasing quantized formats (`§6.2`).
+e_quant_format_mismatch() -> Utf8String = "E_QUANT_FORMAT_MISMATCH";
+
+/// Permanent diagnostic code for malformed `Fixed`/`UFixed`/`Quant` descriptors (`§5–§6`).
+e_quant_invalid_spec() -> Utf8String = "E_QUANT_INVALID_SPEC";
+
+/// Permanent diagnostic code when `#stochastic` rounding omits an explicit deterministic `seed:` (`§6.2`).
+e_quant_stochastic_seed_required() -> Utf8String = "E_QUANT_STOCHASTIC_SEED_REQUIRED";
+
+/// Permanent diagnostic code when a `Fixed`/`UFixed` expression cannot lower to a bounded DAG (`§5`).
+e_fixed_unverified() -> Utf8String = "E_FIXED_UNVERIFIED";
+
+/// Unit-wide report emitted by `check_unit_fixed_quant`.
+///
+/// ## Fields
+/// - [fixed_aliases]: Validated `Fixed`/`UFixed` type aliases keyed by `SymId.raw`.
+/// - [quant_aliases]: Validated `Quant` type aliases keyed by `SymId.raw`.
+/// - [checked_fixed_sites]: Number of checked `Fixed`/`UFixed` sites.
+/// - [checked_quant_sites]: Number of checked `Quant` sites.
+/// - [diagnostics]: Structured diagnostics emitted across the unit.
+struct QuantCheckReport {
+  fixed_aliases: Map(int, FixedSpec),
+  quant_aliases: Map(int, QuantSpec),
+  checked_fixed_sites: int,
+  checked_quant_sites: int,
+  diagnostics: [DiagDoc],
+}
+
+/// Creates an empty [QuantCheckReport].
+///
+/// ## Returns
+/// Fresh empty report.
+quant_report_empty() -> QuantCheckReport = QuantCheckReport(
+  fixed_aliases: Map(),
+  quant_aliases: Map(),
+  checked_fixed_sites: 0,
+  checked_quant_sites: 0,
+  diagnostics: [],
+);
+
+/// Returns `true` iff any error-severity diagnostic was emitted in [rep].
+///
+/// ## Params
+/// - [rep]: Quant check report.
+///
+/// ## Returns
+/// `true` when at least one `#error` diagnostic exists.
+quant_report_has_errors(rep: QuantCheckReport) -> bool = loop i {
+  initial .err = false;
+  while i < rep.diagnostics.len && !err;
+  d_opt = rep.diagnostics[i] else #outOfBounds -> #none;
+  err' = match d_opt { #none -> false, d -> d.severity == #error };
+}.err;
+
+/// Looks up a resolved `FixedSpec` type alias in $O(1)$.
+///
+/// ## Params
+/// - [rep]: Report.
+/// - [sym]: Alias symbol.
+///
+/// ## Returns
+/// `FixedSpec | #none`.
+quant_report_fixed_alias(rep: QuantCheckReport, sym: SymId) -> FixedSpec | #none = rep.fixed_aliases.get(
+  sym.raw,
+)
+  else #notFound -> #none;
+
+/// Looks up a resolved `QuantSpec` type alias in $O(1)$.
+///
+/// ## Params
+/// - [rep]: Report.
+/// - [sym]: Alias symbol.
+///
+/// ## Returns
+/// `QuantSpec | #none`.
+quant_report_quant_alias(rep: QuantCheckReport, sym: SymId) -> QuantSpec | #none = rep.quant_aliases.get(
+  sym.raw,
+)
+  else #notFound -> #none;
+
+/// Scalar/elementwise arithmetic operator checked against `storageOnly` carriers.
+///
+/// ## Variants
+/// - [#add], [#sub], [#mul], [#div], [#intDiv], [#modOp], [#pow], [#neg].
+type QuantArithOp = #add | #sub | #mul | #div | #intDiv | #modOp | #pow | #neg;
+
+/// Surface operator spelling for [op].
+///
+/// ## Params
+/// - [op]: Arithmetic op.
+///
+/// ## Returns
+/// Operator string.
+quant_arith_op_as_str(op: QuantArithOp) -> Utf8String = match op {
+  #add -> "+",
+  #sub -> "-",
+  #mul -> "*",
+  #div -> "/",
+  #intDiv -> "//",
+  #modOp -> "%",
+  #pow -> "^",
+  #neg -> "-",
+};
+
+/// Returns `true` when [a] and [b] form an incompatible AMD CDNA3 `fnuz` pair.
+///
+/// ## Params
+/// - [a]: First element carrier.
+/// - [b]: Second element carrier.
+///
+/// ## Returns
+/// `true` iff either is CDNA3 `fnuz` and they differ.
+local is_cdna3_fnuz_conflict(a: QuantElem, b: QuantElem) -> bool = (quant_elem_is_cdna3_fnuz(a)
+  || quant_elem_is_cdna3_fnuz(b))
+  && quant_elem_disc(a) != quant_elem_disc(b);
+
+/// Builds a `storageOnly` scalar arithmetic rejection diagnostic (`E_QUANT_STORAGE_ONLY`).
+///
+/// ## Params
+/// - [op]: Arithmetic operator.
+/// - [elem]: `storageOnly` element carrier.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+local diag_storage_only(op: QuantArithOp, elem: QuantElem, span: Span) -> DiagDoc {
+  op_s = quant_arith_op_as_str(op);
+  f32_fix = if op == #neg then "-f32(x)" else "f32(lhs) " ++ op_s ++ " f32(rhs)";
+  f16_fix = if op == #neg then "-f16(x)" else "f16(lhs) " ++ op_s ++ " f16(rhs)";
+  d0 = diag_with_note(
+    diag_error(
+      e_quant_storage_only(),
+      span,
+      "direct scalar `"
+        ++ op_s
+        ++ "` is rejected on `storageOnly` quantized carrier `"
+        ++ quant_elem_display(elem)
+        ++ "` (`design/04-05 §6.2`)",
+    ),
+    "sub-byte and scale-only carriers (`#i1`, `#t1_58`, `#i2`, `#i4`, `#fp4_e2m1`, `#fp6_*`, `#e8m0`)"
+      ++ " forbid scalar arithmetic to prevent slow emulation or silent precision loss",
+  );
+  d1 = diag_with_repair(
+    d0,
+    RepairOption(
+      description: "dequantize explicitly with `f32(...)`",
+      edits: [TextEdit(span:, replacement: f32_fix)],
+      safety: #precisionOrOrderRelaxing,
+    ),
+  );
+  d2 = diag_with_repair(
+    d1,
+    RepairOption(
+      description: "dequantize explicitly with `f16(...)`",
+      edits: [TextEdit(span:, replacement: f16_fix)],
+      safety: #precisionOrOrderRelaxing,
+    ),
+  );
+  diag_with_repair(
+    d2,
+    RepairOption(
+      description: "use fused quantized `matmul` or `dot` kernel lowering",
+      edits: [TextEdit(span:, replacement: "a.matmul(b)")],
+      safety: #behaviorPreserving,
+    ),
+  )
+}
+
+/// Builds an incompatible quantized format diagnostic (`E_QUANT_FORMAT_MISMATCH`).
+///
+/// ## Params
+/// - [actual]: Actual element carrier.
+/// - [expected]: Expected element carrier.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+local diag_format_mismatch(actual: QuantElem, expected: QuantElem, span: Span) -> DiagDoc {
+  as_s = quant_elem_display(actual);
+  ex_s = quant_elem_display(expected);
+  d0 = diag_error(
+    e_quant_format_mismatch(),
+    span,
+    "incompatible quantized carriers: `" ++ as_s ++ "` cannot silently alias `" ++ ex_s ++ "`",
+  );
+  d1 = if is_cdna3_fnuz_conflict(actual, expected) {
+    ai = quant_elem_info(actual);
+    ei = quant_elem_info(expected);
+    az = if ai.has_signed_zero then "true" else "false";
+    ez = if ei.has_signed_zero then "true" else "false";
+    diag_with_note(
+      d0,
+      "AMD CDNA3 unsigned-zero `fnuz` formats never alias IEEE/OCP FP8: `"
+        ++ as_s
+        ++ "` has exponent bias "
+        ++ s1_int_to_str(ai.exp_bias)
+        ++ " (signed zero: "
+        ++ az
+        ++ ") vs `"
+        ++ ex_s
+        ++ "` bias "
+        ++ s1_int_to_str(ei.exp_bias)
+        ++ " (signed zero: "
+        ++ ez
+        ++ "); `fnuz` encodes NaN at `0x80` with no `-0.0` or infinities (`design/04-05 §6.2`)",
+    )
+  } else { d0 };
+  diag_with_repair(
+    d1,
+    RepairOption(
+      description: "explicitly dequantize and re-quantize to `" ++ ex_s ++ "`",
+      edits: [TextEdit(span:, replacement: "f32(x).quantize(to: Quant(elem: " ++ ex_s ++ "))")],
+      safety: #precisionOrOrderRelaxing,
+    ),
+  )
+}
+
+/// Enforces strict format compatibility and AMD CDNA3 `fnuz` non-aliasing (`§6.2`).
+///
+/// ## Params
+/// - [actual]: Supplied `QuantSpec`.
+/// - [expected]: Required `QuantSpec`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+check_quant_assign_or_call_compat(actual: QuantSpec, expected: QuantSpec, span: Span) -> #ok
+  | #err(DiagDoc) = if !quant_elem_is_aliasing_compatible(actual.elem, expected.elem) {
+  #err(diag_format_mismatch(actual.elem, expected.elem, span))
+} else if !quant_scale_eq(actual.scale, expected.scale) {
+  #err(
+    diag_with_repair(
+      diag_with_note(
+        diag_error(
+          e_quant_format_mismatch(),
+          span,
+          "quantized scale mismatch: found `"
+            ++ quant_scale_display(actual.scale)
+            ++ "`, expected `"
+            ++ quant_scale_display(expected.scale)
+            ++ "`",
+        ),
+        "quantized carriers with distinct block/channel scale descriptors never alias implicitly",
+      ),
+      RepairOption(
+        description: "dequantize explicitly and re-quantize into the target scale layout",
+        edits: [TextEdit(span:, replacement: "f32(x).quantize(to: Target)")],
+        safety: #precisionOrOrderRelaxing,
+      ),
+    ),
+  )
+} else { #ok };
+
+/// Validates a single-operand quantized scalar op (unary `-` or one-sided binary).
+///
+/// ## Params
+/// - [op]: Arithmetic operator.
+/// - [operand]: Operand `QuantSpec`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(#quantized)` or `#err(DiagDoc)`.
+check_quant_unary_op(op: QuantArithOp, operand: QuantSpec, span: Span) -> #ok(PrecisionLevel)
+  | #err(DiagDoc) = if quant_spec_is_storage_only(operand) {
+  #err(diag_storage_only(op, operand.elem, span))
+} else { #ok(#quantized) };
+
+/// Checks direct scalar/elementwise arithmetic on quantized values (`design/04-05 §6.2`).
+///
+/// ## Params
+/// - [op]: Arithmetic operator.
+/// - [lhs]: Left quantized spec.
+/// - [rhs]: Optional right quantized spec.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(#quantized)` or `#err(DiagDoc)`.
+check_quant_scalar_op(op: QuantArithOp, lhs: QuantSpec, rhs: QuantSpec | #none, span: Span) -> #ok(
+  PrecisionLevel,
+)
+  | #err(DiagDoc) = if quant_spec_is_storage_only(lhs) { #err(diag_storage_only(op, lhs.elem, span)) } else {
+  match rhs {
+    #none -> #ok(#quantized),
+    r -> if quant_spec_is_storage_only(r) { #err(diag_storage_only(op, r.elem, span)) } else {
+      match check_quant_assign_or_call_compat(r, lhs, span) { #err(d) -> #err(d), #ok -> #ok(#quantized) }
+    },
+  }
+};
+
+/// Validates fused quantized `matmul` / `dot` operands (`storageOnly` sub-byte formats permitted; scale-only
+/// `#e8m0` and CDNA3 `fnuz` mixes rejected).
+///
+/// ## Params
+/// - [lhs]: Left quantized spec.
+/// - [rhs]: Right quantized spec.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(#quantized)` or `#err(DiagDoc)`.
+check_quant_fused_matmul(lhs: QuantSpec, rhs: QuantSpec, span: Span) -> #ok(PrecisionLevel)
+  | #err(DiagDoc) = if lhs.elem == #e8m0 || rhs.elem == #e8m0 {
+  #err(
+    diag_with_note(
+      diag_error(
+        e_quant_storage_only(),
+        span,
+        "scale-only carrier `#e8m0` cannot be used directly as a `matmul`/`dot` operand",
+      ),
+      "attach `#e8m0` as the block scale inside `Quant(elem: ..., scale: #mx(block: 32, type: #e8m0))`",
+    ),
+  )
+} else if is_cdna3_fnuz_conflict(lhs.elem, rhs.elem) {
+  #err(diag_format_mismatch(lhs.elem, rhs.elem, span))
+} else { #ok(#quantized) };
+
+/// Validates explicit dequantization (`f32`/`f16`/`bf16`/`f64`), preserving `#quantized` provenance.
+///
+/// ## Params
+/// - [src]: Source quantized spec.
+/// - [target_float]: Target float type name.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(#quantized)` or `#err(DiagDoc)`.
+check_quant_dequant(src: QuantSpec, target_float: Utf8String, span: Span) -> #ok(PrecisionLevel)
+  | #err(DiagDoc) = if target_float == "f32"
+  || target_float == "f16"
+  || target_float == "bf16"
+  || target_float == "f64" { #ok(#quantized) } else {
+  #err(
+    diag_error(
+      e_quant_invalid_spec(),
+      span,
+      "cannot dequantize `"
+        ++ quant_elem_display(src.elem)
+        ++ "` into non-float carrier `"
+        ++ target_float
+        ++ "`",
+    ),
+  )
+};
+
+/// Builds `E_QUANT_STOCHASTIC_SEED_REQUIRED` when `#stochastic` omits `seed:` (`§6.2`).
+///
+/// ## Params
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+diag_stochastic_seed_required(span: Span) -> DiagDoc = diag_with_repair(
+  diag_with_note(
+    diag_error(
+      e_quant_stochastic_seed_required(),
+      span,
+      "`#stochastic` rounding requires an explicit deterministic `seed:` argument",
+    ),
+    "deterministic replay requires combining an explicit `u64` seed with element keypath coordinates"
+      ++ " (`design/04-05 §6.2`)",
+  ),
+  RepairOption(
+    description: "pass an explicit deterministic `seed:` parameter",
+    edits: [TextEdit(span:, replacement: "#stochastic(seed: seed)")],
+    safety: #apiChanging,
+  ),
+);
+
+/// Enforces that `#stochastic(seed:)` carries an explicit deterministic seed (`§6.2`).
+///
+/// ## Params
+/// - [has_seed]: `true` when an explicit seed was supplied.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+check_stochastic_rounding_seed(has_seed: bool, span: Span) -> #ok | #err(DiagDoc) = if has_seed { #ok } else {
+  #err(diag_stochastic_seed_required(span))
+};
+
+/// Converts a `types.quant` `QuantTypeError` into a structured `DiagDoc` with repairs.
+///
+/// ## Params
+/// - [err]: Validation error.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+quant_type_error_to_diag(err: QuantTypeError, span: Span) -> DiagDoc {
+  msg = quant_type_error_display(err);
+  match err {
+    #fixedValueOverflow(_, _) -> diag_error(e_fixed_overflow(), span, msg),
+    #ambiguousFormatAlias(_, canonical) -> diag_with_repair(
+      diag_error(e_quant_invalid_spec(), span, msg),
+      RepairOption(
+        description: "replace ambiguous alias with explicit `#" ++ canonical ++ "`",
+        edits: [TextEdit(span:, replacement: "#" ++ canonical)],
+        safety: #behaviorPreserving,
+      ),
+    ),
+    #missingStochasticSeed -> diag_with_repair(
+      diag_error(e_quant_stochastic_seed_required(), span, msg),
+      RepairOption(
+        description: "supply an explicit deterministic `seed:`",
+        edits: [TextEdit(span:, replacement: "#stochastic(seed: seed)")],
+        safety: #apiChanging,
+      ),
+    ),
+    _ -> diag_error(e_quant_invalid_spec(), span, msg),
+  }
+}

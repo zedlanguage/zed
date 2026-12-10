@@ -1,0 +1,400 @@
+//! Monotone finite taint lattice (`#clean < #untrusted` plus user-extensible custom labels) using Birkhoff
+//! downward-closed 128-bit ideals (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/lattice.rs
+//!
+//! Packs the 128 non-`#clean` ideal bits across three unboxed 60-bit words (`w0`: `0..<60`, `w1`: `60..<120`,
+//! `w2`: `120..<128`) so `le`, `join`, `meet`, `is_clean`, and `ideal_size` execute in `$O(1)$` time with
+//! zero `BigInt` allocations.
+
+import check.shared_s1.arr.{s1_sort_strs};
+
+import ds.bit_ops.{bs_word_mask, bs_word_not, bs_word_popcount};
+
+/// Maximum number of non-`#clean` labels supported in a single [TaintLattice] (`128`).
+///
+/// ## Returns
+/// `128`.
+max_taint_labels() -> int = 128;
+
+/// Mask for the top 8-bit lane (`bits 120..127` stored in `w2`).
+///
+/// ## Returns
+/// `255`.
+local w2_top_mask() -> int = 255;
+
+/// Dense identifier for a registered taint label inside a [TaintLattice].
+///
+/// ## Fields
+/// - [raw]: Dense non-negative label index (`0` = `#clean`, `1` = `#untrusted`).
+struct TaintLabelId { raw: int }
+
+/// Prelude bottom label `#clean`.
+///
+/// ## Returns
+/// `TaintLabelId(raw: 0)`.
+taint_label_clean() -> TaintLabelId = TaintLabelId(raw: 0);
+
+/// Prelude external-input label `#untrusted`.
+///
+/// ## Returns
+/// `TaintLabelId(raw: 1)`.
+taint_label_untrusted() -> TaintLabelId = TaintLabelId(raw: 1);
+
+/// Returns `true` iff [id] is `#clean` (lattice bottom).
+///
+/// ## Params
+/// - [id]: Taint label identifier.
+///
+/// ## Returns
+/// `id.raw == 0`.
+taint_label_is_clean(id: TaintLabelId) -> bool = id.raw == 0;
+
+/// Compact downward-closed 128-bit taint element stored across three 60-bit unboxed words.
+///
+/// ## Fields
+/// - [w0]: Bits `0..<60`.
+/// - [w1]: Bits `60..<120`.
+/// - [w2]: Bits `120..<128` (`0..=255`).
+struct TaintSet { w0: int, w1: int, w2: int }
+
+/// Bottom element `#clean` (empty downward-closed ideal).
+///
+/// ## Returns
+/// Zero [TaintSet].
+taint_set_clean() -> TaintSet = TaintSet(w0: 0, w1: 0, w2: 0);
+
+/// Prelude `#untrusted` element (`bit 0`).
+///
+/// ## Returns
+/// Singleton `#untrusted` [TaintSet].
+taint_set_untrusted() -> TaintSet = TaintSet(w0: 1, w1: 0, w2: 0);
+
+/// Fail-closed top element covering all 128 non-`#clean` bits.
+///
+/// ## Returns
+/// All-ones 128-bit [TaintSet].
+taint_set_top() -> TaintSet = TaintSet(w0: bs_word_mask(), w1: bs_word_mask(), w2: w2_top_mask());
+
+/// Builds a single-bit [TaintSet] for bit position `bit` in `0..<128`.
+///
+/// ## Params
+/// - [bit]: Bit index (`0..=127`).
+///
+/// ## Returns
+/// Single-bit [TaintSet] (or `taint_set_clean()` if out of range).
+taint_set_bit(bit: int) -> TaintSet = if bit < 0 || bit >= 128 { taint_set_clean() } else if bit < 60 {
+  TaintSet(w0: shl(1, bit), w1: 0, w2: 0)
+} else if bit < 120 {
+  s1 = bit - 60;
+  TaintSet(w0: 0, w1: if s1 >= 0 then shl(1, s1) else 0, w2: 0)
+} else {
+  s2 = bit - 120;
+  TaintSet(w0: 0, w1: 0, w2: if s2 >= 0 then shl(1, s2) else 0)
+};
+
+/// Returns `true` iff [s] is `#clean` (lattice bottom).
+///
+/// ## Params
+/// - [s]: Taint set.
+///
+/// ## Returns
+/// `true` when all three words are zero.
+taint_set_is_clean(s: TaintSet) -> bool = s.w0 == 0 && s.w1 == 0 && s.w2 == 0;
+
+/// Returns `true` iff [a] and [b] represent the exact same downward-closed ideal.
+///
+/// ## Params
+/// - [a]: Left taint set.
+/// - [b]: Right taint set.
+///
+/// ## Returns
+/// Exact bit equality.
+taint_set_eq(a: TaintSet, b: TaintSet) -> bool = a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2;
+
+/// Least upper bound (`join = a | b`) in `$O(1)$`.
+///
+/// ## Params
+/// - [a]: Left taint set.
+/// - [b]: Right taint set.
+///
+/// ## Returns
+/// Bitwise union [TaintSet].
+taint_set_join(a: TaintSet, b: TaintSet) -> TaintSet = TaintSet(
+  w0: bitOr(a.w0, b.w0),
+  w1: bitOr(a.w1, b.w1),
+  w2: bitOr(a.w2, b.w2),
+);
+
+/// Greatest lower bound (`meet = a & b`) in `$O(1)$`.
+///
+/// ## Params
+/// - [a]: Left taint set.
+/// - [b]: Right taint set.
+///
+/// ## Returns
+/// Bitwise intersection [TaintSet].
+taint_set_meet(a: TaintSet, b: TaintSet) -> TaintSet = TaintSet(
+  w0: bitAnd(a.w0, b.w0),
+  w1: bitAnd(a.w1, b.w1),
+  w2: bitAnd(a.w2, b.w2),
+);
+
+/// Partial-order predicate `a <= b` (`a ⊆ b`) in `$O(1)$`.
+///
+/// ## Params
+/// - [a]: Lower candidate.
+/// - [b]: Upper candidate.
+///
+/// ## Returns
+/// `true` iff `(a & ~b) == 0`.
+taint_set_le(a: TaintSet, b: TaintSet) -> bool = bitAnd(a.w0, bs_word_not(b.w0)) == 0
+  && bitAnd(a.w1, bs_word_not(b.w1)) == 0
+  && bitAnd(a.w2, bitAnd(bs_word_not(b.w2), w2_top_mask())) == 0;
+
+/// Tests whether bit `bit` (`0..<128`) is set in [s].
+///
+/// ## Params
+/// - [s]: Taint set.
+/// - [bit]: Bit position.
+///
+/// ## Returns
+/// `true` iff bit [bit] is 1 in [s].
+taint_set_has_bit(s: TaintSet, bit: int) -> bool = !taint_set_is_clean(taint_set_meet(s, taint_set_bit(bit)));
+
+/// Number of non-`#clean` labels in the downward-closed ideal [s].
+///
+/// ## Params
+/// - [s]: Taint set.
+///
+/// ## Returns
+/// Exact popcount in `0..=128`.
+taint_set_ideal_size(s: TaintSet) -> int = bs_word_popcount(s.w0)
+  + bs_word_popcount(s.w1)
+  + bs_word_popcount(s.w2);
+
+/// Typed error returned when extending or ordering a [TaintLattice].
+///
+/// ## Variants
+/// - [#emptyLabelName]: Empty taint label name.
+/// - [#belowClean]: Non-clean label placed below `#clean`.
+/// - [#cycleInOrder]: Order edge `(lower, upper)` would create a cycle.
+/// - [#capacityExceeded]: Exceeded `128` non-clean labels.
+/// - [#unknownLabel]: Referenced unregistered [TaintLabelId].
+type TaintLatticeError = #emptyLabelName
+  | #belowClean(Utf8String)
+  | #cycleInOrder(Utf8String, Utf8String)
+  | #capacityExceeded(int)
+  | #unknownLabel(TaintLabelId);
+
+/// Finite monotone taint lattice starting from `#clean < #untrusted` and supporting custom labels.
+///
+/// ## Fields
+/// - [names]: Dense list of registered label names (`names[0] == "clean"`, `names[1] == "untrusted"`).
+/// - [by_name]: Map from canonical label name (without `#`) to [TaintLabelId].
+/// - [down_closure]: Transitive downward-closed [TaintSet] per registered label id.
+/// - [overflowed]: `true` when label registration overflowed capacity or failed validation.
+struct TaintLattice {
+  names: [Utf8String],
+  by_name: Map(Utf8String, TaintLabelId),
+  down_closure: [TaintSet],
+  overflowed: bool,
+}
+
+/// Strips surrounding whitespace and a single optional leading `#` from [raw].
+///
+/// ## Params
+/// - [raw]: Raw taint label lexeme.
+///
+/// ## Returns
+/// Canonical label name without leading `#`.
+local strip_hash(raw: Utf8String) -> Utf8String {
+  t = raw.trim;
+  if t.byte_len > 0 && (t.byte_at(0) else #outOfBounds -> 0) == 35 { t.slice(1, t.len) } else { t }
+}
+
+/// Creates the standard prelude taint lattice `#clean < #untrusted`.
+///
+/// ## Returns
+/// Standard [TaintLattice].
+taint_lattice_standard() -> TaintLattice {
+  m0: Map(Utf8String, TaintLabelId) = Map();
+  m1 = m0.set("clean", taint_label_clean()).set("untrusted", taint_label_untrusted());
+  TaintLattice(
+    names: ["clean", "untrusted"],
+    by_name: m1,
+    down_closure: [taint_set_clean(), taint_set_untrusted()],
+    overflowed: false,
+  )
+}
+
+/// Registers [raw_name] into [lat], returning `(next_lat, id)` or an error.
+///
+/// ## Params
+/// - [lat]: Current taint lattice.
+/// - [raw_name]: Label name (optional leading `#`).
+///
+/// ## Returns
+/// `#ok((TaintLattice, TaintLabelId))` or `#err(TaintLatticeError)`.
+taint_lattice_register_label(lat: TaintLattice, raw_name: Utf8String) -> #ok((TaintLattice, TaintLabelId))
+  | #err(TaintLatticeError) {
+  name = strip_hash(raw_name);
+  if name.byte_len == 0 { #err(#emptyLabelName) } else {
+    match lat.by_name.get(name) {
+      #notFound -> {
+        non_clean = if lat.names.len > 0 then lat.names.len - 1 else 0;
+        if non_clean >= max_taint_labels() { #err(#capacityExceeded(max_taint_labels())) } else {
+          id = TaintLabelId(raw: lat.names.len);
+          bit = taint_set_bit(non_clean);
+          next = TaintLattice(
+            names: lat.names.push(name),
+            by_name: lat.by_name.set(name, id),
+            down_closure: lat.down_closure.push(bit),
+            overflowed: lat.overflowed,
+          );
+          #ok((next, id))
+        }
+      },
+      existing -> #ok((lat, existing)),
+    }
+  }
+}
+
+/// Declares a partial-order edge `lower <= upper` and transitively closes all downward ideals.
+///
+/// ## Params
+/// - [lat]: Current taint lattice.
+/// - [lower]: Lower label id.
+/// - [upper]: Upper label id.
+///
+/// ## Returns
+/// `#ok(TaintLattice)` or `#err(TaintLatticeError)`.
+taint_lattice_add_order(lat: TaintLattice, lower: TaintLabelId, upper: TaintLabelId) -> #ok(TaintLattice)
+  | #err(TaintLatticeError) {
+  n = lat.names.len;
+  if lower.raw < 0 || lower.raw >= n { #err(#unknownLabel(lower)) } else if upper.raw < 0 || upper.raw >= n {
+    #err(#unknownLabel(upper))
+  } else if lower.raw == upper.raw || taint_label_is_clean(lower) { #ok(lat) } else if taint_label_is_clean(
+    upper,
+  ) {
+    lo_name = lat.names[lower.raw] else #outOfBounds -> "";
+    #err(#belowClean(lo_name))
+  } else {
+    lo_bits = lat.down_closure[lower.raw] else #outOfBounds -> taint_set_clean();
+    hi_bits = lat.down_closure[upper.raw] else #outOfBounds -> taint_set_clean();
+    if taint_set_le(hi_bits, lo_bits) {
+      lo_name = lat.names[lower.raw] else #outOfBounds -> "";
+      hi_name = lat.names[upper.raw] else #outOfBounds -> "";
+      #err(#cycleInOrder(lo_name, hi_name))
+    } else {
+      upper_own = taint_set_bit(upper.raw - 1);
+      closed = loop i {
+        initial .dc = lat.down_closure;
+        while i < n;
+        if i >= 1 {
+          cur = dc[i] else #outOfBounds -> taint_set_clean();
+          if !taint_set_is_clean(taint_set_meet(cur, upper_own)) {
+            joined = taint_set_join(cur, lo_bits);
+            dc' = if i < dc.len then (dc.set(i, joined) else #outOfBounds -> []) else dc;
+          };
+        };
+      }.dc;
+      #ok(lat with { down_closure = closed })
+    }
+  }
+}
+
+/// Returns the exact [TaintSet] representing [id] in [lat].
+///
+/// ## Params
+/// - [lat]: Taint lattice.
+/// - [id]: Registered label id.
+///
+/// ## Returns
+/// Downward-closed [TaintSet] (or `taint_set_clean()` when absent).
+taint_lattice_singleton(lat: TaintLattice, id: TaintLabelId) -> TaintSet = if id.raw >= 0
+  && id.raw < lat.down_closure.len { lat.down_closure[id.raw] else #outOfBounds -> taint_set_clean() } else {
+  taint_set_clean()
+};
+
+/// Registers [raw_name] or fails closed to `taint_set_top()` while setting `overflowed = true`.
+///
+/// ## Params
+/// - [lat]: Current taint lattice.
+/// - [raw_name]: Label name.
+///
+/// ## Returns
+/// `(next_lat, set)` pair.
+taint_lattice_label_set_or_top(lat: TaintLattice, raw_name: Utf8String) -> (
+  TaintLattice,
+  TaintSet,
+) = match taint_lattice_register_label(lat, raw_name) {
+  #ok(pair) -> (pair[0], taint_lattice_singleton(pair[0], pair[1])),
+  #err(_) -> (lat with { overflowed = true }, taint_set_top()),
+};
+
+/// Looks up a registered label by name (stripping optional leading `#`).
+///
+/// ## Params
+/// - [lat]: Taint lattice.
+/// - [raw_name]: Label name.
+///
+/// ## Returns
+/// `TaintLabelId` or `#none`.
+taint_lattice_lookup_name(lat: TaintLattice, raw_name: Utf8String) -> TaintLabelId | #none = lat.by_name.get(
+  strip_hash(raw_name),
+)
+  else #notFound -> #none;
+
+/// Returns the canonical name (without `#`) of [id], if registered.
+///
+/// ## Params
+/// - [lat]: Taint lattice.
+/// - [id]: Label identifier.
+///
+/// ## Returns
+/// Label name string or `#none`.
+taint_lattice_label_name(lat: TaintLattice, id: TaintLabelId) -> Utf8String | #none = if id.raw >= 0
+  && id.raw < lat.names.len { lat.names[id.raw] else #outOfBounds -> #none } else { #none };
+
+/// Returns the canonical sorted list of maximal label names representing [set] (empty for `#clean`).
+///
+/// ## Params
+/// - [lat]: Taint lattice.
+/// - [set]: Taint set.
+///
+/// ## Returns
+/// Sorted maximal label names invariant to registration order.
+taint_lattice_minimal_upper_names(lat: TaintLattice, set: TaintSet) -> [Utf8String] = if taint_set_is_clean(
+  set,
+) { [] } else {
+  members = loop i {
+    initial .acc: [int] = [];
+    while i < lat.names.len;
+    if i >= 1 && taint_set_has_bit(set, i - 1) {
+      acc' = acc.push(i);
+    };
+  }.acc;
+  maximal = loop j {
+    initial .out: [Utf8String] = [];
+    while j < members.len;
+    cand = members[j] else #outOfBounds -> 0;
+    cand_bit = cand - 1;
+    dom = loop k {
+      initial .found = false;
+      while k < members.len && !found;
+      other = members[k] else #outOfBounds -> 0;
+      if other != cand {
+        other_dc = lat.down_closure[other] else #outOfBounds -> taint_set_clean();
+        if taint_set_has_bit(other_dc, cand_bit) {
+          found' = true;
+        };
+      };
+    }.found;
+    if !dom {
+      nm = lat.names[cand] else #outOfBounds -> "";
+      out' = out.push(nm);
+    };
+  }.out;
+  s1_sort_strs(maximal)
+};

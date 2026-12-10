@@ -1,0 +1,164 @@
+//! Facet and domain checker umbrella facade uniting all 11 pure-Zed checking subsystems: `unit_check`,
+//! `algebras`, `linalg`, `tensor`, `layout`, `taint`, `order`, `order_facet`, `inexact`, `quant`, and
+//! `approx` (`PortCaps = []`, `SyntaxMode::DotAssign`).
+
+import check.algebras.{alg_flags};
+
+import check.approx.{approx_oracle_check};
+
+import check.approx.oracle.{oracle_value_from_rat};
+
+import check.approx.spec_a.{ApproxAnnotSpec};
+
+import check.inexact.{inexact_join};
+
+import check.layout.{layout_check_remap_transpose};
+
+import check.linalg.{linalg_parse_einsum, linalg_plan_dispatch};
+
+import check.order.{order_discharge_sort};
+
+import check.order.discharge.{sort_request_stable};
+
+import check.order.lattice_a.{order_key_identity, order_rel_strict_asc};
+
+import check.order_facet.{order_facet_check_join};
+
+import check.quant.{quant_check_fixed_overflow};
+
+import check.shared_s1.rat_fmt.{nrat_or_zero};
+
+import check.taint.{taint_standard_config, taint_standard_lattice};
+
+import check.tensor.{tensor_check_cross};
+
+import check.tensor.units_a.{tensor_type_plain};
+
+import check.unit_check.{unit_check_env_with_prelude};
+
+import domains.core_rat as crat;
+
+import domains.shapes.shape_type.{shape_vector};
+
+import domains.shapes.size_expr.{size_from_int};
+
+import domains.shapes.unify.{unifier_new};
+
+import domains.units.ext_intern.{interner_new};
+
+import num.int.{int_from_zed};
+
+import num.rat as nrat;
+
+import span.types.{span_synthetic};
+
+import types.quant.fixed.{FixedSpec};
+
+import zir.layout.core.{zir_layout_new};
+
+import zir.layout.dim.{layout_dim_static_nonneg};
+
+import zir.layout.mode.{layout_mode_leaf, layout_mode_tuple};
+
+/// Cross-subsystem liveness summary proving all 11 facet and domain checkers link and execute.
+///
+/// ## Fields
+/// - [unit_env_ok]: `true` when prelude `UnitCheckEnv` builds cleanly.
+/// - [oct_nonassoc]: `true` when `oct(f64)` flags `mul_assoc == false`.
+/// - [einsum_rank]: Output rank parsed from `"ij,jk->ik"` (`2`).
+/// - [cross3_ok]: `true` when 3D tensor cross product succeeds.
+/// - [transpose_ok]: `true` when 2D zero-copy transpose succeeds.
+/// - [taint_sinks]: Count of standard sink rules in `taint_standard_config()`.
+/// - [sort_elided]: `true` when ascending sort on strict-asc input elides to `#elideNoOp`.
+/// - [order_join_ok]: `true` when matching `#port(#keypath)` join succeeds.
+/// - [inexact_is_ieee]: `true` when `inexact_join(#exact, #ieee)` yields `#ieee`.
+/// - [fixed_ok]: `true` when Q4.4 fixed-point check on `[0, 1]` passes.
+/// - [approx_pass]: `true` when `approx_oracle_check` passes within `relErr: 1/100`.
+struct CheckS1Summary {
+  unit_env_ok: bool,
+  oct_nonassoc: bool,
+  einsum_rank: int,
+  cross3_ok: bool,
+  transpose_ok: bool,
+  taint_sinks: int,
+  sort_elided: bool,
+  order_join_ok: bool,
+  inexact_is_ieee: bool,
+  fixed_ok: bool,
+  approx_pass: bool,
+}
+
+/// Runs a lightweight cross-subsystem sanity check exercising all 11 facet and domain checkers.
+///
+/// ## Returns
+/// Populated [CheckS1Summary].
+check_s1_summary() -> CheckS1Summary {
+  sp = span_synthetic();
+  it0 = interner_new();
+  (unit_env_ok, cross3_ok) = match unit_check_env_with_prelude(it0) {
+    #err(_) -> (false, false),
+    #ok(pair) -> {
+      (env, it1) = pair;
+      v3 = tensor_type_plain(#f64, shape_vector(size_from_int(3)));
+      c3 = match tensor_check_cross(unifier_new(), env, v3, v3, it1, sp) { #ok(_) -> true, #err(_) -> false };
+      (true, c3)
+    },
+  };
+  oct_nonassoc = !alg_flags(#oct, #f64).mul_assoc;
+  einsum_rank = match linalg_parse_einsum("ij,jk->ik", sp) {
+    #err(_) -> -1,
+    #ok(spec) -> spec.output_labels.len,
+  };
+  _plan = linalg_plan_dispatch(#cholesky, #spd, #none, true);
+  transpose_ok = match layout_dim_static_nonneg(4) {
+    #err(_) -> false,
+    d4 -> match layout_dim_static_nonneg(8) {
+      #err(_) -> false,
+      d8 -> match layout_dim_static_nonneg(1) {
+        #err(_) -> false,
+        d1 -> {
+          lay = zir_layout_new(layout_mode_tuple([layout_mode_leaf(d4, d8), layout_mode_leaf(d8, d1)]));
+          match layout_check_remap_transpose(lay, [1, 0], sp) { #ok(_) -> true, #err(_) -> false }
+        },
+      },
+    },
+  };
+  _lat = taint_standard_lattice();
+  taint_sinks = taint_standard_config().sinks.len;
+  splan = order_discharge_sort(
+    #ordered(order_rel_strict_asc(order_key_identity())),
+    sort_request_stable(order_key_identity(), #asc),
+  );
+  sort_elided = match splan.decision { #elideNoOp -> true, _ -> false };
+  order_join_ok = match order_facet_check_join(#portMode(#keypath), #portMode(#keypath), sp) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  };
+  inexact_is_ieee = match inexact_join(#exact, #ieee) { #ieee -> true, _ -> false };
+  fixed_ok = match quant_check_fixed_overflow(
+    [#constVal(crat.rat_from_int(1))],
+    FixedSpec(int_bits: 4, frac_bits: 4, signed: true),
+    sp,
+  ) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  };
+  tol = nrat_or_zero(nrat.rat_new(int_from_zed(1), int_from_zed(100)));
+  aspec = ApproxAnnotSpec(rel_err: tol, abs_err: #none, prefer: #none, strategy: #none, span: sp);
+  v_ap = oracle_value_from_rat(nrat_or_zero(nrat.rat_new(int_from_zed(1005), int_from_zed(1000))));
+  v_ex = oracle_value_from_rat(nrat.rat_from_int(int_from_zed(1)));
+  approx_pass = match approx_oracle_check(v_ap, v_ex, aspec) { #pass(_, _) -> true, #fail(_, _, _) -> false };
+  CheckS1Summary(
+    unit_env_ok:,
+    oct_nonassoc:,
+    einsum_rank:,
+    cross3_ok:,
+    transpose_ok:,
+    taint_sinks:,
+    sort_elided:,
+    order_join_ok:,
+    inexact_is_ieee:,
+    fixed_ok:,
+    approx_pass:,
+  )
+}

@@ -1,0 +1,411 @@
+//! Static overflow checking and worst-case bit-width derivation for `Fixed(intBits: m, fracBits: n)` /
+//! `UFixed(intBits: m, fracBits: n)` via `domains` intervals (`design/04-05 §5`).
+//!
+//! Mirrors: crates/zed-check/src/quant/fixed_check.rs
+
+import check.quant.fixed_witness.{FixedExpr, build_corner_witness, diag_fixed_overflow};
+
+import check.quant.guard_a.{e_quant_invalid_spec};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.rat_fmt.{crat_abs, crat_is_positive, crat_le, crat_lt, crat_to_string};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.core_rat.{
+  Rat,
+  rat_add,
+  rat_ceil,
+  rat_floor,
+  rat_from_int,
+  rat_is_negative,
+  rat_mul,
+  rat_neg,
+  rat_new,
+  rat_sub,
+  rat_zero,
+};
+
+import domains.interval.{Interval, iv_hi, iv_lo};
+
+import span.types.{Span};
+
+import types.float_domain.{FloatDomain, float_domain_may_nan};
+
+import types.quant.error.{max_fixed_total_bits};
+
+import types.quant.fixed.{
+  FixedSpec,
+  FixedStorage,
+  fixed_spec_contains_rat,
+  fixed_spec_contains_raw,
+  fixed_spec_max_rat,
+  fixed_spec_max_raw,
+  fixed_spec_new,
+  fixed_spec_storage,
+  fixed_spec_total_bits,
+  pow2,
+};
+
+/// Verified non-overflowing summary for a `Fixed(m, n)` / `UFixed(m, n)` expression DAG.
+///
+/// ## Fields
+/// - [target]: Declared target fixed-point specification.
+/// - [required_int_bits]: Minimum integer bits required to represent the output without overflow.
+/// - [peak_accum_bits]: Peak intermediate accumulator width `m + n`.
+/// - [accumulator_storage]: Minimal integer storage container for the peak intermediate accumulator.
+/// - [out_lo]: Exact derived output lower bound.
+/// - [out_hi]: Exact derived output upper bound.
+struct FixedCheckSummary {
+  target: FixedSpec,
+  required_int_bits: int,
+  peak_accum_bits: int,
+  accumulator_storage: FixedStorage,
+  out_lo: Rat,
+  out_hi: Rat,
+}
+
+/// Converts a finite `domains.interval.Interval` into exact rational bounds `(lo, hi)`.
+///
+/// ## Params
+/// - [iv]: Static integer interval.
+///
+/// ## Returns
+/// `(Rat, Rat) | #none`.
+int_interval_to_fixed_bounds(iv: Interval) -> (Rat, Rat) | #none = match iv_lo(iv) {
+  #finite(lo) -> match iv_hi(iv) {
+    #finite(hi) -> if lo <= hi then (rat_from_int(lo), rat_from_int(hi)) else #none,
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Converts a finite non-NaN `FloatDomain` into exact rational bounds `(lo, hi)` when statically finite.
+///
+/// ## Params
+/// - [fd]: Semantic float domain.
+///
+/// ## Returns
+/// `(Rat, Rat) | #none`.
+float_domain_to_fixed_bounds(fd: FloatDomain) -> (Rat, Rat) | #none {
+  if float_domain_may_nan(fd) { #none } else { #none }
+}
+
+/// Derives minimum integer bit count `m` needed so `Fixed(m, frac_bits)` (or `UFixed`) contains `[lo, hi]`.
+///
+/// ## Params
+/// - [lo]: Exact rational lower bound.
+/// - [hi]: Exact rational upper bound.
+/// - [frac_bits]: Fractional bit count `n`.
+/// - [signed]: `true` for signed `Fixed`, `false` for unsigned `UFixed`.
+///
+/// ## Returns
+/// Minimum `m` or `#none` when negative on unsigned or exceeding `128` total bits.
+derive_required_int_bits(lo: Rat, hi: Rat, frac_bits: int, signed: bool) -> int | #none = if crat_lt(hi, lo)
+  || !signed && rat_is_negative(lo) { #none } else {
+  scale = rat_from_int(pow2(frac_bits));
+  ql = rat_floor(rat_mul(lo, scale));
+  qh = rat_ceil(rat_mul(hi, scale));
+  max_bits = max_fixed_total_bits();
+  start = if signed then 1 else 0;
+  loop {
+    initial m = start;
+    initial .found: int | #none = #none;
+    while m <= max_bits && match found { #none -> true, _ -> false };
+    tot = m + frac_bits;
+    if tot > 0 && tot <= max_bits {
+      match fixed_spec_new(m, frac_bits, signed) {
+        #ok(spec) -> if fixed_spec_contains_raw(spec, ql) && fixed_spec_contains_raw(spec, qh) {
+          found' = m;
+        },
+        #err(_) -> {
+          found' = #none;
+        },
+      };
+    };
+    m' = m + 1;
+  }.found
+};
+
+/// Computes total bits `m + frac` needed for interval `[lo, hi]`, saturating to `max_fixed_total_bits() + 1`.
+///
+/// ## Params
+/// - [lo], [hi]: Interval endpoints.
+/// - [frac]: Fractional bit count.
+/// - [signed]: Sign flag.
+///
+/// ## Returns
+/// Required total bit width.
+local node_total_bits(lo: Rat, hi: Rat, frac: int, signed: bool) -> int = match derive_required_int_bits(
+  lo,
+  hi,
+  frac,
+  signed,
+) {
+  #none -> max_fixed_total_bits() + 1,
+  m -> m + frac,
+};
+
+/// Rounds exact rational [r] to nearest integer with IEEE ties-to-even.
+///
+/// ## Params
+/// - [r]: Exact rational.
+///
+/// ## Returns
+/// Rounded integer.
+local round_rat_ties_to_even(r: Rat) -> int {
+  q = rat_floor(r);
+  rem = rat_sub(r, rat_from_int(q));
+  half = rat_new(1, 2) else #divByZero -> rat_zero();
+  is_odd = bitAnd(abs(q), 1) == 1;
+  if crat_lt(half, rem) || crat_le(half, rem) && crat_le(rem, half) && is_odd then q + 1 else q
+}
+
+/// Evaluates a `#rescale(src, dst)` fixed-point DAG node with overflow witness generation.
+///
+/// ## Params
+/// - [nodes]: Full fixed-point DAG.
+/// - [bounds]: Earlier bounds.
+/// - [src]: Source node index.
+/// - [dst]: Target `FixedSpec`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((lo, hi, frac, node_bits))` or `#err(DiagDoc)`.
+local eval_fixed_rescale(
+  nodes: [FixedExpr],
+  bounds: [(Rat, Rat)],
+  src: int,
+  dst: FixedSpec,
+  span: Span,
+) -> #ok((Rat, Rat, int, int)) | #err(DiagDoc) = if src < 0 || src >= bounds.len {
+  #err(diag_error(e_quant_invalid_spec(), span, "invalid `FixedExpr` child index " ++ s1_int_to_str(src)))
+} else {
+  z = rat_zero();
+  (sl, sh) = bounds[src] else #outOfBounds -> (z, z);
+  p2 = pow2(dst.frac_bits);
+  scale = rat_from_int(p2);
+  rl_raw = round_rat_ties_to_even(rat_mul(sl, scale));
+  rh_raw = round_rat_ties_to_even(rat_mul(sh, scale));
+  rl_rat = rat_new(rl_raw, p2) else #divByZero -> z;
+  rh_rat = rat_new(rh_raw, p2) else #divByZero -> z;
+  if !fixed_spec_contains_raw(dst, rl_raw) || !fixed_spec_contains_raw(dst, rh_raw) {
+    req_m = match derive_required_int_bits(rl_rat, rh_rat, dst.frac_bits, dst.signed) {
+      #none -> max_fixed_total_bits(),
+      m -> m,
+    };
+    want_max = rh_raw > fixed_spec_max_raw(dst);
+    wit = build_corner_witness(nodes, bounds, src, want_max);
+    #err(diag_fixed_overflow(span, dst, req_m, rl_rat, rh_rat, wit))
+  } else { #ok((rl_rat, rh_rat, dst.frac_bits, fixed_spec_total_bits(dst))) }
+};
+
+/// Evaluates one topological `FixedExpr` node given earlier derived bounds and fractional widths.
+///
+/// ## Params
+/// - [nodes]: Full DAG.
+/// - [node]: Current node.
+/// - [bounds]: Derived `(lo, hi)` per earlier node.
+/// - [fracs]: Fractional bit count per earlier node.
+/// - [target]: Outer target `FixedSpec`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((lo, hi, frac, node_bits))` or `#err(DiagDoc)`.
+local eval_fixed_node(
+  nodes: [FixedExpr],
+  node: FixedExpr,
+  bounds: [(Rat, Rat)],
+  fracs: [int],
+  target: FixedSpec,
+  span: Span,
+) -> #ok((Rat, Rat, int, int)) | #err(DiagDoc) {
+  z = rat_zero();
+  match node {
+    #input(inp) -> if crat_lt(inp.hi, inp.lo) {
+      #err(
+        diag_error(
+          e_quant_invalid_spec(),
+          span,
+          "inverted `FixedExpr::Input` bounds ["
+            ++ crat_to_string(inp.lo)
+            ++ ", "
+            ++ crat_to_string(inp.hi)
+            ++ "]",
+        ),
+      )
+    } else {
+      f = match inp.spec { #none -> target.frac_bits, s -> s.frac_bits };
+      bits = match inp.spec {
+        #none -> node_total_bits(inp.lo, inp.hi, f, target.signed || rat_is_negative(inp.lo)),
+        s -> fixed_spec_total_bits(s),
+      };
+      #ok((inp.lo, inp.hi, f, bits))
+    },
+    #constVal(v) -> #ok(
+      (v, v, target.frac_bits, node_total_bits(v, v, target.frac_bits, target.signed || rat_is_negative(v))),
+    ),
+    #neg(a) -> if a < 0 || a >= bounds.len {
+      #err(diag_error(e_quant_invalid_spec(), span, "invalid `FixedExpr` child index " ++ s1_int_to_str(a)))
+    } else {
+      (al, ah) = bounds[a] else #outOfBounds -> (z, z);
+      f = fracs[a] else #outOfBounds -> 0;
+      lo = rat_neg(ah);
+      hi = rat_neg(al);
+      #ok((lo, hi, f, node_total_bits(lo, hi, f, true)))
+    },
+    #abs(a) -> if a < 0 || a >= bounds.len {
+      #err(diag_error(e_quant_invalid_spec(), span, "invalid `FixedExpr` child index " ++ s1_int_to_str(a)))
+    } else {
+      (al, ah) = bounds[a] else #outOfBounds -> (z, z);
+      f = fracs[a] else #outOfBounds -> 0;
+      (lo, hi) = if !rat_is_negative(al) { (al, ah) } else if !crat_is_positive(ah) {
+        (rat_neg(ah), rat_neg(al))
+      } else { (z, if crat_le(crat_abs(ah), crat_abs(al)) then crat_abs(al) else crat_abs(ah)) };
+      #ok((lo, hi, f, node_total_bits(lo, hi, f, target.signed)))
+    },
+    #add(a, b) -> eval_fixed_bin_pair(0, a, b, bounds, fracs, target, span),
+    #sub(a, b) -> eval_fixed_bin_pair(1, a, b, bounds, fracs, target, span),
+    #mul(a, b) -> eval_fixed_bin_pair(2, a, b, bounds, fracs, target, span),
+    #minOp(a, b) -> eval_fixed_bin_pair(3, a, b, bounds, fracs, target, span),
+    #maxOp(a, b) -> eval_fixed_bin_pair(4, a, b, bounds, fracs, target, span),
+    #join(a, b) -> eval_fixed_bin_pair(5, a, b, bounds, fracs, target, span),
+    #rescale(src, dst) -> eval_fixed_rescale(nodes, bounds, src, dst, span),
+  }
+}
+
+/// Evaluates binary `FixedExpr` nodes (`0=add, 1=sub, 2=mul, 3=min, 4=max, 5=join`).
+///
+/// ## Params
+/// - [tag]: Binary op tag in `0..=5`.
+/// - [a], [b]: Child node indices.
+/// - [bounds]: Earlier bounds.
+/// - [fracs]: Earlier fractional widths.
+/// - [target]: Outer target spec.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((lo, hi, frac, node_bits))` or `#err(DiagDoc)`.
+local eval_fixed_bin_pair(
+  tag: int,
+  a: int,
+  b: int,
+  bounds: [(Rat, Rat)],
+  fracs: [int],
+  target: FixedSpec,
+  span: Span,
+) -> #ok((Rat, Rat, int, int)) | #err(DiagDoc) = if a < 0 || a >= bounds.len || b < 0 || b >= bounds.len {
+  #err(
+    diag_error(
+      e_quant_invalid_spec(),
+      span,
+      "invalid `FixedExpr` child index (must reference earlier node < " ++ s1_int_to_str(bounds.len) ++ ")",
+    ),
+  )
+} else {
+  z = rat_zero();
+  (al, ah) = bounds[a] else #outOfBounds -> (z, z);
+  (bl, bh) = bounds[b] else #outOfBounds -> (z, z);
+  fa = fracs[a] else #outOfBounds -> 0;
+  fb = fracs[b] else #outOfBounds -> 0;
+  (lo, hi, f) = if tag == 0 { (rat_add(al, bl), rat_add(ah, bh), max(fa, fb)) } else if tag == 1 {
+    (rat_sub(al, bh), rat_sub(ah, bl), max(fa, fb))
+  } else if tag == 2 {
+    p0 = rat_mul(al, bl);
+    p1 = rat_mul(al, bh);
+    p2 = rat_mul(ah, bl);
+    p3 = rat_mul(ah, bh);
+    lo1 = if crat_le(p0, p1) then p0 else p1;
+    lo2 = if crat_le(p2, p3) then p2 else p3;
+    hi1 = if crat_le(p1, p0) then p0 else p1;
+    hi2 = if crat_le(p3, p2) then p2 else p3;
+    (if crat_le(lo1, lo2) then lo1 else lo2, if crat_le(hi2, hi1) then hi1 else hi2, fa + fb)
+  } else if tag == 3 {
+    (if crat_le(al, bl) then al else bl, if crat_le(ah, bh) then ah else bh, max(fa, fb))
+  } else if tag == 4 {
+    (if crat_le(bl, al) then al else bl, if crat_le(bh, ah) then ah else bh, max(fa, fb))
+  } else { (if crat_le(al, bl) then al else bl, if crat_le(bh, ah) then ah else bh, max(fa, fb)) };
+  #ok((lo, hi, f, node_total_bits(lo, hi, f, target.signed || rat_is_negative(lo))))
+};
+
+/// Verifies in strictly $O(V + E)$ that [nodes] cannot overflow [target] or any intermediate `#rescale`.
+///
+/// ## Params
+/// - [nodes]: Topologically ordered `FixedExpr` DAG.
+/// - [target]: Declared target `FixedSpec`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(FixedCheckSummary)` or `#err(DiagDoc)`.
+check_fixed_overflow(nodes: [FixedExpr], target: FixedSpec, span: Span) -> #ok(FixedCheckSummary)
+  | #err(DiagDoc) = if nodes.len == 0 {
+  #ok(
+    FixedCheckSummary(
+      target:,
+      required_int_bits: target.int_bits,
+      peak_accum_bits: fixed_spec_total_bits(target),
+      accumulator_storage: fixed_spec_storage(target),
+      out_lo: rat_zero(),
+      out_hi: rat_zero(),
+    ),
+  )
+} else {
+  z = rat_zero();
+  max_bits = max_fixed_total_bits();
+  eval = loop i {
+    initial .acc: #ok(([(Rat, Rat)], [int], int)) | #err(DiagDoc) = #ok(
+      ([], [], fixed_spec_total_bits(target)),
+    );
+    while i < nodes.len && match acc { #ok(_) -> true, #err(_) -> false };
+    nd = nodes[i] else #outOfBounds -> #constVal(z);
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(st) -> match eval_fixed_node(nodes, nd, st[0], st[1], target, span) {
+        #err(d) -> #err(d),
+        #ok(r) -> #ok((st[0].push((r[0], r[1])), st[1].push(r[2]), max(st[2], r[3]))),
+      },
+    };
+  }.acc;
+  match eval {
+    #err(d) -> #err(d),
+    #ok(st) -> {
+      (bounds, _, peak_accum) = st;
+      last_idx = nodes.len - 1;
+      (out_lo, out_hi) = bounds[last_idx] else #outOfBounds -> (z, z);
+      if peak_accum > max_bits {
+        want_max = crat_le(crat_abs(out_lo), crat_abs(out_hi));
+        wit = build_corner_witness(nodes, bounds, last_idx, want_max);
+        req = max(0, peak_accum - target.frac_bits);
+        #err(diag_fixed_overflow(span, target, req, out_lo, out_hi, wit))
+      } else if !(fixed_spec_contains_rat(target, out_lo) && fixed_spec_contains_rat(target, out_hi)) {
+        req_m = match derive_required_int_bits(out_lo, out_hi, target.frac_bits, target.signed) {
+          #none -> max_bits,
+          m -> m,
+        };
+        want_max = crat_lt(fixed_spec_max_rat(target), out_hi);
+        wit = build_corner_witness(nodes, bounds, last_idx, want_max);
+        #err(diag_fixed_overflow(span, target, req_m, out_lo, out_hi, wit))
+      } else {
+        req_m = match derive_required_int_bits(out_lo, out_hi, target.frac_bits, target.signed) {
+          #none -> target.int_bits,
+          m -> m,
+        };
+        min_s = if target.signed then 1 else 0;
+        am = max(min_s, max(0, peak_accum - target.frac_bits));
+        af = min(target.frac_bits, max(0, peak_accum - min_s));
+        acc_spec = match fixed_spec_new(am, af, target.signed) { #ok(s) -> s, #err(_) -> target };
+        #ok(
+          FixedCheckSummary(
+            target:,
+            required_int_bits: req_m,
+            peak_accum_bits: peak_accum,
+            accumulator_storage: fixed_spec_storage(acc_spec),
+            out_lo:,
+            out_hi:,
+          ),
+        )
+      }
+    },
+  }
+};

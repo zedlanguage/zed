@@ -1,0 +1,413 @@
+//! Higher-order collection combinators (`map`, `where`, `fold`, `rekey`, `scan`, ...) and unresolved method
+//! taint evaluation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/hof.rs
+
+import check.shared_s1.arr.{s1_contains_int};
+
+import check.taint.closure_env_a.{record_collection_hof_param_cbs};
+
+import check.taint.closure_env_map.{HofCallback, cenv_get_expr_or_def};
+
+import check.taint.closure_env_ret.{eval_hof_sanitizer_cb};
+
+import check.taint.dispatch_work_a.{DispatchCtx};
+
+import check.taint.env_arena_a.{EnvId};
+
+import check.taint.field_flow.{collect_def_fn_targets};
+
+import check.taint.field_flow_a.{collect_def_sinks};
+
+import check.taint.hof_carry.{eval_hof_sink_cb};
+
+import check.taint.hof_carry_a.{hof_callback_arg_taints};
+
+import check.taint.hof_dispatch.{finish_non_san_hof_node, record_hof_lambda_param_taints};
+
+import check.taint.hof_dispatch_b.{eval_hof_outer_calls_if_any};
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join};
+
+import check.taint.param_mask.{outer_captures_join, param_mask_union};
+
+import check.taint.sink_demand.{apply_hof_callback_sink_demands};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{taint_summary_clean};
+
+import check.taint.sink_nested.{collect_expr_fn_targets, collect_expr_sinks};
+
+import check.taint.sink_unresolved_a.{check_unresolved_hof_sink_args};
+
+import check.taint.sink_val.{resolve_pun_def};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer.{is_domain_read_method, is_domain_taint_method, is_elem_transform_method};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Collects concrete HOF callbacks (sinks and callable/lambda nodes) from [args].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Method call expression handle.
+/// - [args]: Method call arguments.
+///
+/// ## Returns
+/// `(cb_indices, [(arg_pos, HofCallback)])` pair.
+local collect_hof_callbacks(b: TaintBuilder, call_eid: ExprId, args: [CallArg]) -> (
+  [int],
+  [(int, HofCallback)],
+) {
+  scan = loop idx {
+    initial .cb_idxs: [int] = [];
+    initial .targets: [(int, HofCallback)] = [];
+    while idx < args.len;
+    arg = args[idx] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    empty_ss: [Utf8String] = [];
+    empty_is: [int] = [];
+    (sinks, fn_nodes) = match arg.value {
+      #none -> match resolve_pun_def(b.resolved, call_eid, idx, arg) {
+        #none -> (empty_ss, empty_is),
+        d -> (collect_def_sinks(b, d, []), collect_def_fn_targets(b, d, [])),
+      },
+      v -> (collect_expr_sinks(b, v, []), collect_expr_fn_targets(b, v, [])),
+    };
+    before = targets.len;
+    t1 = loop i {
+      initial .ts = targets;
+      while i < sinks.len;
+      ts' = ts.push((idx, #sink(sinks[i] else #outOfBounds -> "", arg.span)));
+    }.ts;
+    t2 = loop j {
+      initial .ts = t1;
+      while j < fn_nodes.len;
+      nid = fn_nodes[j] else #outOfBounds -> -1;
+      meta = taint_builder_node(b, nid);
+      dup = loop k {
+        initial .hit = false;
+        while k < sinks.len && !hit;
+        if (sinks[k] else #outOfBounds -> "") == meta.name {
+          hit' = true;
+        };
+      }.hit;
+      if !dup {
+        lam_eid: ExprId | #none = match meta.key { #lambdaKey(e) -> e, _ -> #none };
+        ts' = ts.push((idx, #node(nid, lam_eid, arg.span)));
+      };
+    }.ts;
+    targets' = t2;
+    if t2.len > before {
+      cb_idxs' = cb_idxs.push(idx);
+    };
+  };
+  (scan.cb_idxs, scan.targets)
+}
+
+/// Evaluates a resolved `#node` callback target for [eval_single_hof_target].
+local eval_hof_node_cb(
+  b: TaintBuilder,
+  mname: Utf8String,
+  arg_pos: int,
+  arg: CallArg,
+  arg_val: TaintVal,
+  pun_env: EnvId | #none,
+  nid: int,
+  lam_eid: ExprId | #none,
+  arg_span: Span,
+  recv_val: TaintVal,
+  extra_val: TaintVal,
+  cb_arg_taints: [TaintSet],
+  carried_secret: TaintSet,
+  ctx: DispatchCtx,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  b0 = record_hof_lambda_param_taints(b, lam_eid, cb_arg_taints);
+  cb = ctx.summaries[nid] else #outOfBounds -> taint_summary_clean();
+  (b1, v1) = apply_hof_callback_sink_demands(
+    b0,
+    nid,
+    recv_val,
+    extra_val,
+    cb_arg_taints,
+    arg_span,
+    violations,
+  );
+  (b2, outer_ret, v2) = eval_hof_outer_calls_if_any(
+    b1,
+    nid,
+    mname,
+    arg.value,
+    pun_env,
+    arg_span,
+    recv_val,
+    extra_val,
+    ctx,
+    v1,
+  );
+  if cb.is_sanitizer {
+    count_use = match v2 { #none -> false, _ -> true };
+    sec = taint_set_join(carried_secret, outer_ret.secret);
+    (b3, res) = eval_hof_sanitizer_cb(
+      b2,
+      mname,
+      arg_pos,
+      arg.label,
+      nid,
+      cb,
+      recv_val,
+      extra_val,
+      cb_arg_taints,
+      sec,
+      ctx.in_cs,
+      count_use,
+    );
+    (b3, res, v2)
+  } else {
+    finish_non_san_hof_node(
+      b2,
+      nid,
+      mname,
+      arg_pos,
+      arg,
+      arg_val,
+      pun_env,
+      arg_span,
+      cb,
+      recv_val,
+      extra_val,
+      cb_arg_taints,
+      carried_secret,
+      outer_ret,
+      ctx,
+      v2,
+    )
+  }
+}
+
+/// Evaluates one concrete HOF callback target (`#sink` or `#node`).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Method call expression handle.
+/// - [mname]: Collection method name.
+/// - [arg_pos]: Callback argument index.
+/// - [target]: Concrete callback target.
+/// - [args]: Method call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [recv_val]: Receiver taint value.
+/// - [extra_val]: Extra/init argument taint value.
+/// - [cb_arg_taints]: Callback argument taint sets.
+/// - [carried_secret]: Carried secret subset.
+/// - [ctx]: Dispatch context.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, result_tv, next_violations)` triple.
+local eval_single_hof_target(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  mname: Utf8String,
+  arg_pos: int,
+  target: HofCallback,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  recv_val: TaintVal,
+  extra_val: TaintVal,
+  cb_arg_taints: [TaintSet],
+  carried_secret: TaintSet,
+  ctx: DispatchCtx,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  arg = args[arg_pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  arg_val = arg_vals[arg_pos] else #outOfBounds -> taint_val_clean();
+  pun_env: EnvId | #none = match arg.value {
+    #none -> match resolve_pun_def(b.resolved, call_eid, arg_pos, arg) {
+      #none -> #none,
+      d -> cenv_get_expr_or_def(ctx.closure_envs, #none, d, b.value_bind_nodes, b.node_ret_closure_env),
+    },
+    _ -> #none,
+  };
+  match target {
+    #sink(name, span) -> eval_hof_sink_cb(
+      b,
+      name,
+      span,
+      recv_val,
+      extra_val,
+      cb_arg_taints,
+      carried_secret,
+      violations,
+    ),
+    #node(nid, lam_eid, arg_span) -> eval_hof_node_cb(
+      b,
+      mname,
+      arg_pos,
+      arg,
+      arg_val,
+      pun_env,
+      nid,
+      lam_eid,
+      arg_span,
+      recv_val,
+      extra_val,
+      cb_arg_taints,
+      carried_secret,
+      ctx,
+      violations,
+    ),
+  }
+}
+
+/// Evaluates taint for a higher-order collection method (`map`, `where`, `fold`, `rekey`, ...).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Method call expression handle.
+/// - [mname]: Collection method name.
+/// - [recv_val]: Receiver taint value.
+/// - [args]: Method call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [ctx]: Dispatch context.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, result_tv, next_violations)` triple.
+eval_collection_hof(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  mname: Utf8String,
+  recv_val: TaintVal,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  ctx: DispatchCtx,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  (cb_indices, cb_targets) = collect_hof_callbacks(b, call_eid, args);
+  (b1, param_cb_indices, param_cb_pmask) = record_collection_hof_param_cbs(
+    b,
+    call_eid,
+    mname,
+    recv_val,
+    args,
+    arg_vals,
+    cb_indices,
+    ctx.param_paths,
+    ctx.expr_vals,
+  );
+  extra_val = loop i {
+    initial .ev = taint_val_clean();
+    while i < arg_vals.len;
+    if !s1_contains_int(cb_indices, i) && !s1_contains_int(param_cb_indices, i) {
+      ev' = taint_val_join(ev, arg_vals[i] else #outOfBounds -> taint_val_clean());
+    };
+  }.ev;
+  cb_arg_taints = hof_callback_arg_taints(mname, recv_val.val, taint_val_effective(extra_val));
+  carried_secret = taint_set_join(recv_val.secret, extra_val.secret);
+  if cb_targets.len == 0 {
+    out = loop i {
+      initial .acc = recv_val;
+      while i < arg_vals.len;
+      acc' = taint_val_join(acc, arg_vals[i] else #outOfBounds -> taint_val_clean());
+    }.acc;
+    (b1, out, violations)
+  } else {
+    run = loop idx {
+      initial .cur = b1;
+      initial .out = taint_val_clean();
+      initial .vs = violations;
+      while idx < cb_targets.len;
+      pair = cb_targets[idx] else #outOfBounds -> (0, #sink("", span_synthetic()));
+      (c2, res, v2) = eval_single_hof_target(
+        cur,
+        call_eid,
+        mname,
+        pair[0],
+        pair[1],
+        args,
+        arg_vals,
+        recv_val,
+        extra_val,
+        cb_arg_taints,
+        carried_secret,
+        ctx,
+        vs,
+      );
+      cur' = c2;
+      out' = if idx == 0 then res else taint_val_join(out, res);
+      vs' = v2;
+    };
+    (run.cur, run.out with { param_mask = param_mask_union(run.out.param_mask, param_cb_pmask) }, run.vs)
+  }
+}
+
+/// Evaluates taint for an unresolved built-in/external method call (domain reads, HOFs, generic UFCS).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Method call expression handle.
+/// - [mname]: Method name.
+/// - [receiver]: Receiver expression handle.
+/// - [recv_val]: Receiver taint value.
+/// - [args]: Method call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [ctx]: Dispatch context.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, result_tv, next_violations)` triple.
+eval_unresolved_method_taint(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  mname: Utf8String,
+  receiver: ExprId,
+  recv_val: TaintVal,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  ctx: DispatchCtx,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) = if is_domain_read_method(mname) {
+  aj = loop i {
+    initial .acc = taint_val_clean();
+    while i < arg_vals.len;
+    acc' = taint_val_join(acc, arg_vals[i] else #outOfBounds -> taint_val_clean());
+  }.acc;
+  (
+    b,
+    TaintVal(
+      val: taint_set_join(recv_val.domain, taint_val_effective(aj)),
+      domain: recv_val.domain,
+      secret: taint_set_join(recv_val.secret, aj.secret),
+      param_mask: param_mask_union(recv_val.param_mask, aj.param_mask),
+      outer: outer_captures_join(recv_val.outer, aj.outer),
+    ),
+    violations,
+  )
+} else if is_domain_taint_method(mname) || is_elem_transform_method(mname) {
+  eval_collection_hof(b, call_eid, mname, recv_val, args, arg_vals, ctx, violations)
+} else {
+  (b1, v1) = check_unresolved_hof_sink_args(
+    b,
+    call_eid,
+    (receiver, recv_val),
+    args,
+    arg_vals,
+    ctx.expr_vals,
+    violations,
+  );
+  out = loop i {
+    initial .acc = recv_val;
+    while i < arg_vals.len;
+    acc' = taint_val_join(acc, arg_vals[i] else #outOfBounds -> taint_val_clean());
+  }.acc;
+  (b1, out, v1)
+};

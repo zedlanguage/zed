@@ -1,0 +1,495 @@
+//! Strictly iterative path-based sink/callable value-flow evaluator across nested structs, records, `with`
+//! updates, lambdas, method/curried returns, and imported struct defaults (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/sink_nested.rs
+
+import check.shared_s1.arr.{s1_push_unique_int};
+
+import check.shared_s1.effects.{effect_table_is_branch_dead};
+
+import check.taint.env_arena_a.{MappedArgSlot};
+
+import check.taint.field_flow.{collect_def_fn_targets, resolve_call_nodes};
+
+import check.taint.field_flow_a.{FlowReadDeps, collect_def_sinks};
+
+import check.taint.hof_carry_a.{is_non_flow_leaf};
+
+import check.taint.param_flow.{collect_loop_flow_fields};
+
+import check.taint.param_flow_a.{ExprFlowVal, ParamFlowRef, expr_flow_val_empty, expr_flow_val_merge};
+
+import check.taint.param_flow_b.{
+  collect_block_exposed_and_returns,
+  expr_flow_val_attach_under_path,
+  filter_flow_excluded,
+  project_flow_field,
+};
+
+import check.taint.path_map.{FlowWork};
+
+import check.taint.path_map_a.{PathIntEntry, merge_ints, merge_strings, path_int_map_get, path_str_map_get};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_flow_a.{taint_node_key_str};
+
+import check.taint.sink_nested_a.{
+  any_fn_has_param_ret_flows,
+  finish_flow_call_args,
+  finish_flow_ctor,
+  flow_for_name,
+  flow_from_fn_returns,
+  push_flow_children,
+};
+
+import check.taint.sink_nested_b.{
+  attach_flow_fields_slice,
+  schedule_call_arg_visits,
+  schedule_ctor_flow,
+  schedule_fields_and_roots,
+  schedule_merged_kids,
+  schedule_record_flow,
+  schedule_with_flow,
+  visit_flow_field_read,
+  visit_flow_method_call,
+};
+
+import check.taint.struct_defaults_a.{resolve_struct_ctor_decl};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Finishes `#finishCall` during iterative Phase-1 expression flow evaluation.
+local step_finish_call_flow(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee: ExprId,
+  rest: [FlowWork],
+  vals: [ExprFlowVal],
+  pvals: [ExprFlowVal],
+  dp: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) {
+  empty_vs: [ExprFlowVal] = [];
+  cv0 = if vals.len > 0 then (vals[vals.len - 1]
+    else #outOfBounds -> expr_flow_val_empty()) else expr_flow_val_empty();
+  v_pop = if vals.len > 0 then vals.slice(0, vals.len - 1) else empty_vs;
+  fns_all = merge_ints(cv0.fns, resolve_call_nodes(b, call_eid, callee, []))[0];
+  dx: FlowReadDeps | #none = match dp { #none -> #none, dd -> dd with { fns = dd.fns.concat(fns_all) } };
+  if any_fn_has_param_ret_flows(b, fns_all) {
+    match arena_expr(b.ast, call_eid) {
+      #call(c) -> {
+        (wx, pvx, dxx) = schedule_call_arg_visits(b, call_eid, fns_all, #none, c.args, 0, rest, pvals, dx);
+        (wx, v_pop, pvx, dxx)
+      },
+      _ -> (rest, v_pop.push(flow_from_fn_returns(b, fns_all)), pvals, dx),
+    }
+  } else { (rest, v_pop.push(flow_from_fn_returns(b, fns_all)), pvals, dx) }
+}
+
+/// Visits a call or infix-call expression during Phase-1 expression flow evaluation.
+local visit_flow_call_expr(
+  b: TaintBuilder,
+  eid: ExprId,
+  expr: Expr,
+  work: [FlowWork],
+  vals: [ExprFlowVal],
+  pvals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) = match expr {
+  #call(c) -> match resolve_struct_ctor_decl(b, c.callee) {
+    #none -> (work.push(#finishCall(eid, c.callee)).push(#visit(c.callee)), vals, pvals, deps),
+    sd -> match b.flows.struct_field_order.get(sd) {
+      #notFound -> (work.push(#finishCall(eid, c.callee)).push(#visit(c.callee)), vals, pvals, deps),
+      order -> {
+        (w2, pv2, d2) = schedule_ctor_flow(b, eid, sd, order, c.args, work, pvals, deps);
+        (w2, vals, pv2, d2)
+      },
+    },
+  },
+  #methodCall(mc) -> visit_flow_method_call(b, eid, mc.receiver, mc.method, mc.args, work, vals, pvals, deps),
+  #mutMethodCall(mc) -> visit_flow_method_call(
+    b,
+    eid,
+    mc.receiver,
+    mc.method,
+    mc.args,
+    work,
+    vals,
+    pvals,
+    deps,
+  ),
+  #infixCall(ic) -> {
+    cnids = resolve_call_nodes(b, eid, #none, []);
+    d1: FlowReadDeps | #none = match deps { #none -> #none, dd -> dd with { fns = dd.fns.concat(cnids) } };
+    if any_fn_has_param_ret_flows(b, cnids) {
+      (
+        work.push(#finishCallArgs(eid, cnids, 2, 0)).push(#visit(ic.rhs)).push(#visit(ic.lhs)),
+        vals,
+        pvals,
+        d1,
+      )
+    } else { (work, vals.push(flow_from_fn_returns(b, cnids)), pvals, d1) }
+  },
+  _ -> (work, vals.push(expr_flow_val_empty()), pvals, deps),
+};
+
+/// Schedules one visited expression [eid] onto the flow evaluation stacks.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Visited expression handle.
+/// - [cur_fn_nid]: Optional enclosing callable owner.
+/// - [work]: Work stack.
+/// - [vals]: Value stack.
+/// - [pvals]: Pushed values pool.
+/// - [deps]: Optional dependency tracker.
+///
+/// ## Returns
+/// `(next_work, next_vals, next_pvals, next_deps)` tuple.
+local visit_flow_expr(
+  b: TaintBuilder,
+  eid: ExprId,
+  cur_fn_nid: int | #none,
+  work: [FlowWork],
+  vals: [ExprFlowVal],
+  pvals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) = if effect_table_is_branch_dead(
+  b.effects,
+  eid,
+) { (work, vals.push(expr_flow_val_empty()), pvals, deps) } else {
+  match arena_expr(b.ast, eid) {
+    #none -> (work, vals.push(expr_flow_val_empty()), pvals, deps),
+    expr -> match expr {
+      #name(sym) -> {
+        (v, d2) = flow_for_name(b, eid, sym, cur_fn_nid, deps);
+        (work, vals.push(v), pvals, d2)
+      },
+      #this -> {
+        v = match cur_fn_nid {
+          #none -> expr_flow_val_empty(),
+          o -> expr_flow_val_empty() with {
+            param_refs = [ParamFlowRef(owner_nid: o, param_idx: 0, src_path: [], excluded_paths: [])],
+          },
+        };
+        (work, vals.push(v), pvals, deps)
+      },
+      #lambda(_) -> {
+        v = match b.node_idx.get(taint_node_key_str(#lambdaKey(eid))) {
+          #notFound -> expr_flow_val_empty(),
+          lnid -> expr_flow_val_empty() with { fns = s1_push_unique_int([], lnid) },
+        };
+        (work, vals.push(v), pvals, deps)
+      },
+      #call(_) -> visit_flow_call_expr(b, eid, expr, work, vals, pvals, deps),
+      #methodCall(_) -> visit_flow_call_expr(b, eid, expr, work, vals, pvals, deps),
+      #mutMethodCall(_) -> visit_flow_call_expr(b, eid, expr, work, vals, pvals, deps),
+      #infixCall(_) -> visit_flow_call_expr(b, eid, expr, work, vals, pvals, deps),
+      #block(blk) -> match blk.tail {
+        #none -> {
+          (fs, rs) = collect_block_exposed_and_returns(b.ast, blk.stmts);
+          schedule_fields_and_roots(fs, rs, work, vals, pvals, deps)
+        },
+        _ -> schedule_merged_kids(push_flow_children(b, expr, []), work, vals, pvals, deps),
+      },
+      #loop(l) -> {
+        (fs, rs) = collect_loop_flow_fields(b.ast, b.interner, l.body);
+        schedule_fields_and_roots(fs, rs, work, vals, pvals, deps)
+      },
+      #record(fields) -> schedule_record_flow(b, eid, fields, work, vals, pvals, deps),
+      #field(f) -> visit_flow_field_read(b, f.receiver, f.field, cur_fn_nid, work, vals, pvals, deps),
+      #safeField(f) -> visit_flow_field_read(b, f.receiver, f.field, cur_fn_nid, work, vals, pvals, deps),
+      #with(w) -> (schedule_with_flow(w, work), vals, pvals, deps),
+      _ -> schedule_merged_kids(push_flow_children(b, expr, []), work, vals, pvals, deps),
+    },
+  }
+};
+
+/// Dispatches one popped [FlowWork] step in [eval_expr_flow_in_deps].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [cur_fn_nid]: Optional enclosing callable owner.
+/// - [step]: Popped work item.
+/// - [rest]: Remaining work stack.
+/// - [vals]: Value stack.
+/// - [pvals]: Pushed values pool.
+/// - [dp]: Optional dependency tracker.
+///
+/// ## Returns
+/// 4-tuple `(next_work, next_vals, next_pvals, next_deps)`.
+local step_flow_work(
+  b: TaintBuilder,
+  cur_fn_nid: int | #none,
+  step: FlowWork,
+  rest: [FlowWork],
+  vals: [ExprFlowVal],
+  pvals: [ExprFlowVal],
+  dp: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) = match step {
+  #visit(eid) -> visit_flow_expr(b, eid, cur_fn_nid, rest, vals, pvals, dp),
+  #pushVal(idx) -> (rest, vals.push(pvals[idx] else #outOfBounds -> expr_flow_val_empty()), pvals, dp),
+  #finishCall(call_eid, callee) -> step_finish_call_flow(b, call_eid, callee, rest, vals, pvals, dp),
+  #finishCallArgs(ceid, cnids, ac, po) -> {
+    (vx, dx) = finish_flow_call_args(b, ceid, cnids, ac, po, vals, dp);
+    (rest, vx, pvals, dx)
+  },
+  #finishCtor(sd, fs, om) -> {
+    (vx, dx) = finish_flow_ctor(b, sd, fs, om, vals, dp);
+    (rest, vx, pvals, dx)
+  },
+  #finishRecord(fields) -> {
+    start = if vals.len >= fields.len then vals.len - fields.len else 0;
+    (rest, vals.slice(0, start).push(attach_flow_fields_slice(vals, start, fields)), pvals, dp)
+  },
+  #finishFieldsAndRoots(fields, rc) -> {
+    tot = fields.len + rc;
+    start = if vals.len >= tot then vals.len - tot else 0;
+    o2 = loop j {
+      initial .acc = attach_flow_fields_slice(vals, start, fields);
+      while j < rc;
+      acc' = expr_flow_val_merge(
+        acc,
+        vals[start + fields.len + j] else #outOfBounds -> expr_flow_val_empty(),
+      );
+    }.acc;
+    (rest, vals.slice(0, start).push(o2), pvals, dp)
+  },
+  #finishField(field, allow_fb) -> {
+    empty_vs: [ExprFlowVal] = [];
+    rv = if vals.len > 0 then (vals[vals.len - 1]
+      else #outOfBounds -> expr_flow_val_empty()) else expr_flow_val_empty();
+    v_pop = if vals.len > 0 then vals.slice(0, vals.len - 1) else empty_vs;
+    (rest, v_pop.push(project_flow_field(rv, field, allow_fb)), pvals, dp)
+  },
+  #finishWith(paths) -> {
+    tot = 1 + paths.len;
+    start = if vals.len >= tot then vals.len - tot else 0;
+    base = vals[start] else #outOfBounds -> expr_flow_val_empty();
+    o1 = loop i {
+      initial .acc = filter_flow_excluded(base with { sinks = [], fns = [] }, paths);
+      while i < paths.len;
+      up = paths[i] else #outOfBounds -> [];
+      acc' = expr_flow_val_attach_under_path(
+        acc,
+        up,
+        vals[start + 1 + i] else #outOfBounds -> expr_flow_val_empty(),
+      );
+    }.acc;
+    (rest, vals.slice(0, start).push(o1), pvals, dp)
+  },
+  #merge(n) -> {
+    start = if vals.len >= n then vals.len - n else 0;
+    acc = loop i {
+      initial .a = expr_flow_val_empty();
+      while i < vals.len - start;
+      a' = expr_flow_val_merge(a, vals[start + i] else #outOfBounds -> expr_flow_val_empty());
+    }.a;
+    (rest, vals.slice(0, start).push(acc), pvals, dp)
+  },
+};
+
+/// Evaluates Phase-1 sink/callable/parameter value flows iteratively over [root].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [root]: Root expression handle.
+/// - [cur_fn_nid]: Optional enclosing callable node id (`Expr::This` owner).
+/// - [deps]: Optional dependency tracker.
+///
+/// ## Returns
+/// `(ExprFlowVal, next_deps)` pair.
+eval_expr_flow_in_deps(
+  b: TaintBuilder,
+  root: ExprId,
+  cur_fn_nid: int | #none,
+  deps: FlowReadDeps | #none,
+) -> (ExprFlowVal, FlowReadDeps | #none) = if effect_table_is_branch_dead(b.effects, root)
+  || is_non_flow_leaf(arena_expr(b.ast, root)) { (expr_flow_val_empty(), deps) } else {
+  run = loop {
+    initial work: [FlowWork] = [#visit(root)];
+    initial .vals: [ExprFlowVal] = [];
+    initial pvals: [ExprFlowVal] = [];
+    initial .dp = deps;
+    while work.len > 0;
+    step = work[work.len - 1] else #outOfBounds -> #merge(0);
+    rest = work.slice(0, work.len - 1);
+    (w2, v2, pv2, d2) = step_flow_work(b, cur_fn_nid, step, rest, vals, pvals, dp);
+    work' = w2;
+    vals' = v2;
+    pvals' = pv2;
+    dp' = d2;
+  };
+  res = if run.vals.len > 0 { run.vals[run.vals.len - 1] else #outOfBounds -> expr_flow_val_empty() } else {
+    expr_flow_val_empty()
+  };
+  (res, run.dp)
+};
+
+/// Evaluates expression value flow without dependency tracking.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [root]: Root expression.
+///
+/// ## Returns
+/// Evaluated [ExprFlowVal].
+eval_expr_flow(b: TaintBuilder, root: ExprId) -> ExprFlowVal = eval_expr_flow_in_deps(
+  b,
+  root,
+  #none,
+  #none,
+)[0];
+
+/// Evaluates expression value flow with explicit enclosing callable owner [cur_fn_nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [root]: Root expression.
+/// - [cur_fn_nid]: Optional enclosing callable owner.
+///
+/// ## Returns
+/// Evaluated [ExprFlowVal].
+eval_expr_flow_in(
+  b: TaintBuilder,
+  root: ExprId,
+  cur_fn_nid: int | #none,
+) -> ExprFlowVal = eval_expr_flow_in_deps(b, root, cur_fn_nid, #none)[0];
+
+/// Collects every sink name [root] may evaluate to into [out].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [root]: Expression handle.
+/// - [out]: Existing sink names.
+///
+/// ## Returns
+/// Extended sink names.
+collect_expr_sinks(b: TaintBuilder, root: ExprId, out: [Utf8String]) -> [Utf8String] = merge_strings(
+  out,
+  eval_expr_flow(b, root).sinks,
+)[0];
+
+/// Collects every callable node ID [root] may evaluate to into [out].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [root]: Expression handle.
+/// - [out]: Existing callable node IDs.
+///
+/// ## Returns
+/// Extended callable node IDs.
+collect_expr_fn_targets(b: TaintBuilder, root: ExprId, out: [int]) -> [int] = merge_ints(
+  out,
+  eval_expr_flow(b, root).fns,
+)[0];
+
+/// Collects all fn node IDs reachable directly or inside nested fields of [eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Expression handle.
+/// - [out]: Existing callable node IDs.
+///
+/// ## Returns
+/// Extended callable node IDs.
+collect_expr_all_fn_nids(b: TaintBuilder, eid: ExprId, out: [int]) -> [int] {
+  flow = eval_expr_flow(b, eid);
+  o1 = merge_ints(out, flow.fns)[0];
+  loop i {
+    initial .acc = o1;
+    while i < flow.field_fns.entries.len;
+    e = flow.field_fns.entries[i] else #outOfBounds -> PathIntEntry(path: [], vals: []);
+    acc' = merge_ints(acc, e.vals)[0];
+  }.acc
+}
+
+/// Collects direct sinks of [slot] into [out].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [slot]: Mapped argument slot.
+/// - [out]: Existing sink names.
+///
+/// ## Returns
+/// Extended sink names.
+collect_slot_sinks(
+  b: TaintBuilder,
+  slot: MappedArgSlot,
+  out: [Utf8String],
+) -> [Utf8String] = match slot.expr {
+  #none -> match slot.pun_def { #none -> out, d -> collect_def_sinks(b, d, out) },
+  e -> collect_expr_sinks(b, e, out),
+};
+
+/// Collects direct callable targets of [slot] into [out].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [slot]: Mapped argument slot.
+/// - [out]: Existing callable node IDs.
+///
+/// ## Returns
+/// Extended callable node IDs.
+collect_slot_fn_targets(b: TaintBuilder, slot: MappedArgSlot, out: [int]) -> [int] = match slot.expr {
+  #none -> match slot.pun_def { #none -> out, d -> collect_def_fn_targets(b, d, out) },
+  e -> collect_expr_fn_targets(b, e, resolve_call_nodes(b, e, e, out)),
+};
+
+/// Collects sinks and callable targets at exact `slot.src_path + field_path` inside [slot].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [slot]: Mapped argument slot.
+/// - [field_path]: Relative field path.
+/// - [sinks_out]: Existing sink names.
+/// - [fns_out]: Existing callable node IDs.
+///
+/// ## Returns
+/// `(next_sinks, next_fns)` pair.
+collect_slot_path_flows(
+  b: TaintBuilder,
+  slot: MappedArgSlot,
+  field_path: [SymId],
+  sinks_out: [Utf8String],
+  fns_out: [int],
+) -> ([Utf8String], [int]) {
+  combined = slot.src_path.concat(field_path);
+  match slot.expr {
+    #none -> match slot.pun_def {
+      #none -> (sinks_out, fns_out),
+      d -> {
+        s1 = match b.flows.local_field_sinks.get(d.raw) {
+          #notFound -> sinks_out,
+          fs -> match path_str_map_get(fs, combined) {
+            #none -> sinks_out,
+            sv -> merge_strings(sinks_out, sv)[0],
+          },
+        };
+        f1 = match b.flows.local_field_fns.get(d.raw) {
+          #notFound -> fns_out,
+          ff -> match path_int_map_get(ff, combined) { #none -> fns_out, fv -> merge_ints(fns_out, fv)[0] },
+        };
+        (s1, f1)
+      },
+    },
+    e -> {
+      flow = eval_expr_flow(b, e);
+      s1 = match path_str_map_get(flow.field_sinks, combined) {
+        #none -> sinks_out,
+        sv -> merge_strings(sinks_out, sv)[0],
+      };
+      f1 = match path_int_map_get(flow.field_fns, combined) {
+        #none -> fns_out,
+        fv -> merge_ints(fns_out, fv)[0],
+      };
+      (s1, f1)
+    },
+  }
+}

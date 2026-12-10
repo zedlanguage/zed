@@ -1,0 +1,192 @@
+//! Shared worklist state (`FlowStep`, `EvalState`, `DeclItem`) and statement, block, loop/for, record,
+//! display, and interpolation scheduling helpers for `inexact`.
+//!
+//! Mirrors: crates/zed-check/src/inexact/eval_stmt.rs
+
+import check.inexact.ast_parse_a.{ParsedPrecisionAnnot, precision_from_annots};
+
+import check.inexact.eval_stmt_a.{EvalState, FlowStep, push_index_key_evals, sched_bind_with_annots};
+
+import check.inexact.transfer_a.{TransferCtx};
+
+import check.shared_s1.typed_ctx.{resolved_decl_def};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.gen_keys.{BoundaryItem};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Schedules a block-local declaration statement onto [stack].
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [stack]: Work stack.
+/// - [raw_did]: Local declaration handle.
+/// - [fallback]: Fallback span.
+///
+/// ## Returns
+/// Extended work stack.
+local sched_decl_stmt(ctx: TransferCtx, stack: [FlowStep], raw_did: DeclId, fallback: Span) -> [FlowStep] {
+  unw = loop {
+    initial .did = raw_did;
+    initial .annots: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(ctx.ast, did) {
+      #annotated(a) -> {
+        annots' = annots.concat(a.annots);
+        did' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  span = match arena_decl_span(ctx.ast, unw.did) { #none -> fallback, s -> s };
+  parsed_opt: ParsedPrecisionAnnot | #none = if unw.annots.len > 0 {
+    p = precision_from_annots(ctx.ast, ctx.interner, unw.annots);
+    if match p.level { #none -> false, _ -> true } || p.invalid_bounds.len > 0 then p else #none
+  } else { #none };
+  match arena_decl(ctx.ast, unw.did) {
+    #bind(b) -> sched_bind_with_annots(
+      stack,
+      b.targets,
+      b.ty,
+      b.value,
+      resolved_decl_def(ctx.resolved, unw.did),
+      span,
+      parsed_opt,
+    ),
+    #push(p) -> {
+      s1 = stack.push(#discard).push(#eval(p.value));
+      loop {
+        initial i = p.target.keys.len - 1;
+        initial .out = s1;
+        while i >= 0;
+        out' = out.push(#discard).push(#eval(p.target.keys[i] else #outOfBounds -> 0));
+        i' = i - 1;
+      }.out
+    },
+    #expr(e) -> {
+      s1 = stack.push(#discard);
+      s2 = match parsed_opt { #none -> s1, p -> s1.push(#applyLocalAnnots(span, p)) };
+      s2.push(#eval(e))
+    },
+    #indexedDef(ix) -> {
+      def_b = BoundaryItem(name: SymId(raw: 0), keys: [], value: 0, span: span_synthetic());
+      s1 = stack.push(#bindLocal(ix.name, #none, resolved_decl_def(ctx.resolved, unw.did), span));
+      s2 = match parsed_opt { #none -> s1, p -> s1.push(#applyLocalAnnots(span, p)) };
+      s3 = push_index_key_evals(s2.push(#eval(ix.value)), ix.keys);
+      loop {
+        initial i = ix.boundaries.len - 1;
+        initial .out = s3;
+        while i >= 0;
+        b = ix.boundaries[i] else #outOfBounds -> def_b;
+        out' = push_index_key_evals(out.push(#discard).push(#eval(b.value)), b.keys);
+        i' = i - 1;
+      }.out
+    },
+    _ -> stack,
+  }
+}
+
+/// Schedules a single block statement [sid] onto [stack].
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [stack]: Work stack.
+/// - [sid]: Statement handle.
+/// - [fallback]: Fallback span.
+///
+/// ## Returns
+/// Extended work stack.
+local sched_stmt(ctx: TransferCtx, stack: [FlowStep], sid: StmtId, fallback: Span) -> [FlowStep] {
+  sp = match arena_stmt_span(ctx.ast, sid) { #none -> fallback, s -> s };
+  match arena_stmt(ctx.ast, sid) {
+    #none -> stack,
+    #bind(b) -> sched_bind_with_annots(stack, b.targets, b.ty, b.value, #none, sp, #none),
+    #decl(did) -> sched_decl_stmt(ctx, stack, did, sp),
+    #return(es) -> loop {
+      initial i = es.len - 1;
+      initial .out = stack.push(#recordReturn(es.len));
+      while i >= 0;
+      out' = out.push(#eval(es[i] else #outOfBounds -> 0));
+      i' = i - 1;
+    }.out,
+    #expr(e) -> stack.push(#discard).push(#eval(e)),
+    #while(e) -> stack.push(#discard).push(#eval(e)),
+    #until(e) -> stack.push(#discard).push(#eval(e)),
+    #push(p) -> {
+      s1 = stack.push(#discard).push(#eval(p.value));
+      loop {
+        initial i = p.target.keys.len - 1;
+        initial .out = s1;
+        while i >= 0;
+        out' = out.push(#discard).push(#eval(p.target.keys[i] else #outOfBounds -> 0));
+        i' = i - 1;
+      }.out
+    },
+    #initial(ini) -> match ini.target {
+      #typed(it) -> stack.push(#bindLocal(it.name, it.ty, #none, sp)).push(#eval(ini.value)),
+      #names(syms) -> stack.push(#bindMulti(syms)).push(#eval(ini.value)),
+      #frameBoundary(fb) -> push_index_key_evals(stack.push(#discard).push(#eval(ini.value)), fb.keys),
+      #indexed(ix) -> push_index_key_evals(stack.push(#discard).push(#eval(ini.value)), ix.keys),
+    },
+    #indexedDef(ix) -> {
+      def_b = BoundaryItem(name: SymId(raw: 0), keys: [], value: 0, span: span_synthetic());
+      s1 = push_index_key_evals(
+        stack.push(#bindLocal(ix.name, #none, #none, sp)).push(#eval(ix.value)),
+        ix.keys,
+      );
+      loop {
+        initial i = ix.boundaries.len - 1;
+        initial .out = s1;
+        while i >= 0;
+        b = ix.boundaries[i] else #outOfBounds -> def_b;
+        out' = push_index_key_evals(out.push(#discard).push(#eval(b.value)), b.keys);
+        i' = i - 1;
+      }.out
+    },
+    _ -> stack,
+  }
+}
+
+/// Schedules a block expression `{ stmts; tail? }` onto [st.stack].
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [st]: Evaluator state.
+/// - [eid]: Block expression handle.
+/// - [stmts]: Block statements.
+/// - [tail]: Optional tail expression.
+/// - [span]: Block span.
+///
+/// ## Returns
+/// Updated [EvalState].
+eval_block_sched(
+  ctx: TransferCtx,
+  st: EvalState,
+  eid: ExprId,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  span: Span,
+) -> EvalState {
+  s0 = st.stack.push(#finishBlock(eid, st.undo.len));
+  s1 = match tail { #none -> s0.push(#pushExact), t -> s0.push(#eval(t)) };
+  s2 = loop {
+    initial i = stmts.len - 1;
+    initial .out = s1;
+    while i >= 0;
+    sid = stmts[i] else #outOfBounds -> 0;
+    out' = sched_stmt(ctx, out, sid, span);
+    i' = i - 1;
+  }.out;
+  st with { stack = s2 }
+}

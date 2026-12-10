@@ -1,0 +1,105 @@
+//! Binary physical-unit operator transfer checking across linear (`§4.1`, `§4.8`), affine point (`§4.10`),
+//! logarithmic (`§4.12`), and `assumedUnits(u)` (`§4.6`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/ops_bin.rs
+
+import check.unit_check.model_a.{
+  QuantityType,
+  UnitCheckEnv,
+  e_unit_mismatch,
+  qty_is_unitless,
+  qty_strict,
+  qty_unitless,
+};
+
+import check.unit_check.ops_bin_a.{
+  BinaryUnitOp,
+  CheckedBinaryOp,
+  check_linear_binary,
+  check_log_binary,
+  check_point_binary,
+  resolve_binary_operands,
+};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{unit_axis, unit_is_log, unit_is_point};
+
+import domains.units_affine.types.{nkind_name};
+
+import span.types.{Span};
+
+/// Checks one binary physical-unit operator and surfaces any affine point scale factor (`§4.10`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Binary operator kind.
+/// - [lhs]: Left operand quantity.
+/// - [rhs]: Right operand quantity.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedBinaryOp)` or `#err(DiagDoc)`.
+check_binary_op_plan(
+  env: UnitCheckEnv,
+  op: BinaryUnitOp,
+  lhs: QuantityType,
+  rhs: QuantityType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(CheckedBinaryOp) | #err(DiagDoc) = if op != #pow && op != #shift && lhs.numeric != rhs.numeric {
+  #err(
+    diag_error(
+      e_unit_mismatch(),
+      span,
+      "numeric carrier mismatch: `" ++ nkind_name(lhs.numeric) ++ "` vs `" ++ nkind_name(rhs.numeric) ++ "`",
+    ),
+  )
+} else if qty_is_unitless(lhs) && qty_is_unitless(rhs) {
+  ty = if op == #atan2 { qty_strict(lhs.numeric, unit_axis(env.prelude.radian, #none), #derived) } else {
+    qty_unitless(lhs.numeric)
+  };
+  #ok(CheckedBinaryOp(ty:, point_scale: #none))
+} else {
+  (lu, ru, out_assumed) = resolve_binary_operands(op, lhs, rhs);
+  if unit_is_point(lu) || unit_is_point(ru) {
+    check_point_binary(env, op, lhs, lu, ru, out_assumed, interner, span)
+  } else if unit_is_log(lu) || unit_is_log(ru) {
+    match check_log_binary(env, op, lhs, rhs, lu, ru, span) {
+      #ok(ty) -> #ok(CheckedBinaryOp(ty:, point_scale: #none)),
+      #err(d) -> #err(d),
+    }
+  } else {
+    match check_linear_binary(env, op, lhs, rhs, lu, ru, out_assumed, interner, span) {
+      #ok(ty) -> #ok(CheckedBinaryOp(ty:, point_scale: #none)),
+      #err(d) -> #err(d),
+    }
+  }
+};
+
+/// Checks one binary physical-unit operator (`§4.1`, `§4.6`, `§4.8`, `§4.10`, `§4.12`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Binary operator kind.
+/// - [lhs]: Left operand quantity.
+/// - [rhs]: Right operand quantity.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+check_binary_op(
+  env: UnitCheckEnv,
+  op: BinaryUnitOp,
+  lhs: QuantityType,
+  rhs: QuantityType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(QuantityType) | #err(DiagDoc) = match check_binary_op_plan(env, op, lhs, rhs, interner, span) {
+  #ok(c) -> #ok(c.ty),
+  #err(d) -> #err(d),
+};

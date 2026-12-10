@@ -1,0 +1,367 @@
+//! Strictly iterative $O(|\text{AST}|)$ walker auditing `#hint layout(...)` facets, `::layout` runtime-read
+//! violations, and hierarchical/swizzled layout specs across parsed Zed modules (`R6-02a/layout-facet`).
+//!
+//! Mirrors: crates/zed-check/src/layout/ast_bridge.rs
+
+import check.layout.ast_parse.{
+  ParsedLayoutArgs,
+  e_layout_invalid_axis,
+  e_layout_invalid_spec,
+  layout_error_to_diag,
+  parse_layout_facet_args,
+};
+
+import check.layout.ast_walk.{
+  WalkQueues,
+  push_call,
+  push_decl_children,
+  push_expr_children,
+  push_type_children,
+};
+
+import check.layout.facet_check.{check_no_runtime_layout_branch};
+
+import check.layout.facet_check_a.{
+  LayoutHintInfo,
+  check_flat_axis_layout,
+  check_hierarchical_layout,
+  check_standalone_layout,
+  tensor_shape_to_layout_dims,
+};
+
+import check.tensor.lower.{lower_shape_dims};
+
+import check.tensor.lower_a.{size_var_scope_new};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.unify.{unifier_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.side.{arena_array_type_dims, arena_type_facets};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+import zir.layout.core.{zir_layout_new, zir_layout_with_swizzle};
+
+import zir.layout.core_ops.{zir_layout_row_major};
+
+import zir.layout.dim.{LayoutDim, layout_dim_from_usize, layout_dim_var};
+
+import zir.layout.mode.{OptSymId, layout_mode_leaf};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// One verified `#hint layout(...)` site discovered by [check_ast_layouts].
+///
+/// ## Fields
+/// - [span]: Span of the `with layout(...)` facet.
+/// - [info]: Verified layout hint descriptor and Witness Catalog certificate.
+struct CheckedLayoutSite { span: Span, info: LayoutHintInfo }
+
+/// Summary report emitted by [check_ast_layouts] over a parsed Zed module.
+///
+/// ## Fields
+/// - [layouts]: Verified `#hint layout(...)` sites across declarations, types, and expressions.
+/// - [diagnostics]: Diagnostics emitted for invalid layouts or `#hint` violations.
+struct AstLayoutCheckReport { layouts: [CheckedLayoutSite], diagnostics: [DiagDoc] }
+
+/// Creates an empty [AstLayoutCheckReport].
+///
+/// ## Returns
+/// Fresh empty report.
+ast_layout_report_empty() -> AstLayoutCheckReport = AstLayoutCheckReport(layouts: [], diagnostics: []);
+
+/// Iterative walker state for [check_ast_layouts].
+///
+/// ## Fields
+/// - [report]: Accumulated layout report.
+/// - [queues]: Pending decl/type/expr queues.
+local struct AstLayoutWalker { report: AstLayoutCheckReport, queues: WalkQueues }
+
+/// Records the outcome of a layout validation into [report].
+///
+/// ## Params
+/// - [report]: Current check report.
+/// - [res]: Layout check result.
+/// - [span]: Site span.
+///
+/// ## Returns
+/// Updated [AstLayoutCheckReport].
+local record_check_result(
+  report: AstLayoutCheckReport,
+  res: #ok(LayoutHintInfo) | #err(DiagDoc),
+  span: Span,
+) -> AstLayoutCheckReport = match res {
+  #ok(info) -> report with { layouts = report.layouts.push(CheckedLayoutSite(span:, info:)) },
+  #err(d) -> report with { diagnostics = report.diagnostics.push(d) },
+};
+
+/// Validates parsed `with layout(...)` arguments against type handle [tid].
+///
+/// ## Params
+/// - [report]: Current report.
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST string interner.
+/// - [tid]: Host type handle.
+/// - [parsed]: Parsed layout arguments.
+/// - [span]: Facet span.
+///
+/// ## Returns
+/// Updated [AstLayoutCheckReport].
+local validate_type_layout(
+  report: AstLayoutCheckReport,
+  ast: AstArena,
+  interner: StringInterner,
+  tid: AstTypeId,
+  parsed: ParsedLayoutArgs,
+  span: Span,
+) -> AstLayoutCheckReport = match arena_array_type_dims(ast, tid) {
+  #none -> match parsed {
+    #hierarchical(lay) -> record_check_result(report, check_standalone_layout(lay, span), span),
+    _ -> report with {
+      diagnostics = report.diagnostics.push(
+        diag_error(
+          e_layout_invalid_spec(),
+          span,
+          "`with layout(...)` axis permutation or swizzle requires a sized tensor `[T; d1, ..., dk]`",
+        ),
+      ),
+    },
+  },
+  dims -> match lower_shape_dims(dims, ast, interner, unifier_new(), size_var_scope_new()) {
+    #err(ds) -> report with { diagnostics = report.diagnostics.concat(ds) },
+    #ok(r) -> {
+      shape = r[2];
+      res = match parsed {
+        #axisOrder(axes, sw) -> check_flat_axis_layout(shape, axes, sw, interner, span),
+        #hierarchical(lay) -> check_hierarchical_layout(shape, lay, span),
+        #swizzleOnly(sw) -> match tensor_shape_to_layout_dims(shape, span) {
+          #err(d) -> #err(d),
+          #ok(pair) -> match zir_layout_row_major(pair[0], pair[1]) {
+            #err(e) -> #err(layout_error_to_diag(e, span)),
+            base -> check_hierarchical_layout(shape, zir_layout_with_swizzle(base, sw), span),
+          },
+        },
+      };
+      record_check_result(report, res, span)
+    },
+  },
+};
+
+/// Validates expression-level `expr with layout(...)` facet arguments.
+///
+/// ## Params
+/// - [report]: Current report.
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST string interner.
+/// - [args]: Facet arguments.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// Updated [AstLayoutCheckReport].
+local validate_expr_layout_facet(
+  report: AstLayoutCheckReport,
+  ast: AstArena,
+  interner: StringInterner,
+  args: [CallArg],
+  span: Span,
+) -> AstLayoutCheckReport = match parse_layout_facet_args(ast, args, interner, span) {
+  #err(d) -> report with { diagnostics = report.diagnostics.push(d) },
+  #ok(parsed) -> match parsed {
+    #hierarchical(lay) -> record_check_result(report, check_standalone_layout(lay, span), span),
+    #swizzleOnly(sw) -> {
+      probe = zir_layout_with_swizzle(
+        zir_layout_new(layout_mode_leaf(layout_dim_from_usize(1), layout_dim_from_usize(1))),
+        sw,
+      );
+      record_check_result(report, check_standalone_layout(probe, span), span)
+    },
+    #axisOrder(axes, sw) -> {
+      dup = loop i {
+        initial .seen: Set(int) = Set();
+        initial .err: DiagDoc | #none = #none;
+        while i < axes.len && match err { #none -> true, _ -> false };
+        sym = axes[i] else #outOfBounds -> SymId(raw: 0);
+        if seen.contains(sym.raw) {
+          s = match interner_resolve(interner, sym) { #none -> "?", t -> t };
+          err' = diag_error(
+            e_layout_invalid_axis(),
+            span,
+            "duplicate axis `" ++ s ++ "` in expression `with layout(...)`",
+          );
+        } else {
+          seen' = seen.insert(sym.raw);
+        };
+      }.err;
+      match dup {
+        #none -> {
+          sym_dims = loop i {
+            initial .out: [LayoutDim] = [];
+            while i < axes.len;
+            out' = out.push(layout_dim_var(i));
+          }.out;
+          opt_names = loop i {
+            initial .out: [OptSymId] = [];
+            while i < axes.len;
+            out' = out.push(#some(axes[i] else #outOfBounds -> SymId(raw: 0)));
+          }.out;
+          res = match zir_layout_row_major(sym_dims, opt_names) {
+            #err(e) -> #err(layout_error_to_diag(e, span)),
+            base -> {
+              lay = match sw { #none -> base, s -> zir_layout_with_swizzle(base, s) };
+              check_standalone_layout(lay, span)
+            },
+          };
+          record_check_result(report, res, span)
+        },
+        d -> report with { diagnostics = report.diagnostics.push(d) },
+      }
+    },
+  },
+};
+
+/// Audits all `with layout(...)` facets attached to [tid] and queues child types.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST string interner.
+/// - [tid]: Type handle.
+///
+/// ## Returns
+/// Updated [AstLayoutWalker].
+local visit_type(
+  w: AstLayoutWalker,
+  ast: AstArena,
+  interner: StringInterner,
+  tid: AstTypeId,
+) -> AstLayoutWalker {
+  def_f = TypeFacet(facet: SymId(raw: 0), args: [], span: span_synthetic());
+  rep1 = match arena_type_facets(ast, tid) {
+    #none -> w.report,
+    facets -> loop i {
+      initial .r = w.report;
+      while i < facets.len;
+      f = facets[i] else #outOfBounds -> def_f;
+      nm = match interner_resolve(interner, f.facet) { #none -> "", s -> s };
+      if nm == "layout" {
+        r' = match parse_layout_facet_args(ast, f.args, interner, f.span) {
+          #err(d) -> r with { diagnostics = r.diagnostics.push(d) },
+          #ok(parsed) -> validate_type_layout(r, ast, interner, tid, parsed, f.span),
+        };
+      };
+    }.r,
+  };
+  AstLayoutWalker(report: rep1, queues: push_type_children(ast, tid, w.queues))
+}
+
+/// Visits one expression [eid] checking runtime `::layout` reads and `with layout(...)` facets.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST string interner.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Updated [AstLayoutWalker].
+local visit_expr(
+  w: AstLayoutWalker,
+  ast: AstArena,
+  interner: StringInterner,
+  eid: ExprId,
+) -> AstLayoutWalker = match arena_expr(ast, eid) {
+  #none -> w,
+  expr -> {
+    sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+    match expr {
+      #readFacet(rf) -> {
+        nm = match interner_resolve(interner, rf.facet) { #none -> "", s -> s };
+        rep1 = if nm == "layout" {
+          match check_no_runtime_layout_branch(true, sp) {
+            #err(d) -> w.report with { diagnostics = w.report.diagnostics.push(d) },
+            #ok -> w.report,
+          }
+        } else { w.report };
+        AstLayoutWalker(
+          report: rep1,
+          queues: w.queues with { expr_work = w.queues.expr_work.push(rf.receiver) },
+        )
+      },
+      #withFacet(wf) -> {
+        nm = match interner_resolve(interner, wf.facet) { #none -> "", s -> s };
+        rep1 = if nm == "layout" { validate_expr_layout_facet(w.report, ast, interner, wf.args, sp) } else {
+          w.report
+        };
+        AstLayoutWalker(
+          report: rep1,
+          queues: w.queues with { expr_work = push_call(wf.base, wf.args, w.queues.expr_work) },
+        )
+      },
+      _ -> w with { queues = push_expr_children(ast, expr, w.queues) },
+    }
+  },
+};
+
+/// Strictly iterative $O(|\text{AST}|)$ audit of all `#hint layout(...)` facets and runtime `::layout`
+/// violations in a parsed Zed module.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [interner]: AST string interner.
+///
+/// ## Returns
+/// Populated [AstLayoutCheckReport].
+check_ast_layouts(ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> AstLayoutCheckReport {
+  init_decls = loop {
+    initial i = top_decls.len - 1;
+    initial .out: [DeclId] = [];
+    while i >= 0;
+    out' = out.push(top_decls[i] else #outOfBounds -> 0);
+    i' = i - 1;
+  }.out;
+  init_w = AstLayoutWalker(
+    report: ast_layout_report_empty(),
+    queues: WalkQueues(decl_work: init_decls, type_work: [], expr_work: []),
+  );
+  loop {
+    initial .w = init_w;
+    while w.queues.decl_work.len > 0 || w.queues.type_work.len > 0 || w.queues.expr_work.len > 0;
+    w' = if w.queues.decl_work.len > 0 {
+      match w.queues.decl_work.pop() {
+        #empty -> w,
+        pair -> {
+          w1 = w with { queues = w.queues with { decl_work = pair[0] } };
+          match arena_decl(ast, pair[1]) {
+            #none -> w1,
+            decl -> w1 with { queues = push_decl_children(decl, w1.queues) },
+          }
+        },
+      }
+    } else if w.queues.type_work.len > 0 {
+      match w.queues.type_work.pop() {
+        #empty -> w,
+        pair -> visit_type(w with { queues = w.queues with { type_work = pair[0] } }, ast, interner, pair[1]),
+      }
+    } else {
+      match w.queues.expr_work.pop() {
+        #empty -> w,
+        pair -> visit_expr(w with { queues = w.queues with { expr_work = pair[0] } }, ast, interner, pair[1]),
+      }
+    };
+  }.w.report
+}

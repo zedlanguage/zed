@@ -1,0 +1,211 @@
+//! Strictly iterative bottom-up `order(...)` facet preservation, join-conflict checking, and live `main`
+//! misuse checking (`design/04-04 §5`, `design/03-06 §6.4`).
+//!
+//! Mirrors: crates/zed-check/src/order_facet/eval.rs
+
+import check.order_facet.alias_resolve_a.{
+  OrderCapBuilder,
+  OrderCapSummary,
+  cap_builder_node,
+  compute_order_cap_digest,
+  order_cap_summary_empty,
+};
+
+import check.order_facet.eval_a.{eval_order_tree};
+
+import check.order_facet.order_rules_a.{OrderLevelFacet, order_facet_is_unordered};
+
+import check.shared_s1.effects.{effect_table_is_branch_dead};
+
+import diag.model.{DiagDoc};
+
+import ds.id.{NodeId};
+
+import ds.scc.{SccResult};
+
+import resolve.model.{DefId};
+
+/// Evaluates one callable/value node [nid] for `order(...)` preservation and `main` checks.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [nid]: Node index.
+/// - [summaries]: Current summaries array.
+/// - [expr_orders]: Expression orders map.
+/// - [expr_summaries]: Expression summaries map.
+/// - [diags]: Accumulated diagnostics.
+///
+/// ## Returns
+/// `(next_b, next_summaries, next_expr_orders, next_expr_summaries, next_diags)` tuple.
+local eval_node_order(
+  b: OrderCapBuilder,
+  nid: int,
+  summaries: [OrderCapSummary],
+  expr_orders: Map(int, OrderLevelFacet),
+  expr_summaries: Map(int, OrderCapSummary),
+  diags: [DiagDoc],
+) -> (OrderCapBuilder, [OrderCapSummary], Map(int, OrderLevelFacet), Map(int, OrderCapSummary), [DiagDoc]) {
+  meta = cap_builder_node(b, nid);
+  dead_lam = match meta.key { #lambdaKey(e) -> effect_table_is_branch_dead(b.effects, e), _ -> false };
+  has_work = match meta.body { #none -> meta.extra_exprs.len > 0, _ -> true };
+  if dead_lam || !has_work { (b, summaries, expr_orders, expr_summaries, diags) } else {
+    locs0 = loop i {
+      initial .m: Map(int, OrderLevelFacet) = Map();
+      while i < meta.param_orders.len;
+      pr = meta.param_orders[i] else #outOfBounds -> (DefId(raw: 0), #unordered);
+      m' = m.set(pr[0].raw, pr[1]);
+    }.m;
+    (body_ord, locs1, eo1, es1, d1) = match meta.body {
+      #none -> (#unordered, locs0, expr_orders, expr_summaries, diags),
+      body -> eval_order_tree(b, body, summaries, locs0, expr_orders, expr_summaries, diags),
+    };
+    ex = loop j {
+      initial .l = locs1;
+      initial .eo = eo1;
+      initial .es = es1;
+      initial .ds = d1;
+      while j < meta.extra_exprs.len;
+      (_, l2, eo2, es2, ds2) = eval_order_tree(
+        b,
+        meta.extra_exprs[j] else #outOfBounds -> 0,
+        summaries,
+        l,
+        eo,
+        es,
+        ds,
+      );
+      l' = l2;
+      eo' = eo2;
+      es' = es2;
+      ds' = ds2;
+    };
+    if !order_facet_is_unordered(body_ord) {
+      b1 = match meta.key {
+        #defKey(d) -> {
+          ks = if b.def_orders.contains(d.raw) then b.def_order_keys else b.def_order_keys.push(d);
+          b with { def_orders = b.def_orders.set(d.raw, body_ord), def_order_keys = ks }
+        },
+        _ -> b,
+      };
+      cur_s = summaries[nid] else #outOfBounds -> order_cap_summary_empty();
+      sums1 = if order_facet_is_unordered(cur_s.order) && nid < summaries.len {
+        upd0 = cur_s with { order = body_ord };
+        upd1 = upd0 with { digest = compute_order_cap_digest(upd0) };
+        summaries.set(nid, upd1) else #outOfBounds -> []
+      } else { summaries };
+      (b1, sums1, ex.eo, ex.es, ex.ds)
+    } else { (b, summaries, ex.eo, ex.es, ex.ds) }
+  }
+}
+
+/// Evaluates all SCC components in reverse topological order for `order(...)` facets and `main` checks.
+/// Evaluates one SCC component [comp] quietly (discarding diagnostics) to warm summaries.
+///
+/// ## Params
+/// - [cur]: Order/cap builder.
+/// - [sums]: Summaries array.
+/// - [eo]: Expression order map.
+/// - [es]: Expression summary map.
+/// - [comp]: Component node IDs.
+///
+/// ## Returns
+/// 4-tuple `(cur, sums, eo, es)`.
+local warm_scc_orders(
+  cur: OrderCapBuilder,
+  sums: [OrderCapSummary],
+  eo: Map(int, OrderLevelFacet),
+  es: Map(int, OrderCapSummary),
+  comp: [NodeId],
+) -> (OrderCapBuilder, [OrderCapSummary], Map(int, OrderLevelFacet), Map(int, OrderCapSummary)) {
+  sub = loop j {
+    initial .c = cur;
+    initial .s = sums;
+    initial .e_o = eo;
+    initial .e_s = es;
+    while j < comp.len;
+    u = comp[j] else #outOfBounds -> NodeId(raw: 0);
+    (c2, s2, eo2, es2, _) = eval_node_order(c, u.raw, s, e_o, e_s, []);
+    c' = c2;
+    s' = s2;
+    e_o' = eo2;
+    e_s' = es2;
+  };
+  (sub.c, sub.s, sub.e_o, sub.e_s)
+}
+
+/// Runs order-preservation and `main`-misuse checks across all SCCs in topological order.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [sccs]: Completed SCC decomposition.
+/// - [summaries]: Converged nonblocking/capability summaries.
+/// - [diags]: Existing diagnostics.
+///
+/// ## Returns
+/// `(next_b, next_summaries, expr_summaries, next_diags)` tuple.
+evaluate_all_orders_and_main(
+  b: OrderCapBuilder,
+  sccs: SccResult,
+  summaries: [OrderCapSummary],
+  diags: [DiagDoc],
+) -> (OrderCapBuilder, [OrderCapSummary], Map(int, OrderCapSummary), [DiagDoc]) {
+  has_vb = loop i {
+    initial .h = false;
+    while i < b.nodes.len && !h;
+    if cap_builder_node(b, i).is_value_bind {
+      h' = true;
+    };
+  }.h;
+  empty_eo: Map(int, OrderLevelFacet) = Map();
+  empty_es: Map(int, OrderCapSummary) = Map();
+  p0 = if has_vb {
+    loop ci {
+      initial .cur = b;
+      initial .sums = summaries;
+      initial .eo = empty_eo;
+      initial .es = empty_es;
+      while ci < sccs.components.len;
+      (c2, s2, eo2, es2) = warm_scc_orders(cur, sums, eo, es, sccs.components[ci] else #outOfBounds -> []);
+      cur' = c2;
+      sums' = s2;
+      eo' = eo2;
+      es' = es2;
+    }
+  } else { { cur: b, sums: summaries, eo: empty_eo, es: empty_es } };
+  p1 = loop ci {
+    initial .cur = p0.cur;
+    initial .sums = p0.sums;
+    initial .eo = p0.eo;
+    initial .es = p0.es;
+    initial .ds = diags;
+    while ci < sccs.components.len;
+    comp: [NodeId] = sccs.components[ci] else #outOfBounds -> [];
+    (c0, s0, eo0, es0) = if comp.len > 1 then warm_scc_orders(cur, sums, eo, es, comp) else (
+      cur,
+      sums,
+      eo,
+      es,
+    );
+    w1 = loop j {
+      initial .c = c0;
+      initial .s = s0;
+      initial .e_o = eo0;
+      initial .e_s = es0;
+      initial .d = ds;
+      while j < comp.len;
+      u = comp[j] else #outOfBounds -> NodeId(raw: 0);
+      (c2, s2, eo2, es2, d2) = eval_node_order(c, u.raw, s, e_o, e_s, d);
+      c' = c2;
+      s' = s2;
+      e_o' = eo2;
+      e_s' = es2;
+      d' = d2;
+    };
+    cur' = w1.c;
+    sums' = w1.s;
+    eo' = w1.e_o;
+    es' = w1.e_s;
+    ds' = w1.d;
+  };
+  (p1.cur, p1.sums, p1.es, p1.ds)
+}

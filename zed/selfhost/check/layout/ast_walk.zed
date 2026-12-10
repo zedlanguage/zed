@@ -1,0 +1,435 @@
+//! Exhaustive iterative AST worklist push helpers for `layout.ast_bridge`, ensuring zero runtime `::layout`
+//! read escapes across declarations, types, statements, and expressions (`R6-02a/layout-facet`).
+//!
+//! Mirrors: crates/zed-check/src/layout/ast_walk.rs
+
+import check.shared_s1.effects.{push_non_block_children, push_stmt_body_exprs};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_stmt, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{Decl, TestCase};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import syntax.ast.side.{arena_array_type_dims, arena_arrow_domain_upper, arena_type_bounds};
+
+import syntax.ast.ty_pat.{ArrowParam, ShapeDim, Type, TypeArg, TypeBound, TypeField};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Iterative work queues drained by `layout.ast_bridge`.
+///
+/// ## Fields
+/// - [decl_work]: Pending declaration handles.
+/// - [type_work]: Pending type handles.
+/// - [expr_work]: Pending expression handles.
+struct WalkQueues { decl_work: [DeclId], type_work: [AstTypeId], expr_work: [ExprId] }
+
+/// Pushes present call argument value expressions in reverse followed by [callee].
+///
+/// ## Params
+/// - [callee]: Receiver or callee expression handle.
+/// - [args]: Call argument list.
+/// - [work]: Expression work stack.
+///
+/// ## Returns
+/// Extended expression stack.
+push_call(callee: ExprId, args: [CallArg], work: [ExprId]) -> [ExprId] {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  w1 = loop {
+    initial i = args.len - 1;
+    initial .out = work;
+    while i >= 0;
+    a = args[i] else #outOfBounds -> def_a;
+    out' = match a.value { #none -> out, v -> out.push(v) };
+    i' = i - 1;
+  }.out;
+  w1.push(callee)
+}
+
+/// Pushes annotation argument value expressions in reverse onto [work].
+///
+/// ## Params
+/// - [annot]: Annotation AST node.
+/// - [work]: Expression work stack.
+///
+/// ## Returns
+/// Extended expression stack.
+local push_annot_args(annot: Annot, work: [ExprId]) -> [ExprId] {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  loop {
+    initial i = annot.args.len - 1;
+    initial .out = work;
+    while i >= 0;
+    a = annot.args[i] else #outOfBounds -> def_a;
+    out' = match a.value { #none -> out, v -> out.push(v) };
+    i' = i - 1;
+  }.out
+}
+
+/// Pushes callable parameter types and defaults onto [q].
+///
+/// ## Params
+/// - [params]: Parameter declarations.
+/// - [q]: Work queues.
+///
+/// ## Returns
+/// Updated [WalkQueues].
+local push_params(params: [Param], q: WalkQueues) -> WalkQueues {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop {
+    initial i = params.len - 1;
+    initial .cur = q;
+    while i >= 0;
+    p = params[i] else #outOfBounds -> def_p;
+    tw = match p.ty { #none -> cur.type_work, tid -> cur.type_work.push(tid) };
+    ew = match p.default { #none -> cur.expr_work, de -> cur.expr_work.push(de) };
+    cur' = cur with { type_work = tw, expr_work = ew };
+    i' = i - 1;
+  }.cur
+}
+
+/// Pushes index key expressions in reverse onto [work].
+///
+/// ## Params
+/// - [keys]: Index key array.
+/// - [work]: Expression work stack.
+///
+/// ## Returns
+/// Extended expression stack.
+local push_index_keys(keys: [IndexKey], work: [ExprId]) -> [ExprId] {
+  def_k: IndexKey = #expr(IndexKeyExpr(expr: 0, span: span_synthetic()));
+  loop {
+    initial i = keys.len - 1;
+    initial .out = work;
+    while i >= 0;
+    k = keys[i] else #outOfBounds -> def_k;
+    out' = match k { #bound(b) -> out.push(b.iter), #expr(e) -> out.push(e.expr) };
+    i' = i - 1;
+  }.out
+}
+
+/// Pushes indexed-definition keys, value, and boundaries onto [work].
+///
+/// ## Params
+/// - [keys]: Index keys.
+/// - [value]: Element value expression.
+/// - [boundaries]: Boundary items.
+/// - [work]: Expression work stack.
+///
+/// ## Returns
+/// Extended expression stack.
+local push_indexed_def(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  work: [ExprId],
+) -> [ExprId] {
+  def_b = BoundaryItem(name: SymId(raw: 0), keys: [], value: 0, span: span_synthetic());
+  w1 = loop {
+    initial i = boundaries.len - 1;
+    initial .out = work;
+    while i >= 0;
+    b = boundaries[i] else #outOfBounds -> def_b;
+    out' = push_index_keys(b.keys, out.push(b.value));
+    i' = i - 1;
+  }.out;
+  push_index_keys(keys, w1.push(value))
+}
+
+/// Pushes child declarations, types, and expressions of [decl] onto [q].
+///
+/// ## Params
+/// - [decl]: Surface AST declaration.
+/// - [q]: Work queues.
+///
+/// ## Returns
+/// Updated [WalkQueues].
+push_decl_children(decl: Decl, q: WalkQueues) -> WalkQueues = match decl {
+  #annotated(a) -> {
+    def_ann = Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+    ew = loop {
+      initial i = a.annots.len - 1;
+      initial .out = q.expr_work;
+      while i >= 0;
+      ann = a.annots[i] else #outOfBounds -> def_ann;
+      out' = push_annot_args(ann, out);
+      i' = i - 1;
+    }.out;
+    q with { decl_work = q.decl_work.push(a.decl), expr_work = ew }
+  },
+  #unitAnnot(a) -> q with { expr_work = push_annot_args(a, q.expr_work) },
+  #function(f) -> push_fn_decl(f.params, f.ret_ty, f.body, f.tests, q),
+  #method(m) -> push_fn_decl(m.params, m.ret_ty, m.body, m.tests, q),
+  #struct(s) -> loop {
+    initial i = s.fields.len - 1;
+    initial .cur = q;
+    while i >= 0;
+    f_opt = s.fields[i] else #outOfBounds -> #none;
+    cur' = match f_opt {
+      #none -> cur,
+      #typed(tf) -> {
+        ew = match tf.default { #none -> cur.expr_work, de -> cur.expr_work.push(de) };
+        cur with { type_work = cur.type_work.push(tf.ty), expr_work = ew }
+      },
+      #import(im) -> cur with { type_work = push_targs(im.args, cur.type_work) },
+    };
+    i' = i - 1;
+  }.cur,
+  #typeAlias(ta) -> q with { type_work = q.type_work.push(ta.ty) },
+  #signature(sg) -> q with { type_work = q.type_work.push(sg.ty) },
+  #bind(b) -> {
+    tw = match b.ty { #none -> q.type_work, tid -> q.type_work.push(tid) };
+    q with { type_work = tw, expr_work = q.expr_work.push(b.value) }
+  },
+  #indexedDef(ix) -> q with { expr_work = push_indexed_def(ix.keys, ix.value, ix.boundaries, q.expr_work) },
+  #push(p) -> {
+    ew = loop {
+      initial i = p.target.keys.len - 1;
+      initial .out = q.expr_work.push(p.value);
+      while i >= 0;
+      out' = out.push(p.target.keys[i] else #outOfBounds -> 0);
+      i' = i - 1;
+    }.out;
+    q with { expr_work = ew }
+  },
+  #expr(e) -> q with { expr_work = q.expr_work.push(e) },
+  _ -> q,
+};
+
+/// Pushes function/method params, return type, body, and inline tests onto [q].
+///
+/// ## Params
+/// - [params]: Parameter declarations.
+/// - [ret_ty]: Optional return type.
+/// - [body]: Body expression.
+/// - [tests]: Inline tests.
+/// - [q]: Work queues.
+///
+/// ## Returns
+/// Updated [WalkQueues].
+local push_fn_decl(
+  params: [Param],
+  ret_ty: AstTypeId | #none,
+  body: ExprId,
+  tests: [TestCase],
+  q: WalkQueues,
+) -> WalkQueues {
+  q1 = push_params(params, q);
+  tw = match ret_ty { #none -> q1.type_work, rt -> q1.type_work.push(rt) };
+  def_tc = TestCase(input: 0, expected: 0, span: span_synthetic());
+  ew = loop {
+    initial i = tests.len - 1;
+    initial .out = q1.expr_work.push(body);
+    while i >= 0;
+    tc = tests[i] else #outOfBounds -> def_tc;
+    out' = out.push(tc.expected).push(tc.input);
+    i' = i - 1;
+  }.out;
+  q1 with { type_work = tw, expr_work = ew }
+}
+
+/// Pushes [args] type arguments in reverse onto [stack].
+///
+/// ## Params
+/// - [args]: Type arguments.
+/// - [stack]: Type work stack.
+///
+/// ## Returns
+/// Extended type stack.
+local push_targs(args: [TypeArg], stack: [AstTypeId]) -> [AstTypeId] {
+  def_ta = TypeArg(name: #none, ty: 0);
+  loop {
+    initial i = args.len - 1;
+    initial .out = stack;
+    while i >= 0;
+    a = args[i] else #outOfBounds -> def_ta;
+    out' = out.push(a.ty);
+    i' = i - 1;
+  }.out
+}
+
+/// Pushes [xs] type handles in reverse onto [stack].
+///
+/// ## Params
+/// - [xs]: Type handles.
+/// - [stack]: Type work stack.
+///
+/// ## Returns
+/// Extended type stack.
+local push_tids_rev(xs: [AstTypeId], stack: [AstTypeId]) -> [AstTypeId] = loop {
+  initial i = xs.len - 1;
+  initial .out = stack;
+  while i >= 0;
+  out' = out.push(xs[i] else #outOfBounds -> 0);
+  i' = i - 1;
+}.out;
+
+/// Pushes child types and expressions of [tid] (including array dims, bounds, and arrow upper) onto [q].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [tid]: Type handle.
+/// - [q]: Work queues.
+///
+/// ## Returns
+/// Updated [WalkQueues].
+push_type_children(ast: AstArena, tid: AstTypeId, q: WalkQueues) -> WalkQueues {
+  def_d = ShapeDim(name: #none, extent: #none, span: span_synthetic());
+  def_b = TypeBound(name: SymId(raw: 0), bound: 0, span: span_synthetic());
+  q1 = match arena_array_type_dims(ast, tid) {
+    #none -> q,
+    dims -> {
+      ew = loop {
+        initial i = dims.len - 1;
+        initial .out = q.expr_work;
+        while i >= 0;
+        d = dims[i] else #outOfBounds -> def_d;
+        out' = match d.extent { #none -> out, e -> out.push(e) };
+        i' = i - 1;
+      }.out;
+      q with { expr_work = ew }
+    },
+  };
+  q2 = match arena_type_bounds(ast, tid) {
+    #none -> q1,
+    bs -> {
+      tw = loop {
+        initial i = bs.len - 1;
+        initial .out = q1.type_work;
+        while i >= 0;
+        b = bs[i] else #outOfBounds -> def_b;
+        out' = out.push(b.bound);
+        i' = i - 1;
+      }.out;
+      q1 with { type_work = tw }
+    },
+  };
+  q3 = match arena_arrow_domain_upper(ast, tid) {
+    #none -> q2,
+    up -> q2 with { type_work = q2.type_work.push(up) },
+  };
+  match arena_ty(ast, tid) { #none -> q3, ty -> push_type_node(ty, q3) }
+}
+
+/// Pushes direct type and expression children of [ty] onto [q].
+///
+/// ## Params
+/// - [ty]: Surface AST type node.
+/// - [q]: Work queues.
+///
+/// ## Returns
+/// Updated [WalkQueues].
+local push_type_node(ty: Type, q: WalkQueues) -> WalkQueues = match ty {
+  #apply(a) -> q with { type_work = push_targs(a.args, q.type_work) },
+  #atomApply(a) -> q with { type_work = push_targs(a.args, q.type_work) },
+  #arrow(arr) -> {
+    def_ap = ArrowParam(name: #none, ty: 0);
+    tw = loop {
+      initial i = arr.params.len - 1;
+      initial .out = q.type_work.push(arr.ret);
+      while i >= 0;
+      p = arr.params[i] else #outOfBounds -> def_ap;
+      out' = out.push(p.ty);
+      i' = i - 1;
+    }.out;
+    q with { type_work = tw }
+  },
+  #range(r) -> {
+    e1 = match r.high { #none -> q.expr_work, hi -> q.expr_work.push(hi) };
+    e2 = match r.low { #none -> e1, lo -> e1.push(lo) };
+    q with { expr_work = e2, type_work = q.type_work.push(r.base) }
+  },
+  #array(inner) -> q with { type_work = q.type_work.push(inner) },
+  #not(inner) -> q with { type_work = q.type_work.push(inner) },
+  #tuple(xs) -> q with { type_work = push_tids_rev(xs, q.type_work) },
+  #and(xs) -> q with { type_work = push_tids_rev(xs, q.type_work) },
+  #or(xs) -> q with { type_work = push_tids_rev(xs, q.type_work) },
+  #record(fs) -> {
+    def_tf = TypeField(name: SymId(raw: 0), ty: 0, span: span_synthetic());
+    tw = loop {
+      initial i = fs.len - 1;
+      initial .out = q.type_work;
+      while i >= 0;
+      f = fs[i] else #outOfBounds -> def_tf;
+      out' = out.push(f.ty);
+      i' = i - 1;
+    }.out;
+    q with { type_work = tw }
+  },
+  #diff(d) -> q with { type_work = q.type_work.push(d.without_ty).push(d.base) },
+  _ -> q,
+};
+
+/// Pushes child expressions, types, and nested decls of [expr] onto [q].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [expr]: Surface AST expression.
+/// - [q]: Work queues.
+///
+/// ## Returns
+/// Updated [WalkQueues].
+push_expr_children(ast: AstArena, expr: Expr, q: WalkQueues) -> WalkQueues = match expr {
+  #block(blk) -> push_block_children(ast, blk.stmts, blk.tail, q),
+  #is(ix) -> q with { type_work = q.type_work.push(ix.ty), expr_work = q.expr_work.push(ix.expr) },
+  #lambda(l) -> {
+    q1 = push_params(l.params, q);
+    q1 with { expr_work = q1.expr_work.push(l.body) }
+  },
+  other -> q with { expr_work = push_non_block_children(other, q.expr_work) },
+};
+
+/// Pushes statement children and optional tail of a block onto [q].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [stmts]: Block statement handles.
+/// - [tail]: Optional tail expression.
+/// - [q]: Work queues.
+///
+/// ## Returns
+/// Updated [WalkQueues].
+push_block_children(ast: AstArena, stmts: [StmtId], tail: ExprId | #none, q: WalkQueues) -> WalkQueues {
+  q0 = match tail { #none -> q, t -> q with { expr_work = q.expr_work.push(t) } };
+  loop {
+    initial i = stmts.len - 1;
+    initial .cur = q0;
+    while i >= 0;
+    sid = stmts[i] else #outOfBounds -> 0;
+    cur' = match arena_stmt(ast, sid) {
+      #none -> cur,
+      #bind(b) -> {
+        tw = match b.ty { #none -> cur.type_work, tid -> cur.type_work.push(tid) };
+        cur with { type_work = tw, expr_work = cur.expr_work.push(b.value) }
+      },
+      #initial(ini) -> {
+        q1 = match ini.target {
+          #typed(it) -> cur with { type_work = cur.type_work.push(it.ty) },
+          #frameBoundary(fb) -> cur with { expr_work = push_index_keys(fb.keys, cur.expr_work) },
+          #indexed(ix) -> cur with { expr_work = push_index_keys(ix.keys, cur.expr_work) },
+          #names(_) -> cur,
+        };
+        q1 with { expr_work = q1.expr_work.push(ini.value) }
+      },
+      #decl(did) -> cur with { decl_work = cur.decl_work.push(did) },
+      _ -> cur with { expr_work = push_stmt_body_exprs(ast, sid, cur.expr_work) },
+    };
+    i' = i - 1;
+  }.cur
+}

@@ -1,0 +1,82 @@
+//! `#hint layout(...)` facet validation, hierarchical mixed static/dynamic `(Shape, Stride)` + GF(2) swizzle
+//! checking, Witness Catalog Entry 2/7/8/10 cross-verification with `domains.injective`, and strict
+//! semantic-invariance enforcement (`R6-02a/layout-facet`, `design/04-05 §8.4`, `design/04-04`).
+//!
+//! Mirrors: crates/zed-check/src/layout.rs
+
+import check.layout.ast_bridge as lab;
+
+import check.layout.facet_check as lfc;
+
+import check.layout.facet_check_a as lfc_a;
+
+import diag.model.{DiagDoc};
+
+import domains.shapes.shape_type.{TensorShape};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+import zir.layout.core.{ZirLayout};
+
+import zir.layout.swizzle.{LayoutSwizzle};
+
+/// Re-exported checked layout hint info (`lfc_a.LayoutHintInfo`).
+type LayoutHintInfo = lfc_a.LayoutHintInfo;
+
+/// Re-exported checked layout site (`lab.CheckedLayoutSite`).
+type CheckedLayoutSite = lab.CheckedLayoutSite;
+
+/// Re-exported AST layout check report (`lab.AstLayoutCheckReport`).
+type AstLayoutCheckReport = lab.AstLayoutCheckReport;
+
+/// Facade entry auditing all `#hint layout(...)` facets across a parsed Zed module.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [interner]: AST string interner.
+///
+/// ## Returns
+/// Populated [AstLayoutCheckReport].
+layout_check_ast(
+  ast: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+) -> AstLayoutCheckReport = lab.check_ast_layouts(ast, top_decls, interner);
+
+/// Facade entry checking a flat axis permutation `layout(a1, ..., ak)` against [shape].
+///
+/// ## Params
+/// - [shape]: Dependent tensor shape.
+/// - [axes]: Axis permutation symbol list.
+/// - [swizzle]: Optional GF(2) swizzle.
+/// - [interner]: AST string interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LayoutHintInfo)` or `#err(DiagDoc)`.
+layout_check_flat_axes(
+  shape: TensorShape,
+  axes: [SymId],
+  swizzle: LayoutSwizzle | #none,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(LayoutHintInfo) | #err(DiagDoc) = lfc_a.check_flat_axis_layout(shape, axes, swizzle, interner, span);
+
+/// Facade entry checking a zero-copy remap transpose (`a as (r -> c -> x) into (c -> r -> x)`).
+///
+/// ## Params
+/// - [layout]: Source ZIR layout.
+/// - [perm]: Axis permutation.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LayoutHintInfo)` or `#err(DiagDoc)`.
+layout_check_remap_transpose(layout: ZirLayout, perm: [int], span: Span) -> #ok(LayoutHintInfo)
+  | #err(DiagDoc) = lfc.check_remap_transpose_zero_copy(layout, perm, span);

@@ -1,0 +1,140 @@
+//! Deterministic differential probes for `inexact`, `quant`, and `approx`.
+
+import check.approx.{approx_oracle_check};
+
+import check.approx.compat.{below_roundoff, prefer_unsatisfiable};
+
+import check.approx.oracle.{oracle_value_from_f64_bits, oracle_value_from_rat};
+
+import check.approx.spec_a.{ApproxAnnotSpec};
+
+import check.inexact.{inexact_diag_non_removable, inexact_is_sterbenz_exact, inexact_join, inexact_le};
+
+import check.inexact.lattice_a.{approx_bounds_new, precision_level_display};
+
+import check.quant.{quant_check_fixed_overflow, quant_check_scalar_op};
+
+import check.quant.fixed_witness.{FixedExpr, FixedInputNode};
+
+import check.quant.guard_a.{check_quant_assign_or_call_compat, check_stochastic_rounding_seed};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.rat_fmt.{nrat_or_zero};
+
+import domains.core_rat as crat;
+
+import num.int.{int_from_zed};
+
+import num.rat as nrat;
+
+import span.types.{span_synthetic};
+
+import types.quant.fixed.{FixedSpec};
+
+import types.quant.spec.{QuantSpec};
+
+/// Helper constructing an exact `num.rat.Rat` `p / q` with `q > 0`.
+///
+/// ## Params
+/// - [p]: Numerator.
+/// - [q]: Positive denominator.
+///
+/// ## Returns
+/// Exact `num.rat.Rat`.
+local mk_nrat(p: int, q: int) -> nrat.Rat = nrat_or_zero(nrat.rat_new(int_from_zed(p), int_from_zed(q)));
+
+/// Probes `inexact` precision lattice ordering/join, Sterbenz exactness, and non-removable refusal.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_inexact() -> Utf8String {
+  sp = span_synthetic();
+  a1 = #approx(approx_bounds_new(mk_nrat(1, 1000), #none));
+  a2 = #approx(approx_bounds_new(mk_nrat(1, 100), #none));
+  jn = inexact_join(a1, a2);
+  le_ok = if inexact_le(#exact, #ieee) && inexact_le(#ieee, a1) && inexact_le(a1, a2) && !inexact_le(a2, a1) {
+    "1"
+  } else { "0" };
+  st_ok = if inexact_is_sterbenz_exact(
+    nrat.rat_from_int(int_from_zed(10)),
+    nrat.rat_from_int(int_from_zed(12)),
+    nrat.rat_from_int(int_from_zed(8)),
+    nrat.rat_from_int(int_from_zed(10)),
+  ) { "1" } else { "0" };
+  nr_code = inexact_diag_non_removable(sp, "inexact").code.raw;
+  "inex:le=" ++ le_ok ++ ",jn=" ++ precision_level_display(jn) ++ ",st=" ++ st_ok ++ ",nr=" ++ nr_code
+}
+
+/// Probes `quant` Q-format overflow witness generation, `storageOnly` refusal, and CDNA3 FNUZ non-aliasing.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_quant() -> Utf8String {
+  sp = span_synthetic();
+  target = FixedSpec(int_bits: 4, frac_bits: 4, signed: true);
+  ok_dag: [FixedExpr] = [
+    #input(FixedInputNode(name: "x", lo: crat.rat_from_int(-2), hi: crat.rat_from_int(3), spec: #none)),
+    #input(FixedInputNode(name: "y", lo: crat.rat_from_int(-1), hi: crat.rat_from_int(2), spec: #none)),
+    #add(0, 1),
+  ];
+  bad_dag: [FixedExpr] = [
+    #input(FixedInputNode(name: "x", lo: crat.rat_from_int(0), hi: crat.rat_from_int(6), spec: #none)),
+    #input(FixedInputNode(name: "y", lo: crat.rat_from_int(0), hi: crat.rat_from_int(5), spec: #none)),
+    #add(0, 1),
+  ];
+  f_ok = match quant_check_fixed_overflow(ok_dag, target, sp) {
+    #ok(sum) -> s1_int_to_str(sum.peak_accum_bits),
+    #err(d) -> d.code.raw,
+  };
+  f_bad = match quant_check_fixed_overflow(bad_dag, target, sp) { #ok(_) -> "ok", #err(d) -> d.code.raw };
+  q_i4 = QuantSpec(elem: #i4, scale: #none, rounding: #nearestEven);
+  q_fp8 = QuantSpec(elem: #fp8E4M3, scale: #none, rounding: #nearestEven);
+  q_fnuz = QuantSpec(elem: #fp8E4M3Fnuz, scale: #none, rounding: #nearestEven);
+  so_err = match quant_check_scalar_op(#add, q_i4, q_i4, sp) { #ok(_) -> "ok", #err(d) -> d.code.raw };
+  fnuz_err = match check_quant_assign_or_call_compat(q_fp8, q_fnuz, sp) {
+    #ok -> "ok",
+    #err(d) -> d.code.raw,
+  };
+  seed_err = match check_stochastic_rounding_seed(false, sp) { #ok -> "ok", #err(d) -> d.code.raw };
+  "quant:ok=" ++ f_ok ++ ",ovf=" ++ f_bad ++ ",so=" ++ so_err ++ ",fnuz=" ++ fnuz_err ++ ",seed=" ++ seed_err
+}
+
+/// Probes `approx` oracle pass/fail verdicts, `prefer` unsatisfiability, and sub-roundoff rejection.
+///
+/// ## Returns
+/// Canonical summary string for differential parity comparison.
+probe_approx() -> Utf8String {
+  sp = span_synthetic();
+  spec_ok = ApproxAnnotSpec(
+    rel_err: mk_nrat(1, 100),
+    abs_err: #none,
+    prefer: #none,
+    strategy: #none,
+    span: sp,
+  );
+  ex = oracle_value_from_rat(nrat.rat_from_int(int_from_zed(10)));
+  ap_pass = oracle_value_from_rat(mk_nrat(1005, 100));
+  ap_fail = oracle_value_from_rat(mk_nrat(105, 10));
+  v1 = match approx_oracle_check(ap_pass, ex, spec_ok) { #pass(_, _) -> "pass", #fail(_, _, _) -> "fail" };
+  v2 = match approx_oracle_check(ap_fail, ex, spec_ok) { #pass(_, _) -> "pass", #fail(_, _, _) -> "fail" };
+  spec_unsat = ApproxAnnotSpec(
+    rel_err: mk_nrat(1, 1000000),
+    abs_err: #none,
+    prefer: #fp8,
+    strategy: #none,
+    span: sp,
+  );
+  unsat = match prefer_unsatisfiable(spec_unsat) { #none -> "0", _ -> "1" };
+  spec_tiny = ApproxAnnotSpec(
+    rel_err: mk_nrat(1, 10000000000),
+    abs_err: #none,
+    prefer: #none,
+    strategy: #none,
+    span: sp,
+  );
+  br_f32 = match below_roundoff(spec_tiny, #f32) { #none -> "0", _ -> "1" };
+  bits_one = oracle_value_from_f64_bits(4607182418800017408);
+  b_ok = match bits_one { #finite(_) -> "1", _ -> "0" };
+  "approx:v=" ++ v1 ++ "/" ++ v2 ++ ",unsat=" ++ unsat ++ ",br32=" ++ br_f32 ++ ",bits=" ++ b_ok
+}

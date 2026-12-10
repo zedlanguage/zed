@@ -1,0 +1,69 @@
+//! Interprocedural clean-sink demands on callable parameters, argument slot mapping, and sink/parameter bound
+//! enforcement (`design/04-04 §6.1(3)`).
+//!
+//! Mirrors: crates/zed-check/src/taint/sink_demand.rs
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_le};
+
+import check.taint.param_flow.{make_param_sink_violation};
+
+import check.taint.param_mask.{ParamMask, param_mask_contains};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{sentinel_param_taint_info};
+
+import check.taint.sink_val.{record_sink_demand};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer_a.{TaintVal};
+
+import span.types.{Span};
+
+/// Applies parameter sink demands of a named higher-order collection callback [nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callback node index.
+/// - [recv_val]: Receiver taint value.
+/// - [extra_val]: Extra argument taint value.
+/// - [cb_arg_taints]: Callback argument taint sets.
+/// - [arg_span]: Callback argument span.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+apply_hof_callback_sink_demands(
+  b: TaintBuilder,
+  nid: int,
+  recv_val: TaintVal,
+  extra_val: TaintVal,
+  cb_arg_taints: [TaintSet],
+  arg_span: Span,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  mask = b.node_sink_pmask[nid] else #outOfBounds -> ParamMask(lo: 0, hi: []);
+  if mask.lo == 0 && mask.hi.len == 0 { (b, violations) } else {
+    b1 = record_sink_demand(record_sink_demand(b, recv_val), extra_val);
+    meta = taint_builder_node(b1, nid);
+    is_lam = match meta.key { #lambdaKey(_) -> true, _ -> false };
+    v1: [TaintViolation] | #none = match violations {
+      #none -> #none,
+      vs -> if is_lam { vs } else {
+        loop pidx {
+          initial .out = vs;
+          while pidx < cb_arg_taints.len;
+          actual = cb_arg_taints[pidx] else #outOfBounds -> taint_set_clean();
+          if param_mask_contains(mask, pidx) && !taint_set_le(actual, taint_set_clean()) {
+            pspan = if pidx < meta.params.len {
+              (meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info()).span
+            } else { meta.span };
+            out' = out.push(make_param_sink_violation(meta.name, pidx, actual, arg_span, pspan, b1.lattice));
+          };
+        }.out
+      },
+    };
+    (b1, v1)
+  }
+}

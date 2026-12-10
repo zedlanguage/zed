@@ -1,0 +1,471 @@
+//! Exhaustive iterative AST entry, linalg type lowering, and statement worklist dispatch for
+//! `linalg.ast_eval` (zero native call-stack recursion, every function `<= 80` LOC).
+//!
+//! Mirrors: crates/zed-check/src/linalg/ast_enter.rs
+
+import check.linalg.ast_unify_a.{ConstraintTracker};
+
+import check.linalg.dispatch.{LinalgDispatchPlan};
+
+import check.linalg.structure.{
+  StructuredMatrixKind,
+  structured_kind_from_prelude_name,
+  structured_kind_requires_square,
+};
+
+import check.tensor.lower_a.{SizeVarScope};
+
+import check.tensor.units_a.{LevelUnitMap, TensorCarrier, TensorType};
+
+import check.unit_check.model.{unit_env_resolve_text};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc};
+
+import domains.shapes.shape_type.{ShapeAxis, TensorShape, axis_unnamed};
+
+import domains.shapes.size_expr.{size_var};
+
+import domains.shapes.unify.{ShapeUnifier, unifier_fresh_var};
+
+import domains.units.ext_intern as unit_it_m;
+
+import domains.units.parse_num_utf8.{str_ends_with, str_starts_with};
+
+import domains.units.types.{Unit, unit_one};
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Resolved linear-algebra value type tracked in `check_ast_linalg`.
+///
+/// ## Fields
+/// - [tensor]: Underlying tensor shape, scalar carrier, and physical units.
+/// - [structure]: Matrix algebraic structure (defaults to `#dense`).
+struct AstLinalgType { tensor: TensorType, structure: StructuredMatrixKind }
+
+/// Wraps a dense `TensorType` in an [AstLinalgType].
+///
+/// ## Params
+/// - [tensor]: Underlying tensor type.
+///
+/// ## Returns
+/// Dense [AstLinalgType].
+ast_linalg_dense(tensor: TensorType) -> AstLinalgType = AstLinalgType(tensor:, structure: #dense);
+
+/// Wraps a `TensorType` with an explicit `StructuredMatrixKind`.
+///
+/// ## Params
+/// - [tensor]: Underlying tensor type.
+/// - [structure]: Matrix structure.
+///
+/// ## Returns
+/// Structured [AstLinalgType].
+ast_linalg_structured(tensor: TensorType, structure: StructuredMatrixKind) -> AstLinalgType = AstLinalgType(
+  tensor:,
+  structure:,
+);
+
+/// Complete verification summary produced by `check_ast_linalg`.
+///
+/// ## Fields
+/// - [checked_decls]: Total top-level declarations inspected.
+/// - [checked_calls]: Total linear-algebra calls checked.
+/// - [expr_types]: Map from `ExprId` to resolved [AstLinalgType].
+/// - [dispatch_plans]: Map from `ExprId` to selected `LinalgDispatchPlan`.
+/// - [diagnostics]: Diagnostics collected across the module.
+struct AstLinalgCheckReport {
+  checked_decls: int,
+  checked_calls: int,
+  expr_types: Map(int, AstLinalgType),
+  dispatch_plans: Map(int, LinalgDispatchPlan),
+  diagnostics: [DiagDoc],
+}
+
+/// Creates an empty [AstLinalgCheckReport].
+///
+/// ## Returns
+/// Fresh empty report.
+ast_linalg_report_empty() -> AstLinalgCheckReport = AstLinalgCheckReport(
+  checked_decls: 0,
+  checked_calls: 0,
+  expr_types: Map(),
+  dispatch_plans: Map(),
+  diagnostics: [],
+);
+
+/// Worklist step for iterative linalg evaluation.
+///
+/// ## Variants
+/// - [#enter], [#enterDecl], [#bindLocal], [#dropValue], [#restoreScope], [#finishBlock], [#finishIf],
+///   [#finishBranchMerge], [#finishUnary], [#finishBinary], [#finishDiscard], [#finishArray], [#finishCall].
+type EvalStep = #enter(ExprId)
+  | #enterDecl(DeclId)
+  | #bindLocal(SymId, AstLinalgType | #none)
+  | #dropValue
+  | #restoreScope(int)
+  | #finishBlock(bool, int)
+  | #finishIf(ExprId, bool)
+  | #finishBranchMerge(ExprId, int)
+  | #finishUnary(ExprId, UnaryOp, Span)
+  | #finishBinary(ExprId, BinOp, Span)
+  | #finishDiscard(int, int | #none)
+  | #finishArray(ExprId, int, Span)
+  | #finishCall(ExprId, Utf8String, [ExprId], [Utf8String | #none], Span);
+
+/// Iterative evaluator context threaded across `ast_enter`, `ast_dispatch`, and `ast_eval`.
+///
+/// ## Fields
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [locals]: Map `SymId.raw -> AstLinalgType`.
+/// - [scope_undo]: Lexical scope undo log.
+/// - [unifier]: Declaration-wide shape unifier.
+/// - [constraints]: Cross-call constraint tracker.
+/// - [scope]: Size variable scope.
+/// - [report]: Accumulated check report.
+/// - [work]: Work stack.
+/// - [vals]: Value stack.
+struct LinalgEvalCtx {
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  locals: Map(int, AstLinalgType),
+  scope_undo: [(int, AstLinalgType | #none)],
+  unifier: ShapeUnifier,
+  constraints: ConstraintTracker,
+  scope: SizeVarScope,
+  report: AstLinalgCheckReport,
+  work: [EvalStep],
+  vals: [AstLinalgType | #none],
+}
+
+/// Binds [sym] to [lty] in [ctx.locals] while recording undo state.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [sym]: Variable symbol.
+/// - [lty]: Resolved linalg type.
+///
+/// ## Returns
+/// Updated [LinalgEvalCtx].
+linalg_ctx_bind_scoped(ctx: LinalgEvalCtx, sym: SymId, lty: AstLinalgType) -> LinalgEvalCtx {
+  prev: AstLinalgType | #none = ctx.locals.get(sym.raw) else #notFound -> #none;
+  ctx with { locals = ctx.locals.set(sym.raw, lty), scope_undo = ctx.scope_undo.push((sym.raw, prev)) }
+}
+
+/// Restores lexical scope back to [target_len].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [target_len]: Target undo log length.
+///
+/// ## Returns
+/// Restored [LinalgEvalCtx].
+linalg_ctx_restore_scope(ctx: LinalgEvalCtx, target_len: int) -> LinalgEvalCtx = loop {
+  initial .c = ctx;
+  while c.scope_undo.len > target_len;
+  c' = match c.scope_undo.pop() {
+    #empty -> c,
+    pair -> {
+      (sym_raw, prev) = pair[1];
+      loc1 = match prev { #none -> c.locals.remove(sym_raw), old -> c.locals.set(sym_raw, old) };
+      c with { locals = loc1, scope_undo = pair[0] }
+    },
+  };
+}.c;
+
+/// Extracts a string literal expression text from [eid], or `#none`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [eid]: Expression handle.
+/// - [ast_it]: AST interner.
+///
+/// ## Returns
+/// Unquoted string literal or `#none`.
+extract_str_expr(ast: AstArena, eid: ExprId, ast_it: AstInterner) -> Utf8String | #none = match arena_expr(
+  ast,
+  eid,
+) {
+  #string(sym) -> match interner_resolve(ast_it, sym) {
+    #none -> #none,
+    raw -> if raw.byte_len >= 2 && str_starts_with(raw, "\"") && str_ends_with(raw, "\"") {
+      raw.slice(1, raw.byte_len - 1)
+    } else { raw },
+  },
+  _ -> #none,
+};
+
+/// Extracts a single string literal argument from [args], or `#none`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [args]: Call argument list.
+/// - [ast_it]: AST interner.
+///
+/// ## Returns
+/// String text or `#none`.
+local extract_str_arg(ast: AstArena, args: [CallArg], ast_it: AstInterner) -> Utf8String | #none = if args.len
+  != 1 { #none } else {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  a0 = args[0] else #outOfBounds -> def_a;
+  match a0.value { #none -> #none, vid -> extract_str_expr(ast, vid, ast_it) }
+};
+
+/// Extracts an attached `units`/`assumedUnits` facet on type [tid].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [tid]: Type handle.
+/// - [ast_it]: AST interner.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// 4-tuple `(env, unit_it, Unit | #none, report)`.
+extract_unit_facet(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  tid: AstTypeId,
+  ast_it: AstInterner,
+  report: AstLinalgCheckReport,
+) -> (UnitCheckEnv, UnitInterner, Unit | #none, AstLinalgCheckReport) = match arena_type_facets(ast, tid) {
+  #none -> (env, unit_it, #none, report),
+  facets -> {
+    def_f = TypeFacet(facet: SymId(raw: 0), args: [], span: span_synthetic());
+    res = loop i {
+      initial .st = (env, unit_it, #none, report, false);
+      while i < facets.len && !st[4];
+      f = facets[i] else #outOfBounds -> def_f;
+      nm = match interner_resolve(ast_it, f.facet) { #none -> "", s -> s };
+      if nm == "units" || nm == "assumedUnits" {
+        st' = match extract_str_arg(ast, f.args, ast_it) {
+          #none -> st,
+          txt -> match unit_env_resolve_text(st[0], txt, st[1], f.span) {
+            #ok(r) -> (r[0], r[1], r[2], st[3], true),
+            #err(d) -> (st[0], st[1], st[2], st[3] with { diagnostics = st[3].diagnostics.push(d) }, false),
+          },
+        };
+      };
+    }.st;
+    (res[0], res[1], res[2], res[3])
+  },
+};
+
+/// Extracts a scalar `TensorCarrier` and optional unit from leaf AST type [tid].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [tid]: Leaf type handle.
+/// - [ast_it]: AST interner.
+/// - [report]: Check report.
+///
+/// ## Returns
+/// 4-tuple `(env, unit_it, (TensorCarrier, Unit | #none) | #none, report)`.
+extract_scalar_carrier(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  tid: AstTypeId,
+  ast_it: AstInterner,
+  report: AstLinalgCheckReport,
+) -> (UnitCheckEnv, UnitInterner, (TensorCarrier, Unit | #none) | #none, AstLinalgCheckReport) {
+  (e1, u1, unit, r1) = extract_unit_facet(env, unit_it, ast, tid, ast_it, report);
+  nm_opt: Utf8String | #none = match arena_ty(ast, tid) {
+    #name(path) -> {
+      sym = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
+      interner_resolve(ast_it, sym)
+    },
+    #apply(ap) -> {
+      sym = ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: 0);
+      interner_resolve(ast_it, sym)
+    },
+    _ -> #none,
+  };
+  car_opt: TensorCarrier | #none = match nm_opt {
+    #none -> #none,
+    "int" -> #int,
+    "rat" -> #rat,
+    "f64" -> #f64,
+    "f32" -> #f32,
+    "f16" -> #f16,
+    "bf16" -> #bf16,
+    "complex" -> #complex,
+    "Complex" -> #complex,
+    "ComplexF64" -> #complex,
+    "ComplexInt" -> #complex,
+    "quat" -> #quat,
+    "Quat" -> #quat,
+    "QuatF64" -> #quat,
+    "QuatInt" -> #quat,
+    "oct" -> #oct,
+    "Oct" -> #oct,
+    "OctF64" -> #oct,
+    "OctInt" -> #oct,
+    _ -> #none,
+  };
+  match car_opt { #none -> (e1, u1, #none, r1), c -> (e1, u1, (c, unit), r1) }
+}
+
+/// Lowers a non-array prelude structured-matrix type name (`Spd`, `Diagonal`, ...) into
+/// `AstLinalgType | #none`.
+///
+/// ## Params
+/// - [walk_e]: Unit checking environment.
+/// - [walk_ui]: Domains unit interner.
+/// - [walk_u]: Outer unit facet if present.
+/// - [walk_r]: Check report.
+/// - [ast]: Surface AST arena.
+/// - [cur]: Terminal type handle.
+/// - [ast_it]: AST interner.
+/// - [unifier]: Shape unifier.
+/// - [scope]: Size variable scope.
+///
+/// ## Returns
+/// 6-tuple `(env, unit_it, unifier, scope, AstLinalgType | #none, report)`.
+local lower_named_structured_type(
+  walk_e: UnitCheckEnv,
+  walk_ui: UnitInterner,
+  walk_u: Unit | #none,
+  walk_r: AstLinalgCheckReport,
+  ast: AstArena,
+  cur: AstTypeId,
+  ast_it: AstInterner,
+  unifier: ShapeUnifier,
+  scope: SizeVarScope,
+) -> (
+  UnitCheckEnv,
+  UnitInterner,
+  ShapeUnifier,
+  SizeVarScope,
+  AstLinalgType | #none,
+  AstLinalgCheckReport,
+) = match arena_ty(ast, cur) {
+  #name(path) -> {
+    sym = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
+    nm = match interner_resolve(ast_it, sym) { #none -> "", s -> s };
+    match structured_kind_from_prelude_name(nm) {
+      #none -> (walk_e, walk_ui, unifier, scope, #none, walk_r),
+      sk -> {
+        (u1, rv) = unifier_fresh_var(unifier);
+        (u2, cv) = if structured_kind_requires_square(sk) { (u1, rv) } else { unifier_fresh_var(u1) };
+        sh = TensorShape(axes: [axis_unnamed(size_var(rv)), axis_unnamed(size_var(cv))]);
+        lu = match walk_u { #none -> unit_one(), u -> u };
+        t = TensorType(carrier: #f64, shape: sh, leaf_unit: lu, level_units: [#none, #none]);
+        (walk_e, walk_ui, u2, scope, ast_linalg_structured(t, sk), walk_r)
+      },
+    }
+  },
+  _ -> (walk_e, walk_ui, unifier, scope, #none, walk_r),
+};
+
+/// Lowers an unsized nested array or prelude structured-matrix type into `AstLinalgType | #none`.
+///
+/// ## Params
+/// - [e1]: Unit checking environment.
+/// - [ui1]: Domains unit interner.
+/// - [outer_u]: Outer unit facet if present.
+/// - [r1]: Check report.
+/// - [ast]: Surface AST arena.
+/// - [tid]: Surface type handle.
+/// - [ast_it]: AST interner.
+/// - [unifier]: Shape unifier.
+/// - [scope]: Size variable scope.
+///
+/// ## Returns
+/// 6-tuple `(env, unit_it, unifier, scope, AstLinalgType | #none, report)`.
+lower_unsized_linalg_type(
+  e1: UnitCheckEnv,
+  ui1: UnitInterner,
+  outer_u: Unit | #none,
+  r1: AstLinalgCheckReport,
+  ast: AstArena,
+  tid: AstTypeId,
+  ast_it: AstInterner,
+  unifier: ShapeUnifier,
+  scope: SizeVarScope,
+) -> (UnitCheckEnv, UnitInterner, ShapeUnifier, SizeVarScope, AstLinalgType | #none, AstLinalgCheckReport) {
+  walk = loop {
+    initial .cur = tid;
+    initial .rk = 0;
+    initial .e = e1;
+    initial .ui = ui1;
+    initial .u = outer_u;
+    initial .r = r1;
+    initial done = false;
+    while !done;
+    match arena_ty(ast, cur) {
+      #array(inner) -> {
+        rk' = rk + 1;
+        if match u { #none -> true, _ -> false } {
+          (en, uin, un, rn) = extract_unit_facet(e, ui, ast, inner, ast_it, r);
+          e' = en;
+          ui' = uin;
+          u' = un;
+          r' = rn;
+        };
+        cur' = inner;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if walk.rk > 0 {
+    (e2, ui2, c_opt, r2) = extract_scalar_carrier(walk.e, walk.ui, ast, walk.cur, ast_it, walk.r);
+    match c_opt {
+      #none -> (e2, ui2, unifier, scope, #none, r2),
+      pair -> {
+        ax_res = loop _i {
+          initial .u_cur = unifier;
+          initial .axs: [ShapeAxis] = [];
+          initial .lms: [LevelUnitMap | #none] = [];
+          while _i < walk.rk;
+          (un1, v) = unifier_fresh_var(u_cur);
+          u_cur' = un1;
+          axs' = axs.push(axis_unnamed(size_var(v)));
+          lms' = lms.push(#none);
+        };
+        lu_eff = match walk.u { #none -> match pair[1] { #none -> unit_one(), u -> u }, u -> u };
+        t = TensorType(
+          carrier: pair[0],
+          shape: TensorShape(axes: ax_res.axs),
+          leaf_unit: lu_eff,
+          level_units: ax_res.lms,
+        );
+        (e2, ui2, ax_res.u_cur, scope, ast_linalg_dense(t), r2)
+      },
+    }
+  } else {
+    lower_named_structured_type(walk.e, walk.ui, walk.u, walk.r, ast, walk.cur, ast_it, unifier, scope)
+  }
+}

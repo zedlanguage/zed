@@ -1,0 +1,458 @@
+//! Resolution lookup, argument/record/control taint evaluation, omitted parameter-default call-graph wiring,
+//! declared default bound checking, and unresolved call evaluation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/defaults.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.effects.{unwrap_decl_id};
+
+import check.shared_s1.typed_ctx.{resolved_call_arg_pun, resolved_record_field_pun};
+
+import check.taint.call_chains.{CallChainMap};
+
+import check.taint.closure_env_map.{ClosureEnvMap};
+
+import check.taint.field_flow_a.{live_expr_val};
+
+import check.taint.flow_worklist.{record_user_sanitizer_use};
+
+import check.taint.hof_dispatch.{eval_struct_ctor_omitted_defaults};
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join, taint_set_le};
+
+import check.taint.param_flow_a.{ParamPathBind};
+
+import check.taint.param_mask.{outer_captures_join, outer_captures_split_for_caller, param_mask_union};
+
+import check.taint.sink_demand_a.{map_call_arg_param_indices};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{TaintSummary, sentinel_param_taint_info};
+
+import check.taint.sink_unresolved_a.{check_unresolved_hof_sink_args};
+
+import check.taint.sink_val.{lookup_default_preceding_taint, targets_have_prime};
+
+import check.taint.sinks.{make_param_violation};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer_a.{
+  TaintVal,
+  extract_secret_subset,
+  taint_val_clean,
+  taint_val_effective,
+  taint_val_from_set,
+  taint_val_join,
+  taint_val_strip_param_masks,
+};
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
+
+import ds.id.{NodeId};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{Resolution};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_decl, arena_stmt};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm, RecordField};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Looks up taint for a resolved identifier (checking locals, sibling defaults, and captured vars).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [res]: Optional resolution.
+/// - [locals]: Active local `DefId.raw -> TaintVal` map.
+///
+/// ## Returns
+/// `(next_b, TaintVal)` pair.
+lookup_resolution_taint(b: TaintBuilder, res: Resolution | #none, locals: Map(int, TaintVal)) -> (
+  TaintBuilder,
+  TaintVal,
+) = match res {
+  #resSingle(def_id) -> match locals.get(def_id.raw) {
+    #notFound -> match lookup_default_preceding_taint(b, def_id) {
+      #none -> {
+        b1 = match b.cur_eval_nid {
+          #none -> b,
+          cur -> {
+            k = s1_int_to_str(def_id.raw) ++ ":" ++ s1_int_to_str(cur);
+            if b.def_reader_seen.contains(k) { b } else {
+              prev: [int] = b.def_readers.get(def_id.raw) else #notFound -> [];
+              b with {
+                def_reader_seen = b.def_reader_seen.insert(k),
+                def_readers = b.def_readers.set(def_id.raw, prev.push(cur)),
+              }
+            }
+          },
+        };
+        tv0 = taint_val_strip_param_masks(
+          b1.def_var_taint.get(def_id.raw) else #notFound -> taint_val_clean(),
+        );
+        tv1 = match b1.def_outer_pmask.get(def_id.raw) {
+          #notFound -> tv0,
+          cap -> {
+            (matched, rem) = outer_captures_split_for_caller(cap, b1.cur_eval_nid);
+            tv0 with {
+              param_mask = param_mask_union(tv0.param_mask, matched),
+              outer = outer_captures_join(tv0.outer, rem),
+            }
+          },
+        };
+        (b1, tv1)
+      },
+      tv -> (b, tv),
+    },
+    lv -> (b, lv),
+  },
+  _ -> (b, taint_val_clean()),
+};
+
+/// Collects evaluated [TaintVal]s for call arguments [args], resolving punned arguments against [locals].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Enclosing call expression handle.
+/// - [args]: Call AST arguments.
+/// - [locals]: Local taint map.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// `(next_b, [TaintVal])` pair.
+collect_arg_vals(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  args: [CallArg],
+  locals: Map(int, TaintVal),
+  expr_vals: Map(int, TaintVal),
+) -> (TaintBuilder, [TaintVal]) {
+  res = loop idx {
+    initial .cur = b;
+    initial .out: [TaintVal] = [];
+    while idx < args.len;
+    a = args[idx] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    (c2, tv) = match a.value {
+      #none -> lookup_resolution_taint(cur, resolved_call_arg_pun(cur.resolved, call_eid, idx), locals),
+      v -> (cur, live_expr_val(cur, v, expr_vals)),
+    };
+    cur' = c2;
+    out' = out.push(tv);
+  };
+  (res.cur, res.out)
+}
+
+/// Evaluates taint of a record literal `{ f: v, p: }` across explicit and punned fields.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Record expression handle.
+/// - [fs]: Record field nodes.
+/// - [locals]: Local taint map.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// `(next_b, TaintVal)` pair.
+eval_record_taint(
+  b: TaintBuilder,
+  eid: ExprId,
+  fs: [RecordField],
+  locals: Map(int, TaintVal),
+  expr_vals: Map(int, TaintVal),
+) -> (TaintBuilder, TaintVal) {
+  res = loop idx {
+    initial .cur = b;
+    initial .acc = taint_val_clean();
+    while idx < fs.len;
+    f = fs[idx] else #outOfBounds -> RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    (c2, fv) = match f.value {
+      #none -> lookup_resolution_taint(cur, resolved_record_field_pun(cur.resolved, eid, idx), locals),
+      v -> (cur, live_expr_val(cur, v, expr_vals)),
+    };
+    cur' = c2;
+    acc' = taint_val_join(acc, fv);
+  };
+  (res.cur, res.acc)
+}
+
+/// Computes block-result taint contributed by one statement [sid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [sid]: Statement handle.
+/// - [no_tail]: `true` when the enclosing block has no bare tail expression.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// Contributed [TaintVal].
+stmt_block_taint(
+  b: TaintBuilder,
+  sid: StmtId,
+  no_tail: bool,
+  expr_vals: Map(int, TaintVal),
+) -> TaintVal = match arena_stmt(b.ast, sid) {
+  #return(vs) -> loop i {
+    initial .acc = taint_val_clean();
+    while i < vs.len;
+    acc' = taint_val_join(acc, live_expr_val(b, vs[i] else #outOfBounds -> 0, expr_vals));
+  }.acc,
+  #while(c) -> {
+    cv = live_expr_val(b, c, expr_vals);
+    cv with { domain = taint_set_join(cv.domain, cv.val) }
+  },
+  #until(c) -> {
+    cv = live_expr_val(b, c, expr_vals);
+    cv with { domain = taint_set_join(cv.domain, cv.val) }
+  },
+  #initial(ini) -> if no_tail then live_expr_val(b, ini.value, expr_vals) else taint_val_clean(),
+  #bind(bd) -> if !bd.is_local && no_tail || targets_have_prime(b, bd.targets) {
+    live_expr_val(b, bd.value, expr_vals)
+  } else { taint_val_clean() },
+  #push(p) -> {
+    has_p = loop i {
+      initial .h = false;
+      while i < p.target.path.len && !h;
+      s = p.target.path[i] else #outOfBounds -> SymId(raw: 0);
+      h' = match interner_resolve(b.interner, s) {
+        #none -> false,
+        nm -> nm.byte_len > 0 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == 39,
+      };
+    }.h;
+    if has_p then live_expr_val(b, p.value, expr_vals) else taint_val_clean()
+  },
+  #decl(did) -> {
+    inner = unwrap_decl_id(b.ast, did);
+    match arena_decl(b.ast, inner) {
+      #bind(bd) -> if !bd.is_local && no_tail || targets_have_prime(b, bd.targets) {
+        live_expr_val(b, bd.value, expr_vals)
+      } else { taint_val_clean() },
+      _ -> taint_val_clean(),
+    }
+  },
+  _ -> taint_val_clean(),
+};
+
+/// Evaluates taint of control-flow expressions (`if`, `match`, `else`, `for`, `block`).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [expr]: AST expression node.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// Joined [TaintVal].
+eval_control_taint(b: TaintBuilder, expr: Expr, expr_vals: Map(int, TaintVal)) -> TaintVal = match expr {
+  #if(ix) -> {
+    o1 = taint_val_join(live_expr_val(b, ix.cond, expr_vals), live_expr_val(b, ix.then_branch, expr_vals));
+    match ix.else_branch { #none -> o1, eb -> taint_val_join(o1, live_expr_val(b, eb, expr_vals)) }
+  },
+  #match(mx) -> loop i {
+    initial .acc = live_expr_val(b, mx.scrutinee, expr_vals);
+    while i < mx.arms.len;
+    arm = mx.arms[i] else #outOfBounds -> MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    a1 = match arm.guard { #none -> acc, g -> taint_val_join(acc, live_expr_val(b, g, expr_vals)) };
+    acc' = taint_val_join(a1, live_expr_val(b, arm.body, expr_vals));
+  }.acc,
+  #else(ex) -> loop i {
+    initial .acc = live_expr_val(b, ex.expr, expr_vals);
+    while i < ex.arms.len;
+    arm = ex.arms[i] else #outOfBounds -> ElseArm(pat: #none, body: 0, span: span_synthetic());
+    acc' = taint_val_join(acc, live_expr_val(b, arm.body, expr_vals));
+  }.acc,
+  #for(fx) -> {
+    d0 = loop i {
+      initial .dom = taint_set_clean();
+      while i < fx.gens.len;
+      g = fx.gens[i] else #outOfBounds -> ForGen(binders: [], iter: 0, span: span_synthetic());
+      dom' = taint_set_join(dom, live_expr_val(b, g.iter, expr_vals).domain);
+    }.dom;
+    d1 = match fx.guard {
+      #none -> d0,
+      g -> taint_set_join(d0, taint_val_effective(live_expr_val(b, g, expr_vals))),
+    };
+    res = live_expr_val(b, fx.body, expr_vals);
+    res with { domain = taint_set_join(res.domain, d1) }
+  },
+  #block(blk) -> {
+    no_tail = match blk.tail { #none -> true, _ -> false };
+    o0 = match blk.tail { #none -> taint_val_clean(), t -> live_expr_val(b, t, expr_vals) };
+    loop i {
+      initial .acc = o0;
+      while i < blk.stmts.len;
+      sid = blk.stmts[i] else #outOfBounds -> 0;
+      acc' = taint_val_join(acc, stmt_block_taint(b, sid, no_tail, expr_vals));
+    }.acc
+  },
+  _ -> taint_val_clean(),
+};
+
+/// Wires call-graph edges from [caller] to synthetic parameter-default nodes omitted by [args].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [callee_nid]: Callee node index.
+/// - [args]: Call AST arguments.
+/// - [param_offset]: Receiver offset.
+/// - [caller]: Caller graph node index.
+/// - [gb]: Call graph builder.
+///
+/// ## Returns
+/// Updated [DiGraphBuilder].
+wire_omitted_param_default_edges(
+  b: TaintBuilder,
+  callee_nid: int,
+  args: [CallArg],
+  param_offset: int,
+  caller: int,
+  gb: DiGraphBuilder,
+) -> DiGraphBuilder {
+  meta = taint_builder_node(b, callee_nid);
+  has_any = loop i {
+    initial .h = false;
+    while i < meta.params.len && !h;
+    p = meta.params[i] else #outOfBounds -> sentinel_param_taint_info();
+    h' = match p.default_nid { #none -> false, _ -> true };
+  }.h;
+  if !has_any { gb } else {
+    pidxs = map_call_arg_param_indices(meta, args, param_offset);
+    sup = loop i {
+      initial .s: Set(int) = Set();
+      while i < pidxs.len;
+      s' = s.insert(pidxs[i] else #outOfBounds -> -1);
+    }.s;
+    loop pidx {
+      initial .g = gb;
+      while pidx < meta.params.len;
+      if pidx >= param_offset && !sup.contains(pidx) {
+        p = meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+        g' = match p.default_nid {
+          #none -> g,
+          dnid -> digraph_builder_add_edge(g, NodeId(raw: caller), NodeId(raw: dnid)),
+        };
+      };
+    }.g
+  }
+}
+
+/// Reports a declared taint-bound violation on a `ParamDefault` or `StructFieldDefault` node [nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Synthetic default node index.
+/// - [body_val]: Evaluated default body taint.
+/// - [violations]: Violations list.
+///
+/// ## Returns
+/// Updated violations list.
+check_default_declared_bound(
+  b: TaintBuilder,
+  nid: int,
+  body_val: TaintVal,
+  violations: [TaintViolation],
+) -> [TaintViolation] {
+  meta = taint_builder_node(b, nid);
+  match meta.declared_ret_taint {
+    #none -> violations,
+    max_t -> {
+      actual = taint_val_effective(body_val);
+      if !taint_set_le(actual, max_t) {
+        violations.push(
+          make_param_violation(meta.name, 0, actual, max_t, meta.span, meta.ret_span, b.lattice),
+        )
+      } else { violations }
+    },
+  }
+}
+
+/// Applies a `@sanitizer` callee invocation, counting live uses and preserving `@cryptosafe` secrets.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Sanitizer node index.
+/// - [sum]: Sanitizer summary.
+/// - [all_in_taint]: Joined input taint across arguments.
+/// - [all_in_secret]: Joined secret taint across arguments.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [record_use]: `true` during final check pass.
+///
+/// ## Returns
+/// `(next_b, TaintVal)` pair.
+apply_sanitizer_callee(
+  b: TaintBuilder,
+  nid: int,
+  sum: TaintSummary,
+  all_in_taint: TaintSet,
+  all_in_secret: TaintSet,
+  in_cs: bool,
+  record_use: bool,
+) -> (TaintBuilder, TaintVal) {
+  b1 = if record_use then record_user_sanitizer_use(b, nid, all_in_taint) else b;
+  out_t = match sum.declared_return_taint { #none -> taint_set_clean(), t -> t };
+  sec = if in_cs && b1.config.strict_cryptosafe_secrets {
+    taint_set_join(all_in_secret, sum.secret_taint)
+  } else { extract_secret_subset(out_t, b1.lattice) };
+  (b1, taint_val_from_set(out_t, sec))
+}
+
+/// Evaluates an unresolved call (checking HOF sink args and omitted struct constructor defaults).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee]: Callee expression handle.
+/// - [callee_val]: Evaluated callee taint value.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [joined_args]: Joined argument taint value.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged summaries.
+/// - [param_paths]: Local parameter-path map.
+/// - [call_chains]: Active call-chain map.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [closure_envs]: Active closure environment map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, result_tv, next_closure_envs, next_violations)` tuple.
+eval_unresolved_call_taint(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee: ExprId,
+  callee_val: TaintVal,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  joined_args: TaintVal,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  param_paths: Map(int, ParamPathBind),
+  call_chains: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+  closure_envs: ClosureEnvMap,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, ClosureEnvMap, [TaintViolation] | #none) {
+  (b1, v1) = check_unresolved_hof_sink_args(b, call_eid, #none, args, arg_vals, expr_vals, violations);
+  (b2, om, ce2, v2) = eval_struct_ctor_omitted_defaults(
+    b1,
+    call_eid,
+    callee,
+    args,
+    arg_vals,
+    in_cs,
+    summaries,
+    param_paths,
+    call_chains,
+    expr_vals,
+    closure_envs,
+    v1,
+  );
+  (b2, taint_val_join(taint_val_join(callee_val, joined_args), om), ce2, v2)
+}

@@ -1,0 +1,457 @@
+//! Surface AST lambda and key-extractor analysis for [OrderKeyId] and element-wise `.map` order propagation
+//! (`R3-02b2`). 100% iterative (zero native AST recursion).
+//!
+//! Mirrors: crates/zed-check/src/order/key_extract.rs
+
+import check.order.ast_walk_a.{OrderCheckInputs, contains_control_or_discarded_stmt};
+
+import check.order.field_alg.{fold_field_algebra, resolve_field_path_type};
+
+import check.order.field_alg_a.{ParamRef, canonicalize_key_expr, matches_param, unwrap_trivial_blocks};
+
+import check.order.lattice_a.{OrderKeyId, order_key_field_path, order_key_from_canonical, order_key_identity};
+
+import check.order.mono_alg.{Monotonicity, monotonicity_is_monotone};
+
+import check.order.monotone.{classify_key_expr_monotonicity};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.lit.{parse_int_lexeme};
+
+import domains.injective.{check_injective};
+
+import domains.injective.types.{InjectivityWitness, IntTerm, KeyDomain, KeyExpr, OptRat};
+
+import domains.interval as dom_iv;
+
+import domains.shapes.ext_dom.{Bound, iv_closed};
+
+import domains.shapes.ext_dom_int.{IntDomain, OptFiniteSet, cong_top};
+
+import domains.units.ext_rat.{Rat};
+
+import intern.interner.{SymId, interner_resolve};
+
+import num.int.{int_as_small, int_to_string};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+/// Canonicalized key extractor extracted from a surface lambda or function reference.
+///
+/// ## Fields
+/// - [key_id]: Canonical alpha-equivalent identifier of the full key expression.
+/// - [derived_from]: Optional underlying base key with proven monotonicity relative to it.
+/// - [position_dependent]: `true` when 2-arg callback may depend on its index/key parameter.
+/// - [is_first_param_proj]: `true` when callback is literally `(k, _v) -> k`.
+struct ExtractedOrderKey {
+  key_id: OrderKeyId,
+  derived_from: (OrderKeyId, Monotonicity) | #none,
+  position_dependent: bool,
+  is_first_param_proj: bool,
+}
+
+/// Builds a direct self-monotone [ExtractedOrderKey].
+///
+/// ## Params
+/// - [key_id]: Canonical key id.
+///
+/// ## Returns
+/// Direct [ExtractedOrderKey].
+extracted_key_direct(key_id: OrderKeyId) -> ExtractedOrderKey = ExtractedOrderKey(
+  key_id:,
+  derived_from: (key_id, #strictIncreasing),
+  position_dependent: false,
+  is_first_param_proj: false,
+);
+
+/// Builds an opaque non-derived [ExtractedOrderKey].
+///
+/// ## Params
+/// - [key_id]: Canonical key id.
+///
+/// ## Returns
+/// Opaque [ExtractedOrderKey].
+extracted_key_opaque(key_id: OrderKeyId) -> ExtractedOrderKey = ExtractedOrderKey(
+  key_id:,
+  derived_from: #none,
+  position_dependent: false,
+  is_first_param_proj: false,
+);
+
+/// Builds a position-dependent 2-arg [ExtractedOrderKey].
+///
+/// ## Params
+/// - [key_id]: Canonical key id.
+/// - [is_first_param_proj]: `true` for `(k, _v) -> k`.
+///
+/// ## Returns
+/// Position-dependent [ExtractedOrderKey].
+extracted_key_pos_dependent(
+  key_id: OrderKeyId,
+  is_first_param_proj: bool,
+) -> ExtractedOrderKey = ExtractedOrderKey(
+  key_id:,
+  derived_from: #none,
+  position_dependent: true,
+  is_first_param_proj:,
+);
+
+/// Converts a semantic `TypeId` into a `domains.injective` [KeyDomain].
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [ty]: Element/field type handle.
+///
+/// ## Returns
+/// Corresponding [KeyDomain].
+local type_to_key_domain(arena: TypeArena, ty: TypeId) -> KeyDomain = match arena_get(arena, ty) {
+  #int(dom) -> {
+    iv = dom.interval;
+    lo: Bound = match dom_iv.iv_lo(iv) {
+      #none -> #posInf,
+      #negInf -> #negInf,
+      #posInf -> #posInf,
+      #finite(v) -> #finite(v:),
+    };
+    hi: Bound = match dom_iv.iv_hi(iv) {
+      #none -> #negInf,
+      #negInf -> #negInf,
+      #posInf -> #posInf,
+      #finite(v) -> #finite(v:),
+    };
+    ext_dom = IntDomain(
+      interval: iv_closed(lo, hi),
+      congruence: cong_top(),
+      finite: OptFiniteSet(has: false, elems: []),
+    );
+    #intDom(id: ext_dom)
+  },
+  #rat -> #ratDom(singleton: OptRat(has: false, val: Rat(num: 0, den: 1))),
+  _ -> #unbounded,
+};
+
+/// Formats `(sym, span)` binder lookup key matching `OrderCheckEnv.binder_defs`.
+///
+/// ## Params
+/// - [sym]: Parameter symbol.
+/// - [span]: Parameter span.
+///
+/// ## Returns
+/// Injective string key.
+param_binder_key(sym: SymId, span: Span) -> Utf8String = s1_int_to_str(sym.raw)
+  ++ ":"
+  ++ s1_int_to_str(span.file.raw)
+  ++ ":"
+  ++ s1_int_to_str(span.start.raw)
+  ++ ":"
+  ++ s1_int_to_str(span.end.raw);
+
+/// Peels a tuple index chain `param[0][1]` off [root].
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [root]: Starting expression.
+/// - [param]: Root parameter reference.
+///
+/// ## Returns
+/// Forward non-negative index chain or `#none`.
+peel_tuple_indices(inputs: OrderCheckInputs, root: ExprId, param: ParamRef) -> [int] | #none {
+  walk = loop {
+    initial .cur = unwrap_trivial_blocks(inputs.ast, root);
+    initial .rev: [int] = [];
+    initial .bad = false;
+    initial done = false;
+    while !done && !bad;
+    match arena_expr(inputs.ast, cur) {
+      #index(ix) -> match arena_expr(inputs.ast, ix.index) {
+        #int(sym) -> match interner_resolve(inputs.interner, sym) {
+          #none -> {
+            bad' = true;
+          },
+          raw -> match parse_int_lexeme(raw, false) {
+            #none -> {
+              bad' = true;
+            },
+            iv -> match int_as_small(iv) {
+              #none -> {
+                bad' = true;
+              },
+              n -> if n >= 0 {
+                rev' = rev.push(n);
+                cur' = unwrap_trivial_blocks(inputs.ast, ix.receiver);
+              } else {
+                bad' = true;
+              },
+            },
+          },
+        },
+        _ -> {
+          bad' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if walk.bad || walk.rev.len == 0 || !matches_param(inputs, walk.cur, param) { #none } else {
+    loop i {
+      initial .fwd: [int] = [];
+      while i < walk.rev.len;
+      fwd' = fwd.push(walk.rev[walk.rev.len - 1 - i] else #outOfBounds -> 0);
+    }.fwd
+  }
+}
+
+/// Extracts a pure constant literal key (`int:N`, `bool:B`, `atom:#A`).
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [body]: Lambda body expression.
+///
+/// ## Returns
+/// [ExtractedOrderKey] or `#none`.
+local extract_pure_literal_const_key(inputs: OrderCheckInputs, body: ExprId) -> ExtractedOrderKey | #none {
+  canon: Utf8String | #none = match arena_expr(inputs.ast, body) {
+    #int(sym) -> match interner_resolve(inputs.interner, sym) {
+      #none -> #none,
+      raw -> match parse_int_lexeme(raw, false) { #none -> #none, v -> "int:" ++ int_to_string(v) },
+    },
+    #unary(u) -> match u.op {
+      #neg -> match arena_expr(inputs.ast, u.operand) {
+        #int(sym) -> match interner_resolve(inputs.interner, sym) {
+          #none -> #none,
+          raw -> match parse_int_lexeme(raw, true) { #none -> #none, v -> "int:" ++ int_to_string(v) },
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+    #bool(b) -> "bool:" ++ (if b then "true" else "false"),
+    #atom(sym) -> match interner_resolve(inputs.interner, sym) { #none -> #none, s -> "atom:#" ++ s },
+    _ -> #none,
+  };
+  match canon {
+    #none -> #none,
+    c -> ExtractedOrderKey(
+      key_id: order_key_from_canonical(c),
+      derived_from: (order_key_identity(), #constant),
+      position_dependent: false,
+      is_first_param_proj: false,
+    ),
+  }
+}
+
+/// Folds a direct algebraic expression over [param] into a [KeyExpr] (`2*x + 1`, `x div 60`, `-x`).
+///
+/// ## Params
+/// - [inputs]: Order check inputs. Parses an integer literal expression into a small `int` if applicable.
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Parsed `int` or `#none`.
+local parse_small_int_expr(inputs: OrderCheckInputs, eid: ExprId) -> int | #none = match arena_expr(
+  inputs.ast,
+  eid,
+) {
+  #int(sym) -> match interner_resolve(inputs.interner, sym) {
+    #none -> #none,
+    raw -> match parse_int_lexeme(raw, false) { #none -> #none, iv -> int_as_small(iv) },
+  },
+  _ -> #none,
+};
+
+/// Folds direct univariate integer arithmetic over root parameter [param].
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [param]: Root parameter reference.
+/// - [root]: Expression handle.
+///
+/// ## Returns
+/// [KeyExpr] or `#none`.
+local fold_direct_param_algebra(inputs: OrderCheckInputs, param: ParamRef, root: ExprId) -> KeyExpr | #none {
+  cur = unwrap_trivial_blocks(inputs.ast, root);
+  if matches_param(inputs, cur, param) { #coord(c: 0) } else {
+    match arena_expr(inputs.ast, cur) {
+      #int(_) -> match parse_small_int_expr(inputs, cur) { #none -> #none, n -> #constInt(n:) },
+      #unary(u) -> match u.op {
+        #neg -> if matches_param(inputs, unwrap_trivial_blocks(inputs.ast, u.operand), param) {
+          #intLinear(terms: [IntTerm(coord: 0, coeff: -1)], offset: 0)
+        } else { #none },
+        _ -> #none,
+      },
+      #binary(bn) -> {
+        l = unwrap_trivial_blocks(inputs.ast, bn.lhs);
+        r = unwrap_trivial_blocks(inputs.ast, bn.rhs);
+        l_is_p = matches_param(inputs, l, param);
+        r_is_p = matches_param(inputs, r, param);
+        l_int = parse_small_int_expr(inputs, l);
+        r_int = parse_small_int_expr(inputs, r);
+        match bn.op {
+          #add -> if l_is_p {
+            match r_int { #none -> #none, k -> #intLinear(terms: [IntTerm(coord: 0, coeff: 1)], offset: k) }
+          } else if r_is_p {
+            match l_int { #none -> #none, k -> #intLinear(terms: [IntTerm(coord: 0, coeff: 1)], offset: k) }
+          } else { #none },
+          #sub -> if l_is_p {
+            match r_int {
+              #none -> #none,
+              k -> #intLinear(terms: [IntTerm(coord: 0, coeff: 1)], offset: 0 - k),
+            }
+          } else if r_is_p {
+            match l_int { #none -> #none, k -> #intLinear(terms: [IntTerm(coord: 0, coeff: -1)], offset: k) }
+          } else { #none },
+          #mul -> if l_is_p {
+            match r_int {
+              #none -> #none,
+              k -> if k == 0 then #constInt(n: 0) else #intLinear(
+                terms: [IntTerm(coord: 0, coeff: k)],
+                offset: 0,
+              ),
+            }
+          } else if r_is_p {
+            match l_int {
+              #none -> #none,
+              k -> if k == 0 then #constInt(n: 0) else #intLinear(
+                terms: [IntTerm(coord: 0, coeff: k)],
+                offset: 0,
+              ),
+            }
+          } else { #none },
+          #intDiv -> if l_is_p {
+            match r_int {
+              #none -> #none,
+              d -> if d > 0 then #divExpr(inner: #coord(c: 0), divisor: d) else #none,
+            }
+          } else { #none },
+          #pow -> if l_is_p {
+            match r_int { #none -> #none, e -> if e >= 0 then #intPow(coord: 0, exp: e) else #none }
+          } else { #none },
+          _ -> #none,
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Extracts a direct algebraic key over coordinate `0` and verifies monotonicity.
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [arena]: Semantic type arena.
+/// - [param]: Root parameter reference.
+/// - [body]: Lambda body expression.
+/// - [elem_ty]: Element semantic type.
+///
+/// ## Returns
+/// [ExtractedOrderKey] or `#none`.
+extract_direct_algebra_key(
+  inputs: OrderCheckInputs,
+  arena: TypeArena,
+  param: ParamRef,
+  body: ExprId,
+  elem_ty: TypeId,
+) -> ExtractedOrderKey | #none = if contains_control_or_discarded_stmt(inputs.ast, body) { #none } else {
+  dom = type_to_key_domain(arena, elem_ty);
+  is_num = match dom { #intDom(_) -> true, #ratDom(_) -> true, _ -> false };
+  if !is_num { extract_pure_literal_const_key(inputs, body) } else {
+    match fold_direct_param_algebra(inputs, param, body) {
+      #none -> extract_pure_literal_const_key(inputs, body),
+      kexpr -> match canonicalize_key_expr(kexpr, "id", inputs.interner) {
+        #none -> #none,
+        canon -> {
+          w_opt: InjectivityWitness | #none = match check_injective(kexpr, [dom]) {
+            #proven(w) -> w,
+            _ -> #none,
+          };
+          mono = classify_key_expr_monotonicity(kexpr, dom, w_opt);
+          df: (OrderKeyId, Monotonicity) | #none = if monotonicity_is_monotone(mono) {
+            (order_key_identity(), mono)
+          } else { #none };
+          ExtractedOrderKey(
+            key_id: order_key_from_canonical(canon),
+            derived_from: df,
+            position_dependent: false,
+            is_first_param_proj: false,
+          )
+        },
+      },
+    }
+  }
+};
+
+/// Extracts a field-projected algebraic key (`e.ts div 60`, `-e.score`) and verifies monotonicity.
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [arena]: Semantic type arena.
+/// - [param]: Root parameter reference.
+/// - [body]: Lambda body expression.
+/// - [elem_ty]: Element semantic type.
+///
+/// ## Returns
+/// `(next_arena, ExtractedOrderKey | #none)` pair.
+extract_field_algebra_key(
+  inputs: OrderCheckInputs,
+  arena: TypeArena,
+  param: ParamRef,
+  body: ExprId,
+  elem_ty: TypeId,
+) -> (TypeArena, ExtractedOrderKey | #none) = if contains_control_or_discarded_stmt(inputs.ast, body) {
+  (arena, #none)
+} else {
+  match fold_field_algebra(inputs, param, body) {
+    #none -> (arena, #none),
+    pair -> {
+      base_key = order_key_field_path(pair[0]);
+      kexpr = pair[1];
+      (ar1, fty_opt) = resolve_field_path_type(arena, inputs.interner, elem_ty, pair[0]);
+      fty = match fty_opt { #none -> ar1.any, t -> t };
+      dom = type_to_key_domain(ar1, fty);
+      is_num = match dom { #intDom(_) -> true, #ratDom(_) -> true, _ -> false };
+      if !is_num { (ar1, #none) } else {
+        w_opt: InjectivityWitness | #none = match check_injective(kexpr, [dom]) {
+          #proven(w) -> w,
+          _ -> #none,
+        };
+        mono = classify_key_expr_monotonicity(kexpr, dom, w_opt);
+        match canonicalize_key_expr(kexpr, base_key.canonical, inputs.interner) {
+          #none -> (ar1, #none),
+          canon -> {
+            df: (OrderKeyId, Monotonicity) | #none = if monotonicity_is_monotone(mono) {
+              (base_key, mono)
+            } else { #none };
+            (
+              ar1,
+              ExtractedOrderKey(
+                key_id: order_key_from_canonical(canon),
+                derived_from: df,
+                position_dependent: false,
+                is_first_param_proj: false,
+              ),
+            )
+          },
+        }
+      }
+    },
+  }
+};
+
+/// Iterative work step for `extract_tuple_key`.
+///
+/// ## Variants
+/// - [#eval(ExprId)]: Evaluate tuple sub-expression.
+/// - [#join(int)]: Combine top `n` keys into a composite tuple key.
+type TupleKeyStep = #eval(ExprId) | #join(int);

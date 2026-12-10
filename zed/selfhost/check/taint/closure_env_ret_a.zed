@@ -1,0 +1,401 @@
+//! Returned-closure environment forwarding (`record_returned_closure_env`), curried callee-env forwarding,
+//! omitted struct-default closure attachment, and non-sanitizer callee finalization.
+//!
+//! Mirrors: crates/zed-check/src/taint/closure_env_ret.rs
+
+import check.shared_s1.arr.{s1_contains_int};
+
+import check.taint.closure_env_a.{closure_captures_owner, returns_capturing_closure};
+
+import check.taint.closure_env_map.{
+  ClosureEnvMap,
+  ParamFnCall,
+  cenv_attach_expr_field,
+  cenv_merge_expr,
+  cenv_push_expr_binding,
+  closure_env_map_is_empty,
+};
+
+import check.taint.dispatch_work.{dispatch_param_fn_call};
+
+import check.taint.dispatch_work_a.{DispatchCtx};
+
+import check.taint.env_arena.{arena_filter_excluded, arena_instantiate};
+
+import check.taint.env_arena_a.{
+  ClosureEnvArena,
+  EnvId,
+  SlotSetId,
+  arena_alloc_env,
+  arena_get_slots,
+  arena_single_direct,
+  env_id_empty,
+  env_id_is_empty,
+  mapped_arg_slot_plain,
+  path_closure_env_empty,
+};
+
+import check.taint.env_arena_b.{arena_merge_opt, arena_project, path_closure_env_attach_under_path};
+
+import check.taint.param_flow_a.{FnParamRetFlow};
+
+import check.taint.path_map_a.{PathIntEntry};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{TaintSummary, sentinel_param_taint_info, struct_field_key};
+
+import check.taint.sink_unresolved_b.{build_mapped_slots};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_join};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Carries the closure environment of a called closure onto its returned closures (currying).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee_nid]: Callee node index.
+/// - [callee_env]: Environment on the callee expression.
+/// - [closure_envs]: Active closure environment map.
+///
+/// ## Returns
+/// `(next_b, next_closure_envs)` pair.
+local carry_curried_callee_env(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee_nid: int,
+  callee_env: EnvId,
+  closure_envs: ClosureEnvMap,
+) -> (TaintBuilder, ClosureEnvMap) {
+  fns0 = b.flows.fn_ret_fns.get(callee_nid) else #notFound -> [];
+  (ce1, ar1) = if fns0.len > 0 { cenv_merge_expr(closure_envs, b.env_arena, call_eid, callee_env) } else {
+    (closure_envs, b.env_arena)
+  };
+  match b.flows.fn_ret_field_fns.get(callee_nid) {
+    #notFound -> (b with { env_arena = ar1 }, ce1),
+    ff -> {
+      run = loop i {
+        initial .cm = ce1;
+        initial .ar = ar1;
+        while i < ff.entries.len;
+        e = ff.entries[i] else #outOfBounds -> PathIntEntry(path: [], vals: []);
+        if e.vals.len > 0 {
+          (c2, a2) = cenv_attach_expr_field(cm, ar, call_eid, e.path, callee_env);
+          cm' = c2;
+          ar' = a2;
+        };
+      };
+      (b with { env_arena = run.ar }, run.cm)
+    },
+  }
+}
+
+/// Attaches direct and field-projected capturing-closure bindings onto [call_eid].
+///
+/// ## Params
+/// - [b1]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee_nid]: Callee node index.
+/// - [slots_id]: Mapped call-site slot set.
+/// - [ret_lams]: Capturing lambdas returned by [callee_nid].
+/// - [cm0]: Current closure env map.
+/// - [ar0]: Current env arena.
+///
+/// ## Returns
+/// `(next_b, next_closure_envs)` pair.
+local attach_returned_closure_bindings(
+  b1: TaintBuilder,
+  call_eid: ExprId,
+  callee_nid: int,
+  slots_id: SlotSetId,
+  ret_lams: [int],
+  cm0: ClosureEnvMap,
+  ar0: ClosureEnvArena,
+) -> (TaintBuilder, ClosureEnvMap) {
+  dir_fns: [int] = b1.flows.fn_ret_fns.get(callee_nid) else #notFound -> [];
+  direct_has = loop i {
+    initial .hit = false;
+    while i < dir_fns.len && !hit;
+    if s1_contains_int(ret_lams, dir_fns[i] else #outOfBounds -> -1) {
+      hit' = true;
+    };
+  }.hit;
+  (ce2, ar2) = if direct_has { cenv_push_expr_binding(cm0, ar0, call_eid, callee_nid, slots_id) } else {
+    (cm0, ar0)
+  };
+  def_ie: PathIntEntry = PathIntEntry(path: [], vals: []);
+  match b1.flows.fn_ret_field_fns.get(callee_nid) {
+    #notFound -> (b1 with { env_arena = ar2 }, ce2),
+    ff -> {
+      paths = loop i {
+        initial .ps: [[SymId]] = [];
+        while i < ff.entries.len;
+        e = ff.entries[i] else #outOfBounds -> def_ie;
+        has_cap = loop j {
+          initial .h = false;
+          while j < e.vals.len && !h;
+          if s1_contains_int(ret_lams, e.vals[j] else #outOfBounds -> -1) {
+            h' = true;
+          };
+        }.h;
+        if has_cap {
+          ps' = ps.push(e.path);
+        };
+      }.ps;
+      if paths.len == 0 { (b1 with { env_arena = ar2 }, ce2) } else {
+        (ar3, child) = arena_single_direct(ar2, callee_nid, slots_id);
+        att = loop k {
+          initial .cm = ce2;
+          initial .ar = ar3;
+          while k < paths.len;
+          (cx, ax) = cenv_attach_expr_field(cm, ar, call_eid, paths[k] else #outOfBounds -> [], child);
+          cm' = cx;
+          ar' = ax;
+        };
+        (b1 with { env_arena = att.ar }, att.cm)
+      }
+    },
+  }
+}
+
+/// Applies parameter-return closure env flows [pflows] from [slots_id] onto [call_eid].
+///
+/// ## Params
+/// - [ce1]: Closure environment map.
+/// - [ar1]: Closure environment arena.
+/// - [call_eid]: Call expression handle.
+/// - [slots_id]: Mapped call-site slot set.
+/// - [pflows]: Return parameter flow specs.
+///
+/// ## Returns
+/// `(next_ce, next_arena)` pair.
+local apply_pflow_closure_envs(
+  ce1: ClosureEnvMap,
+  ar1: ClosureEnvArena,
+  call_eid: ExprId,
+  slots_id: SlotSetId,
+  pflows: [FnParamRetFlow],
+) -> (ClosureEnvMap, ClosureEnvArena) {
+  sl = arena_get_slots(ar1, slots_id);
+  def_rf: FnParamRetFlow = FnParamRetFlow(dst_path: [], param_idx: -1, src_path: [], excluded_paths: []);
+  def_sl = mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic());
+  step = loop i {
+    initial .cm = ce1;
+    initial .ar = ar1;
+    while i < pflows.len;
+    rf = pflows[i] else #outOfBounds -> def_rf;
+    if rf.param_idx >= 0 && rf.param_idx < sl.len {
+      slot = sl[rf.param_idx] else #outOfBounds -> def_sl;
+      (c2, a2) = match slot.carried_env {
+        #none -> (cm, ar),
+        sce -> {
+          (ax, proj) = arena_project(ar, sce, slot.src_path.concat(rf.src_path));
+          (ay, filt) = arena_filter_excluded(ax, proj, rf.excluded_paths);
+          cenv_attach_expr_field(cm, ay, call_eid, rf.dst_path, filt)
+        },
+      };
+      cm' = c2;
+      ar' = a2;
+    };
+  };
+  (step.cm, step.ar)
+}
+
+/// Records any returned closure environment produced by calling [callee_nid] at [call_eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee_nid]: Callee node index.
+/// - [callee_expr]: Optional callee expression.
+/// - [receiver_expr]: Optional receiver expression.
+/// - [args]: Call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: Indirect by-index call mode.
+/// - [recv_span]: Receiver span.
+/// - [summaries]: Converged callable summaries.
+/// - [closure_envs]: Active closure environment map.
+///
+/// ## Returns
+/// `(next_b, next_closure_envs)` pair.
+record_returned_closure_env(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee_nid: int,
+  callee_expr: ExprId | #none,
+  receiver_expr: ExprId | #none,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  summaries: [TaintSummary],
+  closure_envs: ClosureEnvMap,
+) -> (TaintBuilder, ClosureEnvMap) {
+  (b0, ce0) = match callee_expr {
+    #none -> (b, closure_envs),
+    e -> match closure_envs.expr_env.get(e) {
+      #notFound -> (b, closure_envs),
+      cid -> if !env_id_is_empty(cid) {
+        carry_curried_callee_env(b, call_eid, callee_nid, cid, closure_envs)
+      } else { (b, closure_envs) },
+    },
+  };
+  ret_lams = returns_capturing_closure(b0, callee_nid);
+  stored_env = b0.node_ret_closure_env[callee_nid] else #outOfBounds -> env_id_empty();
+  has_stored = !env_id_is_empty(stored_env);
+  meta = taint_builder_node(b0, callee_nid);
+  has_def_env = loop i {
+    initial .hit = false;
+    while i < meta.params.len && !hit;
+    p = meta.params[i] else #outOfBounds -> sentinel_param_taint_info();
+    hit' = match p.default_nid {
+      #none -> false,
+      dnid -> !env_id_is_empty(b0.node_ret_closure_env[dnid] else #outOfBounds -> env_id_empty()),
+    };
+  }.hit;
+  pflows = b0.flows.fn_ret_param_flows.get(callee_nid) else #notFound -> [];
+  has_pflow = (!closure_env_map_is_empty(ce0) || has_def_env) && pflows.len > 0;
+  if ret_lams.len == 0 && !has_stored && !has_pflow { (b0, ce0) } else {
+    (b1, slots_id, _) = build_mapped_slots(
+      b0,
+      callee_nid,
+      call_eid,
+      receiver_expr,
+      args,
+      arg_vals,
+      param_offset,
+      positional,
+      recv_span,
+      summaries,
+      ce0,
+    );
+    (ce1, ar1) = if has_stored {
+      (ax, inst) = arena_instantiate(b1.env_arena, stored_env, slots_id);
+      cenv_merge_expr(ce0, ax, call_eid, inst)
+    } else { (ce0, b1.env_arena) };
+    (ce2, ar2) = if has_pflow then apply_pflow_closure_envs(ce1, ar1, call_eid, slots_id, pflows) else (
+      ce1,
+      ar1,
+    );
+    if ret_lams.len == 0 { (b1 with { env_arena = ar2 }, ce2) } else {
+      attach_returned_closure_bindings(b1, call_eid, callee_nid, slots_id, ret_lams, ce2, ar2)
+    }
+  }
+}
+
+/// Dispatches recorded parameter calls inside an omitted struct default node [dnid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [dnid]: Struct default node index.
+/// - [prev_slots]: Preceding struct field slots handle.
+/// - [ctx]: Dispatch context.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, joined_taint, next_violations)` triple.
+dispatch_struct_default_calls(
+  b: TaintBuilder,
+  dnid: int,
+  prev_slots: SlotSetId,
+  ctx: DispatchCtx,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  dcalls: [ParamFnCall] = b.node_param_fn_calls[dnid] else #outOfBounds -> [];
+  def_call: ParamFnCall = ParamFnCall(fn_param: 0, field_path: [], args: [], chained_args: []);
+  run = loop i {
+    initial .cur = b;
+    initial .out = taint_val_clean();
+    initial .vs = violations;
+    while i < dcalls.len;
+    call = dcalls[i] else #outOfBounds -> def_call;
+    (c2, tv, v2) = dispatch_param_fn_call(cur, call, prev_slots, true, ctx, vs);
+    cur' = c2;
+    out' = taint_val_join(out, tv);
+    vs' = v2;
+  };
+  (run.cur, run.out, run.vs)
+}
+
+/// Builds the closure environment produced by an omitted struct-field default.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [origin_decl]: Owner struct `DeclId`.
+/// - [origin_field]: Owner field symbol.
+/// - [dnid]: Default node index.
+/// - [prev_slots]: Preceding field slots handle.
+/// - [base_env]: Optional instantiated return env.
+///
+/// ## Returns
+/// `(next_b, EnvId | #none)` pair.
+collect_struct_default_closure_env(
+  b: TaintBuilder,
+  origin_decl: DeclId,
+  origin_field: SymId,
+  dnid: int,
+  prev_slots: SlotSetId,
+  base_env: EnvId | #none,
+) -> (TaintBuilder, EnvId | #none) {
+  ok = struct_field_key(origin_decl, origin_field);
+  dfns: [int] = b.flows.struct_default_fns.get(ok) else #notFound -> [];
+  has_dir = loop i {
+    initial .h = false;
+    while i < dfns.len && !h;
+    if closure_captures_owner(b, dfns[i] else #outOfBounds -> -1, dnid) {
+      h' = true;
+    };
+  }.h;
+  (ar1, bid_opt, fenv1) = if has_dir {
+    (ax, bid) = arena_single_direct(b.env_arena, dnid, prev_slots);
+    (ay, fe) = arena_merge_opt(ax, base_env, bid);
+    (ay, bid, fe)
+  } else { (b.env_arena, #none, base_env) };
+  def_ie: PathIntEntry = PathIntEntry(path: [], vals: []);
+  match b.flows.struct_default_field_fns.get(ok) {
+    #notFound -> (b with { env_arena = ar1 }, fenv1),
+    ff -> {
+      subs = loop i {
+        initial .ps: [[SymId]] = [];
+        while i < ff.entries.len;
+        e = ff.entries[i] else #outOfBounds -> def_ie;
+        cap = loop j {
+          initial .h = false;
+          while j < e.vals.len && !h;
+          if closure_captures_owner(b, e.vals[j] else #outOfBounds -> -1, dnid) {
+            h' = true;
+          };
+        }.h;
+        if cap {
+          ps' = ps.push(e.path);
+        };
+      }.ps;
+      if subs.len == 0 { (b with { env_arena = ar1 }, fenv1) } else {
+        (ar2, bid) = match bid_opt { #none -> arena_single_direct(ar1, dnid, prev_slots), x -> (ar1, x) };
+        nest = loop k {
+          initial .ar = ar2;
+          initial .acc = path_closure_env_empty();
+          while k < subs.len;
+          (ax, acx, _) = path_closure_env_attach_under_path(ar, acc, subs[k] else #outOfBounds -> [], bid);
+          ar' = ax;
+          acc' = acx;
+        };
+        (ar3, nid) = arena_alloc_env(nest.ar, nest.acc);
+        (ar4, fenv2) = arena_merge_opt(ar3, fenv1, nid);
+        (b with { env_arena = ar4 }, fenv2)
+      }
+    },
+  }
+}

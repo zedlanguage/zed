@@ -1,0 +1,428 @@
+//! Expression scheduling helpers for iterative precision-contamination evaluation (`inexact`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/eval_expr.rs
+
+import check.inexact.ast_parse.{expr_float_kind, is_float_literal_exact, type_float_kind};
+
+import check.inexact.ast_parse_a.{parse_precision_facet_args, precision_from_annots};
+
+import check.inexact.eval_finish_a.{emit_invalid_bounds};
+
+import check.inexact.eval_stmt.{eval_block_sched};
+
+import check.inexact.eval_stmt_a.{
+  ArgSpec,
+  EvalState,
+  eval_display_sched,
+  eval_for_sched,
+  eval_interp_sched,
+  eval_loop_sched,
+  eval_par_bool_sched,
+  eval_record_sched,
+  eval_with_sched,
+  record_expr_val,
+};
+
+import check.inexact.lattice.{PrecisionTable};
+
+import check.inexact.lattice_a.{PrecisionLevel, origin_arena_push_site, precision_is_inexact};
+
+import check.inexact.transfer_a.{TransferCtx, ValInfo, val_info_exact};
+
+import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
+
+import check.shared_s1.typed_ctx.{PunSite, resolved_expr_lookup, typed_def_ty};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId};
+
+/// Pushes call argument evaluation or pun steps onto [st.stack] in reverse order.
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [eid]: Call expression handle.
+/// - [args]: Call argument list.
+///
+/// ## Returns
+/// Updated `EvalState`.
+local push_call_args(st: EvalState, eid: ExprId, args: [CallArg]) -> EvalState {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  s1 = loop {
+    initial i = args.len - 1;
+    initial .out = st.stack;
+    while i >= 0;
+    a = args[i] else #outOfBounds -> def_a;
+    out' = match a.value {
+      #none -> {
+        fsym = match a.label { #none -> 0, s -> s.raw };
+        out.push(#evalPun(a.label, PunSite(owner_expr: eid, field_sym: fsym), a.span))
+      },
+      aid -> out.push(#eval(aid)),
+    };
+    i' = i - 1;
+  }.out;
+  st with { stack = s1 }
+}
+
+/// Converts surface `[CallArg]` into `[ArgSpec]`.
+///
+/// ## Params
+/// - [args]: Call argument slice.
+///
+/// ## Returns
+/// Parallel `[ArgSpec]` array.
+local to_arg_specs(args: [CallArg]) -> [ArgSpec] {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  loop i {
+    initial .out: [ArgSpec] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    out' = out.push(ArgSpec(label: a.label, expr_id: a.value));
+  }.out
+}
+
+/// Evaluates a float literal token, marking non-exact binary representations `#ieee`.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [eid]: Literal expression handle.
+/// - [sym]: Lexeme symbol.
+/// - [span]: Literal span.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+local eval_float_lit(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  st: EvalState,
+  eid: ExprId,
+  sym: SymId,
+  span: Span,
+) -> (PrecisionTable, EvalState) {
+  raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+  if !is_float_literal_exact(raw) {
+    (origs, oid) = origin_arena_push_site(table.origins, #inexactFloatLiteral, span, #ieee, raw, #none);
+    v = ValInfo(level: #ieee, origin: oid, rounded_from_inexact: false, is_float: true, param_mask: 0);
+    record_expr_val(table with { origins = origs }, st, eid, v)
+  } else { record_expr_val(table, st, eid, val_info_exact(true)) }
+}
+
+/// Evaluates an identifier reference from locals or resolved top-level definitions.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [eid]: Name expression handle.
+/// - [sym]: Identifier symbol.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+local eval_name(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  st: EvalState,
+  eid: ExprId,
+  sym: SymId,
+  span: Span,
+) -> (PrecisionTable, EvalState) = match st.locals.get(sym.raw) {
+  #notFound -> match resolved_expr_lookup(ctx.resolved, eid) {
+    #resSingle(did) -> {
+      is_f = match expr_float_kind(ctx.ast, ctx.typed, eid, ctx.interner) { #none -> false, _ -> true }
+        || match typed_def_ty(ctx.typed, did) {
+          #none -> false,
+          tid -> match type_float_kind(ctx.typed, tid) { #none -> false, _ -> true },
+        };
+      lvl: PrecisionLevel = match table.def_precision.get(did.raw) {
+        #notFound -> if is_f then #ieee else #exact,
+        l -> l,
+      };
+      if precision_is_inexact(lvl) {
+        nm = match interner_resolve(ctx.interner, sym) { #none -> "binding", s -> s };
+        (origs, oid) = origin_arena_push_site(table.origins, #callReturn, span, lvl, nm, #none);
+        v = ValInfo(level: lvl, origin: oid, rounded_from_inexact: false, is_float: is_f, param_mask: 0);
+        record_expr_val(table with { origins = origs }, st, eid, v)
+      } else {
+        v = ValInfo(level: lvl, origin: #none, rounded_from_inexact: false, is_float: is_f, param_mask: 0);
+        record_expr_val(table, st, eid, v)
+      }
+    },
+    _ -> {
+      is_f = match expr_float_kind(ctx.ast, ctx.typed, eid, ctx.interner) { #none -> false, _ -> true };
+      record_expr_val(table, st, eid, val_info_exact(is_f))
+    },
+  },
+  local_v -> record_expr_val(table, st, eid, local_v),
+};
+
+/// Schedules composite expressions (fields, facets, indexing, displays, loops, lambdas).
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [dead]: Dead branch table.
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [eid]: Expression handle.
+/// - [expr]: Expression node.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`.
+local eval_expr_composite(
+  ctx: TransferCtx,
+  dead: DeadBranchTable,
+  table: PrecisionTable,
+  st: EvalState,
+  eid: ExprId,
+  expr: Expr,
+) -> (PrecisionTable, EvalState) = match expr {
+  #field(f) -> (table, st with { stack = st.stack.push(#finishPassThrough(eid)).push(#eval(f.receiver)) }),
+  #safeField(f) -> (
+    table,
+    st with { stack = st.stack.push(#finishPassThrough(eid)).push(#eval(f.receiver)) },
+  ),
+  #readFacet(rf) -> {
+    fnm = match interner_resolve(ctx.interner, rf.facet) { #none -> "", s -> s };
+    if fnm == "inexact" || fnm == "precision" || fnm == "units" {
+      (t1, st1) = record_expr_val(table, st, eid, val_info_exact(false));
+      (t1, st1 with { stack = st1.stack.push(#discard).push(#eval(rf.receiver)) })
+    } else { (table, st with { stack = st.stack.push(#finishPassThrough(eid)).push(#eval(rf.receiver)) }) }
+  },
+  #range(r) -> {
+    cnt = match r.end { #none -> 1, _ -> 2 };
+    s1 = st.stack.push(#finishJoin(eid, cnt));
+    s2 = match r.end { #none -> s1, e -> s1.push(#eval(e)) };
+    (table, st with { stack = s2.push(#eval(r.start)) })
+  },
+  #withFacet(wf) -> {
+    parsed = parse_precision_facet_args(ctx.ast, ctx.interner, wf.facet, wf.args);
+    t1 = emit_invalid_bounds(ctx, table, parsed.invalid_bounds);
+    (
+      t1,
+      st with { stack = st.stack.push(#finishWithFacet(eid, wf.facet, parsed.level)).push(#eval(wf.base)) },
+    )
+  },
+  #annotated(a) -> {
+    parsed = precision_from_annots(ctx.ast, ctx.interner, a.annots);
+    t1 = emit_invalid_bounds(ctx, table, parsed.invalid_bounds);
+    (t1, st with { stack = st.stack.push(#finishAnnotated(eid, parsed.level)).push(#eval(a.expr)) })
+  },
+  #index(ix) -> (
+    table,
+    st with { stack = st.stack.push(#finishIndex(eid)).push(#eval(ix.index)).push(#eval(ix.receiver)) },
+  ),
+  #display(disp) -> eval_display_sched(table, st, eid, disp),
+  #tuple(xs) -> {
+    s1 = loop {
+      initial i = xs.len - 1;
+      initial .out = st.stack.push(#finishJoin(eid, xs.len));
+      while i >= 0;
+      out' = out.push(#eval(xs[i] else #outOfBounds -> 0));
+      i' = i - 1;
+    }.out;
+    (table, st with { stack = s1 })
+  },
+  #array(xs) -> {
+    s1 = loop {
+      initial i = xs.len - 1;
+      initial .out = st.stack.push(#finishJoin(eid, xs.len));
+      while i >= 0;
+      out' = out.push(#eval(xs[i] else #outOfBounds -> 0));
+      i' = i - 1;
+    }.out;
+    (table, st with { stack = s1 })
+  },
+  #record(fs) -> (table, eval_record_sched(st, eid, fs)),
+  #with(wx) -> (table, eval_with_sched(st, eid, wx.base, wx.updates)),
+  #parBool(pb) -> (table, eval_par_bool_sched(dead, st, eid, pb.operands)),
+  #for(fx) -> (table, eval_for_sched(st, eid, fx.gens, fx.guard, fx.body)),
+  #loop(lx) -> (table, eval_loop_sched(st, eid, lx.step_var, lx.body)),
+  #lambda(l) -> (
+    table,
+    st with {
+      stack = st.stack.push(#finishLambda(eid, st.undo.len)).push(#eval(l.body)).push(#enterLambda(l.params)),
+    },
+  ),
+  #stringInterp(si) -> (table, eval_interp_sched(st, eid, si.parts)),
+  _ -> record_expr_val(table, st, eid, val_info_exact(false)),
+};
+
+///
+/// ## Params
+/// - [dead]: Dead-branch table.
+/// - [table]: Precision table.
+/// - [st]: Evaluation state.
+/// - [eid]: Expression handle.
+/// - [expr]: Control-flow expression node.
+///
+/// ## Returns
+/// `(PrecisionTable, EvalState)` pair.
+local eval_ctrl_sched(
+  dead: DeadBranchTable,
+  table: PrecisionTable,
+  st: EvalState,
+  eid: ExprId,
+  expr: Expr,
+) -> (PrecisionTable, EvalState) = match expr {
+  #if(ix) -> {
+    l0: [ExprId] = [];
+    l1 = if !dead_branch_is_dead(dead, ix.then_branch) then l0.push(ix.then_branch) else l0;
+    live = match ix.else_branch {
+      #none -> l1,
+      eb -> if !dead_branch_is_dead(dead, eb) then l1.push(eb) else l1,
+    };
+    s1 = loop {
+      initial i = live.len - 1;
+      initial .out = st.stack.push(#finishJoin(eid, live.len));
+      while i >= 0;
+      out' = out.push(#eval(live[i] else #outOfBounds -> 0));
+      i' = i - 1;
+    }.out;
+    (table, st with { stack = s1.push(#discard).push(#eval(ix.cond)) })
+  },
+  #match(mx) -> {
+    def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    live = loop i {
+      initial .out: [(ExprId | #none, ExprId)] = [];
+      while i < mx.arms.len;
+      a = mx.arms[i] else #outOfBounds -> def_ma;
+      if !dead_branch_is_dead(dead, a.body) {
+        g_opt: ExprId | #none = match a.guard {
+          #none -> #none,
+          g -> if dead_branch_is_dead(dead, g) then #none else g,
+        };
+        out' = out.push((g_opt, a.body));
+      };
+    }.out;
+    s1 = loop {
+      initial i = live.len - 1;
+      initial .out = st.stack.push(#finishJoin(eid, live.len));
+      while i >= 0;
+      pair = live[i] else #outOfBounds -> (#none, 0);
+      o1 = out.push(#eval(pair[1]));
+      out' = match pair[0] { #none -> o1, g -> o1.push(#discard).push(#eval(g)) };
+      i' = i - 1;
+    }.out;
+    (table, st with { stack = s1.push(#discard).push(#eval(mx.scrutinee)) })
+  },
+  #else(ex) -> {
+    def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
+    live = loop i {
+      initial .out: [ExprId] = [ex.expr];
+      while i < ex.arms.len;
+      a = ex.arms[i] else #outOfBounds -> def_ea;
+      if !dead_branch_is_dead(dead, a.body) {
+        out' = out.push(a.body);
+      };
+    }.out;
+    s1 = loop {
+      initial i = live.len - 1;
+      initial .out = st.stack.push(#finishJoin(eid, live.len));
+      while i >= 0;
+      out' = out.push(#eval(live[i] else #outOfBounds -> 0));
+      i' = i - 1;
+    }.out;
+    (table, st with { stack = s1 })
+  },
+  _ -> (table, st),
+};
+
+/// Dispatches one AST expression onto [st]'s worklist stack, excluding dead branches per [dead].
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [dead]: Dead branch table.
+/// - [table]: Precision table.
+/// - [st]: Evaluator state.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_state)`. Schedules `if`, `match`, or `else` control-flow branches onto
+/// `st.stack`.
+eval_expr_step(
+  ctx: TransferCtx,
+  dead: DeadBranchTable,
+  table: PrecisionTable,
+  st: EvalState,
+  eid: ExprId,
+) -> (PrecisionTable, EvalState) = if dead_branch_is_dead(dead, eid) {
+  (table, st with { vals = st.vals.push(val_info_exact(false)) })
+} else {
+  sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ctx.ast, eid) {
+    #none -> (table, st with { vals = st.vals.push(val_info_exact(false)) }),
+    #float(sym) -> eval_float_lit(ctx, table, st, eid, sym, sp),
+    #name(sym) -> eval_name(ctx, table, st, eid, sym, sp),
+    #this -> {
+      v = match st.this_val { #none -> val_info_exact(false), tv -> tv };
+      record_expr_val(table, st, eid, v)
+    },
+    #unary(u) -> (table, st with { stack = st.stack.push(#finishUnary(eid, u.op)).push(#eval(u.operand)) }),
+    #binary(b) -> if (b.op == #and || b.op == #or) && dead_branch_is_dead(dead, b.rhs) {
+      (table, st with { stack = st.stack.push(#finishShortCircuit(eid)).push(#eval(b.lhs)) })
+    } else {
+      (
+        table,
+        st with {
+          stack = st.stack.push(#finishBinary(eid, b.op, b.lhs, b.rhs)).push(#eval(b.rhs)).push(#eval(b.lhs)),
+        },
+      )
+    },
+    #is(ix) -> (table, st with { stack = st.stack.push(#finishIs(eid)).push(#eval(ix.expr)) }),
+    #if(ix) -> eval_ctrl_sched(dead, table, st, eid, #if(ix)),
+    #match(mx) -> eval_ctrl_sched(dead, table, st, eid, #match(mx)),
+    #else(ex) -> eval_ctrl_sched(dead, table, st, eid, #else(ex)),
+    #call(c) -> {
+      st1 = push_call_args(
+        st with { stack = st.stack.push(#finishCall(eid, c.callee, to_arg_specs(c.args))) },
+        eid,
+        c.args,
+      );
+      walk_c = match arena_expr(ctx.ast, c.callee) { #name(_) -> false, #atom(_) -> false, _ -> true };
+      st2 = if walk_c then st1 with { stack = st1.stack.push(#discard).push(#eval(c.callee)) } else st1;
+      (table, st2)
+    },
+    #infixCall(ic) -> (
+      table,
+      st with {
+        stack = st.stack
+          .push(#finishInfixCall(eid, ic.op, ic.lhs, ic.rhs))
+          .push(#eval(ic.rhs))
+          .push(#eval(ic.lhs)),
+      },
+    ),
+    #methodCall(mc) -> {
+      st1 = push_call_args(
+        st with {
+          stack = st.stack.push(#finishMethodCall(eid, mc.method, mc.receiver, to_arg_specs(mc.args))),
+        },
+        eid,
+        mc.args,
+      );
+      (table, st1 with { stack = st1.stack.push(#eval(mc.receiver)) })
+    },
+    #mutMethodCall(mc) -> {
+      st1 = push_call_args(
+        st with {
+          stack = st.stack.push(#finishMethodCall(eid, mc.method, mc.receiver, to_arg_specs(mc.args))),
+        },
+        eid,
+        mc.args,
+      );
+      (table, st1 with { stack = st1.stack.push(#eval(mc.receiver)) })
+    },
+    #block(blk) -> (table, eval_block_sched(ctx, st, eid, blk.stmts, blk.tail, sp)),
+    other -> eval_expr_composite(ctx, dead, table, st, eid, other),
+  }
+};

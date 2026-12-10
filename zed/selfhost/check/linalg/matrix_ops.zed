@@ -1,0 +1,167 @@
+//! Matrix operator checking (`transpose`, `trace`, `det`, `cholesky`, `solve`, `inv`) combining dependent
+//! squareness unification, physical unit algebra, scalar carrier validation, and structured matrix dispatch
+//! (`R6-02a/linalg-ops`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/linalg/matrix_ops.rs
+
+import check.linalg.contraction_a.{CheckedLinalgResult};
+
+import check.linalg.dispatch.{plan_dispatch};
+
+import check.linalg.matrix_ops_a.{cholesky_level_units, unify_square_rank2};
+
+import check.linalg.structure.{StructuredMatrixKind, e_linalg_carrier_error, e_linalg_unit_mismatch};
+
+import check.tensor.ops.{check_tensor_inv, check_tensor_solve};
+
+import check.tensor.units_a.{TensorType, eval_unit_op, tensor_carrier_as_str, tensor_validate_level_units};
+
+import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.unify.{ShapeUnifier};
+
+import domains.units.ext_intern.{StringInterner};
+
+import span.types.{Span};
+
+/// Checks Cholesky factorization `cholesky(A)` (`A = L * L^T`).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [mat]: Matrix tensor type.
+/// - [mat_struct]: Matrix structure.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_cholesky(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  mat: TensorType,
+  mat_struct: StructuredMatrixKind,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = match tensor_validate_level_units(mat, span) {
+  #err(d) -> #err(d),
+  #ok -> {
+    ok_car = match mat.carrier {
+      #f64 -> true,
+      #f32 -> true,
+      #f16 -> true,
+      #bf16 -> true,
+      #complex -> true,
+      _ -> false,
+    };
+    if !ok_car {
+      #err(
+        diag_error(
+          e_linalg_carrier_error(),
+          span,
+          "`cholesky` requires a floating-point or complex scalar carrier, found `"
+            ++ tensor_carrier_as_str(mat.carrier)
+            ++ "`",
+        ),
+      )
+    } else {
+      match unify_square_rank2(unifier, mat, "cholesky", span) {
+        #err(d) -> #err(d),
+        #ok(sq_pair) -> match eval_unit_op(env, #sqrt, [mat.leaf_unit], span) {
+          #err(_) -> #err(
+            diag_error(
+              e_linalg_unit_mismatch(),
+              span,
+              "`cholesky` requires a unit admitting an exact square root, found `"
+                ++ unit_env_format_diag(env, mat.leaf_unit, interner)
+                ++ "`",
+            ),
+          ),
+          #ok(root_leaf) -> match cholesky_level_units(mat, span) {
+            #err(d) -> #err(d),
+            #ok(level_units) -> #ok(
+              (
+                sq_pair[0],
+                CheckedLinalgResult(
+                  tensor: TensorType(
+                    carrier: mat.carrier,
+                    shape: sq_pair[1],
+                    leaf_unit: root_leaf,
+                    level_units:,
+                  ),
+                  dispatch: plan_dispatch(#cholesky, mat_struct, #none, true),
+                ),
+              ),
+            ),
+          },
+        },
+      }
+    }
+  },
+};
+
+/// Checks linear solve `solve(A, b)` with structured dispatch and failure-atom elision.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Coefficient matrix `A`.
+/// - [rhs]: Right-hand side `b`.
+/// - [lhs_struct]: Structure of `A`.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_solve_op(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  lhs_struct: StructuredMatrixKind,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = match check_tensor_solve(
+  unifier,
+  env,
+  lhs,
+  rhs,
+  interner,
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok(res) -> #ok(
+    (res[0], CheckedLinalgResult(tensor: res[1], dispatch: plan_dispatch(#solve, lhs_struct, #none, true))),
+  ),
+};
+
+/// Checks matrix inverse `inv(A)` with structured dispatch and `closure_inv`.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [mat]: Matrix tensor type.
+/// - [mat_struct]: Matrix structure.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_inv_op(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  mat: TensorType,
+  mat_struct: StructuredMatrixKind,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = match check_tensor_inv(
+  unifier,
+  env,
+  mat,
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok(res) -> #ok(
+    (res[0], CheckedLinalgResult(tensor: res[1], dispatch: plan_dispatch(#inv, mat_struct, #none, true))),
+  ),
+};

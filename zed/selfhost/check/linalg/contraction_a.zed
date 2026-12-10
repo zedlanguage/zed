@@ -1,0 +1,384 @@
+//! Tensor contraction checking: batched `matmul`, `matvec`, `outer`, `dot`, Hurwitz 3D/7D `cross`, `norm2`,
+//! and `frobeniusNorm` (`R6-02a/linalg-ops`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/linalg/contraction.rs
+
+import check.linalg.dispatch.{LinalgDispatchPlan, plan_dispatch};
+
+import check.linalg.structure.{StructuredMatrixKind, e_linalg_carrier_error, e_linalg_shape_mismatch};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.tensor.ops_a.{check_tensor_matmul, shape_error_to_diag};
+
+import check.tensor.units.{check_contracted_level_units};
+
+import check.tensor.units_a.{
+  LevelUnitMap,
+  TensorCarrier,
+  TensorType,
+  tensor_carrier_as_str,
+  tensor_validate_level_units,
+  unit_mul,
+};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.shape_type.{
+  ShapeAxis,
+  opt_sym_none,
+  opt_sym_or,
+  shape_new,
+  shape_rank,
+  shape_validate_static_nonneg,
+};
+
+import domains.shapes.size_expr.{size_as_const, size_eq, size_from_int};
+
+import domains.shapes.unify.{ShapeUnifier, unifier_unify_size};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{Unit, unit_one};
+
+import span.types.{Span};
+
+/// Result of checking any linear-algebra operation: exact `TensorType` paired with `LinalgDispatchPlan`.
+///
+/// ## Fields
+/// - [tensor]: Checked result tensor type.
+/// - [dispatch]: Selected specialized kernel and complexity plan.
+struct CheckedLinalgResult { tensor: TensorType, dispatch: LinalgDispatchPlan }
+
+/// Verifies two tensor carriers match identically.
+///
+/// ## Params
+/// - [lhs]: Left carrier.
+/// - [rhs]: Right carrier.
+/// - [op_name]: Operation name.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+check_same_carrier(lhs: TensorCarrier, rhs: TensorCarrier, op_name: Utf8String, span: Span) -> #ok
+  | #err(DiagDoc) = if lhs == rhs { #ok } else {
+  #err(
+    diag_error(
+      e_linalg_carrier_error(),
+      span,
+      "`"
+        ++ op_name
+        ++ "` requires identical scalar carriers, found `"
+        ++ tensor_carrier_as_str(lhs)
+        ++ "` and `"
+        ++ tensor_carrier_as_str(rhs)
+        ++ "`",
+    ),
+  )
+};
+
+/// Unifies two aligned tensor axes, returning `(updated_unifier, unified_axis)`.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [axis_idx]: Zero-based axis index.
+/// - [a]: Left axis.
+/// - [b]: Right axis.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, ShapeAxis))` or `#err(DiagDoc)`.
+unify_axis_pair(unifier: ShapeUnifier, axis_idx: int, a: ShapeAxis, b: ShapeAxis, span: Span) -> #ok(
+  (ShapeUnifier, ShapeAxis),
+)
+  | #err(DiagDoc) {
+  u_res = if !size_eq(a.extent, b.extent) {
+    match unifier_unify_size(unifier, axis_idx, a.extent, b.extent) {
+      #ok(u1) -> #ok(u1),
+      #err(err) -> #err(shape_error_to_diag(err, span)),
+    }
+  } else { #ok(unifier) };
+  match u_res {
+    #err(d) -> #err(d),
+    #ok(u1) -> {
+      ext = match size_as_const(a.extent) { #none -> b.extent, _ -> a.extent };
+      #ok((u1, ShapeAxis(name: opt_sym_or(a.name, b.name), extent: ext)))
+    },
+  }
+}
+
+/// Merges two aligned batch-axis per-level unit maps elementwise.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [lhs_map]: Left optional level unit map.
+/// - [rhs_map]: Right optional level unit map.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LevelUnitMap | #none)` or `#err(DiagDoc)`.
+local merge_aligned_level_maps(
+  env: UnitCheckEnv,
+  lhs_map: LevelUnitMap | #none,
+  rhs_map: LevelUnitMap | #none,
+  span: Span,
+) -> #ok(LevelUnitMap | #none) | #err(DiagDoc) = match lhs_map {
+  #none -> match rhs_map { #none -> #ok(#none), r -> #ok(r) },
+  l -> match rhs_map {
+    #none -> #ok(l),
+    r -> {
+      res = loop i {
+        initial .acc: #ok([Unit]) | #err(DiagDoc) = #ok([]);
+        while i < l.key_units.len && match acc { #ok(_) -> true, #err(_) -> false };
+        lu = l.key_units[i] else #outOfBounds -> unit_one();
+        ru = r.key_units[i] else #outOfBounds -> unit_one();
+        acc' = match acc {
+          #err(d) -> #err(d),
+          #ok(xs) -> match unit_mul(env, lu, ru, span) { #err(d) -> #err(d), #ok(u) -> #ok(xs.push(u)) },
+        };
+      }.acc;
+      match res {
+        #err(d) -> #err(d),
+        #ok(ku) -> {
+          an = match l.axis_name { #none -> r.axis_name, n -> n };
+          #ok(LevelUnitMap(axis_name: an, key_units: ku))
+        },
+      }
+    },
+  },
+};
+
+/// Unifies and merges a batch prefix of length [batch_rank].
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left tensor.
+/// - [rhs]: Right tensor.
+/// - [batch_rank]: Number of leading batch axes.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, [ShapeAxis], [LevelUnitMap | #none]))` or `#err(DiagDoc)`.
+check_batch_prefix(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  batch_rank: int,
+  span: Span,
+) -> #ok((ShapeUnifier, [ShapeAxis], [LevelUnitMap | #none])) | #err(DiagDoc) {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  loop i {
+    initial .acc: #ok((ShapeUnifier, [ShapeAxis], [LevelUnitMap | #none])) | #err(DiagDoc) = #ok(
+      (unifier, [], []),
+    );
+    while i < batch_rank && match acc { #ok(_) -> true, #err(_) -> false };
+    la = lhs.shape.axes[i] else #outOfBounds -> def_ax;
+    ra = rhs.shape.axes[i] else #outOfBounds -> def_ax;
+    lm = lhs.level_units[i] else #outOfBounds -> #none;
+    rm = rhs.level_units[i] else #outOfBounds -> #none;
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(st) -> match unify_axis_pair(st[0], i, la, ra, span) {
+        #err(d) -> #err(d),
+        #ok(up) -> match merge_aligned_level_maps(env, lm, rm, span) {
+          #err(d) -> #err(d),
+          #ok(merged) -> #ok((up[0], st[1].push(up[1]), st[2].push(merged))),
+        },
+      },
+    };
+  }.acc
+}
+
+/// Checks spec-conformant tensor `matmul` (`design/04-05 §8.4`).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left tensor.
+/// - [rhs]: Right tensor.
+/// - [lhs_struct]: Left structure.
+/// - [rhs_struct]: Right structure.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_spec_matmul(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  lhs_struct: StructuredMatrixKind,
+  rhs_struct: StructuredMatrixKind,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = match check_tensor_matmul(
+  unifier,
+  env,
+  lhs,
+  rhs,
+  interner,
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok(res) -> #ok(
+    (
+      res[0],
+      CheckedLinalgResult(tensor: res[1], dispatch: plan_dispatch(#matmul, lhs_struct, rhs_struct, true)),
+    ),
+  ),
+};
+
+/// Validates shared carrier, non-negative shapes, and level units on a binary tensor pair.
+///
+/// ## Params
+/// - [lhs]: Left tensor.
+/// - [rhs]: Right tensor.
+/// - [op_name]: Operation name for diagnostics.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+validate_tensor_pair(lhs: TensorType, rhs: TensorType, op_name: Utf8String, span: Span) -> #ok
+  | #err(DiagDoc) = match check_same_carrier(lhs.carrier, rhs.carrier, op_name, span) {
+  #err(d) -> #err(d),
+  #ok -> match shape_validate_static_nonneg(lhs.shape) {
+    #err(err) -> #err(shape_error_to_diag(err, span)),
+    #ok -> match shape_validate_static_nonneg(rhs.shape) {
+      #err(err) -> #err(shape_error_to_diag(err, span)),
+      #ok -> match tensor_validate_level_units(lhs, span) {
+        #err(d) -> #err(d),
+        #ok -> tensor_validate_level_units(rhs, span),
+      },
+    },
+  },
+};
+
+/// Unifies a contracted axis pair and combines leaf + contracted level units.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [axis_idx]: Contracted axis index on LHS.
+/// - [lhs]: Left tensor.
+/// - [rhs]: Right tensor.
+/// - [rhs_k_idx]: Contracted axis index on RHS.
+/// - [op_name]: Operation name.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, Unit))` or `#err(DiagDoc)`.
+contract_k_axis(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  axis_idx: int,
+  lhs: TensorType,
+  rhs: TensorType,
+  rhs_k_idx: int,
+  op_name: Utf8String,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, Unit)) | #err(DiagDoc) {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  lk = lhs.shape.axes[axis_idx] else #outOfBounds -> def_ax;
+  rk = rhs.shape.axes[rhs_k_idx] else #outOfBounds -> def_ax;
+  match unify_axis_pair(unifier, axis_idx, lk, rk, span) {
+    #err(d) -> #err(d),
+    #ok(ku) -> {
+      lm = lhs.level_units[axis_idx] else #outOfBounds -> #none;
+      rm = rhs.level_units[rhs_k_idx] else #outOfBounds -> #none;
+      match check_contracted_level_units(env, lm, rm, op_name, interner, span) {
+        #err(d) -> #err(d),
+        #ok(cu) -> match unit_mul(env, lhs.leaf_unit, rhs.leaf_unit, span) {
+          #err(d) -> #err(d),
+          #ok(lrl) -> match unit_mul(env, lrl, cu, span) {
+            #err(d) -> #err(d),
+            #ok(leaf_unit) -> #ok((ku[0], leaf_unit)),
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Checks batched matrix multiplication `[T; b..., m, k] * [T; b..., k, n] -> [T; b..., m, n]`.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left tensor.
+/// - [rhs]: Right tensor.
+/// - [lhs_struct]: Left structure.
+/// - [rhs_struct]: Right structure.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, CheckedLinalgResult))` or `#err(DiagDoc)`.
+check_batched_matmul(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  lhs_struct: StructuredMatrixKind,
+  rhs_struct: StructuredMatrixKind,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, CheckedLinalgResult)) | #err(DiagDoc) = match validate_tensor_pair(
+  lhs,
+  rhs,
+  "matmul",
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok -> {
+    lr = shape_rank(lhs.shape);
+    rr = shape_rank(rhs.shape);
+    if lr < 2 || rr < 2 || lr != rr {
+      #err(
+        diag_error(
+          e_linalg_shape_mismatch(),
+          span,
+          "`matmul` requires matching rank >= 2 tensors (`[b..., m, k]` and `[b..., k, n]`), found rank `"
+            ++ s1_int_to_str(lr)
+            ++ "` and rank `"
+            ++ s1_int_to_str(rr)
+            ++ "`",
+        ),
+      )
+    } else {
+      def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+      match check_batch_prefix(unifier, env, lhs, rhs, lr - 2, span) {
+        #err(d) -> #err(d),
+        #ok(bp) -> match contract_k_axis(bp[0], env, lr - 1, lhs, rhs, rr - 2, "matmul", interner, span) {
+          #err(d) -> #err(d),
+          #ok(ku) -> {
+            axes = bp[1]
+              .push(lhs.shape.axes[lr - 2] else #outOfBounds -> def_ax)
+              .push(rhs.shape.axes[rr - 1] else #outOfBounds -> def_ax);
+            lu = bp[2]
+              .push(lhs.level_units[lr - 2] else #outOfBounds -> #none)
+              .push(rhs.level_units[rr - 1] else #outOfBounds -> #none);
+            match shape_new(axes) {
+              #err(err) -> #err(shape_error_to_diag(err, span)),
+              #ok(shape) -> #ok(
+                (
+                  ku[0],
+                  CheckedLinalgResult(
+                    tensor: TensorType(carrier: lhs.carrier, shape:, leaf_unit: ku[1], level_units: lu),
+                    dispatch: plan_dispatch(#matmul, lhs_struct, rhs_struct, true),
+                  ),
+                ),
+              ),
+            }
+          },
+        },
+      }
+    }
+  },
+};

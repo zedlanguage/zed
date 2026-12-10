@@ -1,0 +1,442 @@
+//! Core quantity-type model, `UnitCheckEnv`, `assumedUnits(u)` position & 1-bit flag propagation (`§4.6`),
+//! function subtyping, and diagnostic/repair construction helpers.
+//!
+//! Mirrors: crates/zed-check/src/unit_check/model.rs
+
+import domains.units.def.{UnitDef, UnitSpelling};
+
+import domains.units.expand.{reg_ensure_expanded};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.prelude.{PreludeIds, build_prelude_registry};
+
+import domains.units.registry.{UnitRegistry, reg_lookup_name};
+
+import domains.units.registry_register.{reg_register_def, reg_register_spelling};
+
+import domains.units.types.{
+  GradedUnit,
+  Unit,
+  UnitDeclId,
+  UnitError,
+  graded_unit_assumed,
+  graded_unit_strict,
+  unit_one,
+};
+
+import domains.units_affine.print.{format_diagnostic_unit};
+
+import domains.units_affine.print_core.{
+  format_diagnostic_bytes,
+  format_interpolated_unit,
+  print_canonical_base_form,
+};
+
+import domains.units_affine.shortest.{shortest_index_build};
+
+import domains.units_affine.shortest_types.{ShortestUnitIndex};
+
+import domains.units_affine.types.{ConstNumericVal, NumericKind, cval_kind};
+
+import types.facet.registry.{FacetRegistry, facet_registry_with_prelude};
+
+/// Permanent diagnostic code for malformed or undeclared `UnitText` strings (`§4.2`, `§4.4`).
+e_unit_invalid_text() -> Utf8String = "E_UNIT_INVALID_TEXT";
+
+/// Permanent diagnostic code for duplicate/conflicting `units` or `assumedUnits` facts (`§2.3.3`, `§4.6`).
+e_unit_duplicate_conflict() -> Utf8String = "E_UNIT_DUPLICATE_CONFLICT";
+
+/// Permanent diagnostic code for `assumedUnits(u)` outside its exact 3 legal positions (`§4.6`).
+e_unit_assumed_position() -> Utf8String = "E_UNIT_ASSUMED_POSITION";
+
+/// Permanent diagnostic code for invalid `without units(u)` removal (`§2.3.5`).
+e_unit_invalid_without() -> Utf8String = "E_UNIT_INVALID_WITHOUT";
+
+/// Permanent diagnostic code for incompatible unit, kind, angle, point, or log operations (`§4.1`).
+e_unit_mismatch() -> Utf8String = "E_UNIT_MISMATCH";
+
+/// Permanent diagnostic code for affine point arithmetic with non-integral scale on `int` (`§4.10.2`).
+e_unit_lossy_int_scale() -> Utf8String = "E_UNIT_LOSSY_INT_SCALE";
+
+/// Permanent diagnostic code for rejected implicit argument rescaling (`§4.7`).
+e_unit_rescale_rejected() -> Utf8String = "E_UNIT_RESCALE_REJECTED";
+
+/// Permanent diagnostic code for rejected explicit `.to(t)` conversion (`§4.9`, `§4.10`, `§4.12.6`).
+e_unit_conversion_rejected() -> Utf8String = "E_UNIT_CONVERSION_REJECTED";
+
+/// Permanent diagnostic code for rejected exact cross-unit comparison (`§4.10.4`, `§4.11`, `§4.12.3`).
+e_unit_comparison_rejected() -> Utf8String = "E_UNIT_COMPARISON_REJECTED";
+
+/// Permanent diagnostic code for polymorphic unit unification or instantiation failure (`§4.1`, `§4.7`).
+e_unit_polymorphic_error() -> Utf8String = "E_UNIT_POLYMORPHIC_ERROR";
+
+/// Permanent diagnostic code for user-facet law, kind-ceiling, or read-stage violations (`§2.1`–`§2.5`).
+e_unit_user_facet_law() -> Utf8String = "E_UNIT_USER_FACET_LAW";
+
+/// Ambient physical-unit and facet checking environment (`R6-01a/unit-check`).
+///
+/// ## Fields
+/// - [registry]: Resolved `UnitRegistry` (prelude + program declarations).
+/// - [prelude]: Prelude base-axis and semantic kind handles.
+/// - [shortest]: Prebuilt $O(d \log d)$ `ShortestUnitIndex`.
+/// - [facets]: Active `FacetRegistry` loaded with all 24 prelude facets.
+struct UnitCheckEnv {
+  registry: UnitRegistry,
+  prelude: PreludeIds,
+  shortest: ShortestUnitIndex,
+  facets: FacetRegistry,
+}
+
+/// Builds a standard checking environment loaded with all 948 prelude units and 24 prelude facets.
+///
+/// ## Params
+/// - [interner]: Domains unit interner updated with prelude kind symbols.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner))` or `#err(UnitError)`.
+unit_env_with_prelude(interner: StringInterner) -> #ok((UnitCheckEnv, StringInterner))
+  | #err(UnitError) = match build_prelude_registry(interner) {
+  #ok(res) -> {
+    (reg, next_it, ids) = res;
+    shortest = shortest_index_build(reg);
+    env = UnitCheckEnv(registry: reg, prelude: ids, shortest:, facets: facet_registry_with_prelude());
+    #ok((env, next_it))
+  },
+  err -> #err(err),
+};
+
+/// Registers a program-level `UnitDef` (`§4.3`), re-expanding aliases and refreshing the shortest index.
+///
+/// ## Params
+/// - [env]: Current checking environment.
+/// - [def]: New `UnitDef`.
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, UnitDeclId))` or `#err(UnitError)`.
+unit_env_register_def(env: UnitCheckEnv, def: UnitDef, interner: StringInterner) -> #ok(
+  (UnitCheckEnv, StringInterner, UnitDeclId),
+)
+  | #err(UnitError) = match reg_register_def(env.registry, def) {
+  #ok(res1) -> {
+    (reg1, id) = res1;
+    match reg_ensure_expanded(reg1, interner) {
+      #ok(res2) -> {
+        (reg2, next_it) = res2;
+        next_env = env with { registry = reg2, shortest = shortest_index_build(reg2) };
+        #ok((next_env, next_it, id))
+      },
+      err -> #err(err),
+    }
+  },
+  err -> #err(err),
+};
+
+/// Registers a program-level `UnitSpelling` (`§4.3`) and refreshes expansion.
+///
+/// ## Params
+/// - [env]: Current checking environment.
+/// - [spelling]: New `UnitSpelling`.
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, int))` or `#err(UnitError)`.
+unit_env_register_spelling(env: UnitCheckEnv, spelling: UnitSpelling, interner: StringInterner) -> #ok(
+  (UnitCheckEnv, StringInterner, int),
+)
+  | #err(UnitError) = match reg_register_spelling(env.registry, spelling) {
+  #ok(res1) -> {
+    (reg1, idx) = res1;
+    match reg_ensure_expanded(reg1, interner) {
+      #ok(res2) -> #ok((env with { registry = res2[0] }, res2[1], idx)),
+      err -> #err(err),
+    }
+  },
+  err -> #err(err),
+};
+
+/// Zero-allocation whole-name unit lookup (`O(name.len())`, `§4.4`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [name]: Candidate unit spelling.
+///
+/// ## Returns
+/// `true` iff [name] is registered in `env.registry`.
+unit_env_lookup_name(env: UnitCheckEnv, name: Utf8String) -> bool = match reg_lookup_name(
+  env.registry,
+  name,
+) {
+  #notFound -> false,
+  _ -> true,
+};
+
+/// Formats [unit] for diagnostics: canonical base form plus $O(d \log d)$ shortest form (`§4.13`).
+///
+/// ## Params
+/// - [env]: Checking environment.
+/// - [unit]: Unit to format.
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// Formatted diagnostic string.
+unit_env_format_diag(
+  env: UnitCheckEnv,
+  unit: Unit,
+  interner: StringInterner,
+) -> Utf8String = format_diagnostic_unit(unit, env.shortest, env.registry, interner);
+
+/// Formats [unit] in canonical base form (`§4.13`).
+///
+/// ## Params
+/// - [env]: Checking environment.
+/// - [unit]: Unit to format.
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// Canonical base form string.
+unit_env_format_base(
+  env: UnitCheckEnv,
+  unit: Unit,
+  interner: StringInterner,
+) -> Utf8String = print_canonical_base_form(unit, env.registry, interner);
+
+/// Formats a byte count for diagnostics (`8388608 B (8 MiB)`, `§4.13`).
+///
+/// ## Params
+/// - [bytes]: Exact integer byte count.
+///
+/// ## Returns
+/// Diagnostic byte count string.
+unit_env_format_bytes(bytes: int) -> Utf8String = format_diagnostic_bytes(bytes);
+
+/// Provenance of a value's unit fact (`§2.3.3`, `§4.1`, `§4.6`).
+///
+/// ## Variants
+/// - [#unitless]: Unannotated literal or unitless expression.
+/// - [#written]: Explicitly written via `with units(u)` / `with assumedUnits(u)` / `.to(t)`.
+/// - [#derived]: Derived by operator transfer rules (including derived `1` from `d / d`).
+type UnitOrigin = #unitless | #written | #derived;
+
+/// Static numeric-and-unit type tracked by the bidirectional unit checker.
+///
+/// ## Fields
+/// - [numeric]: Underlying scalar numeric carrier.
+/// - [unit]: Optional `GradedUnit` (`#none` when unannotated/unitless).
+/// - [origin]: Written vs derived vs unitless provenance.
+/// - [written]: Preserved written unit text for diagnostics (`§4.13`).
+/// - [const_val]: Optional compile-time constant value.
+/// - [int_bounds]: Optional static integer bounds `(lo, hi)` for `§4.11`.
+struct QuantityType {
+  numeric: NumericKind,
+  unit: GradedUnit | #none,
+  origin: UnitOrigin,
+  written: Utf8String | #none,
+  const_val: ConstNumericVal | #none,
+  int_bounds: (int, int) | #none,
+}
+
+/// Creates an unannotated unitless [QuantityType] of carrier [numeric].
+///
+/// ## Params
+/// - [numeric]: Scalar numeric kind.
+///
+/// ## Returns
+/// Unitless [QuantityType].
+qty_unitless(numeric: NumericKind) -> QuantityType = QuantityType(
+  numeric:,
+  unit: #none,
+  origin: #unitless,
+  written: #none,
+  const_val: #none,
+  int_bounds: #none,
+);
+
+/// Creates a unitless compile-time constant [QuantityType].
+///
+/// ## Params
+/// - [val]: Compile-time constant numeric value.
+///
+/// ## Returns
+/// Constant unitless [QuantityType].
+qty_unitless_const(val: ConstNumericVal) -> QuantityType = QuantityType(
+  numeric: cval_kind(val),
+  unit: #none,
+  origin: #unitless,
+  written: #none,
+  const_val: val,
+  int_bounds: #none,
+);
+
+/// Creates a [QuantityType] carrying strict `units(unit)` (`assumed = false`).
+///
+/// ## Params
+/// - [numeric]: Scalar numeric kind.
+/// - [unit]: Resolved `Unit`.
+/// - [origin]: Unit provenance.
+///
+/// ## Returns
+/// Strict unit-graded [QuantityType].
+qty_strict(numeric: NumericKind, unit: Unit, origin: UnitOrigin) -> QuantityType = QuantityType(
+  numeric:,
+  unit: graded_unit_strict(unit),
+  origin:,
+  written: #none,
+  const_val: #none,
+  int_bounds: #none,
+);
+
+/// Creates a [QuantityType] carrying `assumedUnits(unit)` (`assumed = true`).
+///
+/// ## Params
+/// - [numeric]: Scalar numeric kind.
+/// - [unit]: Resolved `Unit`.
+/// - [origin]: Unit provenance.
+///
+/// ## Returns
+/// Assumed unit-graded [QuantityType].
+qty_assumed(numeric: NumericKind, unit: Unit, origin: UnitOrigin) -> QuantityType = QuantityType(
+  numeric:,
+  unit: graded_unit_assumed(unit),
+  origin:,
+  written: #none,
+  const_val: #none,
+  int_bounds: #none,
+);
+
+/// Returns `true` iff [q] carries no unit fact.
+///
+/// ## Params
+/// - [q]: Quantity type.
+///
+/// ## Returns
+/// `true` when `q.unit` is `#none`.
+qty_is_unitless(q: QuantityType) -> bool = match q.unit { #none -> true, _ -> false };
+
+/// Returns `true` iff [q] carries `assumedUnits(u)`.
+///
+/// ## Params
+/// - [q]: Quantity type.
+///
+/// ## Returns
+/// `true` when `q.unit` has `assumed == true`.
+qty_is_assumed(q: QuantityType) -> bool = match q.unit { #none -> false, g -> g.assumed };
+
+/// Returns the effective `Unit` of [q] (`unit_one()` when unitless).
+///
+/// ## Params
+/// - [q]: Quantity type.
+///
+/// ## Returns
+/// Underlying `Unit`.
+qty_effective_unit(q: QuantityType) -> Unit = match q.unit { #none -> unit_one(), g -> g.unit };
+
+/// Drops the `assumed` bit on [q] while preserving unit, origin, and constant value.
+///
+/// ## Params
+/// - [q]: Quantity type.
+///
+/// ## Returns
+/// Updated [QuantityType] with `assumed = false`.
+qty_drop_assumed(q: QuantityType) -> QuantityType = match q.unit {
+  #none -> q,
+  g -> q with { unit = GradedUnit(unit: g.unit, assumed: false) },
+};
+
+/// Formats a value for `"${x}"` string interpolation (`§4.13`, SI Brochure §5.4.3).
+///
+/// ## Params
+/// - [env]: Checking environment.
+/// - [num_text]: Formatted numeric scalar text.
+/// - [qty]: Quantity type of the interpolated value.
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// Interpolated string value.
+unit_env_format_interp(
+  env: UnitCheckEnv,
+  num_text: Utf8String,
+  qty: QuantityType,
+  interner: StringInterner,
+) -> Utf8String = match qty.unit {
+  #none -> num_text,
+  g -> format_interpolated_unit(num_text, g.unit, env.registry, interner),
+};
+
+/// Syntactic position where `assumedUnits(u)` may be written (`§4.6`).
+///
+/// ## Variants
+/// - [#paramOrStructField], [#parenthesizedMorphismKey], [#resultType]: The exact 3 legal positions.
+/// - [#localBinding], [#valueExpr], [#typeAlias], [#unparenthesizedMorphismKey], [#compoundTypeArg]: Illegal.
+type AssumedUnitPosition = #paramOrStructField
+  | #parenthesizedMorphismKey
+  | #resultType
+  | #localBinding
+  | #valueExpr
+  | #typeAlias
+  | #unparenthesizedMorphismKey
+  | #compoundTypeArg;
+
+/// Returns `true` iff `assumedUnits(u)` is normatively legal at [pos] (`O(1)`).
+///
+/// ## Params
+/// - [pos]: Syntactic position.
+///
+/// ## Returns
+/// `true` for the exact 3 legal positions.
+assumed_pos_is_legal(pos: AssumedUnitPosition) -> bool = match pos {
+  #paramOrStructField -> true,
+  #parenthesizedMorphismKey -> true,
+  #resultType -> true,
+  _ -> false,
+};
+
+/// Human-readable diagnostic label for [pos].
+///
+/// ## Params
+/// - [pos]: Syntactic position.
+///
+/// ## Returns
+/// Descriptive position string.
+assumed_pos_label(pos: AssumedUnitPosition) -> Utf8String = match pos {
+  #paramOrStructField -> "parameter or struct field",
+  #parenthesizedMorphismKey -> "parenthesized morphism key type",
+  #resultType -> "result type",
+  #localBinding -> "local binding",
+  #valueExpr -> "value expression",
+  #typeAlias -> "type alias",
+  #unparenthesizedMorphismKey -> "unparenthesized morphism key type",
+  #compoundTypeArg -> "compound type argument",
+};
+
+/// Operation classification for $O(1)$ 1-bit `assumedUnits` propagation (`§4.6`).
+///
+/// ## Variants
+/// - [#addSubMinMaxClamp], [#negOrAbs], [#rangeKey], [#nameBinding], [#mul], [#div], [#other].
+type AssumedFlagOp = #addSubMinMaxClamp | #negOrAbs | #rangeKey | #nameBinding | #mul | #div | #other;
+
+/// Computes the 1-bit `assumed` flag output in $O(1)$ time and zero heap allocations (`§4.6`).
+///
+/// ## Params
+/// - [op]: Operation kind.
+/// - [lhs]: Left operand assumption state (`#none` unitless, `true` assumed, `false` strict).
+/// - [rhs]: Right operand assumption state.
+///
+/// ## Returns
+/// Output 1-bit `assumed` flag.
+propagate_assumed_flag(op: AssumedFlagOp, lhs: bool | #none, rhs: bool | #none) -> bool {
+  l_is_true = match lhs { #none -> false, b -> b };
+  r_is_true = match rhs { #none -> false, b -> b };
+  l_is_none = match lhs { #none -> true, _ -> false };
+  r_is_none = match rhs { #none -> true, _ -> false };
+  match op {
+    #addSubMinMaxClamp -> l_is_true || r_is_true,
+    #rangeKey -> l_is_true || r_is_true,
+    #negOrAbs -> l_is_true,
+    #nameBinding -> l_is_true,
+    #mul -> l_is_true && r_is_none || l_is_none && r_is_true,
+    #div -> l_is_true && r_is_none,
+    #other -> false,
+  }
+}

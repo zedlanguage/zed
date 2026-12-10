@@ -1,0 +1,415 @@
+//! Phase 1 of ordering/nonblocking/capability analysis: strictly iterative `$O(|AST|)$` collection of
+//! declarations, port parameters, `@nonblocking` / `@stateless` / `@foreign` flags, and `order(...)`.
+//!
+//! Mirrors: crates/zed-check/src/order_facet/collect.rs
+
+import check.order_facet.alias_resolve_a.{
+  CapNodeKey,
+  CapNodeMeta,
+  OrderCapBuilder,
+  cap_binder_key,
+  cap_builder_intern_node,
+};
+
+import check.order_facet.capability.{push_target_ambient_capability};
+
+import check.order_facet.capability_a.{ast_type_is_port_param, collect_decl_annot_capabilities};
+
+import check.order_facet.nonblocking.{
+  DeclNonblockingFlags,
+  NonblockingStatus,
+  expr_declares_nonblocking_port,
+  extract_decl_nonblocking_flags,
+};
+
+import check.order_facet.order_rules.{extract_ast_type_order};
+
+import check.order_facet.order_rules_a.{OrderLevelFacet, order_facet_is_unordered};
+
+import check.shared_s1.arr.{s1_sort_dedup_ints};
+
+import check.shared_s1.effects.{push_stmt_body_exprs};
+
+import check.shared_s1.typed_ctx.{resolved_decl_def};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.manifest_model.{Capability};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+
+/// Records [ord] for [d] in `b.def_orders` and `b.def_order_keys`.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [d]: Definition handle.
+/// - [ord]: Extracted order facet.
+///
+/// ## Returns
+/// Updated [OrderCapBuilder].
+local set_def_order(b: OrderCapBuilder, d: DefId, ord: OrderLevelFacet) -> OrderCapBuilder {
+  ks = if b.def_orders.contains(d.raw) then b.def_order_keys else b.def_order_keys.push(d);
+  b with { def_orders = b.def_orders.set(d.raw, ord), def_order_keys = ks }
+}
+
+/// Extracts port-parameter metadata and parameter `order(...)` facets from [params].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [params]: Formal parameters.
+///
+/// ## Returns
+/// `(next_b, passed_params, passed_defs, passed_names, param_orders)` tuple.
+extract_param_meta(b: OrderCapBuilder, params: [Param]) -> (
+  OrderCapBuilder,
+  [SymId],
+  Set(int),
+  Set(int),
+  [(DefId, OrderLevelFacet)],
+) {
+  scan = loop i {
+    initial .cur = b;
+    initial .pp_raw: [int] = [];
+    initial .pd: Set(int) = Set();
+    initial .pn: Set(int) = Set();
+    initial .po: [(DefId, OrderLevelFacet)] = [];
+    while i < params.len;
+    p = params[i]
+      else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+    pdef: DefId | #none = cur.binder_defs.get(cap_binder_key(p.name, p.span)) else #notFound -> #none;
+    (c2, ppr2, pd2, pn2, po2) = match p.ty {
+      #none -> (cur, pp_raw, pd, pn, po),
+      tid -> {
+        is_port = ast_type_is_port_param(cur.ast, tid, cur.interner);
+        ppr_x = if is_port then pp_raw.push(p.name.raw) else pp_raw;
+        pn_x = if is_port then pn.insert(p.name.raw) else pn;
+        pd_x = if is_port { match pdef { #none -> pd, d -> pd.insert(d.raw) } } else { pd };
+        ord = extract_ast_type_order(cur.ast, tid, cur.interner);
+        if !order_facet_is_unordered(ord) {
+          match pdef {
+            #none -> (cur, ppr_x, pd_x, pn_x, po),
+            d -> (set_def_order(cur, d, ord), ppr_x, pd_x, pn_x, po.push((d, ord))),
+          }
+        } else { (cur, ppr_x, pd_x, pn_x, po) }
+      },
+    };
+    cur' = c2;
+    pp_raw' = ppr2;
+    pd' = pd2;
+    pn' = pn2;
+    po' = po2;
+  };
+  sorted_raw = s1_sort_dedup_ints(scan.pp_raw);
+  pp_syms = loop i {
+    initial .out: [SymId] = [];
+    while i < sorted_raw.len;
+    out' = out.push(SymId(raw: sorted_raw[i] else #outOfBounds -> 0));
+  }.out;
+  (scan.cur, pp_syms, scan.pd, scan.pn, scan.po)
+}
+
+/// Registers a function, method, or signature declaration into [b].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [did]: Inner declaration handle.
+/// - [name]: Callable name symbol.
+/// - [span]: Declaration span.
+/// - [params]: Formal parameters.
+/// - [ret_ty]: Optional return type.
+/// - [body]: Optional body expression.
+/// - [is_method]: `true` for `Decl::Method`.
+/// - [nb]: Extracted nonblocking/foreign flags.
+/// - [direct_caps]: Extracted declaration capability demands.
+///
+/// ## Returns
+/// Updated [OrderCapBuilder].
+local register_callable(
+  b: OrderCapBuilder,
+  did: DeclId,
+  name: SymId,
+  span: Span,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  body: ExprId | #none,
+  is_method: bool,
+  nb: DeclNonblockingFlags,
+  direct_caps: [(Capability, Span)],
+) -> OrderCapBuilder = match resolved_decl_def(b.resolved, did) {
+  #none -> b,
+  def_id -> {
+    fn_name = match interner_resolve(b.interner, name) { #none -> "fn", s -> s };
+    direct_nb: NonblockingStatus = if nb.is_foreign {
+      if nb.declared_nonblocking { #assumedNonblocking(fn_name, span) } else {
+        #blocking(#unannotatedForeign(fn_name), span)
+      }
+    } else { #nonblocking };
+    ret_ord = match ret_ty { #none -> #unordered, rt -> extract_ast_type_order(b.ast, rt, b.interner) };
+    pnames = loop i {
+      initial .ns: [SymId] = [];
+      while i < params.len;
+      p = params[i]
+        else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+      ns' = ns.push(p.name);
+    }.ns;
+    (b1, pp, pd, pn, po) = extract_param_meta(b, params);
+    meta = CapNodeMeta(
+      key: #defKey(def_id),
+      name: fn_name,
+      span:,
+      body:,
+      extra_exprs: [],
+      is_value_bind: false,
+      declared_nonblocking: nb.declared_nonblocking,
+      declared_ret_order: ret_ord,
+      direct_nb:,
+      direct_caps:,
+      passed_port_params: pp,
+      passed_port_defs: pd,
+      passed_port_names: pn,
+      param_names: pnames,
+      param_orders: po,
+    );
+    (b2, nid) = cap_builder_intern_node(b1, meta);
+    if is_method {
+      prev: [int] = b2.method_defs.get(name.raw) else #notFound -> [];
+      b2 with { method_defs = b2.method_defs.set(name.raw, prev.push(nid)) }
+    } else { b2 }
+  },
+};
+
+/// Records alias, nonblocking port, and type-order metadata for a `Bind` target.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [targets]: Binding targets.
+/// - [ty]: Optional declared type.
+/// - [value]: RHS expression.
+/// - [decl_def]: Optional resolved `DefId`.
+/// - [span]: Binding span.
+/// - [is_top]: `true` at unit top level.
+///
+/// ## Returns
+/// Updated [OrderCapBuilder].
+local record_bind_meta(
+  b: OrderCapBuilder,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+  decl_def: DefId | #none,
+  span: Span,
+  is_top: bool,
+) -> OrderCapBuilder = if targets.len == 0 { b } else {
+  match targets[0] else #outOfBounds -> #wild {
+    #wild -> b,
+    #name(sym) -> {
+      d_opt: DefId | #none = match decl_def {
+        #none -> b.binder_defs.get(cap_binder_key(sym, span)) else #notFound -> #none,
+        d -> d,
+      };
+      match d_opt {
+        #none -> b,
+        d -> {
+          b1 = if targets.len == 1 { b with { raw_alias_binds = b.raw_alias_binds.push((d, value)) } } else {
+            b
+          };
+          b2 = if expr_declares_nonblocking_port(b1.ast, value, b1.interner) {
+            tnb = if is_top then b1.top_nb_port_names.insert(sym.raw) else b1.top_nb_port_names;
+            b1 with { nonblocking_ports = b1.nonblocking_ports.insert(d.raw), top_nb_port_names = tnb }
+          } else { b1 };
+          match ty {
+            #none -> b2,
+            tid -> {
+              ord = extract_ast_type_order(b2.ast, tid, b2.interner);
+              if !order_facet_is_unordered(ord) then set_def_order(b2, d, ord) else b2
+            },
+          }
+        },
+      }
+    },
+  }
+};
+
+/// Registers a top-level value, expression, or push item in [b].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [key]: Unique [CapNodeKey].
+/// - [name]: Node display name.
+/// - [span]: Declaration span.
+/// - [body]: Optional body expression.
+/// - [extra_exprs]: Extra expressions.
+/// - [is_value_bind]: `true` for value bindings.
+/// - [direct_caps]: Direct capability demands.
+///
+/// ## Returns
+/// Updated [OrderCapBuilder].
+local register_top_item(
+  b: OrderCapBuilder,
+  key: CapNodeKey,
+  name: Utf8String,
+  span: Span,
+  body: ExprId | #none,
+  extra_exprs: [ExprId],
+  is_value_bind: bool,
+  direct_caps: [(Capability, Span)],
+) -> OrderCapBuilder = cap_builder_intern_node(
+  b,
+  CapNodeMeta(
+    key:,
+    name:,
+    span:,
+    body:,
+    extra_exprs:,
+    is_value_bind:,
+    declared_nonblocking: false,
+    declared_ret_order: #unordered,
+    direct_nb: #nonblocking,
+    direct_caps:,
+    passed_port_params: [],
+    passed_port_defs: Set(),
+    passed_port_names: Set(),
+    param_names: [],
+    param_orders: [],
+  ),
+)[0];
+
+/// Pushes default expressions of [params] onto [expr_work].
+///
+/// ## Params
+/// - [params]: Parameter list.
+/// - [expr_work]: Expression queue.
+///
+/// ## Returns
+/// Extended queue.
+push_param_defaults(params: [Param], expr_work: [ExprId]) -> [ExprId] = loop i {
+  initial .ew = expr_work;
+  while i < params.len;
+  p = params[i]
+    else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  ew' = match p.default { #none -> ew, d -> ew.push(d) };
+}.ew;
+
+/// Collects one declaration [raw_did] during Phase-1 traversal.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [raw_did]: Declaration handle.
+/// - [is_top]: Top-level flag.
+/// - [expr_work]: Expression worklist.
+///
+/// ## Returns
+/// `(next_b, next_expr_work)` pair.
+collect_decl(b: OrderCapBuilder, raw_did: DeclId, is_top: bool, expr_work: [ExprId]) -> (
+  OrderCapBuilder,
+  [ExprId],
+) {
+  peel = loop {
+    initial .did = raw_did;
+    initial .annots: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(b.ast, did) {
+      #annotated(a) -> {
+        annots' = annots.concat(a.annots);
+        did' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  nb = extract_decl_nonblocking_flags(peel.annots, b.interner);
+  direct_caps = collect_decl_annot_capabilities(b.ast, peel.annots, b.interner);
+  sp = match arena_decl_span(b.ast, peel.did) { #none -> span_synthetic(), s -> s };
+  match arena_decl(b.ast, peel.did) {
+    #function(f) -> {
+      b1 = register_callable(b, peel.did, f.name, sp, f.params, f.ret_ty, f.body, false, nb, direct_caps);
+      ew1 = push_param_defaults(f.params, expr_work).push(f.body);
+      (b1, ew1)
+    },
+    #method(m) -> {
+      b1 = register_callable(b, peel.did, m.name, sp, m.params, m.ret_ty, m.body, true, nb, direct_caps);
+      ew1 = push_param_defaults(m.params, expr_work).push(m.body);
+      (b1, ew1)
+    },
+    #signature(sg) -> (
+      register_callable(b, peel.did, sg.name, sp, [], sg.ty, #none, false, nb, direct_caps),
+      expr_work,
+    ),
+    #bind(bd) -> {
+      ddef = resolved_decl_def(b.resolved, peel.did);
+      b1 = record_bind_meta(b, bd.targets, bd.ty, bd.value, ddef, sp, is_top);
+      b2 = if is_top {
+        bname = if bd.targets.len > 0 {
+          match bd.targets[0] else #outOfBounds -> #wild {
+            #name(s) -> match interner_resolve(b1.interner, s) { #none -> "<bind>", t -> t },
+            #wild -> "<bind>",
+          }
+        } else { "<bind>" };
+        key = match ddef { #none -> #topDeclKey(peel.did), d -> #defKey(d) };
+        register_top_item(b1, key, bname, sp, bd.value, [], true, direct_caps)
+      } else { b1 };
+      (b2, expr_work.push(bd.value))
+    },
+    #expr(e) -> {
+      b1 = if is_top {
+        register_top_item(b, #topDeclKey(peel.did), "<top>", sp, e, [], false, direct_caps)
+      } else { b };
+      (b1, expr_work.push(e))
+    },
+    #indexedDef(ix) -> {
+      b1 = if is_top {
+        register_top_item(b, #topDeclKey(peel.did), "<top>", sp, ix.value, [], false, direct_caps)
+      } else { b };
+      (b1, expr_work.push(ix.value))
+    },
+    #push(p) -> {
+      b1 = if is_top {
+        caps1 = match push_target_ambient_capability(p.target, Set(), b.interner) {
+          #none -> direct_caps,
+          cap -> direct_caps.push((cap, sp)),
+        };
+        register_top_item(b, #topDeclKey(peel.did), "<top-push>", sp, p.value, p.target.keys, false, caps1)
+      } else { b };
+      (b1, expr_work.push(p.value).concat(p.target.keys))
+    },
+    _ -> (b, expr_work),
+  }
+}
+
+/// Processes one statement [sid] during Phase-1 collection.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [sid]: Statement handle.
+/// - [decl_work]: Declaration worklist.
+/// - [expr_work]: Expression worklist.
+///
+/// ## Returns
+/// `(next_b, next_decl_work, next_expr_work)` triple.
+collect_stmt(b: OrderCapBuilder, sid: StmtId, decl_work: [(DeclId, bool)], expr_work: [ExprId]) -> (
+  OrderCapBuilder,
+  [(DeclId, bool)],
+  [ExprId],
+) = match arena_stmt(b.ast, sid) {
+  #decl(did) -> (b, decl_work.push((did, false)), expr_work),
+  stmt -> {
+    sp = match arena_stmt_span(b.ast, sid) { #none -> span_synthetic(), s -> s };
+    b1 = match stmt {
+      #bind(bd) -> record_bind_meta(b, bd.targets, bd.ty, bd.value, #none, sp, false),
+      _ -> b,
+    };
+    (b1, decl_work, push_stmt_body_exprs(b1.ast, sid, expr_work))
+  },
+};

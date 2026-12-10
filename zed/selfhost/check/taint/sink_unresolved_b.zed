@@ -1,0 +1,426 @@
+//! Unresolved/external higher-order sink/wrapper dispatch, canonical receiver/argument slot mapping, omitted
+//! parameter-default evaluation, and HOF callback contract/return evaluation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/sink_unresolved.rs
+
+import check.taint.closure_env_map.{ClosureEnvMap, cenv_get_expr_or_def};
+
+import check.taint.env_arena.{arena_instantiate};
+
+import check.taint.env_arena_a.{
+  EnvId,
+  MappedArgSlot,
+  ResolvedCallArg,
+  SlotSetId,
+  arena_alloc_slots,
+  env_id_empty,
+  env_id_is_empty,
+  mapped_arg_slot_plain,
+};
+
+import check.taint.env_arena_b.{arena_merge_opt, arena_project};
+
+import check.taint.param_flow_a.{FnParamRetFlow};
+
+import check.taint.sink_demand_a.{
+  check_single_param_bound,
+  map_call_arg_param_indices_mode,
+  map_labels_to_meta_indices,
+};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{CallableMeta, ParamTaintInfo, TaintSummary, sentinel_param_taint_info};
+
+import check.taint.sink_unresolved_a.{eval_omitted_param_default};
+
+import check.taint.sink_val.{resolve_pun_def};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Materializes one omitted parameter default slot at index [pidx] from [dnid].
+///
+/// ## Params
+/// - [cur]: Taint builder.
+/// - [p]: Parameter taint info.
+/// - [dnid]: Default expression node index.
+/// - [pidx]: Parameter index.
+/// - [call_span]: Call span.
+/// - [summaries]: Converged summaries.
+/// - [sl]: Current mapped slots.
+/// - [pv]: Evaluated preceding slot taint values.
+///
+/// ## Returns
+/// Triple `(next_b, next_slots, next_prev_vals)`.
+local materialize_omitted_default_slot(
+  cur: TaintBuilder,
+  p: ParamTaintInfo,
+  dnid: int,
+  pidx: int,
+  call_span: Span,
+  summaries: [TaintSummary],
+  sl: [MappedArgSlot],
+  pv: [TaintVal],
+) -> (TaintBuilder, [MappedArgSlot], [TaintVal]) {
+  dtv = eval_omitted_param_default(cur, dnid, summaries, pv.slice(0, pidx));
+  pvx = if pidx < pv.len then (pv.set(pidx, dtv) else #outOfBounds -> []) else pv;
+  stored = cur.node_ret_closure_env[dnid] else #outOfBounds -> env_id_empty();
+  (ar1, carried0) = if env_id_is_empty(stored) { (cur.env_arena, #none) } else {
+    (ax, prev_id) = arena_alloc_slots(cur.env_arena, sl.slice(0, pidx));
+    (ay, inst) = arena_instantiate(ax, stored, prev_id);
+    (ay, if env_id_is_empty(inst) then #none else inst)
+  };
+  pflows: [FnParamRetFlow] = cur.flows.fn_ret_param_flows.get(dnid) else #notFound -> [];
+  def_rf: FnParamRetFlow = FnParamRetFlow(dst_path: [], param_idx: -1, src_path: [], excluded_paths: []);
+  rf_hit: FnParamRetFlow | #none = loop k {
+    initial .hit: FnParamRetFlow | #none = #none;
+    while k < pflows.len && match hit { #none -> true, _ -> false };
+    rf = pflows[k] else #outOfBounds -> def_rf;
+    if rf.dst_path.len == 0 && rf.param_idx >= 0 && rf.param_idx < pidx {
+      hit' = rf;
+    };
+  }.hit;
+  def_sl = mapped_arg_slot_plain(#none, #none, taint_val_clean(), call_span);
+  (ar2, slot) = match rf_hit {
+    #none -> (
+      ar1,
+      MappedArgSlot(
+        expr: p.default_expr,
+        pun_def: #none,
+        src_path: [],
+        val: dtv,
+        span: call_span,
+        carried_env: carried0,
+      ),
+    ),
+    rf -> {
+      src = sl[rf.param_idx] else #outOfBounds -> def_sl;
+      comb = src.src_path.concat(rf.src_path);
+      (ax, c_fin) = match src.carried_env {
+        #none -> (ar1, carried0),
+        sce -> {
+          (ay, proj) = arena_project(ar1, sce, comb);
+          arena_merge_opt(ay, carried0, proj)
+        },
+      };
+      (
+        ax,
+        MappedArgSlot(
+          expr: src.expr,
+          pun_def: src.pun_def,
+          src_path: comb,
+          val: dtv,
+          span: src.span,
+          carried_env: c_fin,
+        ),
+      )
+    },
+  };
+  slx = if pidx < sl.len then (sl.set(pidx, slot) else #outOfBounds -> []) else sl;
+  (cur with { env_arena = ar2 }, slx, pvx)
+}
+
+/// Fills omitted parameter slots on [callee_nid] using default-expression evaluations and flows.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [callee_nid]: Callee node index.
+/// - [supplied]: Per-slot supplied flags.
+/// - [call_span]: Call span.
+/// - [summaries]: Converged summaries.
+/// - [slots]: Initial mapped slots.
+///
+/// ## Returns
+/// `(next_b, next_slots)` pair.
+local fill_omitted_default_slots(
+  b: TaintBuilder,
+  callee_nid: int,
+  supplied: [bool],
+  call_span: Span,
+  summaries: [TaintSummary],
+  slots: [MappedArgSlot],
+) -> (TaintBuilder, [MappedArgSlot]) {
+  meta = taint_builder_node(b, callee_nid);
+  def_sl = mapped_arg_slot_plain(#none, #none, taint_val_clean(), call_span);
+  prev_v0 = loop i {
+    initial .pv: [TaintVal] = [];
+    while i < slots.len;
+    pv' = pv.push((slots[i] else #outOfBounds -> def_sl).val);
+  }.pv;
+  run = loop pidx {
+    initial .cur = b;
+    initial .sl = slots;
+    initial .pv = prev_v0;
+    while pidx < min(meta.params.len, slots.len);
+    if !(supplied[pidx] else #outOfBounds -> true) {
+      p = meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+      (c2, sl2, pv2) = match p.default_nid {
+        #none -> (cur, sl, pv),
+        dnid -> materialize_omitted_default_slot(cur, p, dnid, pidx, call_span, summaries, sl, pv),
+      };
+      cur' = c2;
+      sl' = sl2;
+      pv' = pv2;
+    };
+  };
+  (run.cur, run.sl)
+}
+
+/// Maps receiver, explicit/punned args, and omitted parameter defaults onto callee [callee_nid] slots.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [callee_nid]: Target callable node index.
+/// - [call_eid]: Call expression handle.
+/// - [receiver_expr]: Optional receiver expression.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: Indirect positional mode flag.
+/// - [recv_span]: Receiver span.
+/// - [summaries]: Converged summaries.
+/// - [closure_envs]: Active closure environment map.
+///
+/// ## Returns
+/// `(next_b, SlotSetId, [bool])` triple.
+build_mapped_slots(
+  b: TaintBuilder,
+  callee_nid: int,
+  call_eid: ExprId,
+  receiver_expr: ExprId | #none,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  summaries: [TaintSummary],
+  closure_envs: ClosureEnvMap,
+) -> (TaintBuilder, SlotSetId, [bool]) {
+  meta = taint_builder_node(b, callee_nid);
+  call_span = match arena_expr_span(b.ast, call_eid) { #none -> span_synthetic(), s -> s };
+  param_indices = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+  max_idx = loop i {
+    initial .mx = 0;
+    while i < param_indices.len;
+    p = param_indices[i] else #outOfBounds -> 0;
+    if p + 1 > mx {
+      mx' = p + 1;
+    };
+  }.mx;
+  sc = max(max(meta.params.len, arg_vals.len), max_idx);
+  init = loop i {
+    initial .sup: [bool] = [];
+    initial .sl: [MappedArgSlot] = [];
+    while i < sc;
+    sup' = sup.push(false);
+    sl' = sl.push(mapped_arg_slot_plain(#none, #none, taint_val_clean(), call_span));
+  };
+  s1 = loop idx {
+    initial .sup = init.sup;
+    initial .sl = init.sl;
+    while idx < min(param_offset, arg_vals.len);
+    ex: ExprId | #none = if idx == 0 then receiver_expr else #none;
+    ce: EnvId | #none = match ex {
+      #none -> #none,
+      e -> match closure_envs.expr_env.get(e) {
+        #notFound -> #none,
+        id -> if env_id_is_empty(id) then #none else id,
+      },
+    };
+    av = arg_vals[idx] else #outOfBounds -> taint_val_clean();
+    slot = MappedArgSlot(expr: ex, pun_def: #none, src_path: [], val: av, span: recv_span, carried_env: ce);
+    sup' = if idx < sup.len then (sup.set(idx, true) else #outOfBounds -> []) else sup;
+    sl' = if idx < sl.len then (sl.set(idx, slot) else #outOfBounds -> []) else sl;
+  };
+  s2 = loop pos {
+    initial .sup = s1.sup;
+    initial .sl = s1.sl;
+    while pos < args.len;
+    arg = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: call_span);
+    pidx = param_indices[pos] else #outOfBounds -> -1;
+    if pidx >= 0 && pidx < sc && pos + param_offset < arg_vals.len {
+      av = arg_vals[pos + param_offset] else #outOfBounds -> taint_val_clean();
+      pun_def = resolve_pun_def(b.resolved, call_eid, pos, arg);
+      ce = cenv_get_expr_or_def(closure_envs, arg.value, pun_def, b.value_bind_nodes, b.node_ret_closure_env);
+      slot = MappedArgSlot(expr: arg.value, pun_def:, src_path: [], val: av, span: arg.span, carried_env: ce);
+      sup' = if pidx < sup.len then (sup.set(pidx, true) else #outOfBounds -> []) else sup;
+      sl' = if pidx < sl.len then (sl.set(pidx, slot) else #outOfBounds -> []) else sl;
+    };
+  };
+  (b1, filled) = fill_omitted_default_slots(b, callee_nid, s2.sup, call_span, summaries, s2.sl);
+  (ar2, sid) = arena_alloc_slots(b1.env_arena, filled);
+  (b1 with { env_arena = ar2 }, sid, s2.sup)
+}
+
+/// Checks declared parameter taint bounds on receiver, explicit args, and omitted defaults.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callee node index.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: Indirect positional mode flag.
+/// - [recv_span]: Receiver span.
+/// - [call_span]: Call span.
+/// - [summaries]: Converged summaries.
+/// - [violations]: Violations list.
+///
+/// ## Returns
+/// Updated violations list.
+check_callee_param_bounds(
+  b: TaintBuilder,
+  nid: int,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  call_span: Span,
+  summaries: [TaintSummary],
+  violations: [TaintViolation],
+) -> [TaintViolation] {
+  meta = taint_builder_node(b, nid);
+  pcount = meta.params.len;
+  has_any = loop i {
+    initial .hit = false;
+    while i < pcount && !hit;
+    p = meta.params[i] else #outOfBounds -> sentinel_param_taint_info();
+    hit' = match p.declared_taint { #none -> false, _ -> true };
+  }.hit;
+  if !has_any { violations } else {
+    init = loop i {
+      initial .sup: [bool] = [];
+      initial .sv: [TaintVal] = [];
+      while i < pcount;
+      sup' = sup.push(false);
+      sv' = sv.push(taint_val_clean());
+    };
+    s1 = loop idx {
+      initial .sup = init.sup;
+      initial .sv = init.sv;
+      initial .vs = violations;
+      while idx < min(param_offset, arg_vals.len);
+      tv = arg_vals[idx] else #outOfBounds -> taint_val_clean();
+      if idx < pcount {
+        sup' = sup.set(idx, true) else #outOfBounds -> [];
+        sv' = sv.set(idx, tv) else #outOfBounds -> [];
+      };
+      vs' = check_single_param_bound(b, nid, idx, taint_val_effective(tv), recv_span, vs);
+    };
+    pidxs = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+    s2 = loop pos {
+      initial .sup = s1.sup;
+      initial .sv = s1.sv;
+      initial .vs = s1.vs;
+      while pos < args.len;
+      arg = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: call_span);
+      pidx = pidxs[pos] else #outOfBounds -> pos + param_offset;
+      tv = arg_vals[pos + param_offset] else #outOfBounds -> taint_val_clean();
+      if pidx >= 0 && pidx < pcount {
+        cur = sv[pidx] else #outOfBounds -> taint_val_clean();
+        sup' = sup.set(pidx, true) else #outOfBounds -> [];
+        sv' = sv.set(pidx, taint_val_join(cur, tv)) else #outOfBounds -> [];
+      };
+      vs' = check_single_param_bound(b, nid, pidx, taint_val_effective(tv), arg.span, vs);
+    };
+    loop pidx {
+      initial .sv = s2.sv;
+      initial .vs = s2.vs;
+      while pidx < pcount;
+      is_sup = s2.sup[pidx] else #outOfBounds -> true;
+      if !is_sup {
+        p = meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+        (sv2, vs2) = match p.default_nid {
+          #none -> (sv, vs),
+          dnid -> {
+            dtv = eval_omitted_param_default(b, dnid, summaries, sv.slice(0, pidx));
+            svx = if pidx < sv.len then (sv.set(pidx, dtv) else #outOfBounds -> []) else sv;
+            (svx, check_single_param_bound(b, nid, pidx, taint_val_effective(dtv), call_span, vs))
+          },
+        };
+        sv' = sv2;
+        vs' = vs2;
+      };
+    }.vs
+  }
+}
+
+/// Maps resolved HOF callback arguments and omitted defaults onto parameter taint slots.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [meta]: Callback node metadata.
+/// - [labels]: Argument labels.
+/// - [resolved_args]: Resolved call arguments.
+/// - [summaries]: Converged summaries.
+///
+/// ## Returns
+/// Parameter slot taint values `[TaintVal]`.
+map_hof_callback_param_slots(
+  b: TaintBuilder,
+  meta: CallableMeta,
+  labels: [SymId | #none],
+  resolved_args: [ResolvedCallArg],
+  summaries: [TaintSummary],
+) -> [TaintVal] {
+  slot_indices = map_labels_to_meta_indices(meta, labels, 0);
+  max_idx = loop i {
+    initial .mx = 0;
+    while i < slot_indices.len;
+    p = slot_indices[i] else #outOfBounds -> 0;
+    if p + 1 > mx {
+      mx' = p + 1;
+    };
+  }.mx;
+  cnt = max(meta.params.len, max_idx);
+  init = loop _i {
+    initial .sup: [bool] = [];
+    initial .sv: [TaintVal] = [];
+    while _i < cnt;
+    sup' = sup.push(false);
+    sv' = sv.push(taint_val_clean());
+  };
+  def_ra = ResolvedCallArg(
+    label: #none,
+    slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+  );
+  s1 = loop k {
+    initial .sup = init.sup;
+    initial .sv = init.sv;
+    while k < resolved_args.len;
+    pidx = slot_indices[k] else #outOfBounds -> -1;
+    if pidx >= 0 && pidx < cnt {
+      r = resolved_args[k] else #outOfBounds -> def_ra;
+      cur = sv[pidx] else #outOfBounds -> taint_val_clean();
+      sup' = sup.set(pidx, true) else #outOfBounds -> [];
+      sv' = sv.set(pidx, taint_val_join(cur, r.slot.val)) else #outOfBounds -> [];
+    };
+  };
+  loop pidx {
+    initial .sv = s1.sv;
+    while pidx < min(meta.params.len, cnt);
+    if !(s1.sup[pidx] else #outOfBounds -> true) {
+      p = meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+      sv' = match p.default_nid {
+        #none -> sv,
+        dnid -> {
+          dtv = eval_omitted_param_default(b, dnid, summaries, sv.slice(0, pidx));
+          if pidx < sv.len then (sv.set(pidx, dtv) else #outOfBounds -> []) else sv
+        },
+      };
+    };
+  }.sv
+}

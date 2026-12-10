@@ -1,0 +1,418 @@
+//! Outer-captured higher-order parameter calls (`OuterParamFnCall`), closure capture reading, and outer
+//! argument instantiation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/outer_calls.rs
+
+import check.taint.closure_env_map.{ClosureEnvMap, OuterParamFnCall, OuterParamFnCallArg, ParamFnCall};
+
+import check.taint.env_arena.{collect_owner_slots};
+
+import check.taint.env_arena_a.{
+  ClosureEnvArena,
+  EnvId,
+  MappedArgSlot,
+  ResolvedCallArg,
+  SlotSetId,
+  arena_get_slots,
+  mapped_arg_slot_plain,
+};
+
+import check.taint.hof_carry_a.{is_ancestor_of};
+
+import check.taint.outer_calls_a.{push_outer_param_fn_call};
+
+import check.taint.param_flow.{ParamFnCallArg};
+
+import check.taint.param_mask.{
+  OuterCaptureEntry,
+  OuterCaptures,
+  ParamMask,
+  outer_captures_add_owner,
+  outer_captures_empty,
+  outer_captures_without_owner,
+  param_mask_bits,
+  param_mask_empty,
+  param_mask_single,
+};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_val.{push_param_fn_call};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{ExprId};
+
+/// Forwards outer-captured slot calls into `b.cur_eval_nid`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [outer]: Outer captures on the called slot.
+/// - [field_path]: Combined field path.
+/// - [resolved_args]: First call step arguments.
+/// - [remaining_chain]: Chained follow-up steps.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+forward_outer_slot_call(
+  b: TaintBuilder,
+  outer: OuterCaptures,
+  field_path: [SymId],
+  resolved_args: [ResolvedCallArg],
+  remaining_chain: [[ResolvedCallArg]],
+) -> TaintBuilder = match b.cur_eval_nid {
+  #none -> b,
+  cur_nid -> {
+    to_oa = (r: ResolvedCallArg) -> OuterParamFnCallArg(
+      label: #none,
+      param_mask: r.slot.val.param_mask,
+      outer: r.slot.val.outer,
+      taint: taint_val_effective(r.slot.val),
+    );
+    fwd_args = loop i {
+      initial .oa: [OuterParamFnCallArg] = [];
+      while i < resolved_args.len;
+      oa' = oa.push(
+        to_oa(
+          resolved_args[i]
+            else #outOfBounds -> ResolvedCallArg(
+              label: #none,
+              slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+            ),
+        ),
+      );
+    }.oa;
+    fwd_chain = loop j {
+      initial .oc: [[OuterParamFnCallArg]] = [];
+      while j < remaining_chain.len;
+      st: [ResolvedCallArg] = remaining_chain[j] else #outOfBounds -> [];
+      os = loop k {
+        initial .oa: [OuterParamFnCallArg] = [];
+        while k < st.len;
+        oa' = oa.push(
+          to_oa(
+            st[k]
+              else #outOfBounds -> ResolvedCallArg(
+                label: #none,
+                slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+              ),
+          ),
+        );
+      }.oa;
+      oc' = oc.push(os);
+    }.oc;
+    loop i {
+      initial .cur = b;
+      while i < outer.entries.len;
+      ent = outer.entries[i] else #outOfBounds -> OuterCaptureEntry(owner: -1, mask: param_mask_empty());
+      bits = param_mask_bits(ent.mask);
+      cur' = loop j {
+        initial .c = cur;
+        while j < bits.len;
+        p = bits[j] else #outOfBounds -> 0;
+        c' = push_outer_param_fn_call(
+          c,
+          cur_nid,
+          OuterParamFnCall(
+            owner_nid: ent.owner,
+            fn_param: p,
+            field_path:,
+            args: fwd_args,
+            chained_args: fwd_chain,
+          ),
+        );
+      }.c;
+    }.cur
+  },
+};
+
+/// Joins captured-value taint from [closure_envs] into [call_val] when invoking [callee_nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [callee_nid]: Invoked callable node index.
+/// - [callee_expr]: Optional callee expression handle.
+/// - [explicit_env]: Optional explicit environment handle.
+/// - [callee_val]: Evaluated callee taint value.
+/// - [closure_envs]: Active closure environment map.
+/// - [call_val]: Initial call result taint value.
+///
+/// ## Returns
+/// `(next_b, updated_call_val)` pair.
+apply_closure_env_captures(
+  b: TaintBuilder,
+  callee_nid: int,
+  callee_expr: ExprId | #none,
+  explicit_env: EnvId | #none,
+  callee_val: TaintVal,
+  closure_envs: ClosureEnvMap,
+  call_val: TaintVal,
+) -> (TaintBuilder, TaintVal) {
+  cap = b.node_captured_pmask[callee_nid] else #outOfBounds -> outer_captures_empty();
+  if cap.entries.len == 0 { (b, call_val) } else {
+    env: EnvId | #none = match explicit_env {
+      #none -> match callee_expr {
+        #none -> #none,
+        e -> closure_envs.expr_env.get(e) else #notFound -> #none,
+      },
+      ex -> ex,
+    };
+    cur_nid_int = match b.cur_eval_nid { #none -> -1, c -> c };
+    run = loop i {
+      initial .ar = b.env_arena;
+      initial .cv = call_val;
+      while i < cap.entries.len;
+      ent = cap.entries[i] else #outOfBounds -> OuterCaptureEntry(owner: -1, mask: param_mask_empty());
+      if ent.owner != cur_nid_int {
+        empty_sids: [SlotSetId] = [];
+        (ar1, bound) = match env {
+          #none -> (ar, empty_sids),
+          eid -> collect_owner_slots(ar, eid, ent.owner),
+        };
+        cv1 = if bound.len > 0 {
+          bits = param_mask_bits(ent.mask);
+          j1 = loop bi {
+            initial .acc = cv;
+            while bi < bound.len;
+            sid = bound[bi] else #outOfBounds -> SlotSetId(raw: 0);
+            bsl = arena_get_slots(ar1, sid);
+            acc' = loop k {
+              initial .a = acc;
+              while k < bits.len;
+              p = bits[k] else #outOfBounds -> -1;
+              if p >= 0 && p < bsl.len {
+                sl = bsl[p]
+                  else #outOfBounds -> mapped_arg_slot_plain(
+                    #none,
+                    #none,
+                    taint_val_clean(),
+                    span_synthetic(),
+                  );
+                a' = taint_val_join(a, sl.val);
+              };
+            }.a;
+          }.acc;
+          j1 with { outer = outer_captures_without_owner(j1.outer, ent.owner) }
+        } else if cur_nid_int < 0 || !is_ancestor_of(b, ent.owner, cur_nid_int) {
+          taint_val_join(cv with { outer = outer_captures_without_owner(cv.outer, ent.owner) }, callee_val)
+        } else { cv };
+        ar' = ar1;
+        cv' = cv1;
+      };
+    };
+    (b with { env_arena = run.ar }, run.cv)
+  }
+}
+
+/// Lifts an outer call whose owner matches `b.cur_eval_nid` into a direct `ParamFnCall`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [oc]: Outer parameter call record.
+/// - [resolved_args]: Instantiated call arguments.
+/// - [remaining_chain]: Chained follow-up steps.
+///
+/// ## Returns
+/// `(next_b, ParamMask)` pair.
+lift_outer_call_to_owner(
+  b: TaintBuilder,
+  oc: OuterParamFnCall,
+  resolved_args: [ResolvedCallArg],
+  remaining_chain: [[ResolvedCallArg]],
+) -> (TaintBuilder, ParamMask) {
+  b1 = if b.record_flows {
+    to_pa = (r: ResolvedCallArg) -> ParamFnCallArg(
+      label: r.label,
+      param_mask: r.slot.val.param_mask,
+      taint: taint_val_effective(r.slot.val),
+    );
+    lifted_args = loop i {
+      initial .pa: [ParamFnCallArg] = [];
+      while i < resolved_args.len;
+      pa' = pa.push(
+        to_pa(
+          resolved_args[i]
+            else #outOfBounds -> ResolvedCallArg(
+              label: #none,
+              slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+            ),
+        ),
+      );
+    }.pa;
+    lifted_chain = loop j {
+      initial .pc: [[ParamFnCallArg]] = [];
+      while j < remaining_chain.len;
+      st: [ResolvedCallArg] = remaining_chain[j] else #outOfBounds -> [];
+      ps = loop k {
+        initial .pa: [ParamFnCallArg] = [];
+        while k < st.len;
+        pa' = pa.push(
+          to_pa(
+            st[k]
+              else #outOfBounds -> ResolvedCallArg(
+                label: #none,
+                slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+              ),
+          ),
+        );
+      }.pa;
+      pc' = pc.push(ps);
+    }.pc;
+    push_param_fn_call(
+      b,
+      oc.owner_nid,
+      ParamFnCall(
+        fn_param: oc.fn_param,
+        field_path: oc.field_path,
+        args: lifted_args,
+        chained_args: lifted_chain,
+      ),
+    )
+  } else { b };
+  (b1, param_mask_single(oc.fn_param))
+}
+
+/// Forwards an unresolved outer call onto `b.cur_eval_nid`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [oc]: Outer parameter call record.
+/// - [resolved_args]: Instantiated call arguments.
+/// - [remaining_chain]: Chained follow-up steps.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+forward_outer_call_to_cur(
+  b: TaintBuilder,
+  oc: OuterParamFnCall,
+  resolved_args: [ResolvedCallArg],
+  remaining_chain: [[ResolvedCallArg]],
+) -> TaintBuilder = if !b.record_flows { b } else {
+  match b.cur_eval_nid {
+    #none -> b,
+    cur_nid -> {
+      to_oa = (r: ResolvedCallArg) -> OuterParamFnCallArg(
+        label: r.label,
+        param_mask: r.slot.val.param_mask,
+        outer: r.slot.val.outer,
+        taint: taint_val_effective(r.slot.val),
+      );
+      fwd_args = loop i {
+        initial .oa: [OuterParamFnCallArg] = [];
+        while i < resolved_args.len;
+        oa' = oa.push(
+          to_oa(
+            resolved_args[i]
+              else #outOfBounds -> ResolvedCallArg(
+                label: #none,
+                slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+              ),
+          ),
+        );
+      }.oa;
+      fwd_chain = loop j {
+        initial .oc: [[OuterParamFnCallArg]] = [];
+        while j < remaining_chain.len;
+        st: [ResolvedCallArg] = remaining_chain[j] else #outOfBounds -> [];
+        os = loop k {
+          initial .oa: [OuterParamFnCallArg] = [];
+          while k < st.len;
+          oa' = oa.push(
+            to_oa(
+              st[k]
+                else #outOfBounds -> ResolvedCallArg(
+                  label: #none,
+                  slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+                ),
+            ),
+          );
+        }.oa;
+        oc' = oc.push(os);
+      }.oc;
+      push_outer_param_fn_call(
+        b,
+        cur_nid,
+        OuterParamFnCall(
+          owner_nid: oc.owner_nid,
+          fn_param: oc.fn_param,
+          field_path: oc.field_path,
+          args: fwd_args,
+          chained_args: fwd_chain,
+        ),
+      )
+    },
+  }
+};
+
+/// Resolves remaining outer captures in [rem] against captured closure environment [env_id].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [env_id]: Captured environment handle.
+/// - [rem]: Remaining outer captures.
+/// - [tv0]: Base taint value.
+/// - [m_one0]: Single-source mapped slot if unique so far.
+/// - [cnt0]: Matched slot count so far.
+/// - [default_span]: Fallback span.
+///
+/// ## Returns
+/// 4-tuple `(next_arena, next_tv, next_m_one, next_cnt)`.
+resolve_outer_env_captures(
+  arena: ClosureEnvArena,
+  env_id: EnvId,
+  rem: OuterCaptures,
+  tv0: TaintVal,
+  m_one0: MappedArgSlot | #none,
+  cnt0: int,
+  default_span: Span,
+) -> (ClosureEnvArena, TaintVal, MappedArgSlot | #none, int) {
+  def_ent = OuterCaptureEntry(owner: -1, mask: param_mask_empty());
+  def_sl = mapped_arg_slot_plain(#none, #none, taint_val_clean(), default_span);
+  res = loop i {
+    initial .ar = arena;
+    initial .tv = tv0;
+    initial .m_one = m_one0;
+    initial .cnt = cnt0;
+    while i < rem.entries.len;
+    ent = rem.entries[i] else #outOfBounds -> def_ent;
+    (ar1, bound) = collect_owner_slots(ar, env_id, ent.owner);
+    if bound.len == 0 {
+      ar' = ar1;
+      tv' = tv with { outer = outer_captures_add_owner(tv.outer, ent.owner, ent.mask) };
+    } else {
+      obits = param_mask_bits(ent.mask);
+      sub = loop bi {
+        initial .t = tv;
+        initial .mo = m_one;
+        initial .c = cnt;
+        while bi < bound.len;
+        bsl = arena_get_slots(ar1, bound[bi] else #outOfBounds -> SlotSetId(raw: 0));
+        inner = loop k {
+          initial .tx = t;
+          initial .mox = mo;
+          initial .cx = c;
+          while k < obits.len;
+          p = obits[k] else #outOfBounds -> -1;
+          if p >= 0 && p < bsl.len {
+            sl = bsl[p] else #outOfBounds -> def_sl;
+            tx' = taint_val_join(tx, sl.val);
+            mox' = match mox { #none -> sl, e -> e };
+            cx' = cx + 1;
+          };
+        };
+        t' = inner.tx;
+        mo' = inner.mox;
+        c' = inner.cx;
+      };
+      ar' = ar1;
+      tv' = sub.t;
+      m_one' = sub.mo;
+      cnt' = sub.c;
+    };
+  };
+  (res.ar, res.tv, res.m_one, res.cnt)
+}

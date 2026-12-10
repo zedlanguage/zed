@@ -1,0 +1,407 @@
+//! Interprocedural clean-sink demands on callable parameters, argument slot mapping, and sink/parameter bound
+//! enforcement (`design/04-04 §6.1(3)`).
+//!
+//! Mirrors: crates/zed-check/src/taint/sink_demand.rs
+
+import check.shared_s1.arr.{s1_contains_int, s1_contains_str};
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_le};
+
+import check.taint.param_flow.{make_param_sink_violation, map_sink_call_arg_slots};
+
+import check.taint.param_mask.{ParamMask, param_mask_contains};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{CallableMeta, sentinel_param_taint_info};
+
+import check.taint.sink_val.{record_sink_demand};
+
+import check.taint.sinks.{make_param_violation};
+
+import check.taint.sinks_a.{
+  TaintSinkRule,
+  TaintViolation,
+  make_sink_violation,
+  taint_sink_is_handle_receiver_method,
+  taint_sink_rule_demands_clean_arg,
+};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Synthetic receiver sentinel symbol id used for `Decl::Method` metadata (`-1`).
+///
+/// ## Returns
+/// `SymId(raw: -1)`.
+method_receiver_sentinel_sym() -> SymId = SymId(raw: -1);
+
+/// Returns `true` iff [meta] represents a `Decl::Method` (leading receiver sentinel slot).
+///
+/// ## Params
+/// - [meta]: Callable metadata.
+///
+/// ## Returns
+/// `true` for method metadata.
+is_method_meta(meta: CallableMeta) -> bool = meta.params.len > 0
+  && (meta.params[0] else #outOfBounds -> sentinel_param_taint_info()).name.raw == -1;
+
+/// Maps argument label sequence [labels] onto [meta]'s parameter slots in `$O(|\text{labels}|)$`.
+///
+/// ## Params
+/// - [meta]: Callee metadata.
+/// - [labels]: Optional argument label symbols.
+/// - [param_offset]: Receiver offset (`1` for methods, `0` for functions).
+///
+/// ## Returns
+/// Mapped parameter index per argument.
+map_labels_to_meta_indices(meta: CallableMeta, labels: [SymId | #none], param_offset: int) -> [int] {
+  is_lam = match meta.key { #lambdaKey(_) -> true, _ -> false };
+  if is_lam {
+    loop pos {
+      initial .out: [int] = [];
+      while pos < labels.len;
+      out' = out.push(param_offset + pos);
+    }.out
+  } else {
+    slot_cap = max(meta.params.len, labels.len + param_offset);
+    a0 = loop i {
+      initial .arr: [bool] = [];
+      while i < slot_cap;
+      arr' = arr.push(i < param_offset);
+    }.arr;
+    pass1 = loop pos {
+      initial .assigned = a0;
+      initial .out: [int] = [];
+      while pos < labels.len;
+      lbl_opt = labels[pos] else #outOfBounds -> #none;
+      (slot, na) = match lbl_opt {
+        #none -> (-1, assigned),
+        lbl -> match meta.param_name_to_idx.get(lbl.raw) {
+          #notFound -> (-1, assigned),
+          idx -> if idx >= param_offset {
+            a2 = if idx < assigned.len then (assigned.set(idx, true) else #outOfBounds -> []) else assigned;
+            (idx, a2)
+          } else { (-1, assigned) },
+        },
+      };
+      assigned' = na;
+      out' = out.push(slot);
+    };
+    loop pos {
+      initial next_free = param_offset;
+      initial assigned = pass1.assigned;
+      initial .out: [int] = [];
+      while pos < pass1.out.len;
+      cur = pass1.out[pos] else #outOfBounds -> -1;
+      if cur >= 0 {
+        out' = out.push(cur);
+      } else {
+        nf = loop {
+          initial .p = next_free;
+          while p < assigned.len && (assigned[p] else #outOfBounds -> false);
+          p' = p + 1;
+        }.p;
+        out' = out.push(nf);
+        if nf < assigned.len {
+          assigned' = assigned.set(nf, true) else #outOfBounds -> [];
+        };
+        next_free' = nf + 1;
+      };
+    }.out
+  }
+}
+
+/// Maps [args] onto [meta]'s parameter slots respecting [positional] indirect-call mode.
+///
+/// ## Params
+/// - [meta]: Callee metadata.
+/// - [args]: Call AST arguments.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: When `true`, binds strictly by index.
+///
+/// ## Returns
+/// Mapped parameter index per argument.
+map_call_arg_param_indices_mode(
+  meta: CallableMeta,
+  args: [CallArg],
+  param_offset: int,
+  positional: bool,
+) -> [int] {
+  is_lam = match meta.key { #lambdaKey(_) -> true, _ -> false };
+  if positional || is_lam {
+    loop pos {
+      initial .out: [int] = [];
+      while pos < args.len;
+      out' = out.push(param_offset + pos);
+    }.out
+  } else {
+    labels = loop i {
+      initial .out: [SymId | #none] = [];
+      while i < args.len;
+      a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+      out' = out.push(a.label);
+    }.out;
+    map_labels_to_meta_indices(meta, labels, param_offset)
+  }
+}
+
+/// Maps [args] onto [meta]'s parameter slots in normal (named-before-positional) mode.
+///
+/// ## Params
+/// - [meta]: Callee metadata.
+/// - [args]: Call AST arguments.
+/// - [param_offset]: Receiver offset.
+///
+/// ## Returns
+/// Mapped parameter index per argument.
+map_call_arg_param_indices(
+  meta: CallableMeta,
+  args: [CallArg],
+  param_offset: int,
+) -> [int] = map_call_arg_param_indices_mode(meta, args, param_offset, false);
+
+/// Maps sink-call argument [labels] using optional [decl_meta] or fail-closed sink rules.
+///
+/// ## Params
+/// - [decl_meta]: Optional declared sink metadata.
+/// - [rule]: Sink rule.
+/// - [interner]: String interner.
+/// - [labels]: Argument labels.
+/// - [slot_offset]: Starting slot offset.
+///
+/// ## Returns
+/// Mapped slot index per argument.
+map_sink_or_meta_slots(
+  decl_meta: CallableMeta | #none,
+  rule: TaintSinkRule,
+  interner: StringInterner,
+  labels: [SymId | #none],
+  slot_offset: int,
+) -> [int] = match decl_meta {
+  #none -> map_sink_call_arg_slots(rule, interner, labels, slot_offset),
+  meta -> if slot_offset == 0 && is_method_meta(meta) {
+    raw = map_labels_to_meta_indices(meta, labels, 1);
+    loop i {
+      initial .out: [int] = [];
+      while i < raw.len;
+      v = raw[i] else #outOfBounds -> 0;
+      out' = out.push(if v > 0 then v - 1 else 0);
+    }.out
+  } else { map_labels_to_meta_indices(meta, labels, slot_offset) },
+};
+
+/// Returns `true` iff canonical [slot] (with optional [label_sym]) demands `#clean`.
+///
+/// ## Params
+/// - [rule]: Sink rule.
+/// - [decl_meta]: Optional declared sink metadata.
+/// - [interner]: String interner.
+/// - [slot]: Canonical slot index.
+/// - [label_sym]: Optional argument label symbol.
+/// - [slot_offset]: Starting slot offset.
+///
+/// ## Returns
+/// `true` when `#clean` is required.
+sink_slot_demands_clean(
+  rule: TaintSinkRule,
+  decl_meta: CallableMeta | #none,
+  interner: StringInterner,
+  slot: int,
+  label_sym: SymId | #none,
+  slot_offset: int,
+) -> bool {
+  lbl: Utf8String | #none = match label_sym { #none -> #none, s -> interner_resolve(interner, s) };
+  matches_decl_param = match decl_meta {
+    #none -> false,
+    meta -> match label_sym {
+      #none -> false,
+      lsym -> match meta.param_name_to_idx.get(lsym.raw) { #notFound -> false, idx -> idx >= slot_offset },
+    },
+  };
+  if matches_decl_param {
+    s1_contains_int(rule.clean_arg_slots, slot)
+      || match lbl { #none -> false, l -> s1_contains_str(rule.clean_arg_labels, l) }
+  } else { taint_sink_rule_demands_clean_arg(rule, slot, lbl) }
+}
+
+/// Returns `true` when a method-syntax sink call uses UFCS free-function receiver slot 0.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [rule]: Sink rule.
+/// - [is_decl_method]: `true` when sink is declared as `Decl::Method`.
+/// - [args]: Method call arguments.
+///
+/// ## Returns
+/// `true` for UFCS free-function invocation.
+is_ufcs_free_method_sink(
+  b: TaintBuilder,
+  rule: TaintSinkRule,
+  is_decl_method: bool,
+  args: [CallArg],
+) -> bool = !is_decl_method
+  && (!taint_sink_is_handle_receiver_method(rule)
+    || loop i {
+      initial .all_non_clean = true;
+      while i < args.len && all_non_clean;
+      a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+      all_non_clean' = match a.label {
+        #none -> false,
+        s -> match interner_resolve(b.interner, s) {
+          #none -> false,
+          l -> !s1_contains_str(rule.clean_arg_labels, l),
+        },
+      };
+    }.all_non_clean);
+
+/// Extracts the checked taint value and span for a sink slot (handling `[exe, args...]` arrays).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [rule]: Sink rule.
+/// - [val_expr]: Optional argument expression handle.
+/// - [fallback]: Full argument taint value.
+/// - [default_span]: Argument span.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// `(TaintVal, Span)` pair.
+sink_slot_val(
+  b: TaintBuilder,
+  rule: TaintSinkRule,
+  val_expr: ExprId | #none,
+  fallback: TaintVal,
+  default_span: Span,
+  expr_vals: Map(int, TaintVal),
+) -> (TaintVal, Span) = if rule.check_first_array_elem {
+  match val_expr {
+    #none -> (fallback, default_span),
+    ve -> match arena_expr(b.ast, ve) {
+      #array(elems) -> if elems.len > 0 {
+        first = elems[0] else #outOfBounds -> 0;
+        fv = expr_vals.get(first) else #notFound -> taint_val_clean();
+        fsp = match arena_expr_span(b.ast, first) { #none -> default_span, s -> s };
+        (fv, fsp)
+      } else { (taint_val_clean(), default_span) },
+      _ -> (fallback, default_span),
+    },
+  }
+} else { (fallback, default_span) };
+
+/// Records sink demand on [tv] and emits a sink violation if [violations] is active and tainted.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [rule]: Sink rule.
+/// - [slot]: Violating argument slot.
+/// - [tv]: Argument taint value.
+/// - [span]: Argument span.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+record_and_report_sink(
+  b: TaintBuilder,
+  rule: TaintSinkRule,
+  slot: int,
+  tv: TaintVal,
+  span: Span,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  b1 = record_sink_demand(b, tv);
+  actual = taint_val_effective(tv);
+  v1: [TaintViolation] | #none = match violations {
+    #none -> #none,
+    vs -> if !taint_set_le(actual, taint_set_clean()) {
+      vs.push(make_sink_violation(rule, slot, actual, span, b1.lattice))
+    } else { vs },
+  };
+  (b1, v1)
+}
+
+/// Checks a single formal parameter's declared taint bound on callee [nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callee node index.
+/// - [pidx]: Parameter index.
+/// - [actual]: Observed argument taint.
+/// - [arg_span]: Call argument span.
+/// - [violations]: Violations list.
+///
+/// ## Returns
+/// Updated violations list.
+check_single_param_bound(
+  b: TaintBuilder,
+  nid: int,
+  pidx: int,
+  actual: TaintSet,
+  arg_span: Span,
+  violations: [TaintViolation],
+) -> [TaintViolation] {
+  meta = taint_builder_node(b, nid);
+  if pidx < 0 || pidx >= meta.params.len { violations } else {
+    param = meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+    match param.declared_taint {
+      #none -> violations,
+      max_t -> if !taint_set_le(actual, max_t) {
+        violations.push(make_param_violation(meta.name, pidx, actual, max_t, arg_span, param.span, b.lattice))
+      } else { violations },
+    }
+  }
+}
+
+/// Checks sink demand and declared taint bound on one target parameter slot `(tid, pidx)`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [tid]: Target callable node index.
+/// - [is_lambda]: `true` when target is a lambda (sink violations report at inner sink).
+/// - [pidx]: Parameter slot index.
+/// - [data_tv]: Argument taint value.
+/// - [data_span]: Argument span.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+check_target_param_slot(
+  b: TaintBuilder,
+  tid: int,
+  is_lambda: bool,
+  pidx: int,
+  data_tv: TaintVal,
+  data_span: Span,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  smask = b.node_sink_pmask[tid] else #outOfBounds -> ParamMask(lo: 0, hi: []);
+  (b1, v1) = if param_mask_contains(smask, pidx) {
+    bx = record_sink_demand(b, data_tv);
+    actual = taint_val_effective(data_tv);
+    vx: [TaintViolation] | #none = match violations {
+      #none -> #none,
+      vs -> if !is_lambda && !taint_set_le(actual, taint_set_clean()) {
+        meta = taint_builder_node(bx, tid);
+        pspan = if pidx >= 0 && pidx < meta.params.len {
+          (meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info()).span
+        } else { meta.span };
+        vs.push(make_param_sink_violation(meta.name, pidx, actual, data_span, pspan, bx.lattice))
+      } else { vs },
+    };
+    (bx, vx)
+  } else { (b, violations) };
+  v2: [TaintViolation] | #none = match v1 {
+    #none -> #none,
+    vs -> check_single_param_bound(b1, tid, pidx, taint_val_effective(data_tv), data_span, vs),
+  };
+  (b1, v2)
+}

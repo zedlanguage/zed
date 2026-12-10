@@ -1,0 +1,439 @@
+//! External-effect summaries, dead-branch exclusion tables, and iterative AST child walkers shared by
+//! facet/domain checker passes (`taint`, `order_facet`, `inexact`, `quant`, `approx`).
+//!
+//! Mirrors the core shared types and AST walkers of `crates/zed-check/src/effects.rs` and
+//! `crates/zed-check/src/effects/{dead_branch,direct,facts,walk}.rs`, importing `syntax.ast`,
+//! `intern.interner`, and `resolve.model` directly.
+
+import check.shared_s1.arr.{s1_sort_dedup_ints};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId, DefKind, Resolution};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Monotone two-bit lattice of implicit external-effect facts (`design/03-06 §6.1`).
+///
+/// ## Fields
+/// - [reads_external]: `true` when live code reads an external port/store/source.
+/// - [writes_external]: `true` when live code writes an external port/store/sink.
+struct ExternalEffects { reads_external: bool, writes_external: bool }
+
+/// Structurally pure external-effect value (`!reads_external && !writes_external`).
+///
+/// ## Returns
+/// Pure [ExternalEffects].
+effects_pure() -> ExternalEffects = ExternalEffects(reads_external: false, writes_external: false);
+
+/// Returns `true` iff [e] performs neither external reads nor writes.
+///
+/// ## Params
+/// - [e]: External effects value.
+///
+/// ## Returns
+/// `!e.reads_external && !e.writes_external`.
+effects_is_pure(e: ExternalEffects) -> bool = !e.reads_external && !e.writes_external;
+
+/// Lattice join (bitwise OR) of two [ExternalEffects] values.
+///
+/// ## Params
+/// - [a]: Left effects.
+/// - [b]: Right effects.
+///
+/// ## Returns
+/// Joined [ExternalEffects].
+effects_join(a: ExternalEffects, b: ExternalEffects) -> ExternalEffects = ExternalEffects(
+  reads_external: a.reads_external || b.reads_external,
+  writes_external: a.writes_external || b.writes_external,
+);
+
+/// Unified path-sensitive compiler fact summary propagated along live branches (`design/04-04 §7`).
+///
+/// ## Fields
+/// - [effects]: Inferred external read/write effects.
+/// - [reads_order_dependent_external]: Order-dependent external read flag.
+/// - [writes_non_keypath_external]: Non-keypath external write flag.
+/// - [taints]: Sorted deduplicated taint `SymId.raw` values.
+/// - [capability_grants]: Sorted deduplicated capability grant `SymId.raw` values.
+/// - [facets]: Sorted deduplicated facet name `SymId.raw` values.
+struct FactSummary {
+  effects: ExternalEffects,
+  reads_order_dependent_external: bool,
+  writes_non_keypath_external: bool,
+  taints: [int],
+  capability_grants: [int],
+  facets: [int],
+}
+
+/// Creates an empty [FactSummary].
+///
+/// ## Returns
+/// Pure, untainted, grant-free [FactSummary].
+fact_summary_empty() -> FactSummary = FactSummary(
+  effects: effects_pure(),
+  reads_order_dependent_external: false,
+  writes_non_keypath_external: false,
+  taints: [],
+  capability_grants: [],
+  facets: [],
+);
+
+/// Joins two [FactSummary] records canonically in $O((m + n) \log(m + n))$ time.
+///
+/// ## Params
+/// - [a]: Base fact summary.
+/// - [b]: Incoming fact summary.
+///
+/// ## Returns
+/// Joined [FactSummary].
+fact_summary_join(a: FactSummary, b: FactSummary) -> FactSummary = FactSummary(
+  effects: effects_join(a.effects, b.effects),
+  reads_order_dependent_external: a.reads_order_dependent_external || b.reads_order_dependent_external,
+  writes_non_keypath_external: a.writes_non_keypath_external || b.writes_non_keypath_external,
+  taints: s1_sort_dedup_ints(a.taints.concat(b.taints)),
+  capability_grants: s1_sort_dedup_ints(a.capability_grants.concat(b.capability_grants)),
+  facets: s1_sort_dedup_ints(a.facets.concat(b.facets)),
+);
+
+/// Static set of expression handles proved unreachable (`GuardSelect`-pruned or `Bottom`-narrowed).
+///
+/// ## Fields
+/// - [dead_exprs]: Set of dead `ExprId` handles.
+struct DeadBranchTable { dead_exprs: Set(int) }
+
+/// Creates an empty [DeadBranchTable] where every branch is live.
+///
+/// ## Returns
+/// Empty [DeadBranchTable].
+dead_branch_table_empty() -> DeadBranchTable = DeadBranchTable(dead_exprs: Set());
+
+/// Marks [expr] as statically unreachable in [tbl].
+///
+/// ## Params
+/// - [tbl]: Current dead-branch table.
+/// - [expr]: Unreachable expression handle.
+///
+/// ## Returns
+/// Updated [DeadBranchTable].
+dead_branch_table_mark(tbl: DeadBranchTable, expr: ExprId) -> DeadBranchTable = tbl with {
+  dead_exprs = tbl.dead_exprs.insert(expr),
+};
+
+/// Returns `true` in $O(1)$ iff [expr] lies inside a statically dead branch.
+///
+/// ## Params
+/// - [tbl]: Dead-branch table.
+/// - [expr]: Expression handle to test.
+///
+/// ## Returns
+/// `true` when [expr] is dead.
+dead_branch_is_dead(tbl: DeadBranchTable, expr: ExprId) -> bool = tbl.dead_exprs.contains(expr);
+
+/// Unit-wide external-effect and dead-branch table (`O(1)` lookup by `DefId`/`ExprId`).
+///
+/// ## Fields
+/// - [def_effects]: Per-definition `DefId.raw -> ExternalEffects`.
+/// - [expr_effects]: Per-expression `ExprId -> ExternalEffects`.
+/// - [def_facts]: Per-definition `DefId.raw -> FactSummary`.
+/// - [dead_branches]: Set of statically pruned dead branch expressions.
+struct EffectTable {
+  def_effects: Map(int, ExternalEffects),
+  expr_effects: Map(int, ExternalEffects),
+  def_facts: Map(int, FactSummary),
+  dead_branches: DeadBranchTable,
+}
+
+/// Creates an empty pure [EffectTable].
+///
+/// ## Returns
+/// Empty [EffectTable].
+effect_table_empty() -> EffectTable = EffectTable(
+  def_effects: Map(),
+  expr_effects: Map(),
+  def_facts: Map(),
+  dead_branches: dead_branch_table_empty(),
+);
+
+/// Looks up [def]'s inferred [ExternalEffects] in $O(1)$ (`effects_pure()` if absent).
+///
+/// ## Params
+/// - [tbl]: Effect table.
+/// - [def]: Definition handle.
+///
+/// ## Returns
+/// External effects of [def].
+effect_table_def_effects(tbl: EffectTable, def: DefId) -> ExternalEffects = tbl.def_effects.get(def.raw)
+  else #notFound -> effects_pure();
+
+/// Looks up [expr]'s inferred [ExternalEffects] in $O(1)$ (`effects_pure()` if absent).
+///
+/// ## Params
+/// - [tbl]: Effect table.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// External effects of [expr].
+effect_table_expr_effects(tbl: EffectTable, expr: ExprId) -> ExternalEffects = tbl.expr_effects.get(expr)
+  else #notFound -> effects_pure();
+
+/// Looks up [def]'s [FactSummary] in $O(1)$ (`fact_summary_empty()` if absent).
+///
+/// ## Params
+/// - [tbl]: Effect table.
+/// - [def]: Definition handle.
+///
+/// ## Returns
+/// Fact summary for [def].
+effect_table_def_facts(tbl: EffectTable, def: DefId) -> FactSummary = tbl.def_facts.get(def.raw)
+  else #notFound -> fact_summary_empty();
+
+/// Returns `true` when [expr] is marked dead in [tbl].
+///
+/// ## Params
+/// - [tbl]: Effect table.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// `true` iff [expr] is dead.
+effect_table_is_branch_dead(tbl: EffectTable, expr: ExprId) -> bool = dead_branch_is_dead(
+  tbl.dead_branches,
+  expr,
+);
+
+/// Returns `true` iff [name] is a built-in external write-sink name.
+///
+/// ## Params
+/// - [name]: Callee identifier text.
+///
+/// ## Returns
+/// `true` when [name] is a canonical write sink.
+is_builtin_write_sink_name(name: Utf8String) -> bool = match name {
+  "print" -> true,
+  "println" -> true,
+  "eprint" -> true,
+  "eprintln" -> true,
+  "write" -> true,
+  "flush" -> true,
+  "close" -> true,
+  "writeFile" -> true,
+  "deleteFile" -> true,
+  "removeFile" -> true,
+  "mkdir" -> true,
+  "rmdir" -> true,
+  "renameFile" -> true,
+  "storeWrite" -> true,
+  "storeDelete" -> true,
+  "storeCommit" -> true,
+  "storeRollback" -> true,
+  "commit" -> true,
+  "rollback" -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff a resolved callee expression represents a built-in prelude symbol or unresolved name.
+///
+/// ## Params
+/// - [res_opt]: Recorded expression resolution (`Resolution | #none`).
+/// - [def_kinds]: Per-def kind table (`DefId.raw -> DefKind`).
+///
+/// ## Returns
+/// `true` when [res_opt] is `#none`, `#resPrelude`, `#resUnresolved`, or points to `#dkPrelude`.
+is_builtin_or_unresolved_callee(
+  res_opt: Resolution | #none,
+  def_kinds: Map(int, DefKind),
+) -> bool = match res_opt {
+  #none -> true,
+  #resSingle(d) -> match def_kinds.get(d.raw) {
+    #notFound -> false,
+    dk -> match dk { #dkPrelude(_) -> true, _ -> false },
+  },
+  #resOverload(_) -> false,
+  #resUfcs(_) -> false,
+  #resUnitQual(_) -> true,
+  #resError -> true,
+};
+
+/// Pushes child expression handles of statement [sid] onto [stack].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [sid]: Statement handle.
+/// - [stack]: Iterative worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_stmt_body_exprs(ast: AstArena, sid: StmtId, stack: [ExprId]) -> [ExprId] = match arena_stmt(ast, sid) {
+  #none -> stack,
+  #bind(b) -> stack.push(b.value),
+  #initial(ini) -> stack.push(ini.value),
+  #while(c) -> stack.push(c),
+  #until(c) -> stack.push(c),
+  #expr(e) -> stack.push(e),
+  #indexedDef(ix) -> stack.push(ix.value),
+  #push(p) -> stack.push(p.value).concat(p.target.keys),
+  #emit(em) -> match em.target {
+    #none -> stack.push(em.value),
+    tgt -> stack.push(em.value).concat(tgt.keys),
+  },
+  #return(vs) -> stack.concat(vs),
+  #decl(did) -> {
+    inner = unwrap_decl_id(ast, did);
+    match arena_decl(ast, inner) {
+      #bind(b) -> stack.push(b.value),
+      #expr(e) -> stack.push(e),
+      #indexedDef(ix) -> stack.push(ix.value),
+      #push(p) -> stack.push(p.value).concat(p.target.keys),
+      _ -> stack,
+    }
+  },
+  #break -> stack,
+  #error -> stack,
+};
+
+/// Peels leading `#annotated` wrappers from declaration handle [did].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [did]: Starting declaration handle.
+///
+/// ## Returns
+/// Innermost unwrapped `DeclId`.
+unwrap_decl_id(ast: AstArena, did: DeclId) -> DeclId = loop {
+  initial .cur = did;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(a) -> {
+      cur' = a.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Pushes all immediate expression children of non-block expression [expr] onto [out].
+///
+/// ## Params
+/// - [expr]: Non-block AST expression node.
+/// - [out]: Existing expression worklist.
+///
+/// ## Returns
+/// Extended expression worklist.
+push_non_block_children(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
+  #unary(u) -> out.push(u.operand),
+  #annotated(a) -> out.push(a.expr),
+  #is(x) -> out.push(x.expr),
+  #field(f) -> out.push(f.receiver),
+  #safeField(f) -> out.push(f.receiver),
+  #readFacet(f) -> out.push(f.receiver),
+  #loop(l) -> out.push(l.body),
+  #binary(b) -> out.push(b.lhs).push(b.rhs),
+  #infixCall(ic) -> out.push(ic.lhs).push(ic.rhs),
+  #index(ix) -> out.push(ix.receiver).push(ix.index),
+  #range(r) -> match r.end { #none -> out.push(r.start), e -> out.push(r.start).push(e) },
+  #tuple(xs) -> out.concat(xs),
+  #array(xs) -> out.concat(xs),
+  #parBool(pb) -> out.concat(pb.operands),
+  #record(fs) -> loop i {
+    initial .acc = out;
+    while i < fs.len;
+    f = fs[i] else #outOfBounds -> RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    acc' = match f.value { #none -> acc, v -> acc.push(v) };
+  }.acc,
+  #display(d) -> match d {
+    #empty -> out,
+    #set(xs) -> out.concat(xs),
+    #map(es) -> loop i {
+      initial .acc = out;
+      while i < es.len;
+      pair = es[i] else #outOfBounds -> (0, 0);
+      acc' = acc.push(pair[0]).push(pair[1]);
+    }.acc,
+  },
+  #stringInterp(si) -> loop i {
+    initial .acc = out;
+    while i < si.parts.len;
+    p = si.parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+    acc' = match p { #hole(h) -> acc.push(h), #literal(_) -> acc };
+  }.acc,
+  #if(ix) -> {
+    o1 = out.push(ix.cond).push(ix.then_branch);
+    match ix.else_branch { #none -> o1, eb -> o1.push(eb) }
+  },
+  #else(ex) -> loop i {
+    initial .acc = out.push(ex.expr);
+    while i < ex.arms.len;
+    arm = ex.arms[i] else #outOfBounds -> ElseArm(pat: #none, body: 0, span: span_synthetic());
+    acc' = acc.push(arm.body);
+  }.acc,
+  #match(mx) -> loop i {
+    initial .acc = out.push(mx.scrutinee);
+    while i < mx.arms.len;
+    arm = mx.arms[i] else #outOfBounds -> MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    a1 = match arm.guard { #none -> acc, g -> acc.push(g) };
+    acc' = a1.push(arm.body);
+  }.acc,
+  #call(cx) -> push_call_arg_exprs(out.push(cx.callee), cx.args),
+  #methodCall(mc) -> push_call_arg_exprs(out.push(mc.receiver), mc.args),
+  #mutMethodCall(mc) -> push_call_arg_exprs(out.push(mc.receiver), mc.args),
+  #with(wx) -> loop i {
+    initial .acc = out.push(wx.base);
+    while i < wx.updates.len;
+    u = wx.updates[i] else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
+    acc' = acc.push(u.value);
+  }.acc,
+  #withFacet(wf) -> push_call_arg_exprs(out.push(wf.base), wf.args),
+  #without(wo) -> match wo.args {
+    #none -> out.push(wo.base),
+    args -> push_call_arg_exprs(out.push(wo.base), args),
+  },
+  #for(fx) -> {
+    o1 = loop i {
+      initial .acc = out;
+      while i < fx.gens.len;
+      g = fx.gens[i] else #outOfBounds -> ForGen(binders: [], iter: 0, span: span_synthetic());
+      acc' = acc.push(g.iter);
+    }.acc;
+    o2 = match fx.guard { #none -> o1, g -> o1.push(g) };
+    o2.push(fx.body)
+  },
+  _ -> out,
+};
+
+/// Appends every present call-argument value expression onto [out].
+///
+/// ## Params
+/// - [out]: Existing expression worklist.
+/// - [args]: Call argument list.
+///
+/// ## Returns
+/// Extended expression worklist.
+local push_call_arg_exprs(out: [ExprId], args: [CallArg]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < args.len;
+  arg = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  acc' = match arg.value { #none -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Resolves a `SymId` to text or `""` using [interner].
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [sym]: Interned symbol handle.
+///
+/// ## Returns
+/// Symbol text or `""`.
+s1_sym_str(interner: StringInterner, sym: SymId) -> Utf8String = match interner_resolve(interner, sym) {
+  #none -> "",
+  s -> s,
+};

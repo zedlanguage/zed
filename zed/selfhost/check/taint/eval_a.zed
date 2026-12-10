@@ -1,0 +1,396 @@
+//! Strictly iterative bottom-up expression taint evaluation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/eval.rs
+
+import check.shared_s1.effects.{
+  effect_table_is_branch_dead,
+  push_non_block_children,
+  push_stmt_body_exprs,
+  unwrap_decl_id,
+};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import check.taint.bind_helpers_b.{BindLocalState};
+
+import check.taint.call_chains.{cchain_copy_expr_to_expr};
+
+import check.taint.closure_env_map.{cenv_copy_expr_to_expr};
+
+import check.taint.defaults.{eval_control_taint, eval_record_taint, lookup_resolution_taint};
+
+import check.taint.field_flow_a.{live_expr_val};
+
+import check.taint.hof_carry.{apply_captured_outer};
+
+import check.taint.hof_carry_a.{push_indexed_extra_exprs};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_flow_a.{taint_node_key_str};
+
+import check.taint.transfer.{apply_read_facet_taint, apply_with_facet_taint};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_join, taint_val_with_param_bit};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm};
+
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+
+/// Explicit work item for iterative bottom-up expression evaluation.
+///
+/// ## Variants
+/// - [#enter]: Expand children of expression.
+/// - [#finish]: Evaluate expression after children complete.
+/// - [#bindStmt]: Bind local definitions introduced by statement.
+/// - [#bindMatchArm]: Bind `(pat, scrutinee)` pattern locals.
+/// - [#bindForGen]: Bind `(binders, iter, span)` generator locals.
+type EvalWork = #enter(ExprId)
+  | #finish(ExprId)
+  | #bindStmt(StmtId)
+  | #bindMatchArm(PatId, ExprId)
+  | #bindForGen([BindTarget], ExprId, Span);
+
+/// Builds the initial `local_by_name` lookup index from seeded parameter locals.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [local_defs]: Seeded local `DefId` handles.
+///
+/// ## Returns
+/// Map from identifier name to `[DefId]`.
+build_local_by_name(b: TaintBuilder, local_defs: [DefId]) -> Map(Utf8String, [DefId]) = loop i {
+  initial .m: Map(Utf8String, [DefId]) = Map();
+  while i < local_defs.len;
+  d = local_defs[i] else #outOfBounds -> DefId(raw: 0);
+  m' = match b.resolved.def_names.get(d.raw) {
+    #notFound -> m,
+    sym -> match interner_resolve(b.interner, sym) {
+      #none -> m,
+      nm -> {
+        prev: [DefId] = m.get(nm) else #notFound -> [];
+        m.set(nm, prev.push(d))
+      },
+    },
+  };
+}.m;
+
+/// Appends any `IndexedDef` key/boundary expressions of [sid] onto [kids].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [sid]: Statement handle.
+/// - [kids]: Existing child expression list.
+///
+/// ## Returns
+/// Extended child list.
+local push_stmt_indexed_extras(b: TaintBuilder, sid: StmtId, kids: [ExprId]) -> [ExprId] = match arena_stmt(
+  b.ast,
+  sid,
+) {
+  #indexedDef(ix) -> push_indexed_extra_exprs(ix.keys, ix.boundaries, kids),
+  #decl(did) -> {
+    inner = unwrap_decl_id(b.ast, did);
+    match arena_decl(b.ast, inner) {
+      #indexedDef(ix) -> push_indexed_extra_exprs(ix.keys, ix.boundaries, kids),
+      _ -> kids,
+    }
+  },
+  _ -> kids,
+};
+
+/// Schedules children of `Match`, `Else`, and `For` expressions with binder interleaving.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [expr]: Binder-bearing expression.
+/// - [stack]: Evaluation stack.
+///
+/// ## Returns
+/// Extended stack.
+local push_binder_expr_children(b: TaintBuilder, expr: Expr, stack: [EvalWork]) -> [EvalWork] = match expr {
+  #match(mx) -> {
+    s1 = loop i {
+      initial .st = stack;
+      while i < mx.arms.len;
+      arm = mx.arms[mx.arms.len - 1 - i]
+        else #outOfBounds -> MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+      st1 = if !effect_table_is_branch_dead(b.effects, arm.body) then st.push(#enter(arm.body)) else st;
+      st2 = match arm.guard {
+        #none -> st1,
+        g -> if !effect_table_is_branch_dead(b.effects, g) then st1.push(#enter(g)) else st1,
+      };
+      st' = st2.push(#bindMatchArm(arm.pat, mx.scrutinee));
+    }.st;
+    s1.push(#enter(mx.scrutinee))
+  },
+  #else(ex) -> {
+    s1 = loop i {
+      initial .st = stack;
+      while i < ex.arms.len;
+      arm = ex.arms[ex.arms.len - 1 - i]
+        else #outOfBounds -> ElseArm(pat: #none, body: 0, span: span_synthetic());
+      if !effect_table_is_branch_dead(b.effects, arm.body) {
+        st1 = st.push(#enter(arm.body));
+        st' = match arm.pat { #none -> st1, p -> st1.push(#bindMatchArm(p, ex.expr)) };
+      };
+    }.st;
+    s1.push(#enter(ex.expr))
+  },
+  #for(fx) -> {
+    s0 = stack.push(#enter(fx.body));
+    s1 = match fx.guard { #none -> s0, g -> s0.push(#enter(g)) };
+    loop i {
+      initial .st = s1;
+      while i < fx.gens.len;
+      g = fx.gens[fx.gens.len - 1 - i]
+        else #outOfBounds -> ForGen(binders: [], iter: 0, span: span_synthetic());
+      st' = st.push(#bindForGen(g.binders, g.iter, g.span)).push(#enter(g.iter));
+    }.st
+  },
+  _ -> stack,
+};
+
+/// Expands one `#enter(eid)` work item onto [stack], handling dead branches and lambdas.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Expression handle.
+/// - [stack]: Work stack.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [expr_keys]: Evaluated expression key list.
+///
+/// ## Returns
+/// `(next_stack, next_expr_vals, next_expr_keys)` triple.
+push_enter_children(
+  b: TaintBuilder,
+  eid: ExprId,
+  stack: [EvalWork],
+  expr_vals: Map(int, TaintVal),
+  expr_keys: [ExprId],
+) -> ([EvalWork], Map(int, TaintVal), [ExprId]) = if effect_table_is_branch_dead(b.effects, eid) {
+  nk = if expr_vals.contains(eid) then expr_keys else expr_keys.push(eid);
+  (stack, expr_vals.set(eid, taint_val_clean()), nk)
+} else {
+  match arena_expr(b.ast, eid) {
+    #none -> (stack, expr_vals, expr_keys),
+    #lambda(_) -> {
+      tv = match b.node_idx.get(taint_node_key_str(#lambdaKey(eid))) {
+        #notFound -> taint_val_clean(),
+        lnid -> apply_captured_outer(b, lnid, taint_val_clean()),
+      };
+      nk = if expr_vals.contains(eid) then expr_keys else expr_keys.push(eid);
+      (stack, expr_vals.set(eid, tv), nk)
+    },
+    expr -> {
+      s0 = stack.push(#finish(eid));
+      s1 = match expr {
+        #block(blk) -> {
+          st0 = match blk.tail { #none -> s0, t -> s0.push(#enter(t)) };
+          loop i {
+            initial .st = st0;
+            while i < blk.stmts.len;
+            sid = blk.stmts[blk.stmts.len - 1 - i] else #outOfBounds -> 0;
+            k0 = push_stmt_indexed_extras(b, sid, push_stmt_body_exprs(b.ast, sid, []));
+            st' = loop j {
+              initial .sub = st.push(#bindStmt(sid));
+              while j < k0.len;
+              sub' = sub.push(#enter(k0[k0.len - 1 - j] else #outOfBounds -> 0));
+            }.sub;
+          }.st
+        },
+        #match(_) -> push_binder_expr_children(b, expr, s0),
+        #else(_) -> push_binder_expr_children(b, expr, s0),
+        #for(_) -> push_binder_expr_children(b, expr, s0),
+        _ -> {
+          kids = push_non_block_children(expr, []);
+          loop i {
+            initial .st = s0;
+            while i < kids.len;
+            k = kids[kids.len - 1 - i] else #outOfBounds -> 0;
+            if !effect_table_is_branch_dead(b.effects, k) {
+              st' = st.push(#enter(k));
+            };
+          }.st
+        },
+      };
+      (s1, expr_vals, expr_keys)
+    },
+  }
+};
+
+/// Joins live taint across an array of expression handles.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [xs]: Expression handles.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// Joined [TaintVal].
+local join_expr_list_taint(
+  b: TaintBuilder,
+  xs: [ExprId],
+  expr_vals: Map(int, TaintVal),
+) -> TaintVal = loop i {
+  initial .acc = taint_val_clean();
+  while i < xs.len;
+  acc' = taint_val_join(acc, live_expr_val(b, xs[i] else #outOfBounds -> 0, expr_vals));
+}.acc;
+
+/// Evaluates taint of container expressions (tuples, arrays, sets, maps, string interps, `with`).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [expr]: AST expression node.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// Joined [TaintVal].
+local eval_container_taint(
+  b: TaintBuilder,
+  expr: Expr,
+  expr_vals: Map(int, TaintVal),
+) -> TaintVal = match expr {
+  #tuple(xs) -> join_expr_list_taint(b, xs, expr_vals),
+  #array(xs) -> join_expr_list_taint(b, xs, expr_vals),
+  #parBool(pb) -> join_expr_list_taint(b, pb.operands, expr_vals),
+  #display(d) -> match d {
+    #set(xs) -> join_expr_list_taint(b, xs, expr_vals),
+    #map(es) -> loop i {
+      initial .acc = taint_val_clean();
+      while i < es.len;
+      p = es[i] else #outOfBounds -> (0, 0);
+      acc' = taint_val_join(
+        taint_val_join(acc, live_expr_val(b, p[0], expr_vals)),
+        live_expr_val(b, p[1], expr_vals),
+      );
+    }.acc,
+    #empty -> taint_val_clean(),
+  },
+  #stringInterp(si) -> loop i {
+    initial .acc = taint_val_clean();
+    while i < si.parts.len;
+    part = si.parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+    acc' = match part { #hole(h) -> taint_val_join(acc, live_expr_val(b, h, expr_vals)), #literal(_) -> acc };
+  }.acc,
+  #with(w) -> loop i {
+    initial .acc = live_expr_val(b, w.base, expr_vals);
+    while i < w.updates.len;
+    u = w.updates[i] else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
+    acc' = taint_val_join(acc, live_expr_val(b, u.value, expr_vals));
+  }.acc,
+  _ -> taint_val_clean(),
+};
+
+/// Evaluates taint for non-call AST expressions.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Expression handle.
+/// - [expr]: AST expression node.
+/// - [locals]: Local taint map.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// `(next_b, TaintVal)` pair.
+eval_non_call_expr(
+  b: TaintBuilder,
+  eid: ExprId,
+  expr: Expr,
+  locals: Map(int, TaintVal),
+  expr_vals: Map(int, TaintVal),
+) -> (TaintBuilder, TaintVal) = match expr {
+  #name(_) -> lookup_resolution_taint(b, resolved_expr_lookup(b.resolved, eid), locals),
+  #this -> (b, taint_val_with_param_bit(taint_val_clean(), 0)),
+  #unary(u) -> (b, live_expr_val(b, u.operand, expr_vals)),
+  #annotated(a) -> (b, live_expr_val(b, a.expr, expr_vals)),
+  #is(ix) -> (b, live_expr_val(b, ix.expr, expr_vals)),
+  #field(f) -> (b, live_expr_val(b, f.receiver, expr_vals)),
+  #safeField(f) -> (b, live_expr_val(b, f.receiver, expr_vals)),
+  #loop(l) -> (b, live_expr_val(b, l.body, expr_vals)),
+  #readFacet(rf) -> (
+    b,
+    apply_read_facet_taint(live_expr_val(b, rf.receiver, expr_vals), rf.facet, b.interner),
+  ),
+  #binary(bn) -> (
+    b,
+    taint_val_join(live_expr_val(b, bn.lhs, expr_vals), live_expr_val(b, bn.rhs, expr_vals)),
+  ),
+  #index(ix) -> (
+    b,
+    taint_val_join(live_expr_val(b, ix.receiver, expr_vals), live_expr_val(b, ix.index, expr_vals)),
+  ),
+  #range(r) -> match r.end {
+    #none -> (b, live_expr_val(b, r.start, expr_vals)),
+    e -> (b, taint_val_join(live_expr_val(b, r.start, expr_vals), live_expr_val(b, e, expr_vals))),
+  },
+  #record(fs) -> eval_record_taint(b, eid, fs, locals, expr_vals),
+  #tuple(_) -> (b, eval_container_taint(b, expr, expr_vals)),
+  #array(_) -> (b, eval_container_taint(b, expr, expr_vals)),
+  #parBool(_) -> (b, eval_container_taint(b, expr, expr_vals)),
+  #display(_) -> (b, eval_container_taint(b, expr, expr_vals)),
+  #stringInterp(_) -> (b, eval_container_taint(b, expr, expr_vals)),
+  #with(_) -> (b, eval_container_taint(b, expr, expr_vals)),
+  #if(_) -> (b, eval_control_taint(b, expr, expr_vals)),
+  #match(_) -> (b, eval_control_taint(b, expr, expr_vals)),
+  #else(_) -> (b, eval_control_taint(b, expr, expr_vals)),
+  #for(_) -> (b, eval_control_taint(b, expr, expr_vals)),
+  #block(_) -> (b, eval_control_taint(b, expr, expr_vals)),
+  _ -> (b, taint_val_clean()),
+};
+
+/// Finishes `#withFacet` and `#without` expressions in `finish_expr`.
+///
+/// ## Params
+/// - [st]: Local binding/env state.
+/// - [eid]: Expression handle.
+/// - [expr]: Facet expression node.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// `(next_st, result_tv)` pair.
+finish_facet_expr(st: BindLocalState, eid: ExprId, expr: Expr, expr_vals: Map(int, TaintVal)) -> (
+  BindLocalState,
+  TaintVal,
+) = match expr {
+  #withFacet(wf) -> {
+    (ce1, ar1) = cenv_copy_expr_to_expr(st.closure_envs, st.b.env_arena, wf.base, eid);
+    cc1 = cchain_copy_expr_to_expr(st.call_chains, wf.base, eid);
+    tv0 = live_expr_val(st.b, wf.base, expr_vals);
+    (lat2, tv1) = apply_with_facet_taint(st.b.ast, tv0, wf.facet, wf.args, st.b.interner, st.b.lattice);
+    (
+      st with { b = st.b with { env_arena = ar1, lattice = lat2 }, closure_envs = ce1, call_chains = cc1 },
+      tv1,
+    )
+  },
+  #without(wo) -> {
+    (ce1, ar1) = cenv_copy_expr_to_expr(st.closure_envs, st.b.env_arena, wo.base, eid);
+    cc1 = cchain_copy_expr_to_expr(st.call_chains, wo.base, eid);
+    tv0 = live_expr_val(st.b, wo.base, expr_vals);
+    def_ca = CallArg(label: #none, value: #none, span: span_synthetic());
+    tv1 = match wo.args {
+      #none -> tv0,
+      args -> loop i {
+        initial .acc = tv0;
+        while i < args.len;
+        arg = args[i] else #outOfBounds -> def_ca;
+        acc' = match arg.value { #none -> acc, v -> taint_val_join(acc, live_expr_val(st.b, v, expr_vals)) };
+      }.acc,
+    };
+    (st with { b = st.b with { env_arena = ar1 }, closure_envs = ce1, call_chains = cc1 }, tv1)
+  },
+  _ -> (st, taint_val_clean()),
+};

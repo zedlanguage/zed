@@ -1,0 +1,253 @@
+//! Structured matrix algebra (`Diagonal`, `UpperTriangular`, `LowerTriangular`, `Symmetric`, `Hermitian`,
+//! `Orthogonal`, `Unitary`, `Banded`, `Spd`) and $O(1)$ zero-allocation closure tables (`R6-02a/linalg-ops`,
+//! `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/linalg/structure.rs
+
+/// Permanent diagnostic code for linear-algebra rank, shape, or squareness mismatches (`§8.4`).
+e_linalg_shape_mismatch() -> Utf8String = "E_LINALG_SHAPE_MISMATCH";
+
+/// Permanent diagnostic code for `cross` outside Hurwitz dimensions 3 and 7 (`§8.4`).
+e_linalg_cross_dim() -> Utf8String = "E_LINALG_CROSS_DIM";
+
+/// Permanent diagnostic code for incompatible or non-factorable physical units in linalg ops (`§8.4`).
+e_linalg_unit_mismatch() -> Utf8String = "E_LINALG_UNIT_MISMATCH";
+
+/// Permanent diagnostic code for unsupported scalar carriers in linear-algebra ops (`§8.4`).
+e_linalg_carrier_error() -> Utf8String = "E_LINALG_CARRIER_ERROR";
+
+/// Permanent diagnostic code for malformed or inconsistent `einsum` contraction indices (`§8.4`).
+e_linalg_contract_index() -> Utf8String = "E_LINALG_CONTRACT_INDEX";
+
+/// Permanent diagnostic code for invalid structured-matrix descriptors (`§8.4`).
+e_linalg_structure_error() -> Utf8String = "E_LINALG_STRUCTURE_ERROR";
+
+/// Static algebraic structure tag attached to a matrix value or parameter.
+///
+/// ## Variants
+/// - [#dense]: General unstructured dense matrix.
+/// - [#diagonal]: Diagonal matrix (`nonzero_proven`).
+/// - [#upperTriangular]: Upper-triangular matrix (`unit_diag`, `nonzero_diag`).
+/// - [#lowerTriangular]: Lower-triangular matrix (`unit_diag`, `nonzero_diag`).
+/// - [#symmetric], [#hermitian], [#orthogonal], [#unitary], [#spd].
+/// - [#banded]: Banded matrix (`lower_bw`, `upper_bw`).
+type StructuredMatrixKind = #dense
+  | #diagonal(bool)
+  | #upperTriangular(bool, bool)
+  | #lowerTriangular(bool, bool)
+  | #symmetric
+  | #hermitian
+  | #orthogonal
+  | #unitary
+  | #banded(int, int)
+  | #spd;
+
+/// Maps a `prelude.linalg` struct name to its default [StructuredMatrixKind].
+///
+/// ## Params
+/// - [name]: Prelude struct name.
+///
+/// ## Returns
+/// Matching [StructuredMatrixKind] or `#none`.
+structured_kind_from_prelude_name(name: Utf8String) -> StructuredMatrixKind | #none = match name {
+  "Diagonal" -> #diagonal(false),
+  "UpperTriangular" -> #upperTriangular(false, false),
+  "LowerTriangular" -> #lowerTriangular(false, false),
+  "Symmetric" -> #symmetric,
+  "Hermitian" -> #hermitian,
+  "Orthogonal" -> #orthogonal,
+  "Unitary" -> #unitary,
+  "Banded" -> #banded(1, 1),
+  "Spd" -> #spd,
+  _ -> #none,
+};
+
+/// Canonical Zed display name for [kind].
+///
+/// ## Params
+/// - [kind]: Structured matrix kind.
+///
+/// ## Returns
+/// Canonical struct name string.
+structured_kind_as_str(kind: StructuredMatrixKind) -> Utf8String = match kind {
+  #dense -> "Dense",
+  #diagonal(_) -> "Diagonal",
+  #upperTriangular(_, _) -> "UpperTriangular",
+  #lowerTriangular(_, _) -> "LowerTriangular",
+  #symmetric -> "Symmetric",
+  #hermitian -> "Hermitian",
+  #orthogonal -> "Orthogonal",
+  #unitary -> "Unitary",
+  #banded(_, _) -> "Banded",
+  #spd -> "Spd",
+};
+
+/// Returns `true` when [kind] statically guarantees nonsingularity (eliding `#singularMatrix`).
+///
+/// ## Params
+/// - [kind]: Structured matrix kind.
+///
+/// ## Returns
+/// `true` iff statically guaranteed nonsingular.
+structured_kind_is_nonsingular(kind: StructuredMatrixKind) -> bool = match kind {
+  #orthogonal -> true,
+  #unitary -> true,
+  #spd -> true,
+  #diagonal(nz) -> nz,
+  #upperTriangular(ud, nz) -> ud || nz,
+  #lowerTriangular(ud, nz) -> ud || nz,
+  _ -> false,
+};
+
+/// Returns `true` when [kind] statically guarantees SPD (eliding `#notPositiveDefinite`).
+///
+/// ## Params
+/// - [kind]: Structured matrix kind.
+///
+/// ## Returns
+/// `true` iff `#spd`.
+structured_kind_is_spd(kind: StructuredMatrixKind) -> bool = match kind { #spd -> true, _ -> false };
+
+/// Returns `true` when [kind] intrinsically denotes a square matrix.
+///
+/// ## Params
+/// - [kind]: Structured matrix kind.
+///
+/// ## Returns
+/// `false` for `#dense` and `#banded`, `true` otherwise.
+structured_kind_requires_square(kind: StructuredMatrixKind) -> bool = match kind {
+  #dense -> false,
+  #banded(_, _) -> false,
+  _ -> true,
+};
+
+/// Saturating u16 addition for banded matrix bandwidths (`<= 65535`).
+///
+/// ## Params
+/// - [a]: First bandwidth.
+/// - [b]: Second bandwidth.
+///
+/// ## Returns
+/// `min(65535, a + b)`.
+local sat_add_u16(a: int, b: int) -> int = min(65535, a + b);
+
+/// $O(1)$ zero-allocation triangular closure helper for matrix multiplication `A * B`.
+///
+/// ## Params
+/// - [lhs]: Left structure.
+/// - [rhs]: Right structure.
+///
+/// ## Returns
+/// Output [StructuredMatrixKind].
+local closure_matmul_triangular(
+  lhs: StructuredMatrixKind,
+  rhs: StructuredMatrixKind,
+) -> StructuredMatrixKind = match (lhs, rhs) {
+  (#upperTriangular(u1, n1), #upperTriangular(u2, n2)) -> #upperTriangular(
+    u1 && u2,
+    (u1 || n1) && (u2 || n2),
+  ),
+  (#lowerTriangular(u1, n1), #lowerTriangular(u2, n2)) -> #lowerTriangular(
+    u1 && u2,
+    (u1 || n1) && (u2 || n2),
+  ),
+  (#diagonal(nz), #upperTriangular(ud, nd)) -> #upperTriangular(false, nz && (ud || nd)),
+  (#upperTriangular(ud, nd), #diagonal(nz)) -> #upperTriangular(false, nz && (ud || nd)),
+  (#diagonal(nz), #lowerTriangular(ud, nd)) -> #lowerTriangular(false, nz && (ud || nd)),
+  (#lowerTriangular(ud, nd), #diagonal(nz)) -> #lowerTriangular(false, nz && (ud || nd)),
+  _ -> #dense,
+};
+
+/// $O(1)$ zero-allocation algebraic closure law for matrix multiplication `A * B`.
+///
+/// ## Params
+/// - [lhs]: Left structure.
+/// - [rhs]: Right structure.
+///
+/// ## Returns
+/// Preserved output [StructuredMatrixKind].
+closure_matmul(lhs: StructuredMatrixKind, rhs: StructuredMatrixKind) -> StructuredMatrixKind = match (
+  lhs,
+  rhs,
+) {
+  (#diagonal(a), #diagonal(b)) -> #diagonal(a && b),
+  (#orthogonal, #orthogonal) -> #orthogonal,
+  (#unitary, #unitary) -> #unitary,
+  (#banded(l1, u1), #banded(l2, u2)) -> #banded(sat_add_u16(l1, l2), sat_add_u16(u1, u2)),
+  (#diagonal(_), #banded(lb, ub)) -> #banded(lb, ub),
+  (#banded(lb, ub), #diagonal(_)) -> #banded(lb, ub),
+  _ -> closure_matmul_triangular(lhs, rhs),
+};
+
+/// $O(1)$ zero-allocation algebraic closure law for matrix addition `A + B`.
+///
+/// ## Params
+/// - [lhs]: Left structure.
+/// - [rhs]: Right structure.
+///
+/// ## Returns
+/// Preserved output [StructuredMatrixKind].
+closure_add(lhs: StructuredMatrixKind, rhs: StructuredMatrixKind) -> StructuredMatrixKind = match (lhs, rhs) {
+  (#diagonal(_), #diagonal(_)) -> #diagonal(false),
+  (#upperTriangular(_, _), #upperTriangular(_, _)) -> #upperTriangular(false, false),
+  (#lowerTriangular(_, _), #lowerTriangular(_, _)) -> #lowerTriangular(false, false),
+  (#spd, #spd) -> #spd,
+  (#symmetric, #symmetric) -> #symmetric,
+  (#symmetric, #spd) -> #symmetric,
+  (#spd, #symmetric) -> #symmetric,
+  (#symmetric, #diagonal(_)) -> #symmetric,
+  (#diagonal(_), #symmetric) -> #symmetric,
+  (#spd, #diagonal(_)) -> #symmetric,
+  (#diagonal(_), #spd) -> #symmetric,
+  (#hermitian, #hermitian) -> #hermitian,
+  (#hermitian, #symmetric) -> #hermitian,
+  (#hermitian, #spd) -> #hermitian,
+  (#symmetric, #hermitian) -> #hermitian,
+  (#spd, #hermitian) -> #hermitian,
+  (#banded(l1, u1), #banded(l2, u2)) -> #banded(max(l1, l2), max(u1, u2)),
+  _ -> #dense,
+};
+
+/// $O(1)$ zero-allocation algebraic closure law for matrix transpose $A^T$.
+///
+/// ## Params
+/// - [kind]: Input matrix structure.
+///
+/// ## Returns
+/// Transposed [StructuredMatrixKind].
+closure_transpose(kind: StructuredMatrixKind) -> StructuredMatrixKind = match kind {
+  #upperTriangular(ud, nd) -> #lowerTriangular(ud, nd),
+  #lowerTriangular(ud, nd) -> #upperTriangular(ud, nd),
+  #banded(lb, ub) -> #banded(ub, lb),
+  other -> other,
+};
+
+/// $O(1)$ zero-allocation algebraic closure law for matrix negation `-A`.
+///
+/// ## Params
+/// - [kind]: Input matrix structure.
+///
+/// ## Returns
+/// Negated [StructuredMatrixKind].
+closure_neg(kind: StructuredMatrixKind) -> StructuredMatrixKind = match kind {
+  #spd -> #symmetric,
+  #upperTriangular(ud, nd) -> #upperTriangular(false, ud || nd),
+  #lowerTriangular(ud, nd) -> #lowerTriangular(false, ud || nd),
+  other -> other,
+};
+
+/// $O(1)$ zero-allocation algebraic closure law for matrix inversion $A^{-1}$.
+///
+/// ## Params
+/// - [kind]: Input matrix structure.
+///
+/// ## Returns
+/// Inverted [StructuredMatrixKind].
+closure_inv(kind: StructuredMatrixKind) -> StructuredMatrixKind = match kind {
+  #diagonal(_) -> #diagonal(true),
+  #upperTriangular(ud, _) -> #upperTriangular(ud, true),
+  #lowerTriangular(ud, _) -> #lowerTriangular(ud, true),
+  #banded(_, _) -> #dense,
+  #dense -> #dense,
+  other -> other,
+};

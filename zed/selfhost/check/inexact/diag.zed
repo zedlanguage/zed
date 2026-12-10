@@ -1,0 +1,288 @@
+//! Structured diagnostics, causal provenance derivation chains, and verified repair menus for
+//! precision-contamination leaks and unconditional inexactness warnings (`design/04-05 §3.2`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/diag.rs
+
+import check.inexact.lattice_a.{
+  OriginArena,
+  OriginId,
+  OriginSite,
+  PrecisionLevel,
+  e_precision_invalid_approx,
+  e_precision_leak,
+  e_precision_non_removable,
+  precision_level_display,
+  precision_origin_kind_label,
+  w_inexact_eq,
+  w_inexact_map_key,
+  w_inexact_rounded_eq,
+};
+
+import diag.model.{
+  DiagDoc,
+  diag_error,
+  diag_warning,
+  diag_with_derivation_step,
+  diag_with_note,
+  diag_with_repair,
+};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import span.types.{Span};
+
+/// Iteratively collects all distinct provenance sites reachable from [root] in $O(\text{reachable})$ time.
+///
+/// ## Params
+/// - [origins]: Provenance DAG arena.
+/// - [root]: Optional root `OriginId`.
+///
+/// ## Returns
+/// Ordered causal `[OriginSite]` entries.
+local collect_origin_sites(origins: OriginArena, root: OriginId | #none) -> [OriginSite] = match root {
+  #none -> [],
+  start -> loop {
+    initial stack: [OriginId] = [start];
+    initial seen: Set(int) = Set();
+    initial .out: [OriginSite] = [];
+    while stack.len > 0;
+    match stack.pop() {
+      #empty -> {
+        stack' = [];
+      },
+      pair -> {
+        s1 = pair[0];
+        oid = pair[1];
+        if seen.contains(oid.raw) {
+          stack' = s1;
+        } else {
+          seen' = seen.insert(oid.raw);
+          match origins.nodes[oid.raw] else #outOfBounds -> #none {
+            #none -> {
+              stack' = s1;
+            },
+            #site(site) -> {
+              out' = out.push(site);
+              stack' = match site.parent { #none -> s1, p -> s1.push(p) };
+            },
+            #join(l, r) -> {
+              stack' = s1.push(r).push(l);
+            },
+          };
+        };
+      },
+    };
+  }.out,
+};
+
+/// Attaches provenance derivation steps collected from [origin_id] onto [doc].
+///
+/// ## Params
+/// - [doc]: Target diagnostic document.
+/// - [origins]: Provenance DAG arena.
+/// - [origin_id]: Optional root origin handle.
+///
+/// ## Returns
+/// Enriched `DiagDoc`.
+local attach_origin_steps(doc: DiagDoc, origins: OriginArena, origin_id: OriginId | #none) -> DiagDoc {
+  sites = collect_origin_sites(origins, origin_id);
+  loop i {
+    initial .cur = doc;
+    while i < sites.len;
+    s_opt = sites[i] else #outOfBounds -> #none;
+    cur' = match s_opt {
+      #none -> cur,
+      site -> {
+        lvl_s = precision_level_display(site.level);
+        klbl = precision_origin_kind_label(site.kind);
+        msg = if site.detail.byte_len == 0 { klbl ++ " introduced `" ++ lvl_s ++ "`" } else {
+          klbl ++ " (`" ++ site.detail ++ "`) introduced `" ++ lvl_s ++ "`"
+        };
+        diag_with_derivation_step(cur, site.span, msg)
+      },
+    };
+  }.cur
+}
+
+/// Builds a compile-error `DiagDoc` (`E_PRECISION_LEAK`) tracing provenance (`§3.2`).
+///
+/// ## Params
+/// - [span]: Leak boundary span.
+/// - [target_desc]: Description of the stricter boundary.
+/// - [actual]: Actual value precision level.
+/// - [required]: Required upper-bound precision level.
+/// - [origins]: Provenance arena.
+/// - [origin_id]: Optional root origin handle.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+diag_precision_leak(
+  span: Span,
+  target_desc: Utf8String,
+  actual: PrecisionLevel,
+  required: PrecisionLevel,
+  origins: OriginArena,
+  origin_id: OriginId | #none,
+) -> DiagDoc {
+  act_s = precision_level_display(actual);
+  req_s = precision_level_display(required);
+  d0 = diag_with_note(
+    diag_error(
+      e_precision_leak(),
+      span,
+      "precision leak into "
+        ++ target_desc
+        ++ ": value has precision `"
+        ++ act_s
+        ++ "`, but boundary requires `<= "
+        ++ req_s
+        ++ "`",
+    ),
+    "precision facts follow `#exact < #ieee < #approx(...) < #quantized` and cannot be silently downgraded",
+  );
+  d1 = diag_with_repair(
+    d0,
+    RepairOption(
+      description: "relax boundary precision requirement to `" ++ act_s ++ "`",
+      edits: [TextEdit(span:, replacement: "with precision(" ++ act_s ++ ")")],
+      safety: #precisionOrOrderRelaxing,
+    ),
+  );
+  d2 = diag_with_repair(
+    d1,
+    RepairOption(
+      description: "compute with exact `rat` or `int` carrier",
+      edits: [TextEdit(span:, replacement: "rat(x)")],
+      safety: #apiChanging,
+    ),
+  );
+  attach_origin_steps(d2, origins, origin_id)
+}
+
+/// Builds a compile-error `DiagDoc` (`E_PRECISION_NON_REMOVABLE`) (`§3.1.3`).
+///
+/// ## Params
+/// - [span]: Source span.
+/// - [facet_name]: `"inexact"` or `"precision"`.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+diag_precision_non_removable(span: Span, facet_name: Utf8String) -> DiagDoc = diag_with_note(
+  diag_error(
+    e_precision_non_removable(),
+    span,
+    "`without " ++ facet_name ++ "(...)` is forbidden: `" ++ facet_name ++ "` is a non-removable flow facet",
+  ),
+  "only `units`, `names`, and `order` set `removable: true`; compute in `int` or `rat` to stay `#exact`",
+);
+
+/// Builds a compile-error `DiagDoc` (`E_PRECISION_INVALID_APPROX`) for malformed error bounds.
+///
+/// ## Params
+/// - [span]: Source span.
+/// - [detail]: Explanation text.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+diag_precision_invalid_approx(span: Span, detail: Utf8String) -> DiagDoc = diag_with_note(
+  diag_error(e_precision_invalid_approx(), span, "invalid approximate precision bounds: " ++ detail),
+  "`#approx(relErr:, absErr:)` requires non-negative compile-time constant rational/float bounds",
+);
+
+/// Builds an unconditional warning (`W_INEXACT_EQ` or `W_INEXACT_ROUNDED_EQ`) for `==`/`!=` (`§3.2`).
+///
+/// ## Params
+/// - [span]: Comparison span.
+/// - [op_str]: `"=="` or `"!="`.
+/// - [joined_level]: Joined operand precision level.
+/// - [rounded_from_inexact]: `true` when comparing a rounded inexact value.
+/// - [origins]: Provenance arena.
+/// - [origin_id]: Optional joined origin handle.
+///
+/// ## Returns
+/// Warning-severity `DiagDoc`.
+diag_inexact_eq_warning(
+  span: Span,
+  op_str: Utf8String,
+  joined_level: PrecisionLevel,
+  rounded_from_inexact: bool,
+  origins: OriginArena,
+  origin_id: OriginId | #none,
+) -> DiagDoc {
+  jl_s = precision_level_display(joined_level);
+  base = if rounded_from_inexact {
+    diag_with_repair(
+      diag_with_note(
+        diag_warning(
+          w_inexact_rounded_eq(),
+          span,
+          "exact `"
+            ++ op_str
+            ++ "` on rounded `"
+            ++ jl_s
+            ++ "` expression: upstream rounding can cross a halfway tie",
+        ),
+        "compare with a pre-rounding tolerance check instead of exact equality after"
+          ++ " `round`/`floor`/`ceil`/`trunc`",
+      ),
+      RepairOption(
+        description: "replace with pre-rounding tolerance check",
+        edits: [TextEdit(span:, replacement: "abs(expr - target) <= tol")],
+        safety: #precisionOrOrderRelaxing,
+      ),
+    )
+  } else {
+    d0 = diag_with_note(
+      diag_warning(w_inexact_eq(), span, "exact `" ++ op_str ++ "` comparison on `" ++ jl_s ++ "` value"),
+      "floating-point, approximate, or quantized rounding can break exact equality",
+    );
+    d1 = diag_with_repair(
+      d0,
+      RepairOption(
+        description: "replace exact equality with tolerance check `abs(a - b) <= tol`",
+        edits: [TextEdit(span:, replacement: "abs(a - b) <= tol")],
+        safety: #precisionOrOrderRelaxing,
+      ),
+    );
+    diag_with_repair(
+      d1,
+      RepairOption(
+        description: "use exact `int` or `rat` carrier",
+        edits: [TextEdit(span:, replacement: "rat")],
+        safety: #apiChanging,
+      ),
+    )
+  };
+  attach_origin_steps(base, origins, origin_id)
+}
+
+/// Builds an unconditional warning (`W_INEXACT_MAP_KEY`) for inexact float collection keys (`§3.2`).
+///
+/// ## Params
+/// - [span]: Key expression span.
+/// - [key_level]: Precision level of the float key.
+/// - [origins]: Provenance arena.
+/// - [origin_id]: Optional origin handle.
+///
+/// ## Returns
+/// Warning-severity `DiagDoc`.
+diag_inexact_map_key_warning(
+  span: Span,
+  key_level: PrecisionLevel,
+  origins: OriginArena,
+  origin_id: OriginId | #none,
+) -> DiagDoc {
+  kl_s = precision_level_display(key_level);
+  d0 = diag_with_repair(
+    diag_with_note(
+      diag_warning(w_inexact_map_key(), span, "using `" ++ kl_s ++ "` float value as a collection/map key"),
+      "rounded floats make lookup keys fragile across mathematically equal expressions",
+    ),
+    RepairOption(
+      description: "use an exact `int` or `rat` collection key",
+      edits: [TextEdit(span:, replacement: "int(key)")],
+      safety: #apiChanging,
+    ),
+  );
+  attach_origin_steps(d0, origins, origin_id)
+}

@@ -1,0 +1,462 @@
+//! Canonical interner-independent [KeyExpr] formatting, iterative field-projected algebraic folding
+//! (`e.ts div 60`, `-e.score`), field/tuple path type resolution, and length/key-type helpers.
+//!
+//! Mirrors: crates/zed-check/src/order/field_alg.rs
+
+import check.order.ast_walk_a.{OrderCheckEnv, OrderCheckInputs};
+
+import check.order.field_alg_a.{
+  FoldStep,
+  ParamRef,
+  combine_simple,
+  negate_simple,
+  peel_field_path,
+  str_arr_eq,
+  unwrap_trivial_blocks,
+};
+
+import check.order.lattice_a.{OrderDir, SeqOrderFact};
+
+import check.shared_s1.lit.{parse_int_lexeme};
+
+import check.shared_s1.rat_fmt.{s1_span_is_synthetic};
+
+import check.shared_s1.typed_ctx.{CollShape, ResolvedCallArg};
+
+import diag.bag.{diag_bag_push};
+
+import diag.model.{diag_error};
+
+import domains.injective.types.{KeyExpr};
+
+import domains.interval.{iv_as_singleton, iv_at_least, iv_from_i64, iv_hi, iv_lo};
+
+import domains.product.{IntDomain, idom_join};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import num.int.{int_as_small};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_array_len, arena_int_interval};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.atoms.{without_atoms};
+
+import types.record_ops.{record_field_type};
+
+/// Iteratively folds algebraic expressions referencing a single common field path on [param].
+///
+/// Evaluates one `#eval(eid)` step in [fold_field_algebra].
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [param]: Root parameter reference.
+/// - [eid]: Expression handle.
+/// - [common]: Common field path seen so far.
+/// - [rest]: Remaining worklist stack.
+/// - [vals]: Value stack.
+///
+/// ## Returns
+/// 4-tuple `(bad, next_common, next_work, next_vals)`.
+local step_eval_field_alg(
+  inputs: OrderCheckInputs,
+  param: ParamRef,
+  eid: ExprId,
+  common: [Utf8String] | #none,
+  rest: [FoldStep],
+  vals: [KeyExpr],
+) -> (bool, [Utf8String] | #none, [FoldStep], [KeyExpr]) {
+  cur = unwrap_trivial_blocks(inputs.ast, eid);
+  match peel_field_path(inputs, cur, param) {
+    #none -> match arena_expr(inputs.ast, cur) {
+      #int(sym) -> match interner_resolve(inputs.interner, sym) {
+        #none -> (true, common, rest, vals),
+        raw -> match parse_int_lexeme(raw, false) {
+          #none -> (true, common, rest, vals),
+          iv -> match int_as_small(iv) {
+            #none -> (true, common, rest, vals),
+            n -> (false, common, rest, vals.push(#constInt(n:))),
+          },
+        },
+      },
+      #unary(u) -> match u.op {
+        #neg -> (false, common, rest.push(#neg).push(#eval(u.operand)), vals),
+        _ -> (true, common, rest, vals),
+      },
+      #binary(bn) -> (false, common, rest.push(#bin(bn.op)).push(#eval(bn.rhs)).push(#eval(bn.lhs)), vals),
+      _ -> (true, common, rest, vals),
+    },
+    path -> match common {
+      #none -> (false, path, rest, vals.push(#coord(c: 0))),
+      prev -> if str_arr_eq(prev, path) then (false, common, rest, vals.push(#coord(c: 0))) else (
+        true,
+        common,
+        rest,
+        vals,
+      ),
+    },
+  }
+}
+
+/// Folds simple univariate integer arithmetic over a single dotted field path on [param].
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [param]: Root parameter reference.
+/// - [root]: Expression handle.
+///
+/// ## Returns
+/// `(field_path, KeyExpr)` pair or `#none`.
+fold_field_algebra(inputs: OrderCheckInputs, param: ParamRef, root: ExprId) -> ([Utf8String], KeyExpr)
+  | #none {
+  run = loop {
+    initial .common: [Utf8String] | #none = #none;
+    initial work: [FoldStep] = [#eval(root)];
+    initial .vals: [KeyExpr] = [];
+    initial .bad = false;
+    while work.len > 0 && !bad;
+    step = work[work.len - 1] else #outOfBounds -> #neg;
+    rest = work.slice(0, work.len - 1);
+    match step {
+      #neg -> if vals.len == 0 {
+        bad' = true;
+      } else {
+        match negate_simple(vals[vals.len - 1] else #outOfBounds -> #constInt(n: 0)) {
+          #none -> {
+            bad' = true;
+          },
+          nv -> {
+            vals' = vals.slice(0, vals.len - 1).push(nv);
+            work' = rest;
+          },
+        };
+      },
+      #bin(op) -> if vals.len < 2 {
+        bad' = true;
+      } else {
+        rhs = vals[vals.len - 1] else #outOfBounds -> #constInt(n: 0);
+        lhs = vals[vals.len - 2] else #outOfBounds -> #constInt(n: 0);
+        match combine_simple(op, lhs, rhs) {
+          #none -> {
+            bad' = true;
+          },
+          cv -> {
+            vals' = vals.slice(0, vals.len - 2).push(cv);
+            work' = rest;
+          },
+        };
+      },
+      #eval(eid) -> {
+        (b1, c1, w1, v1) = step_eval_field_alg(inputs, param, eid, common, rest, vals);
+        bad' = b1;
+        common' = c1;
+        work' = w1;
+        vals' = v1;
+      },
+    };
+  };
+  if run.bad || run.vals.len == 0 { #none } else {
+    match run.common {
+      #none -> #none,
+      path -> (path, run.vals[run.vals.len - 1] else #outOfBounds -> #constInt(n: 0)),
+    }
+  }
+}
+
+/// Resolves the semantic type of dotted field path [segments] on [start_ty] iteratively.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [interner]: String interner.
+/// - [start_ty]: Starting record/struct `TypeId`.
+/// - [segments]: Field segment names.
+///
+/// ## Returns
+/// `(next_arena, TypeId | #none)` pair.
+resolve_field_path_type(
+  arena: TypeArena,
+  interner: StringInterner,
+  start_ty: TypeId,
+  segments: [Utf8String],
+) -> (TypeArena, TypeId | #none) {
+  run = loop i {
+    initial .ar = arena;
+    initial .ty: TypeId | #none = start_ty;
+    while i < segments.len && match ty { #none -> false, _ -> true };
+    cur_ty = match ty { #none -> start_ty, t -> t };
+    seg = segments[i] else #outOfBounds -> "";
+    (ar2, ty2) = match interner_get(interner, seg) {
+      #none -> (ar, #none),
+      sym -> {
+        out = record_field_type(ar, cur_ty, sym.raw);
+        (out.arena, out.ty)
+      },
+    };
+    ar' = ar2;
+    ty' = ty2;
+  };
+  (run.ar, run.ty)
+}
+
+/// Resolves the type of a tuple index chain [indices] on [start_ty] iteratively.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [start_ty]: Tuple `TypeId`.
+/// - [indices]: Non-negative tuple element indices.
+///
+/// ## Returns
+/// Resolved `TypeId` or `#none`.
+resolve_tuple_index_type(arena: TypeArena, start_ty: TypeId, indices: [int]) -> TypeId | #none = loop i {
+  initial .ty: TypeId | #none = start_ty;
+  while i < indices.len && match ty { #none -> false, _ -> true };
+  cur = match ty { #none -> start_ty, t -> t };
+  idx = indices[i] else #outOfBounds -> -1;
+  ty' = match arena_get(arena, cur) {
+    #tuple(items) -> if idx >= 0 && idx < items.len then (items[idx] else #outOfBounds -> #none) else #none,
+    _ -> #none,
+  };
+}.ty;
+
+/// Joins exact array length domains across single arrays or unions of length-bounded arrays.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [pure_r]: Pure receiver `TypeId`.
+///
+/// ## Returns
+/// Joined `IntDomain` or `#none`.
+local joined_array_len(arena: TypeArena, pure_r: TypeId) -> IntDomain | #none = match arena_get(
+  arena,
+  pure_r,
+) {
+  #array(_, len_opt) -> len_opt,
+  #union(members) -> loop i {
+    initial .acc: IntDomain | #none = #none;
+    initial .bad = false;
+    while i < members.len && !bad;
+    m = members[i] else #outOfBounds -> pure_r;
+    match arena_get(arena, m) {
+      #array(_, len_opt) -> match len_opt {
+        #none -> {
+          bad' = true;
+        },
+        d -> {
+          acc' = match acc { #none -> d, prev -> idom_join(prev, d) };
+        },
+      },
+      _ -> {
+        bad' = true;
+      },
+    };
+  }.acc,
+  _ -> #none,
+};
+
+/// Preserves exact or joined array length bounds across length-invariant order transforms.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [pure_r]: Pure receiver type.
+/// - [elem]: Element type.
+///
+/// ## Returns
+/// `(next_arena, array_type_id)` pair.
+preserve_array_len_type(arena: TypeArena, pure_r: TypeId, elem: TypeId) -> (
+  TypeArena,
+  TypeId,
+) = match joined_array_len(arena, pure_r) {
+  #none -> {
+    res = arena_array(arena, elem);
+    (res.arena, res.id)
+  },
+  d -> {
+    res = arena_array_len(arena, elem, d);
+    (res.arena, res.id)
+  },
+};
+
+/// Returns `true` iff integer range element type [ty] is empty or singleton.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [ty]: Element type.
+///
+/// ## Returns
+/// `true` for `#never` or singleton `#int`.
+is_int_type_len_le_one(arena: TypeArena, ty: TypeId) -> bool = match arena_get(arena, ty) {
+  #never -> true,
+  #int(dom) -> match iv_as_singleton(dom.interval) { #none -> false, _ -> true },
+  _ -> false,
+};
+
+/// Returns `true` iff collection type [ty] statically proves `len <= 1`.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [ty]: Collection type.
+///
+/// ## Returns
+/// `true` when `len <= 1` is proven.
+is_type_len_le_one(arena: TypeArena, ty: TypeId) -> bool = match arena_get(arena, ty) {
+  #array(_, len_opt) -> match len_opt {
+    #none -> false,
+    dom -> match iv_hi(dom.interval) { #finite(hi) -> hi <= 1, _ -> false },
+  },
+  #range(elem, _) -> is_int_type_len_le_one(arena, elem),
+  _ -> false,
+};
+
+/// Returns `true` iff integer argument type [ty] is empty or bounded above by `1`.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [ty]: Integer count argument type.
+///
+/// ## Returns
+/// `true` when `<= 1`.
+is_int_at_most_one(arena: TypeArena, ty: TypeId) -> bool = match arena_get(arena, ty) {
+  #never -> true,
+  #int(dom) -> match iv_hi(dom.interval) { #finite(hi) -> hi <= 1, _ -> false },
+  _ -> false,
+};
+
+/// Returns finite `(lo, hi)` length bounds for an array type when statically known.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [ty]: Array type.
+///
+/// ## Returns
+/// `(lo, hi)` pair or `#none`.
+array_len_bounds(arena: TypeArena, ty: TypeId) -> (int, int) | #none = match arena_get(arena, ty) {
+  #array(_, len_opt) -> match len_opt {
+    #none -> #none,
+    dom -> match iv_lo(dom.interval) {
+      #finite(lo) -> match iv_hi(dom.interval) { #finite(hi) -> (lo, hi), _ -> #none },
+      _ -> #none,
+    },
+  },
+  _ -> #none,
+};
+
+/// Normalized [CollShape] for `Bytes` receivers (`[0..=255]` elements).
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+///
+/// ## Returns
+/// `(next_arena, CollShape)` pair.
+bytes_shape(arena: TypeArena) -> (TypeArena, CollShape) {
+  r1 = arena_int_interval(arena, iv_from_i64(0, 255));
+  r2 = arena_int_interval(r1.arena, iv_at_least(0));
+  (r2.arena, CollShape(key_ty: r2.id, val_ty: r1.id, is_array: true, is_finite: true))
+}
+
+/// Parses an explicit `#asc` / `#desc` direction atom argument, diagnosing invalid values.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [interner]: String interner.
+/// - [arg]: Direction call argument.
+///
+/// ## Returns
+/// `(next_env, OrderDir)` pair.
+parse_dir_arg(env: OrderCheckEnv, interner: StringInterner, arg: ResolvedCallArg) -> (
+  OrderCheckEnv,
+  OrderDir,
+) = match arena_get(env.arena, arg.ty) {
+  #atom(sym_raw) -> match interner_resolve(interner, SymId(raw: sym_raw)) {
+    "asc" -> (env, #asc),
+    "desc" -> (env, #desc),
+    _ -> (
+      env with {
+        diags = diag_bag_push(
+          env.diags,
+          diag_error("E_INVALID_OP", arg.span, "order direction argument must be `#asc` or `#desc`"),
+        ),
+      },
+      #asc,
+    ),
+  },
+  _ -> (
+    env with {
+      diags = diag_bag_push(
+        env.diags,
+        diag_error("E_INVALID_OP", arg.span, "order direction argument must be `#asc` or `#desc`"),
+      ),
+    },
+    #asc,
+  ),
+};
+
+/// Propagates the receiver's tracked sort-key `TypeId` onto [dst_id] when [output_order] is non-map
+/// `#ordered`.
+///
+/// ## Params
+/// - [env]: Order check environment.
+/// - [recv_expr]: Optional receiver expression handle.
+/// - [dst_id]: Destination expression handle.
+/// - [output_order]: Propagated order fact.
+///
+/// ## Returns
+/// Updated [OrderCheckEnv].
+preserve_recv_key_type(
+  env: OrderCheckEnv,
+  recv_expr: ExprId | #none,
+  dst_id: ExprId,
+  output_order: SeqOrderFact,
+) -> OrderCheckEnv = match (output_order, recv_expr) {
+  (#ordered(rel), re) -> if rel.key_id.canonical != "map_key" {
+    match env.orders.expr_key_types.get(re) {
+      #notFound -> env,
+      kty -> env with {
+        orders = env.orders with { expr_key_types = env.orders.expr_key_types.set(dst_id, kty) },
+      },
+    }
+  } else { env },
+  _ -> env,
+};
+
+/// Returns `true` iff [ty] (ignoring atoms) is a function type or intersection containing a function.
+///
+/// ## Params
+/// - [arena]: Semantic type arena.
+/// - [ty]: Candidate callable type.
+///
+/// ## Returns
+/// `(next_arena, bool)` pair.
+is_callable_arg(arena: TypeArena, ty: TypeId) -> (TypeArena, bool) {
+  res = without_atoms(arena, ty);
+  ok = match arena_get(res.arena, res.id) {
+    #fnTy(_, _) -> true,
+    #inter(members) -> loop i {
+      initial .hit = false;
+      while i < members.len && !hit;
+      m = members[i] else #outOfBounds -> res.id;
+      hit' = match arena_get(res.arena, m) { #fnTy(_, _) -> true, _ -> false };
+    }.hit,
+    _ -> false,
+  };
+  (res.arena, ok)
+}
+
+/// Slices source text covered by non-synthetic [span].
+///
+/// ## Params
+/// - [src]: Raw module source text.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Substring or `#none`.
+slice_span_text(src: Utf8String, span: Span) -> Utf8String | #none = if s1_span_is_synthetic(span)
+  || span.start.raw < 0
+  || span.end.raw > src.byte_len
+  || span.start.raw > span.end.raw { #none } else { src.slice(span.start.raw, span.end.raw) };

@@ -1,0 +1,161 @@
+//! Real-vs-complex elementary function separation (`sqrt`/`exp`/`log`/`pow` vs C99
+//! `csqrt`/`cexp`/`clog`/`cpow`, `log1p`/`expm1`/`hypot`, `design/04-05 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras/elem_ops.rs
+
+import check.algebras.elem_ops_a.{
+  ElementaryCallResult,
+  ElementaryFn,
+  check_c99_complex_call,
+  check_trig_input_unit,
+  elem_fn_arity,
+  elem_fn_is_complex_c99,
+  elem_fn_name,
+  real_elem_may_nan,
+  require_dimensionless,
+  sqrt_opt_unit,
+  validate_real_elem_args,
+};
+
+import check.algebras.laws.{embed_same_carrier};
+
+import check.algebras.model.{AlgebraType, e_alg_invalid_op};
+
+import check.algebras.ops_a.{normalize_algebra_unit, opt_unit_eq, unit_mismatch_diag};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.interval.{Interval};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{Unit, unit_axis};
+
+import span.types.{Span};
+
+/// Computes the output unit for real elementary function [func].
+///
+/// ## Params
+/// - [func]: Elementary function kind.
+/// - [u0]: Normalized first argument unit.
+/// - [a1_opt]: Optional second argument type.
+/// - [env]: Unit check env.
+/// - [interner]: String interner.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// `#ok(Unit | #none)` or `#err(DiagDoc)`.
+local check_real_elem_unit(
+  func: ElementaryFn,
+  u0: Unit | #none,
+  a1_opt: AlgebraType | #none,
+  env: UnitCheckEnv,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(Unit | #none) | #err(DiagDoc) = match func {
+  #sqrt -> #ok(sqrt_opt_unit(u0)),
+  #hypot -> match a1_opt {
+    #none -> #ok(u0),
+    a1 -> match normalize_algebra_unit(a1.unit, env, interner, span) {
+      #err(d) -> #err(d),
+      #ok(u1) -> if !opt_unit_eq(u0, u1) {
+        #err(unit_mismatch_diag("hypot", u0, u1, env, interner, span))
+      } else { #ok(u0) },
+    },
+  },
+  #sin -> match check_trig_input_unit("sin", u0, env, interner, span) {
+    #err(d) -> #err(d),
+    #ok -> #ok(#none),
+  },
+  #cos -> match check_trig_input_unit("cos", u0, env, interner, span) {
+    #err(d) -> #err(d),
+    #ok -> #ok(#none),
+  },
+  #tan -> match check_trig_input_unit("tan", u0, env, interner, span) {
+    #err(d) -> #err(d),
+    #ok -> #ok(#none),
+  },
+  #asin -> match require_dimensionless("asin", u0, #none, env, interner, span) {
+    #err(d) -> #err(d),
+    #ok -> #ok(unit_axis(env.prelude.radian, #none)),
+  },
+  #acos -> match require_dimensionless("acos", u0, #none, env, interner, span) {
+    #err(d) -> #err(d),
+    #ok -> #ok(unit_axis(env.prelude.radian, #none)),
+  },
+  #atan -> match require_dimensionless("atan", u0, #none, env, interner, span) {
+    #err(d) -> #err(d),
+    #ok -> #ok(unit_axis(env.prelude.radian, #none)),
+  },
+  _ -> match require_dimensionless(elem_fn_name(func), u0, a1_opt, env, interner, span) {
+    #err(d) -> #err(d),
+    #ok -> #ok(#none),
+  },
+};
+
+/// Checks a real-valued or C99 complex elementary function call (`design/04-05 §8.1`).
+///
+/// ## Params
+/// - [func]: Elementary function kind.
+/// - [args]: Argument algebra types.
+/// - [arg_intervals]: Optional static integer intervals for NaN checking.
+/// - [env]: Unit checking environment.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(ElementaryCallResult)` or `#err(DiagDoc)`. Validates real-float arguments of elementary function
+/// [func].
+check_elementary_call(
+  func: ElementaryFn,
+  args: [AlgebraType],
+  arg_intervals: [Interval | #none],
+  env: UnitCheckEnv,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(ElementaryCallResult) | #err(DiagDoc) = if args.len != elem_fn_arity(func) {
+  #err(
+    diag_error(
+      e_alg_invalid_op(),
+      span,
+      "`"
+        ++ elem_fn_name(func)
+        ++ "` expects "
+        ++ s1_int_to_str(elem_fn_arity(func))
+        ++ " argument(s), found "
+        ++ s1_int_to_str(args.len),
+    ),
+  )
+} else if elem_fn_is_complex_c99(func) { check_c99_complex_call(func, args, env, interner, span) } else {
+  def_a = AlgebraType(kind: #real, carrier: #f64, unit: #none);
+  match validate_real_elem_args(func, args, span) {
+    #err(d) -> #err(d),
+    #ok -> {
+      a0 = args[0] else #outOfBounds -> def_a;
+      a1_opt: AlgebraType | #none = args[1] else #outOfBounds -> #none;
+      car_res = match a1_opt {
+        #none -> #ok(a0.carrier),
+        a1 -> match embed_same_carrier(a0, a1, span) { #err(d) -> #err(d), #ok(p) -> #ok(p[1]) },
+      };
+      match car_res {
+        #err(d) -> #err(d),
+        #ok(carrier) -> match normalize_algebra_unit(a0.unit, env, interner, span) {
+          #err(d) -> #err(d),
+          #ok(u0) -> match check_real_elem_unit(func, u0, a1_opt, env, interner, span) {
+            #err(d) -> #err(d),
+            #ok(out_u) -> #ok(
+              ElementaryCallResult(
+                ty: AlgebraType(kind: #real, carrier:, unit: out_u),
+                may_yield_nan: real_elem_may_nan(func, arg_intervals),
+              ),
+            ),
+          },
+        },
+      }
+    },
+  }
+};

@@ -1,0 +1,355 @@
+//! Tensor and linear-algebra operator checking (`+`, `-`, unary `-`, scalar scaling, binary `*` refusal,
+//! `matmul`, `dot`, `norm`, `cross`, `inv`, `solve`) combining shape unification and per-level units
+//! (`§8.4`).
+//!
+//! Mirrors: crates/zed-check/src/tensor/ops.rs
+
+import check.tensor.ops_a.{check_inv_carrier, check_same_carrier, shape_error_to_diag};
+
+import check.tensor.units.{check_contracted_level_units, check_uniform_single_map};
+
+import check.tensor.units_a.{
+  LevelUnitMap,
+  TensorType,
+  eval_unit_op,
+  level_unit_map_invert,
+  tensor_validate_level_units,
+  unit_div,
+  unit_mul,
+};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc};
+
+import domains.shapes.ops.{
+  check_cross_shapes,
+  check_dot_shapes,
+  check_inv_shape,
+  check_norm_shape,
+  check_solve_shapes,
+};
+
+import domains.shapes.shape_type.{shape_rank};
+
+import domains.shapes.unify.{ShapeUnifier};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{Unit, unit_one};
+
+import span.types.{Span};
+
+/// Checks inner / Frobenius product `dot(u, v)` (`§8.4`), returning a rank-0 scalar tensor.
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left tensor type.
+/// - [rhs]: Right tensor type.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, TensorType))` or `#err(DiagDoc)`.
+check_tensor_dot(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, TensorType)) | #err(DiagDoc) = match check_same_carrier(
+  lhs.carrier,
+  rhs.carrier,
+  "dot",
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok -> match tensor_validate_level_units(lhs, span) {
+    #err(d) -> #err(d),
+    #ok -> match tensor_validate_level_units(rhs, span) {
+      #err(d) -> #err(d),
+      #ok -> match check_dot_shapes(unifier, lhs.shape, rhs.shape) {
+        #err(err) -> #err(shape_error_to_diag(err, span)),
+        #ok(u1, shape) -> match unit_mul(env, lhs.leaf_unit, rhs.leaf_unit, span) {
+          #err(d) -> #err(d),
+          #ok(u0) -> {
+            done = loop i {
+              initial .acc: #ok(Unit) | #err(DiagDoc) = #ok(u0);
+              while i < lhs.level_units.len && match acc { #ok(_) -> true, #err(_) -> false };
+              lm = lhs.level_units[i] else #outOfBounds -> #none;
+              rm = rhs.level_units[i] else #outOfBounds -> #none;
+              acc' = match acc {
+                #err(d) -> #err(d),
+                #ok(cur) -> match check_contracted_level_units(env, lm, rm, "dot", interner, span) {
+                  #err(d) -> #err(d),
+                  #ok(au) -> unit_mul(env, cur, au, span),
+                },
+              };
+            }.acc;
+            match done {
+              #err(d) -> #err(d),
+              #ok(leaf_unit) -> #ok(
+                (u1, TensorType(carrier: lhs.carrier, shape:, leaf_unit:, level_units: [])),
+              ),
+            }
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Checks `norm(u)` (`sqrt(re(dot(u, u)))`, `§8.4`), returning a rank-0 scalar tensor.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [u]: Input tensor type.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(TensorType)` or `#err(DiagDoc)`.
+check_tensor_norm(env: UnitCheckEnv, u: TensorType, interner: StringInterner, span: Span) -> #ok(TensorType)
+  | #err(DiagDoc) = match tensor_validate_level_units(u, span) {
+  #err(d) -> #err(d),
+  #ok -> match check_norm_shape(u.shape) {
+    #err(err) -> #err(shape_error_to_diag(err, span)),
+    #ok(shape) -> {
+      eu_res = loop i {
+        initial .acc: #ok(Unit) | #err(DiagDoc) = #ok(u.leaf_unit);
+        while i < u.level_units.len && match acc { #ok(_) -> true, #err(_) -> false };
+        m_opt = u.level_units[i] else #outOfBounds -> #none;
+        acc' = match acc {
+          #err(d) -> #err(d),
+          #ok(cur) -> match m_opt {
+            #none -> #ok(cur),
+            m -> match check_uniform_single_map(env, m, "norm", interner, span) {
+              #err(d) -> #err(d),
+              #ok(uni) -> unit_mul(env, cur, uni, span),
+            },
+          },
+        };
+      }.acc;
+      match eu_res {
+        #err(d) -> #err(d),
+        #ok(entry_u) -> match unit_mul(env, entry_u, entry_u, span) {
+          #err(d) -> #err(d),
+          #ok(sq) -> match eval_unit_op(env, #sqrt, [sq], span) {
+            #err(d) -> #err(d),
+            #ok(out_u) -> #ok(TensorType(carrier: u.carrier, shape:, leaf_unit: out_u, level_units: [])),
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Checks 3D / 7D cross product `cross(u, v)` (`§8.4`, Hurwitz's theorem).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left vector tensor type.
+/// - [rhs]: Right vector tensor type.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, TensorType))` or `#err(DiagDoc)`.
+check_tensor_cross(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, TensorType)) | #err(DiagDoc) = match check_same_carrier(
+  lhs.carrier,
+  rhs.carrier,
+  "cross",
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok -> match tensor_validate_level_units(lhs, span) {
+    #err(d) -> #err(d),
+    #ok -> match tensor_validate_level_units(rhs, span) {
+      #err(d) -> #err(d),
+      #ok -> match check_cross_shapes(unifier, lhs.shape, rhs.shape) {
+        #err(err) -> #err(shape_error_to_diag(err, span)),
+        #ok(u1, shape) -> {
+          lu_r = match lhs.level_units[0] else #outOfBounds -> #none {
+            #none -> #ok(lhs.leaf_unit),
+            m -> match check_uniform_single_map(env, m, "cross", interner, span) {
+              #err(d) -> #err(d),
+              #ok(u0) -> unit_mul(env, lhs.leaf_unit, u0, span),
+            },
+          };
+          ru_r = match rhs.level_units[0] else #outOfBounds -> #none {
+            #none -> #ok(rhs.leaf_unit),
+            m -> match check_uniform_single_map(env, m, "cross", interner, span) {
+              #err(d) -> #err(d),
+              #ok(u0) -> unit_mul(env, rhs.leaf_unit, u0, span),
+            },
+          };
+          match lu_r {
+            #err(d) -> #err(d),
+            #ok(lu) -> match ru_r {
+              #err(d) -> #err(d),
+              #ok(ru) -> match unit_mul(env, lu, ru, span) {
+                #err(d) -> #err(d),
+                #ok(leaf_unit) -> #ok(
+                  (u1, TensorType(carrier: lhs.carrier, shape:, leaf_unit:, level_units: [#none])),
+                ),
+              },
+            },
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Inverts an array of optional `LevelUnitMap` entries.
+///
+/// ## Params
+/// - [maps]: Slice of optional level unit maps.
+/// - [env]: Unit checking environment.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok([LevelUnitMap | #none])` or `#err(DiagDoc)`.
+local invert_level_slice(maps: [LevelUnitMap | #none], env: UnitCheckEnv, span: Span) -> #ok(
+  [LevelUnitMap | #none],
+)
+  | #err(DiagDoc) = loop i {
+  initial .acc: #ok([LevelUnitMap | #none]) | #err(DiagDoc) = #ok([]);
+  while i < maps.len && match acc { #ok(_) -> true, #err(_) -> false };
+  m_opt = maps[i] else #outOfBounds -> #none;
+  acc' = match acc {
+    #err(d) -> #err(d),
+    #ok(out) -> match m_opt {
+      #none -> #ok(out.push(#none)),
+      m -> match level_unit_map_invert(m, env, span) { #err(d) -> #err(d), #ok(im) -> #ok(out.push(im)) },
+    },
+  };
+}.acc;
+
+/// Checks `inv(a)` on a $2m$-level square operator (`§8.4`).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [a]: Square operator tensor type.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, TensorType))` or `#err(DiagDoc)`.
+check_tensor_inv(unifier: ShapeUnifier, env: UnitCheckEnv, a: TensorType, span: Span) -> #ok(
+  (ShapeUnifier, TensorType),
+)
+  | #err(DiagDoc) = match check_inv_carrier(a.carrier, "inv", span) {
+  #err(d) -> #err(d),
+  #ok -> match tensor_validate_level_units(a, span) {
+    #err(d) -> #err(d),
+    #ok -> match check_inv_shape(unifier, a.shape) {
+      #err(err) -> #err(shape_error_to_diag(err, span)),
+      #ok(u1, shape) -> match unit_div(env, unit_one(), a.leaf_unit, span) {
+        #err(d) -> #err(d),
+        #ok(leaf_unit) -> {
+          m = shape_rank(a.shape) div 2;
+          reordered = a.level_units.slice(m, a.level_units.len).concat(a.level_units.slice(0, m));
+          match invert_level_slice(reordered, env, span) {
+            #err(d) -> #err(d),
+            #ok(inv_levels) -> #ok(
+              (u1, TensorType(carrier: a.carrier, shape:, leaf_unit:, level_units: inv_levels)),
+            ),
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Checks linear system `solve(a, b)` (`§8.4`).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [a]: $2m$-level operator tensor type.
+/// - [b]: Right-hand side tensor type.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, TensorType))` or `#err(DiagDoc)`.
+check_tensor_solve(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  a: TensorType,
+  b: TensorType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, TensorType)) | #err(DiagDoc) = match check_inv_carrier(a.carrier, "solve", span) {
+  #err(d) -> #err(d),
+  #ok -> match check_same_carrier(a.carrier, b.carrier, "solve", span) {
+    #err(d) -> #err(d),
+    #ok -> match tensor_validate_level_units(a, span) {
+      #err(d) -> #err(d),
+      #ok -> match tensor_validate_level_units(b, span) {
+        #err(d) -> #err(d),
+        #ok -> match check_solve_shapes(unifier, a.shape, b.shape) {
+          #err(err) -> #err(shape_error_to_diag(err, span)),
+          #ok(u1, shape) -> {
+            m = shape_rank(a.shape) div 2;
+            match unit_div(env, b.leaf_unit, a.leaf_unit, span) {
+              #err(d) -> #err(d),
+              #ok(lu0) -> {
+                lu_done = loop i {
+                  initial .acc: #ok(Unit) | #err(DiagDoc) = #ok(lu0);
+                  while i < m && match acc { #ok(_) -> true, #err(_) -> false };
+                  am = a.level_units[i] else #outOfBounds -> #none;
+                  bm = b.level_units[i] else #outOfBounds -> #none;
+                  acc' = match acc {
+                    #err(d) -> #err(d),
+                    #ok(cur) -> {
+                      inv_row: #ok(LevelUnitMap | #none) | #err(DiagDoc) = match am {
+                        #none -> #ok(#none),
+                        rm -> match level_unit_map_invert(rm, env, span) {
+                          #err(d) -> #err(d),
+                          #ok(irm) -> #ok(irm),
+                        },
+                      };
+                      match inv_row {
+                        #err(d) -> #err(d),
+                        #ok(ir) -> match check_contracted_level_units(env, ir, bm, "solve", interner, span) {
+                          #err(d) -> #err(d),
+                          #ok(rf) -> unit_mul(env, cur, rf, span),
+                        },
+                      }
+                    },
+                  };
+                }.acc;
+                match lu_done {
+                  #err(d) -> #err(d),
+                  #ok(leaf_unit) -> match invert_level_slice(
+                    a.level_units.slice(m, a.level_units.len),
+                    env,
+                    span,
+                  ) {
+                    #err(d) -> #err(d),
+                    #ok(inv_cols) -> {
+                      lu = inv_cols.concat(b.level_units.slice(m, b.level_units.len));
+                      #ok((u1, TensorType(carrier: a.carrier, shape:, leaf_unit:, level_units: lu)))
+                    },
+                  },
+                }
+              },
+            }
+          },
+        },
+      },
+    },
+  },
+};

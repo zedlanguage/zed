@@ -1,0 +1,158 @@
+//! Monotone precision-contamination flow lattice (`#exact < #ieee < #approx < #quantized`), `inexact(b)`
+//! view, `domains` exactness proofs, provenance tracing, unconditional inexactness warnings, and
+//! dead-branch-excluded quiescent inter-procedural propagation (`R6-01b/inexact-lat`, `design/04-05 §3`,
+//! `design/04-04 §2.5`).
+//!
+//! Mirrors: crates/zed-check/src/inexact.rs
+
+import check.inexact.diag as idiag;
+
+import check.inexact.flow as iflow;
+
+import check.inexact.lattice as ilat;
+
+import check.inexact.lattice_a as ilat_a;
+
+import check.inexact.transfer_a as itran_a;
+
+import check.shared_s1.effects.{DeadBranchTable};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId};
+
+import num.rat.{Rat};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+/// Re-exported approximate bounds (`ilat_a.ApproxBounds`).
+type ApproxBounds = ilat_a.ApproxBounds;
+
+/// Re-exported precision lattice level (`ilat_a.PrecisionLevel`).
+type PrecisionLevel = ilat_a.PrecisionLevel;
+
+/// Re-exported precision origin kind (`ilat_a.PrecisionOriginKind`).
+type PrecisionOriginKind = ilat_a.PrecisionOriginKind;
+
+/// Re-exported origin handle (`ilat_a.OriginId`).
+type OriginId = ilat_a.OriginId;
+
+/// Re-exported provenance node (`ilat_a.OriginNode`).
+type OriginNode = ilat_a.OriginNode;
+
+/// Re-exported provenance DAG arena (`ilat_a.OriginArena`).
+type OriginArena = ilat_a.OriginArena;
+
+/// Re-exported per-function precision summary (`ilat.PrecisionSummary`).
+type PrecisionSummary = ilat.PrecisionSummary;
+
+/// Re-exported unit-wide precision table (`ilat.PrecisionTable`).
+type PrecisionTable = ilat.PrecisionTable;
+
+/// Re-exported exact integer binary op (`ilat.ExactIntBinOp`).
+type ExactIntBinOp = ilat.ExactIntBinOp;
+
+/// Facade entry running dead-branch-excluded precision-contamination flow analysis.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// Populated [PrecisionTable].
+inexact_analyze_unit(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+) -> PrecisionTable = iflow.analyze_unit_precision(ast, top_decls, resolved, typed, interner);
+
+/// Facade entry running precision flow analysis with an explicit `DeadBranchTable`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+/// - [dead]: Dead branch table.
+///
+/// ## Returns
+/// Populated [PrecisionTable].
+inexact_analyze_unit_with_dead(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  dead: DeadBranchTable,
+) -> PrecisionTable = iflow.analyze_unit_precision_with_dead(ast, top_decls, resolved, typed, interner, dead);
+
+/// Facade entry joining two precision levels.
+///
+/// ## Params
+/// - [a]: Left level.
+/// - [b]: Right level.
+///
+/// ## Returns
+/// Joined [PrecisionLevel].
+inexact_join(a: PrecisionLevel, b: PrecisionLevel) -> PrecisionLevel = ilat_a.precision_join(a, b);
+
+/// Facade entry checking `a <= b` in the precision lattice.
+///
+/// ## Params
+/// - [a]: Left level.
+/// - [b]: Right level.
+///
+/// ## Returns
+/// `true` iff `a <= b`.
+inexact_le(a: PrecisionLevel, b: PrecisionLevel) -> bool = ilat_a.precision_le(a, b);
+
+/// Facade entry mapping call arguments to formal parameter slots.
+///
+/// ## Params
+/// - [param_names]: Formal parameter names.
+/// - [arg_labels]: Call argument labels.
+///
+/// ## Returns
+/// Mapped slot indices.
+inexact_map_arg_slots(param_names: [SymId | #none], arg_labels: [SymId | #none]) -> [int
+  | #none] = itran_a.map_args_to_param_slots(param_names, arg_labels);
+
+/// Facade entry checking Sterbenz's exact subtraction lemma.
+///
+/// ## Params
+/// - [a_lo], [a_hi]: Endpoints of `a`.
+/// - [b_lo], [b_hi]: Endpoints of `b`.
+///
+/// ## Returns
+/// `true` iff proved exact by Sterbenz's lemma.
+inexact_is_sterbenz_exact(a_lo: Rat, a_hi: Rat, b_lo: Rat, b_hi: Rat) -> bool = ilat.is_sterbenz_exact(
+  a_lo,
+  a_hi,
+  b_lo,
+  b_hi,
+);
+
+/// Facade entry building a non-removable diagnostic for `without inexact`/`precision`.
+///
+/// ## Params
+/// - [span]: Source span.
+/// - [facet_name]: `"inexact"` or `"precision"`.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+inexact_diag_non_removable(
+  span: Span,
+  facet_name: Utf8String,
+) -> DiagDoc = idiag.diag_precision_non_removable(span, facet_name);

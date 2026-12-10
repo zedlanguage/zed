@@ -1,0 +1,449 @@
+//! Facet attachment validation, `without` checking, checker-stage enforcement, and reduction fixpoint helpers
+//! shared by facet/domain checker modules (`unit_check`, `layout`, `taint`, `order_facet`, `inexact`).
+//!
+//! Imports `types.facet.*`, `types.arena_node`, `diag.model`, and `span.types` directly with zero shadow
+//! copies (`PortCaps = []`).
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import hash.digest.{digest_zero};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.facet.arg.{FacetArg};
+
+import types.facet.defs.{FacetDef, ReductionDef, reduction_def_apply};
+
+import types.facet.error.{LatticeLawKind, facet_error_display};
+
+import types.facet.facet_set.{
+  AttachOutcome,
+  FacetAttachment,
+  FacetSet,
+  facet_set_attach,
+  facet_set_remove_without,
+};
+
+import types.facet.lattice.{FiniteLattice, lattice_le, lattice_len};
+
+import types.facet.registry.{FacetRegistry, facet_registry_get_by_id};
+
+import types.facet.target.{
+  FacetTarget,
+  facet_target_contains,
+  facet_target_display_list,
+  facet_target_eq,
+  facet_target_function,
+  facet_target_intersects,
+  facet_target_is_empty,
+  facet_target_type,
+  facet_target_union,
+  facet_target_value,
+};
+
+import types.facet.types.{FacetId, ReductionId, facet_id_display};
+
+/// Diagnostic code for checker-stage violations (`design/04-04 §2.2`).
+e_facet_checker_stage() -> Utf8String = "E_FACET_CHECKER_STAGE";
+
+/// Diagnostic code for facet/reduction law violations (`design/04-04 §2.2`).
+e_facet_law_violation() -> Utf8String = "E_FACET_LAW_VIOLATION";
+
+/// Diagnostic code for unsupported facet attachment targets (`design/04-04 §2.3.2`).
+e_facet_invalid_target() -> Utf8String = "E_FACET_INVALID_TARGET";
+
+/// Diagnostic code for duplicate or conflicting facet facts (`design/04-04 §2.3.3`).
+e_facet_duplicate_conflict() -> Utf8String = "E_FACET_DUPLICATE_CONFLICT";
+
+/// Diagnostic code for invalid `without` removal (`design/04-04 §2.3.5`).
+e_facet_invalid_without() -> Utf8String = "E_FACET_INVALID_WITHOUT";
+
+/// Diagnostic code for non-monotone or non-reductive reductions (`design/04-04 §2.2`).
+e_facet_reduction_non_monotone() -> Utf8String = "E_FACET_REDUCTION_NON_MONOTONE";
+
+/// Verification-ladder proof grade attached to an evidence facet or soundness law (`design/04-04 §2.1`).
+///
+/// ## Variants
+/// - [#proved]: Universally proved.
+/// - [#checkedExhaustive]: Exhaustively verified over the finite domain.
+/// - [#assumed]: Waived via `@assume(...)` (never licenses rewrites).
+/// - [#unproved]: Below proof grade (never licenses rewrites).
+type ProofGrade = #proved | #checkedExhaustive | #assumed | #unproved;
+
+/// Returns `true` iff [grade] licenses check elimination or optimization rewrites (`design/04-04 §2.1`).
+///
+/// ## Params
+/// - [grade]: Verification proof grade.
+///
+/// ## Returns
+/// `true` for `#proved` and `#checkedExhaustive`.
+evidence_licenses_rewrite(grade: ProofGrade) -> bool = match grade {
+  #proved -> true,
+  #checkedExhaustive -> true,
+  #assumed -> false,
+  #unproved -> false,
+};
+
+/// Static stage-and-totality profile of a user facet or reduction (`design/04-04 §2.2`).
+///
+/// ## Fields
+/// - [name]: Facet or reduction name.
+/// - [is_evidence]: `true` when `#evidence` kind.
+/// - [uses_fuel]: `true` when relying on `@fuel`.
+/// - [has_unproved_cycle]: `true` when an unproved cycle exists.
+/// - [reaches_ports]: `true` when port I/O is reachable.
+/// - [has_residual_dynamic_branch]: `true` when partial evaluation leaves dynamic branches.
+/// - [claims_axiom]: `true` when asserting an `Axiom` directly.
+/// - [soundness_grade]: Proof grade of the justifying soundness law.
+/// - [span]: Declaration source span.
+struct CheckerStageProfile {
+  name: Utf8String,
+  is_evidence: bool,
+  uses_fuel: bool,
+  has_unproved_cycle: bool,
+  reaches_ports: bool,
+  has_residual_dynamic_branch: bool,
+  claims_axiom: bool,
+  soundness_grade: ProofGrade,
+  span: Span,
+}
+
+/// Enforces all five normative checker-stage rules on user checking code (`design/04-04 §2.1`–`§2.2`).
+///
+/// ## Params
+/// - [profile]: Static stage-and-totality profile.
+///
+/// ## Returns
+/// `#ok(ProofGrade)` when accepted, or `#err([DiagDoc])` listing every violation.
+check_extension_stage(profile: CheckerStageProfile) -> #ok(ProofGrade) | #err([DiagDoc]) {
+  sp = profile.span;
+  nm = profile.name;
+  d0: [DiagDoc] = [];
+  d1 = if profile.uses_fuel {
+    d0.push(
+      diag_with_note(
+        diag_error(
+          e_facet_checker_stage(),
+          sp,
+          "checker-stage definition `" ++ nm ++ "` cannot rely on `@fuel` for totality",
+        ),
+        "user facets and reductions require algebraic totality via structural descent or `@measure`",
+      ),
+    )
+  } else { d0 };
+  d2 = if profile.has_unproved_cycle {
+    d1.push(
+      diag_with_note(
+        diag_error(
+          e_facet_checker_stage(),
+          sp,
+          "checker-stage definition `" ++ nm ++ "` lacks an algebraic termination proof",
+        ),
+        "every loop and recursion in checker-stage code must be proved terminating",
+      ),
+    )
+  } else { d1 };
+  d3 = if profile.reaches_ports {
+    d2.push(
+      diag_with_note(
+        diag_error(
+          e_facet_checker_stage(),
+          sp,
+          "checker-stage definition `" ++ nm ++ "` reaches a port operation",
+        ),
+        "checker-stage code must be pure compile-time code with no reachable ports",
+      ),
+    )
+  } else { d2 };
+  d4 = if profile.has_residual_dynamic_branch {
+    d3.push(
+      diag_with_note(
+        diag_error(
+          e_facet_checker_stage(),
+          sp,
+          "checker-stage definition `" ++ nm ++ "` did not produce a definite verdict",
+        ),
+        "partial evaluation (`mix`) over the checked program must leave zero residual dynamic branches",
+      ),
+    )
+  } else { d3 };
+  d5 = if profile.claims_axiom {
+    d4.push(
+      diag_with_note(
+        diag_error(
+          e_facet_checker_stage(),
+          sp,
+          "user checker-stage definition `" ++ nm ++ "` cannot assert `Axiom`",
+        ),
+        "user facets and reductions may reject, propose, or hint; only the language specification"
+          ++ " introduces `Axiom`",
+      ),
+    )
+  } else { d4 };
+  if d5.len > 0 { #err(d5) } else if profile.is_evidence { #ok(profile.soundness_grade) } else {
+    #ok(#proved)
+  }
+}
+
+/// Resolved attachment destination produced by [validate_and_resolve_attachment].
+///
+/// ## Variants
+/// - [#direct]: Fact attaches directly to the written target category.
+/// - [#forwardedToResult]: Function-level fact forwarded across curried arrows to the result type.
+type AttachmentResolution = #direct(FacetTarget) | #forwardedToResult(int, TypeId);
+
+/// Validates target compatibility and resolves curried function-result forwarding (`design/04-04 §2.3.2`).
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [arena]: Type arena.
+/// - [facet_id]: Target facet content address.
+/// - [written_target]: Syntactic target bitmask.
+/// - [target_ty]: Optional resolved type at the target site. Helper constructing an `E_FACET_INVALID_TARGET`
+///   diagnostic for [def] on [written_target].
+///
+/// ## Params
+/// - [def]: Facet definition.
+/// - [written_target]: Written target mask.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+local facet_target_err(def: FacetDef, written_target: FacetTarget, span: Span) -> DiagDoc = diag_error(
+  e_facet_invalid_target(),
+  span,
+  "facet `"
+    ++ def.name
+    ++ "` cannot attach to `"
+    ++ facet_target_display_list(written_target)
+    ++ "` target (allowed: `"
+    ++ facet_target_display_list(def.targets)
+    ++ "`)",
+);
+
+/// Validates target compatibility and resolves function-to-result forwarding (`design/04-04 §2.3.2`).
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [arena]: Type arena.
+/// - [facet_id]: Facet identifier.
+/// - [written_target]: Written attachment target.
+/// - [target_ty]: Optional target semantic type.
+/// - [span]: Source span for diagnostics.
+///
+/// ## Returns
+/// `#ok(AttachmentResolution)` or `#err(DiagDoc)`.
+validate_and_resolve_attachment(
+  reg: FacetRegistry,
+  arena: TypeArena,
+  facet_id: FacetId,
+  written_target: FacetTarget,
+  target_ty: TypeId | #none,
+  span: Span,
+) -> #ok(AttachmentResolution) | #err(DiagDoc) = match facet_registry_get_by_id(reg, facet_id) {
+  #none -> #err(
+    diag_error(e_facet_invalid_target(), span, "unknown facet `" ++ facet_id_display(facet_id) ++ "`"),
+  ),
+  def -> if !facet_target_is_empty(written_target) && facet_target_contains(def.targets, written_target) {
+    #ok(#direct(written_target))
+  } else {
+    val_or_ty = facet_target_union(facet_target_type(), facet_target_value());
+    can_fwd = facet_target_eq(written_target, facet_target_function())
+      && facet_target_intersects(def.targets, val_or_ty);
+    if !can_fwd { #err(facet_target_err(def, written_target, span)) } else {
+      match target_ty {
+        #none -> #err(facet_target_err(def, written_target, span)),
+        start_ty -> {
+          walk = loop {
+            initial .cur = start_ty;
+            initial .depth = 0;
+            initial done = false;
+            while !done;
+            match arena_get(arena, cur) {
+              #fnTy(_, ret) -> {
+                cur' = ret;
+                depth' = depth + 1;
+              },
+              _ -> {
+                done' = true;
+              },
+            };
+          };
+          if walk.depth > 0 { #ok(#forwardedToResult(walk.depth, walk.cur)) } else {
+            #err(facet_target_err(def, written_target, span))
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Validates target compatibility and attaches [att] into [set] (`design/04-04 §2.3.2`–`§2.3.3`).
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [arena]: Type arena.
+/// - [set]: Current facet set.
+/// - [att]: Incoming facet attachment.
+/// - [written_target]: Written target category.
+/// - [target_ty]: Optional target type.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((FacetSet, AttachmentResolution, AttachOutcome))` or `#err(DiagDoc)`.
+attach_checked(
+  reg: FacetRegistry,
+  arena: TypeArena,
+  set: FacetSet,
+  att: FacetAttachment,
+  written_target: FacetTarget,
+  target_ty: TypeId | #none,
+  span: Span,
+) -> #ok((FacetSet, AttachmentResolution, AttachOutcome))
+  | #err(DiagDoc) = match validate_and_resolve_attachment(
+  reg,
+  arena,
+  att.facet_id,
+  written_target,
+  target_ty,
+  span,
+) {
+  #err(d) -> #err(d),
+  #ok(res) -> match facet_set_attach(set, reg, att, #none) {
+    #ok(out) -> #ok((out.set, res, out.outcome)),
+    #err(err) -> #err(diag_error(e_facet_duplicate_conflict(), span, facet_error_display(err))),
+  },
+};
+
+/// Validates and applies `without facet_id(exact_arg)` on [set] (`design/04-04 §2.3.5`).
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [set]: Current facet set.
+/// - [facet_id]: Target facet id.
+/// - [exact_arg]: Exact carried argument.
+/// - [on_type]: `true` when written on a type rather than a value expression.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(FacetSet)` or `#err(DiagDoc)`.
+apply_without_checked(
+  reg: FacetRegistry,
+  set: FacetSet,
+  facet_id: FacetId,
+  exact_arg: FacetArg,
+  on_type: bool,
+  span: Span,
+) -> #ok(FacetSet) | #err(DiagDoc) = match facet_set_remove_without(set, reg, facet_id, exact_arg, on_type) {
+  #ok(next) -> #ok(next),
+  #err(err) -> #err(diag_error(e_facet_invalid_without(), span, facet_error_display(err))),
+};
+
+/// Specific `Lattice`, `Facet`, or `Reduction` law checked by the facet verifier.
+///
+/// ## Variants
+/// - [#lattice]: Underlying `LatticeLawKind`.
+/// - [#transferMono1], [#transferMono2], [#projectMono1], [#projectMono2]: Monotonicity laws.
+/// - [#topSound], [#transferSound1], [#transferSound2], [#projectSound1], [#projectSound2]: Soundness laws.
+/// - [#meetSound], [#sharesSound], [#reduceMono], [#reduceSound]: Meet, sharing, and reduction laws.
+type FacetLawKind = #lattice(LatticeLawKind)
+  | #transferMono1
+  | #transferMono2
+  | #projectMono1
+  | #projectMono2
+  | #topSound
+  | #transferSound1
+  | #transferSound2
+  | #projectSound1
+  | #projectSound2
+  | #meetSound
+  | #sharesSound
+  | #reduceMono
+  | #reduceSound;
+
+/// Counterexample witness surfaced when any facet or reduction law fails.
+///
+/// ## Fields
+/// - [law_kind]: Violated law kind.
+/// - [op]: Optional operator name.
+/// - [elements]: Violating lattice element indices.
+/// - [detail]: Human-readable counterexample description.
+struct LawCounterexample {
+  law_kind: FacetLawKind,
+  op: Utf8String | #none,
+  elements: [int],
+  detail: Utf8String,
+}
+
+/// Checks `reduceMono` on [red] against [of_lat] and [from_lat] (`design/04-04 §2.2`).
+///
+/// ## Params
+/// - [red]: Reduction descriptor.
+/// - [of_lat]: Target lattice.
+/// - [from_lat]: Source lattice.
+///
+/// ## Returns
+/// `true` iff [red] is monotone in both arguments.
+is_reduction_monotone(red: ReductionDef, of_lat: FiniteLattice, from_lat: FiniteLattice) -> bool {
+  e_n = lattice_len(of_lat);
+  r_n = lattice_len(from_lat);
+  if red.of_len != e_n || red.from_len != r_n { false } else {
+    loop e {
+      initial .ok = true;
+      while e < e_n && ok;
+      e_ok = loop e2 {
+        initial .inner = true;
+        while e2 < e_n && inner;
+        if lattice_le(of_lat, e, e2) {
+          inner' = loop r {
+            initial .rok = true;
+            while r < r_n && rok;
+            rok' = loop r2 {
+              initial .r2ok = true;
+              while r2 < r_n && r2ok;
+              if lattice_le(from_lat, r, r2) {
+                o1 = reduction_def_apply(red, e, r);
+                o2 = reduction_def_apply(red, e2, r2);
+                r2ok' = match o1 {
+                  #none -> false,
+                  v1 -> match o2 { #none -> false, v2 -> lattice_le(of_lat, v1, v2) },
+                };
+              };
+            }.r2ok;
+          }.rok;
+        };
+      }.inner;
+      ok' = e_ok;
+    }.ok
+  }
+}
+
+/// Output of `apply_reductions` recording the converged lattice state and applied trace.
+///
+/// ## Fields
+/// - [state]: Converged map from facet hex key to element index.
+/// - [iterations]: Sweep count until stabilization.
+/// - [applied]: Ordered sequence of applied `ReductionId`s.
+/// - [max_possible_descents]: Exact upper bound on strict descents.
+struct ReductionReport {
+  state: Map(Utf8String, int),
+  iterations: int,
+  applied: [ReductionId],
+  max_possible_descents: int,
+}
+
+/// Sentinel [ReductionDef] used only in unreachable `#outOfBounds` fallbacks.
+///
+/// ## Returns
+/// Empty zero-digest [ReductionDef].
+sentinel_red_def() -> ReductionDef = ReductionDef(
+  id: ReductionId(digest: digest_zero()),
+  name: "",
+  of: FacetId(digest: digest_zero()),
+  from: FacetId(digest: digest_zero()),
+  of_len: 0,
+  from_len: 0,
+  table: [],
+);

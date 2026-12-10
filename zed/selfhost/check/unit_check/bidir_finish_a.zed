@@ -1,0 +1,432 @@
+//! Post-order evaluation steps and work-stack items for `unit_check.bidir_eval`.
+//!
+//! Mirrors: crates/zed-check/src/unit_check/bidir_finish.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.unit_check.bidir.{
+  CheckedUnitExpr,
+  UnitArena,
+  UnitCheckContext,
+  UnitExprId,
+  UnitStructField,
+  pop_n,
+  pop_qty,
+  unit_arena_span,
+};
+
+import check.unit_check.convert_a.{CheckedRescale, check_arg_rescale};
+
+import check.unit_check.model.{RescaleSite, UnitFnParam, describe_opt_graded};
+
+import check.unit_check.model_a.{QuantityType, UnitCheckEnv, e_unit_mismatch, qty_unitless};
+
+import check.unit_check.ops.{TernaryUnitOp, UnaryUnitOp};
+
+import check.unit_check.ops_bin_a.{BinaryUnitOp};
+
+import check.unit_check.poly_call.{instantiate_poly_call};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units.ext_intern.{StringInterner, SymId};
+
+import domains.units.types.{
+  GradedUnit,
+  graded_unit_strict,
+  unit_eq,
+  unit_is_dimensionless_unkinded,
+  unit_one,
+};
+
+import domains.units_affine.types.{CmpKind, NumericKind, nkind_name};
+
+import span.types.{Span};
+
+/// Payload for `#bindLetInit` work item.
+///
+/// ## Fields
+/// - [id]: Let expression handle.
+/// - [name]: Bound variable name.
+/// - [declared_units]: Optional strict `units(...)`.
+/// - [declared_assumed]: Optional `assumedUnits(...)`.
+/// - [body]: Body expression handle.
+struct WorkBindLet {
+  id: UnitExprId,
+  name: SymId,
+  declared_units: Utf8String | #none,
+  declared_assumed: Utf8String | #none,
+  body: UnitExprId,
+}
+
+/// Iterative work-stack item for `check_unit_expr`.
+///
+/// ## Variants
+/// - [#enter], [#finishWithUnits], [#finishWithoutUnits], [#finishTo], [#finishUnary], [#finishBinary],
+///   [#finishCmp], [#finishTernary], [#finishRange], [#finishLenRef], [#finishCallConcrete],
+///   [#finishCallPoly], [#finishStructInit], [#finishMorphismIndex], [#finishAnnotArg], [#bindLetInit],
+///   [#popLetScope], [#finishIf], [#finishReadUnits], [#finishInterpolate], [#finishOpaque].
+type WorkItem = #enter(UnitExprId)
+  | #finishWithUnits(UnitExprId, Utf8String)
+  | #finishWithoutUnits(UnitExprId, Utf8String)
+  | #finishTo(UnitExprId, Utf8String)
+  | #finishUnary(UnitExprId, UnaryUnitOp)
+  | #finishBinary(UnitExprId, BinaryUnitOp)
+  | #finishCmp(UnitExprId, CmpKind)
+  | #finishTernary(UnitExprId, TernaryUnitOp)
+  | #finishRange(UnitExprId)
+  | #finishLenRef(UnitExprId)
+  | #finishCallConcrete(UnitExprId, SymId, int)
+  | #finishCallPoly(UnitExprId, SymId, int)
+  | #finishStructInit(UnitExprId, SymId, [SymId])
+  | #finishMorphismIndex(UnitExprId, NumericKind, GradedUnit)
+  | #finishAnnotArg(UnitExprId, NumericKind, GradedUnit)
+  | #bindLetInit(WorkBindLet)
+  | #popLetScope(SymId, QuantityType | #none)
+  | #finishIf(UnitExprId)
+  | #finishReadUnits(UnitExprId)
+  | #finishInterpolate(UnitExprId)
+  | #finishOpaque(int, QuantityType);
+
+/// Iterative evaluator state threaded through `bidir_eval` and `bidir_finish`.
+///
+/// ## Fields
+/// - [env]: Unit checking environment.
+/// - [interner]: Domains interner.
+/// - [scope]: Lexical variable map (`SymId.raw -> QuantityType`).
+/// - [work]: Worklist stack.
+/// - [vals]: Operand quantity value stack.
+/// - [out]: Accumulated checked side tables.
+struct EvalState {
+  env: UnitCheckEnv,
+  interner: StringInterner,
+  scope: Map(int, QuantityType),
+  work: [WorkItem],
+  vals: [QuantityType],
+  out: CheckedUnitExpr,
+}
+
+/// Finishes a single-argument rescaling site (`#morphismKey` or `#annotationArg`).
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [arena]: Expression arena.
+/// - [id]: Site expression handle.
+/// - [exp_num]: Expected numeric kind.
+/// - [exp_unit]: Expected graded unit.
+/// - [site]: Target rescale site.
+///
+/// ## Returns
+/// `#ok(EvalState)` or `#err(DiagDoc)`.
+finish_single_rescale(
+  st: EvalState,
+  arena: UnitArena,
+  id: UnitExprId,
+  exp_num: NumericKind,
+  exp_unit: GradedUnit,
+  site: RescaleSite,
+) -> #ok(EvalState) | #err(DiagDoc) {
+  (vs1, arg) = pop_qty(st.vals);
+  match check_arg_rescale(
+    st.env,
+    arg,
+    exp_unit,
+    exp_num,
+    false,
+    site,
+    st.interner,
+    unit_arena_span(arena, id),
+  ) {
+    #err(d) -> #err(d),
+    #ok(resc) -> #ok(
+      st with {
+        vals = vs1.push(resc.result),
+        out = st.out with { rescales = st.out.rescales.push((id, resc)) },
+      },
+    ),
+  }
+}
+
+/// Finishes a polymorphic function call instantiation.
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [arena]: Expression arena.
+/// - [ctx]: Ambient checking context.
+/// - [id]: Call expression handle.
+/// - [callee]: Callee symbol.
+/// - [argc]: Argument count.
+///
+/// ## Returns
+/// `#ok(EvalState)` or `#err(DiagDoc)`.
+finish_call_poly(
+  st: EvalState,
+  arena: UnitArena,
+  ctx: UnitCheckContext,
+  id: UnitExprId,
+  callee: SymId,
+  argc: int,
+) -> #ok(EvalState) | #err(DiagDoc) {
+  (vs1, args) = pop_n(st.vals, argc);
+  match ctx.poly_fns.get(callee.raw) {
+    #notFound -> #err(
+      diag_error(e_unit_mismatch(), unit_arena_span(arena, id), "unknown polymorphic unit function"),
+    ),
+    scheme -> match instantiate_poly_call(st.env, scheme, args, st.interner, unit_arena_span(arena, id)) {
+      #err(d) -> #err(d),
+      #ok(inst) -> #ok(
+        st with {
+          vals = vs1.push(inst.result),
+          out = st.out with { poly_calls = st.out.poly_calls.push((id, inst)) },
+        },
+      ),
+    },
+  }
+}
+
+/// Finishes a concrete function call with `§4.7` lossless argument rescaling.
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [arena]: Expression arena.
+/// - [ctx]: Ambient checking context.
+/// - [id]: Call expression handle.
+/// - [callee]: Callee symbol.
+/// - [argc]: Argument count.
+///
+/// ## Returns
+/// `#ok(EvalState)` or `#err(DiagDoc)`.
+finish_call_concrete(
+  st: EvalState,
+  arena: UnitArena,
+  ctx: UnitCheckContext,
+  id: UnitExprId,
+  callee: SymId,
+  argc: int,
+) -> #ok(EvalState) | #err(DiagDoc) {
+  sp = unit_arena_span(arena, id);
+  (vs1, args) = pop_n(st.vals, argc);
+  match ctx.fns.get(callee.raw) {
+    #notFound -> #err(diag_error(e_unit_mismatch(), sp, "unknown unit-checked function")),
+    sig -> if args.len != sig.params.len {
+      #err(
+        diag_error(
+          e_unit_mismatch(),
+          sp,
+          "expected " ++ s1_int_to_str(sig.params.len) ++ " argument(s), found " ++ s1_int_to_str(args.len),
+        ),
+      )
+    } else {
+      def_p = UnitFnParam(name: SymId(raw: 0), numeric: #int, unit: #none);
+      def_a = qty_unitless(#int);
+      chk = loop i {
+        initial .acc: #ok([(UnitExprId, CheckedRescale)]) | #err(DiagDoc) = #ok(st.out.rescales);
+        while i < args.len && match acc { #ok(_) -> true, #err(_) -> false };
+        p = sig.params[i] else #outOfBounds -> def_p;
+        a = args[i] else #outOfBounds -> def_a;
+        acc' = match acc {
+          #err(d) -> #err(d),
+          #ok(rs) -> match check_arg_rescale(
+            st.env,
+            a,
+            p.unit,
+            p.numeric,
+            false,
+            #parameter,
+            st.interner,
+            sp,
+          ) {
+            #err(d) -> #err(d),
+            #ok(r) -> #ok(rs.push((id, r))),
+          },
+        };
+      }.acc;
+      match chk {
+        #err(d) -> #err(d),
+        #ok(next_rs) -> {
+          ret_q = match sig.ret_unit {
+            #none -> qty_unitless(sig.ret_numeric),
+            g -> QuantityType(
+              numeric: sig.ret_numeric,
+              unit: g,
+              origin: #derived,
+              written: #none,
+              const_val: #none,
+              int_bounds: #none,
+            ),
+          };
+          #ok(st with { vals = vs1.push(ret_q), out = st.out with { rescales = next_rs } })
+        },
+      }
+    },
+  }
+}
+
+/// Finishes struct initialization checking field names and `§4.7` lossless rescaling.
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [arena]: Expression arena.
+/// - [ctx]: Ambient checking context.
+/// - [id]: Struct init expression handle.
+/// - [sname]: Struct symbol name.
+/// - [fnames]: Supplied field names in declaration order.
+///
+/// ## Returns
+/// `#ok(EvalState)` or `#err(DiagDoc)`.
+finish_struct_init(
+  st: EvalState,
+  arena: UnitArena,
+  ctx: UnitCheckContext,
+  id: UnitExprId,
+  sname: SymId,
+  fnames: [SymId],
+) -> #ok(EvalState) | #err(DiagDoc) {
+  sp = unit_arena_span(arena, id);
+  (vs1, fvals) = pop_n(st.vals, fnames.len);
+  match ctx.structs.get(sname.raw) {
+    #notFound -> #err(diag_error(e_unit_mismatch(), sp, "unknown unit-checked struct")),
+    sig -> if fvals.len != sig.fields.len {
+      #err(
+        diag_error(
+          e_unit_mismatch(),
+          sp,
+          "struct field count mismatch: expected "
+            ++ s1_int_to_str(sig.fields.len)
+            ++ ", found "
+            ++ s1_int_to_str(fvals.len),
+        ),
+      )
+    } else {
+      def_f = UnitStructField(name: SymId(raw: 0), numeric: #int, unit: #none);
+      def_v = qty_unitless(#int);
+      chk = loop i {
+        initial .acc: #ok([(UnitExprId, CheckedRescale)]) | #err(DiagDoc) = #ok(st.out.rescales);
+        while i < fvals.len && match acc { #ok(_) -> true, #err(_) -> false };
+        fs = sig.fields[i] else #outOfBounds -> def_f;
+        fnm = fnames[i] else #outOfBounds -> SymId(raw: 0);
+        fv = fvals[i] else #outOfBounds -> def_v;
+        acc' = match acc {
+          #err(d) -> #err(d),
+          #ok(rs) -> if fs.name.raw != fnm.raw {
+            #err(diag_error(e_unit_mismatch(), sp, "struct field name mismatch"))
+          } else {
+            match check_arg_rescale(st.env, fv, fs.unit, fs.numeric, false, #structField, st.interner, sp) {
+              #err(d) -> #err(d),
+              #ok(r) -> #ok(rs.push((id, r))),
+            }
+          },
+        };
+      }.acc;
+      match chk {
+        #err(d) -> #err(d),
+        #ok(next_rs) -> #ok(
+          st with { vals = vs1.push(qty_unitless(#int)), out = st.out with { rescales = next_rs } },
+        ),
+      }
+    },
+  }
+}
+
+/// Constructs an `if`/`else` branch unit mismatch diagnostic.
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [then_q]: Then-branch quantity.
+/// - [else_q]: Else-branch quantity.
+/// - [sp]: Diagnostic span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+local if_branch_mismatch_diag(
+  st: EvalState,
+  then_q: QuantityType,
+  else_q: QuantityType,
+  sp: Span,
+) -> DiagDoc {
+  then_s = describe_opt_graded(st.env, then_q.unit, st.interner);
+  else_s = describe_opt_graded(st.env, else_q.unit, st.interner);
+  diag_error(
+    e_unit_mismatch(),
+    sp,
+    "unit mismatch across `if`/`else` branches: `"
+      ++ then_s
+      ++ "` vs `"
+      ++ else_s
+      ++ "` (branches require exact unit agreement and never implicitly adopt or rescale)",
+  )
+}
+
+/// Checks branch unit agreement for `if`/`else` (`§4.7`: branches never implicitly rescale).
+///
+/// ## Params
+/// - [st]: Evaluator state.
+/// - [arena]: Expression arena.
+/// - [id]: Conditional expression handle.
+///
+/// ## Returns
+/// `#ok(EvalState)` or `#err(DiagDoc)`.
+finish_if(st: EvalState, arena: UnitArena, id: UnitExprId) -> #ok(EvalState) | #err(DiagDoc) {
+  (vs1, else_q) = pop_qty(st.vals);
+  (vs2, then_q) = pop_qty(vs1);
+  (vs3, _) = pop_qty(vs2);
+  sp = unit_arena_span(arena, id);
+  if then_q.numeric != else_q.numeric {
+    #err(
+      diag_error(
+        e_unit_mismatch(),
+        sp,
+        "numeric mismatch across `if`/`else` branches: `"
+          ++ nkind_name(then_q.numeric)
+          ++ "` vs `"
+          ++ nkind_name(else_q.numeric)
+          ++ "`",
+      ),
+    )
+  } else {
+    branch_res = match then_q.unit {
+      #none -> match else_q.unit {
+        #none -> #ok(qty_unitless(then_q.numeric)),
+        g -> if !g.assumed && unit_is_dimensionless_unkinded(g.unit) {
+          #ok(
+            QuantityType(
+              numeric: then_q.numeric,
+              unit: graded_unit_strict(unit_one()),
+              origin: #derived,
+              written: #none,
+              const_val: #none,
+              int_bounds: #none,
+            ),
+          )
+        } else { #err(if_branch_mismatch_diag(st, then_q, else_q, sp)) },
+      },
+      tg -> match else_q.unit {
+        #none -> if !tg.assumed && unit_is_dimensionless_unkinded(tg.unit) {
+          #ok(
+            QuantityType(
+              numeric: then_q.numeric,
+              unit: graded_unit_strict(unit_one()),
+              origin: #derived,
+              written: #none,
+              const_val: #none,
+              int_bounds: #none,
+            ),
+          )
+        } else { #err(if_branch_mismatch_diag(st, then_q, else_q, sp)) },
+        eg -> if unit_eq(tg.unit, eg.unit) {
+          #ok(
+            QuantityType(
+              numeric: then_q.numeric,
+              unit: GradedUnit(unit: tg.unit, assumed: tg.assumed && eg.assumed),
+              origin: #derived,
+              written: #none,
+              const_val: #none,
+              int_bounds: #none,
+            ),
+          )
+        } else { #err(if_branch_mismatch_diag(st, then_q, else_q, sp)) },
+      },
+    };
+    match branch_res { #err(d) -> #err(d), #ok(q) -> #ok(st with { vals = vs3.push(q) }) }
+  }
+}

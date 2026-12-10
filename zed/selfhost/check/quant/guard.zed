@@ -1,0 +1,46 @@
+//! Static `storageOnly` carrier guard, AMD CDNA3 `fnuz` non-aliasing checks, deterministic
+//! `#stochastic(seed:)` enforcement, `QuantCheckReport`, and precision-lattice bridge (`design/04-05 §6`).
+//!
+//! Mirrors: crates/zed-check/src/quant/guard.rs
+
+import check.quant.guard_a.{e_quant_storage_only};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import span.types.{Span};
+
+import types.quant.elem.{quant_elem_display};
+
+import types.quant.spec.{QuantSpec};
+
+/// Rejects direct built-in scalar calls (`abs(a)`, `min(a, b)`) on `storageOnly` quantized carriers.
+///
+/// ## Params
+/// - [callee]: Built-in function name.
+/// - [spec]: `storageOnly` `QuantSpec`.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+diag_quant_storage_only_call(callee: Utf8String, spec: QuantSpec, span: Span) -> DiagDoc = diag_with_repair(
+  diag_with_note(
+    diag_error(
+      e_quant_storage_only(),
+      span,
+      "direct scalar call `"
+        ++ callee
+        ++ "` is rejected on `storageOnly` quantized carrier `"
+        ++ quant_elem_display(spec.elem)
+        ++ "` (`design/04-05 §6.2`)",
+    ),
+    "sub-byte and scale-only carriers (`#i1`, `#t1_58`, `#i2`, `#i4`, `#fp4_e2m1`, `#fp6_*`, `#e8m0`)"
+      ++ " forbid scalar arithmetic; dequantize with `f32(x)` or use fused `matmul`/`dot`",
+  ),
+  RepairOption(
+    description: "dequantize explicitly with `f32(...)` before scalar operations",
+    edits: [TextEdit(span:, replacement: callee ++ "(f32(x))")],
+    safety: #precisionOrOrderRelaxing,
+  ),
+);

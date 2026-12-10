@@ -1,0 +1,423 @@
+//! Real-vs-complex elementary function separation (`sqrt`/`exp`/`log`/`pow` vs C99
+//! `csqrt`/`cexp`/`clog`/`cpow`, `log1p`/`expm1`/`hypot`, `design/04-05 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras/elem_ops.rs
+
+import check.algebras.laws.{embed_same_carrier};
+
+import check.algebras.model.{
+  AlgebraType,
+  div_alg_display,
+  e_alg_invalid_op,
+  e_alg_real_domain_no_complex,
+  e_alg_unit_mismatch,
+  scalar_carrier_display,
+  scalar_carrier_is_float,
+};
+
+import check.algebras.ops_a.{fmt_opt_unit, normalize_algebra_unit};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error, diag_with_repair};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import domains.interval.{Interval, iv_hi, iv_lo};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.ext_rat.{rat_is_one};
+
+import domains.units.registry.{reg_op_context};
+
+import domains.units.types.{Unit, unit_linear};
+
+import domains.units.vec.{uvec_as_single_axis, uvec_is_one, uvec_sqrt};
+
+import span.types.{Span};
+
+/// Real-valued and C99 principal-branch complex elementary functions (`§8.1`).
+///
+/// ## Variants
+/// - [#sqrt], [#exp], [#log], [#pow], [#sin], [#cos], [#tan], [#asin], [#acos], [#atan], [#log1p], [#expm1],
+///   [#hypot], [#csqrt], [#cexp], [#clog], [#cpow].
+type ElementaryFn = #sqrt
+  | #exp
+  | #log
+  | #pow
+  | #sin
+  | #cos
+  | #tan
+  | #asin
+  | #acos
+  | #atan
+  | #log1p
+  | #expm1
+  | #hypot
+  | #csqrt
+  | #cexp
+  | #clog
+  | #cpow;
+
+/// Parses a Zed function identifier into an [ElementaryFn].
+///
+/// ## Params
+/// - [name]: Identifier string.
+///
+/// ## Returns
+/// Matching [ElementaryFn] or `#none`.
+elem_fn_from_name(name: Utf8String) -> ElementaryFn | #none = match name {
+  "sqrt" -> #sqrt,
+  "exp" -> #exp,
+  "log" -> #log,
+  "pow" -> #pow,
+  "sin" -> #sin,
+  "cos" -> #cos,
+  "tan" -> #tan,
+  "asin" -> #asin,
+  "acos" -> #acos,
+  "atan" -> #atan,
+  "log1p" -> #log1p,
+  "expm1" -> #expm1,
+  "hypot" -> #hypot,
+  "csqrt" -> #csqrt,
+  "cexp" -> #cexp,
+  "clog" -> #clog,
+  "cpow" -> #cpow,
+  _ -> #none,
+};
+
+/// Returns `true` for the four C99 complex elementary functions.
+///
+/// ## Params
+/// - [f]: Elementary function.
+///
+/// ## Returns
+/// `true` for `#csqrt`, `#cexp`, `#clog`, `#cpow`.
+elem_fn_is_complex_c99(f: ElementaryFn) -> bool = match f {
+  #csqrt -> true,
+  #cexp -> true,
+  #clog -> true,
+  #cpow -> true,
+  _ -> false,
+};
+
+/// Returns the expected argument count (`1` or `2`).
+///
+/// ## Params
+/// - [f]: Elementary function.
+///
+/// ## Returns
+/// Arity `1` or `2`.
+elem_fn_arity(f: ElementaryFn) -> int = match f { #pow -> 2, #hypot -> 2, #cpow -> 2, _ -> 1 };
+
+/// Canonical Zed surface name of [f].
+///
+/// ## Params
+/// - [f]: Elementary function.
+///
+/// ## Returns
+/// Surface function name.
+elem_fn_name(f: ElementaryFn) -> Utf8String = match f {
+  #sqrt -> "sqrt",
+  #exp -> "exp",
+  #log -> "log",
+  #pow -> "pow",
+  #sin -> "sin",
+  #cos -> "cos",
+  #tan -> "tan",
+  #asin -> "asin",
+  #acos -> "acos",
+  #atan -> "atan",
+  #log1p -> "log1p",
+  #expm1 -> "expm1",
+  #hypot -> "hypot",
+  #csqrt -> "csqrt",
+  #cexp -> "cexp",
+  #clog -> "clog",
+  #cpow -> "cpow",
+};
+
+/// Corresponding C99 complex variant name when one exists.
+///
+/// ## Params
+/// - [f]: Real elementary function.
+///
+/// ## Returns
+/// C99 complex name or `#none`.
+elem_fn_complex_counterpart(f: ElementaryFn) -> Utf8String | #none = match f {
+  #sqrt -> "csqrt",
+  #exp -> "cexp",
+  #log -> "clog",
+  #pow -> "cpow",
+  _ -> #none,
+};
+
+/// Verified outcome of an elementary function call.
+///
+/// ## Fields
+/// - [ty]: Resulting `AlgebraType`.
+/// - [may_yield_nan]: `true` when static real input bounds can cross an out-of-domain branch.
+struct ElementaryCallResult { ty: AlgebraType, may_yield_nan: bool }
+
+/// Computes square-root unit $u^{1/2}$ for an optional linear unit.
+///
+/// ## Params
+/// - [u]: Optional linear unit.
+///
+/// ## Returns
+/// Optional square-root unit.
+sqrt_opt_unit(u: Unit | #none) -> Unit | #none = match u {
+  #none -> #none,
+  unit -> {
+    s = uvec_sqrt(unit.vec);
+    if uvec_is_one(s) then #none else unit_linear(s, #none)
+  },
+};
+
+/// Requires operand units to be dimensionless `1`.
+///
+/// ## Params
+/// - [name]: Function name.
+/// - [u0]: First operand unit.
+/// - [arg1]: Optional second operand.
+/// - [env]: Unit checking environment.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+require_dimensionless(
+  name: Utf8String,
+  u0: Unit | #none,
+  arg1: AlgebraType | #none,
+  env: UnitCheckEnv,
+  interner: StringInterner,
+  span: Span,
+) -> #ok | #err(DiagDoc) = match u0 {
+  #none -> match arg1 {
+    #none -> #ok,
+    a1 -> match normalize_algebra_unit(a1.unit, env, interner, span) {
+      #err(d) -> #err(d),
+      #ok(u1) -> match u1 {
+        #none -> #ok,
+        _ -> #err(
+          diag_error(e_alg_unit_mismatch(), span, "`" ++ name ++ "` requires dimensionless second argument"),
+        ),
+      },
+    },
+  },
+  _ -> #err(
+    diag_error(
+      e_alg_unit_mismatch(),
+      span,
+      "`" ++ name ++ "` requires dimensionless argument, found `" ++ fmt_opt_unit(u0, env, interner) ++ "`",
+    ),
+  ),
+};
+
+/// Validates forward trig input unit (`1` or plain `rad`).
+///
+/// ## Params
+/// - [name]: Trig function name.
+/// - [u0]: Optional operand unit.
+/// - [env]: Unit checking environment.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+check_trig_input_unit(
+  name: Utf8String,
+  u0: Unit | #none,
+  env: UnitCheckEnv,
+  interner: StringInterner,
+  span: Span,
+) -> #ok | #err(DiagDoc) = match u0 {
+  #none -> #ok,
+  u -> {
+    ctx = reg_op_context(env.registry);
+    no_kind = match u.kind { #none -> true, _ -> false };
+    is_rad = no_kind
+      && ctx.rad_axis.has
+      && match uvec_as_single_axis(u.vec) {
+        #none -> false,
+        pair -> pair.axis == ctx.rad_axis.val.raw && rat_is_one(pair.exp),
+      };
+    if is_rad { #ok } else {
+      #err(
+        diag_error(
+          e_alg_unit_mismatch(),
+          span,
+          "`"
+            ++ name
+            ++ "` requires dimensionless `1` or `rad` (no kind), found `"
+            ++ fmt_opt_unit(u, env, interner)
+            ++ "`",
+        ),
+      )
+    }
+  },
+};
+
+/// Checks whether real elementary [func] may yield `NaN` on static input intervals [ivs].
+///
+/// ## Params
+/// - [func]: Real elementary function.
+/// - [ivs]: Optional static intervals for each argument.
+///
+/// ## Returns
+/// `true` when out-of-domain values cannot be ruled out.
+real_elem_may_nan(func: ElementaryFn, ivs: [Interval | #none]) -> bool {
+  iv0: Interval | #none = ivs[0] else #outOfBounds -> #none;
+  lo0: int | #none = match iv0 { #none -> #none, iv -> match iv_lo(iv) { #finite(v) -> v, _ -> #none } };
+  hi0: int | #none = match iv0 { #none -> #none, iv -> match iv_hi(iv) { #finite(v) -> v, _ -> #none } };
+  match func {
+    #sqrt -> match lo0 { #none -> true, v -> v < 0 },
+    #pow -> match lo0 { #none -> true, v -> v < 0 },
+    #log -> match lo0 { #none -> true, v -> v <= 0 },
+    #log1p -> match lo0 { #none -> true, v -> v <= -1 },
+    #asin -> match lo0 { #none -> true, l -> match hi0 { #none -> true, h -> l < -1 || h > 1 } },
+    #acos -> match lo0 { #none -> true, l -> match hi0 { #none -> true, h -> l < -1 || h > 1 } },
+    _ -> false,
+  }
+}
+
+/// Checks a C99 complex elementary call (`csqrt`, `cexp`, `clog`, `cpow`).
+///
+/// ## Params
+/// - [func]: C99 complex function.
+/// - [args]: Argument algebra types.
+/// - [env]: Unit checking environment.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(ElementaryCallResult)` or `#err(DiagDoc)`.
+check_c99_complex_call(
+  func: ElementaryFn,
+  args: [AlgebraType],
+  env: UnitCheckEnv,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(ElementaryCallResult) | #err(DiagDoc) {
+  def_a = AlgebraType(kind: #real, carrier: #f64, unit: #none);
+  arg_chk = loop i {
+    initial .res: #ok | #err(DiagDoc) = #ok;
+    while i < args.len && match res { #ok -> true, #err(_) -> false };
+    a = args[i] else #outOfBounds -> def_a;
+    if !scalar_carrier_is_float(a.carrier) {
+      res' = #err(
+        diag_error(
+          e_alg_invalid_op(),
+          span,
+          "C99 complex `"
+            ++ elem_fn_name(func)
+            ++ "` requires a float carrier, found `"
+            ++ scalar_carrier_display(a.carrier)
+            ++ "`",
+        ),
+      );
+    } else if a.kind == #quat || a.kind == #oct {
+      res' = #err(
+        diag_error(
+          e_alg_invalid_op(),
+          span,
+          "C99 complex `"
+            ++ elem_fn_name(func)
+            ++ "` is defined on `real`/`complex`, not `"
+            ++ div_alg_display(a.kind)
+            ++ "`",
+        ),
+      );
+    };
+  }.res;
+  match arg_chk {
+    #err(d) -> #err(d),
+    #ok -> {
+      a0 = args[0] else #outOfBounds -> def_a;
+      car_res = if args.len == 2 {
+        a1 = args[1] else #outOfBounds -> def_a;
+        match embed_same_carrier(a0, a1, span) { #err(d) -> #err(d), #ok(p) -> #ok(p[1]) }
+      } else { #ok(a0.carrier) };
+      match car_res {
+        #err(d) -> #err(d),
+        #ok(carrier) -> match normalize_algebra_unit(a0.unit, env, interner, span) {
+          #err(d) -> #err(d),
+          #ok(u0) -> if func == #csqrt {
+            #ok(
+              ElementaryCallResult(
+                ty: AlgebraType(kind: #complex, carrier:, unit: sqrt_opt_unit(u0)),
+                may_yield_nan: false,
+              ),
+            )
+          } else {
+            a1_opt: AlgebraType | #none = args[1] else #outOfBounds -> #none;
+            match require_dimensionless(elem_fn_name(func), u0, a1_opt, env, interner, span) {
+              #err(d) -> #err(d),
+              #ok -> #ok(
+                ElementaryCallResult(
+                  ty: AlgebraType(kind: #complex, carrier:, unit: #none),
+                  may_yield_nan: false,
+                ),
+              ),
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+///
+/// ## Params
+/// - [func]: Elementary function kind.
+/// - [args]: Argument algebra types.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+validate_real_elem_args(func: ElementaryFn, args: [AlgebraType], span: Span) -> #ok | #err(DiagDoc) {
+  def_a = AlgebraType(kind: #real, carrier: #f64, unit: #none);
+  loop i {
+    initial .res: #ok | #err(DiagDoc) = #ok;
+    while i < args.len && match res { #ok -> true, #err(_) -> false };
+    a = args[i] else #outOfBounds -> def_a;
+    if a.kind != #real {
+      d0 = diag_error(
+        e_alg_real_domain_no_complex(),
+        span,
+        "real elementary function `"
+          ++ elem_fn_name(func)
+          ++ "` cannot take `"
+          ++ div_alg_display(a.kind)
+          ++ "` argument and never silently promotes to `complex`",
+      );
+      d1 = match elem_fn_complex_counterpart(func) {
+        #none -> d0,
+        alt -> diag_with_repair(
+          d0,
+          RepairOption(
+            description: "use C99 complex `" ++ alt ++ "`",
+            edits: [TextEdit(span:, replacement: alt)],
+            safety: #behaviorPreserving,
+          ),
+        ),
+      };
+      res' = #err(d1);
+    } else if !scalar_carrier_is_float(a.carrier) {
+      res' = #err(
+        diag_error(
+          e_alg_invalid_op(),
+          span,
+          "`"
+            ++ elem_fn_name(func)
+            ++ "` requires a floating-point carrier, found `"
+            ++ scalar_carrier_display(a.carrier)
+            ++ "`",
+        ),
+      );
+    };
+  }.res
+}

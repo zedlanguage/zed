@@ -1,0 +1,371 @@
+//! Polymorphic physical-unit scheme representation and sparse exact-`Rat` Gaussian constraint collector
+//! (`domains.units.infer`, `§4.1`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/poly.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.unit_check.convert_a.{CheckedRescale};
+
+import check.unit_check.model.{unit_error_to_diag};
+
+import check.unit_check.model_a.{QuantityType, UnitCheckEnv, e_unit_polymorphic_error, unit_env_format_diag};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units.ext_intern.{StringInterner, SymId};
+
+import domains.units.ext_rat.{Rat, rat_is_one};
+
+import domains.units.infer.{
+  UnitInferSolver,
+  solver_add_div,
+  solver_add_eq,
+  solver_add_mul,
+  solver_add_pow,
+  solver_add_sqrt,
+  solver_fresh_var,
+  solver_new,
+  solver_solve,
+};
+
+import domains.units.infer_terms.{
+  UnitSolution,
+  UnitTerm,
+  VarCoeff,
+  usol_apply,
+  usol_get,
+  uterm_is_concrete,
+  uterm_var,
+};
+
+import domains.units.types.{Unit, UnitError, UnitVarId, unit_linear};
+
+import domains.units.vec.{uvec_is_one};
+
+import domains.units_affine.types.{NumericKind};
+
+import span.types.{Span};
+
+/// Unit type inside a polymorphic function signature (`§4.1`).
+///
+/// ## Variants
+/// - [#concrete]: Concrete resolved `Unit`.
+/// - [#term]: Linear combination `UnitTerm` with optional fixed semantic kind atom.
+type PolyUnitType = #concrete(Unit) | #term(UnitTerm, SymId | #none);
+
+/// Single polymorphic unit variable `v^1` with no fixed kind.
+///
+/// ## Params
+/// - [v]: Unit variable identifier.
+///
+/// ## Returns
+/// Polymorphic unit type referencing [v].
+poly_unit_var(v: UnitVarId) -> PolyUnitType = #term(uterm_var(v), #none);
+
+/// Returns `true` iff [pt] references at least one polymorphic unit variable.
+///
+/// ## Params
+/// - [pt]: Polymorphic unit type.
+///
+/// ## Returns
+/// `true` when [pt] is non-concrete.
+poly_unit_has_vars(pt: PolyUnitType) -> bool = match pt {
+  #concrete(_) -> false,
+  #term(term, _) -> !uterm_is_concrete(term),
+};
+
+/// Parameter specification inside a generalized [PolyUnitScheme].
+///
+/// ## Fields
+/// - [name]: Parameter symbol name.
+/// - [numeric]: Scalar numeric kind.
+/// - [unit]: Concrete or polymorphic unit type.
+/// - [assumed]: Whether declared with `assumedUnits(...)`.
+struct PolyParamSpec { name: SymId, numeric: NumericKind, unit: PolyUnitType, assumed: bool }
+
+/// Generalized polymorphic function unit scheme (`§4.1`).
+///
+/// ## Fields
+/// - [name]: Function symbol name.
+/// - [quantified_vars]: Free kernel unit variables (`UnitSolution.free_vars`).
+/// - [product_vars]: Set of raw `UnitVarId`s used inside `*`/`/`/`^`/`sqrt` (`§4.10.3`).
+/// - [params]: Generalized parameter specifications.
+/// - [ret_numeric]: Return scalar numeric kind.
+/// - [ret_unit]: Generalized return unit.
+/// - [ret_assumed]: Whether return type carries `assumedUnits(...)`.
+struct PolyUnitScheme {
+  name: SymId,
+  quantified_vars: [UnitVarId],
+  product_vars: Set(int),
+  params: [PolyParamSpec],
+  ret_numeric: NumericKind,
+  ret_unit: PolyUnitType,
+  ret_assumed: bool,
+}
+
+/// Result of instantiating a [PolyUnitScheme] at a concrete call site.
+///
+/// ## Fields
+/// - [var_bindings]: Concrete `Unit` solved for each quantified variable.
+/// - [arg_rescales]: Optional lossless rescaling plans for concrete parameters.
+/// - [result]: Synthesized concrete return quantity type.
+struct InstantiatedCall {
+  var_bindings: [(UnitVarId, Unit)],
+  arg_rescales: [CheckedRescale | #none],
+  result: QuantityType,
+}
+
+/// Constraint collector and sparse Gaussian unifier for unit-polymorphic functions (`§4.1`).
+///
+/// ## Fields
+/// - [solver]: Sparse linear unit constraint solver.
+/// - [product_vars]: Set of raw `UnitVarId`s appearing in multiplicative/power contexts.
+struct PolyUnitUnifier { solver: UnitInferSolver, product_vars: Set(int) }
+
+/// Creates an empty [PolyUnitUnifier].
+///
+/// ## Returns
+/// Fresh unifier with zero variables and zero constraints.
+poly_unifier_new() -> PolyUnitUnifier = PolyUnitUnifier(solver: solver_new(), product_vars: Set());
+
+/// Allocates a fresh unit variable in [u].
+///
+/// ## Params
+/// - [u]: Current unifier state.
+///
+/// ## Returns
+/// Pair `(updated_unifier, fresh_var)`.
+poly_unifier_fresh_var(u: PolyUnitUnifier) -> (PolyUnitUnifier, UnitVarId) {
+  (s1, v) = solver_fresh_var(u.solver);
+  (u with { solver = s1 }, v)
+}
+
+/// Marks every unit variable referenced by [term] as appearing in a product/power (`§4.10.3`).
+///
+/// ## Params
+/// - [u]: Current unifier state.
+/// - [term]: Unit term whose variables are marked.
+///
+/// ## Returns
+/// Updated [PolyUnitUnifier].
+poly_unifier_mark_in_product(u: PolyUnitUnifier, term: UnitTerm) -> PolyUnitUnifier {
+  def_vc = VarCoeff(var: UnitVarId(raw: 0), coeff: Rat(num: 1, den: 1));
+  next_set = loop i {
+    initial .acc = u.product_vars;
+    while i < term.vars.len;
+    vc = term.vars[i] else #outOfBounds -> def_vc;
+    acc' = acc.insert(vc.var.raw);
+  }.acc;
+  u with { product_vars = next_set }
+}
+
+/// Adds linear equality constraint `lhs == rhs` to [u].
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [lhs]: Left unit term.
+/// - [rhs]: Right unit term.
+///
+/// ## Returns
+/// Updated [PolyUnitUnifier].
+poly_unifier_constrain_eq(u: PolyUnitUnifier, lhs: UnitTerm, rhs: UnitTerm) -> PolyUnitUnifier = u with {
+  solver = solver_add_eq(u.solver, lhs, rhs),
+};
+
+/// Adds product constraint `out == a * b` and marks operand variables as product-used.
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [out]: Product result term.
+/// - [a]: Left factor term.
+/// - [b]: Right factor term.
+///
+/// ## Returns
+/// Updated [PolyUnitUnifier].
+poly_unifier_constrain_mul(u: PolyUnitUnifier, out: UnitTerm, a: UnitTerm, b: UnitTerm) -> PolyUnitUnifier {
+  u1 = poly_unifier_mark_in_product(poly_unifier_mark_in_product(u, a), b);
+  u1 with { solver = solver_add_mul(u1.solver, out, a, b) }
+}
+
+/// Adds quotient constraint `out == a / b` and marks operand variables as product-used.
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [out]: Quotient result term.
+/// - [a]: Numerator term.
+/// - [b]: Denominator term.
+///
+/// ## Returns
+/// Updated [PolyUnitUnifier].
+poly_unifier_constrain_div(u: PolyUnitUnifier, out: UnitTerm, a: UnitTerm, b: UnitTerm) -> PolyUnitUnifier {
+  u1 = poly_unifier_mark_in_product(poly_unifier_mark_in_product(u, a), b);
+  u1 with { solver = solver_add_div(u1.solver, out, a, b) }
+}
+
+/// Adds power constraint `out == base ^ exp` and marks base variables as product-used.
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [out]: Power result term.
+/// - [base]: Base term.
+/// - [exp]: Exact rational exponent.
+///
+/// ## Returns
+/// Updated [PolyUnitUnifier].
+poly_unifier_constrain_pow(u: PolyUnitUnifier, out: UnitTerm, base: UnitTerm, exp: Rat) -> PolyUnitUnifier {
+  u1 = poly_unifier_mark_in_product(u, base);
+  u1 with { solver = solver_add_pow(u1.solver, out, base, exp) }
+}
+
+/// Adds square-root constraint `out == sqrt(arg)` and marks variables as product-used.
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [out]: Result term.
+/// - [arg]: Operand term.
+///
+/// ## Returns
+/// Updated [PolyUnitUnifier].
+poly_unifier_constrain_sqrt(u: PolyUnitUnifier, out: UnitTerm, arg: UnitTerm) -> PolyUnitUnifier {
+  u1 = poly_unifier_mark_in_product(u, arg);
+  u1 with { solver = solver_add_sqrt(u1.solver, out, arg) }
+}
+
+/// Applies [sol] to [ty] and records any free variable appearing in a compound term into [product_vars].
+///
+/// ## Params
+/// - [sol]: Solved unit substitution.
+/// - [ty]: Input polymorphic unit type.
+/// - [product_vars]: Set of product-used raw variable ids.
+///
+/// ## Returns
+/// Pair `(substituted_type, updated_product_vars)`.
+local apply_poly_subst(sol: UnitSolution, ty: PolyUnitType, product_vars: Set(int)) -> (
+  PolyUnitType,
+  Set(int),
+) = match ty {
+  #concrete(u) -> (#concrete(u), product_vars),
+  #term(term, kind) -> {
+    applied = usol_apply(sol, term);
+    def_vc = VarCoeff(var: UnitVarId(raw: 0), coeff: Rat(num: 1, den: 1));
+    non_trivial = applied.vars.len > 1
+      || !uvec_is_one(applied.known)
+      || applied.vars.len == 1 && !rat_is_one((applied.vars[0] else #outOfBounds -> def_vc).coeff);
+    next_pv = if non_trivial {
+      loop i {
+        initial .acc = product_vars;
+        while i < applied.vars.len;
+        vc = applied.vars[i] else #outOfBounds -> def_vc;
+        acc' = acc.insert(vc.var.raw);
+      }.acc
+    } else { product_vars };
+    (#term(applied, kind), next_pv)
+  },
+};
+
+/// Solves the constraint system via sparse Gaussian elimination over $\mathbb{Q}$ and produces a canonical
+/// [PolyUnitScheme].
+///
+/// ## Params
+/// - [u]: Populated unifier.
+/// - [env]: Unit checking environment.
+/// - [name]: Function symbol name.
+/// - [params]: Parameter specifications.
+/// - [ret_numeric]: Return numeric kind.
+/// - [ret_unit]: Return polymorphic unit type.
+/// - [ret_assumed]: Whether return type carries `assumedUnits(...)`.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(PolyUnitScheme)` or `#err(DiagDoc)`.
+poly_unifier_generalize(
+  u: PolyUnitUnifier,
+  env: UnitCheckEnv,
+  name: SymId,
+  params: [PolyParamSpec],
+  ret_numeric: NumericKind,
+  ret_unit: PolyUnitType,
+  ret_assumed: bool,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(PolyUnitScheme) | #err(DiagDoc) = match solver_solve(u.solver) {
+  #ok(sol) -> {
+    def_vc = VarCoeff(var: UnitVarId(raw: 0), coeff: Rat(num: 1, den: 1));
+    pv0 = loop v {
+      initial .acc: Set(int) = Set();
+      while v < u.solver.var_count;
+      if u.product_vars.contains(v) {
+        acc' = match usol_get(sol, UnitVarId(raw: v)) {
+          #none -> acc,
+          sub -> loop j {
+            initial .inner = acc;
+            while j < sub.vars.len;
+            vc = sub.vars[j] else #outOfBounds -> def_vc;
+            inner' = inner.insert(vc.var.raw);
+          }.inner,
+        };
+      };
+    }.acc;
+    p_walk = loop i {
+      initial .out_p: [PolyParamSpec] = [];
+      initial .pv = pv0;
+      while i < params.len;
+      p = params[i]
+        else #outOfBounds -> PolyParamSpec(
+          name: SymId(raw: 0),
+          numeric: #int,
+          unit: poly_unit_var(UnitVarId(raw: 0)),
+          assumed: false,
+        );
+      (nu, next_pv) = apply_poly_subst(sol, p.unit, pv);
+      out_p' = out_p.push(p with { unit = nu });
+      pv' = next_pv;
+    };
+    (gen_ret, final_pv) = apply_poly_subst(sol, ret_unit, p_walk.pv);
+    #ok(
+      PolyUnitScheme(
+        name:,
+        quantified_vars: sol.free_vars,
+        product_vars: final_pv,
+        params: p_walk.out_p,
+        ret_numeric:,
+        ret_unit: gen_ret,
+        ret_assumed:,
+      ),
+    )
+  },
+  err -> #err(poly_solver_err_to_diag(env, err, interner, span)),
+};
+
+/// Converts a polymorphic solver `UnitError` into an `E_UNIT_POLYMORPHIC_ERROR` diagnostic.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [err]: Domain unit error.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+poly_solver_err_to_diag(
+  env: UnitCheckEnv,
+  err: UnitError,
+  interner: StringInterner,
+  span: Span,
+) -> DiagDoc = match err {
+  #dimensionMismatch(dm) -> {
+    m_str = unit_env_format_diag(env, unit_linear(dm[0], #none), interner);
+    diag_error(
+      e_unit_polymorphic_error(),
+      span,
+      "unsatisfiable polymorphic unit constraints at constraint #"
+        ++ s1_int_to_str(dm[2])
+        ++ " (residual factor `"
+        ++ m_str
+        ++ "`)",
+    )
+  },
+  other -> diag_error(e_unit_polymorphic_error(), span, unit_error_to_diag(other, span).headline),
+};

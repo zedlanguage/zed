@@ -1,0 +1,144 @@
+//! Monotonicity composition algebra and monotone order-transfer rule ([propagate_monotone_order]) for
+//! `R3-02b2`.
+//!
+//! Mirrors: crates/zed-check/src/order/mono_alg.rs
+
+import check.order.lattice_a.{
+  OrderRelation,
+  SeqOrderFact,
+  order_dir_flip,
+  order_key_identity,
+  order_rel_stable_asc,
+};
+
+/// Monotonicity classification of a scalar/key transformation `f`.
+///
+/// ## Variants
+/// - [#strictIncreasing]: `x < y => f(x) < f(y)`.
+/// - [#strictDecreasing]: `x < y => f(x) > f(y)`.
+/// - [#weakIncreasing]: `x <= y => f(x) <= f(y)`.
+/// - [#weakDecreasing]: `x <= y => f(x) >= f(y)`.
+/// - [#constant]: `f(x) = c` for all `x`.
+/// - [#nonMonotone]: Not statically proven monotone.
+type Monotonicity = #strictIncreasing
+  | #strictDecreasing
+  | #weakIncreasing
+  | #weakDecreasing
+  | #constant
+  | #nonMonotone;
+
+/// Returns `true` for any proven monotone or constant transformation.
+///
+/// ## Params
+/// - [m]: Monotonicity classification.
+///
+/// ## Returns
+/// `m != #nonMonotone`.
+monotonicity_is_monotone(m: Monotonicity) -> bool = match m { #nonMonotone -> false, _ -> true };
+
+/// Returns `true` iff [m] is strictly monotone (`#strictIncreasing` or `#strictDecreasing`).
+///
+/// ## Params
+/// - [m]: Monotonicity classification.
+///
+/// ## Returns
+/// `true` when strictly monotone.
+monotonicity_is_strict(m: Monotonicity) -> bool = match m {
+  #strictIncreasing -> true,
+  #strictDecreasing -> true,
+  _ -> false,
+};
+
+/// Composes `outer ∘ inner` (`x -> outer(inner(x))`).
+///
+/// ## Params
+/// - [outer]: Outer transformation monotonicity.
+/// - [inner]: Inner transformation monotonicity.
+///
+/// ## Returns
+/// Composed [Monotonicity].
+monotonicity_compose(outer: Monotonicity, inner: Monotonicity) -> Monotonicity = match (outer, inner) {
+  (#constant, _) -> #constant,
+  (_, #constant) -> #constant,
+  (#nonMonotone, _) -> #nonMonotone,
+  (_, #nonMonotone) -> #nonMonotone,
+  (#strictIncreasing, x) -> x,
+  (x, #strictIncreasing) -> x,
+  (#strictDecreasing, #strictDecreasing) -> #strictIncreasing,
+  (#strictDecreasing, #weakIncreasing) -> #weakDecreasing,
+  (#weakIncreasing, #strictDecreasing) -> #weakDecreasing,
+  (#strictDecreasing, #weakDecreasing) -> #weakIncreasing,
+  (#weakDecreasing, #strictDecreasing) -> #weakIncreasing,
+  (#weakDecreasing, #weakDecreasing) -> #weakIncreasing,
+  (#weakIncreasing, #weakIncreasing) -> #weakIncreasing,
+  (#weakIncreasing, #weakDecreasing) -> #weakDecreasing,
+  (#weakDecreasing, #weakIncreasing) -> #weakDecreasing,
+};
+
+/// Returns the canonical human-readable label for witness rationales.
+///
+/// ## Params
+/// - [m]: Monotonicity classification.
+///
+/// ## Returns
+/// Descriptive label string.
+monotonicity_as_str(m: Monotonicity) -> Utf8String = match m {
+  #strictIncreasing -> "strictly increasing",
+  #strictDecreasing -> "strictly decreasing",
+  #weakIncreasing -> "weakly increasing",
+  #weakDecreasing -> "weakly decreasing",
+  #constant -> "constant",
+  #nonMonotone -> "non-monotone",
+};
+
+/// Returns the stable hash discriminant tag (`1..=6`) for [m].
+///
+/// ## Params
+/// - [m]: Monotonicity classification.
+///
+/// ## Returns
+/// Discriminant byte.
+monotonicity_hash_tag(m: Monotonicity) -> int = match m {
+  #strictIncreasing -> 1,
+  #strictDecreasing -> 2,
+  #weakIncreasing -> 3,
+  #weakDecreasing -> 4,
+  #constant -> 5,
+  #nonMonotone -> 6,
+};
+
+/// Propagates [input] through an element-wise transformation classified with [mono].
+///
+/// ## Params
+/// - [input]: Input sequence order fact (identity-projected).
+/// - [mono]: Classified monotonicity of `f`.
+///
+/// ## Returns
+/// Output [SeqOrderFact].
+propagate_monotone_order(input: SeqOrderFact, mono: Monotonicity) -> SeqOrderFact = match input {
+  #trivial -> #trivial,
+  #unknown -> match mono { #constant -> #ordered(order_rel_stable_asc(order_key_identity())), _ -> #unknown },
+  #ordered(rel) -> match mono {
+    #strictIncreasing -> #ordered(
+      OrderRelation(key_id: order_key_identity(), dir: rel.dir, strict: rel.strict, stable: rel.stable),
+    ),
+    #strictDecreasing -> #ordered(
+      OrderRelation(
+        key_id: order_key_identity(),
+        dir: order_dir_flip(rel.dir),
+        strict: rel.strict,
+        stable: rel.strict,
+      ),
+    ),
+    #weakIncreasing -> #ordered(
+      OrderRelation(key_id: order_key_identity(), dir: rel.dir, strict: false, stable: rel.stable),
+    ),
+    #weakDecreasing -> #ordered(
+      OrderRelation(key_id: order_key_identity(), dir: order_dir_flip(rel.dir), strict: false, stable: false),
+    ),
+    #constant -> #ordered(
+      OrderRelation(key_id: order_key_identity(), dir: #asc, strict: false, stable: rel.stable),
+    ),
+    #nonMonotone -> #unknown,
+  },
+};

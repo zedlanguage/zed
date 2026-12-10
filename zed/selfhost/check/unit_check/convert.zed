@@ -1,0 +1,60 @@
+//! Exact lossless argument rescaling (`§4.7`), explicit `.to(t)` conversions (`§4.9`, `§4.10`, `§4.12.6`),
+//! and exact cross-unit comparisons (`§4.10.4`, `§4.11`, `§4.12.3`) with verified closed repair menus.
+//!
+//! Mirrors: crates/zed-check/src/unit_check/convert.rs
+
+import check.unit_check.convert_a.{CheckedComparison, affine_error_to_diag, resolve_cmp_units};
+
+import check.unit_check.model_a.{QuantityType, UnitCheckEnv, e_unit_comparison_rejected};
+
+import diag.model.{DiagDoc};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units_affine.cmp.{plan_cross_unit_cmp};
+
+import domains.units_affine.cmp_eval.{eval_cross_unit_cmp};
+
+import domains.units_affine.types.{CmpKind, opt_bounds_none, opt_bounds_some};
+
+import span.types.{Span};
+
+/// Checks an exact cross-unit comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) (`§4.10.4`, `§4.11`, `§4.12.3`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left operand quantity.
+/// - [rhs]: Right operand quantity.
+/// - [op]: Relational comparison kind.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(CheckedComparison)` or `#err(DiagDoc)`.
+check_unit_comparison(
+  env: UnitCheckEnv,
+  lhs: QuantityType,
+  rhs: QuantityType,
+  op: CmpKind,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(CheckedComparison) | #err(DiagDoc) {
+  (lu, ru) = resolve_cmp_units(lhs, rhs);
+  bopt = match lhs.int_bounds {
+    #none -> match rhs.int_bounds { #none -> opt_bounds_none(), p -> opt_bounds_some(p[0], p[1]) },
+    p -> opt_bounds_some(p[0], p[1]),
+  };
+  match plan_cross_unit_cmp(env.registry, interner, lu, ru, lhs.numeric, rhs.numeric, bopt, op) {
+    #err(err) -> #err(affine_error_to_diag(e_unit_comparison_rejected(), err, span)),
+    #ok(plan) -> match lhs.const_val {
+      #none -> #ok(CheckedComparison(plan:, folded_bool: #none)),
+      lv -> match rhs.const_val {
+        #none -> #ok(CheckedComparison(plan:, folded_bool: #none)),
+        rv -> match eval_cross_unit_cmp(plan, lv, rv, op) {
+          #ok(val) -> #ok(CheckedComparison(plan:, folded_bool: val)),
+          #err(err) -> #err(affine_error_to_diag(e_unit_comparison_rejected(), err, span)),
+        },
+      },
+    },
+  }
+}

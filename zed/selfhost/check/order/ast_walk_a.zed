@@ -1,0 +1,433 @@
+//! Exhaustive iterative AST traversal helpers for static sequence order soundness, plus unit-wide
+//! [OrderTable], [SeqOrderPlan], and [OrderCheckEnv] state (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/ast_walk.rs
+
+import check.order.chunk.{ChunkByCertificate};
+
+import check.order.discharge.{SortPruningPlan};
+
+import check.order.lattice_a.{SeqOrderFact};
+
+import check.order.mono_alg.{Monotonicity};
+
+import check.order.slice_diag.{RangeSlicePlan};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx};
+
+import diag.bag.{DiagBag, diag_bag_new};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.decl.{Stmt};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena.{ty_arena_new};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Recorded static order-analysis plan attached to a checked collection expression.
+///
+/// ## Variants
+/// - [#sortPlan(SortPruningPlan)]: Discharged sort-pruning plan.
+/// - [#chunkByPlan(ChunkByCertificate)]: Synthesized `chunkBy` order certificate.
+/// - [#rangeSlicePlan(RangeSlicePlan)]: Checked positional or key-ordered range-slice view plan.
+/// - [#reversePlan(SeqOrderFact, SeqOrderFact)]: Direction-flipping order reversal.
+/// - [#mapOrderPlan(Monotonicity, SeqOrderFact, SeqOrderFact)]: Element-wise `.map` order propagation.
+/// - [#filterOrderPlan(SeqOrderFact, SeqOrderFact)]: Subsequence-preserving filter order propagation.
+/// - [#orderedValuesPlan(SeqOrderFact, SeqOrderFact)]: `.orderedValues` dense-rank materialization.
+type SeqOrderPlan = #sortPlan(SortPruningPlan)
+  | #chunkByPlan(ChunkByCertificate)
+  | #rangeSlicePlan(RangeSlicePlan)
+  | #reversePlan(SeqOrderFact, SeqOrderFact)
+  | #mapOrderPlan(Monotonicity, SeqOrderFact, SeqOrderFact)
+  | #filterOrderPlan(SeqOrderFact, SeqOrderFact)
+  | #orderedValuesPlan(SeqOrderFact, SeqOrderFact);
+
+/// Per-unit static sequence order table.
+///
+/// ## Fields
+/// - [expr_facts]: Map from `ExprId` to [SeqOrderFact].
+/// - [def_facts]: Map from `DefId.raw` to [SeqOrderFact].
+/// - [fn_ret_facts]: Map from callable `DefId.raw` to closed return [SeqOrderFact].
+/// - [expr_key_types]: Map from `ExprId` to sort-key `TypeId`.
+/// - [def_key_types]: Map from `DefId.raw` to sort-key `TypeId`.
+/// - [fn_ret_key_types]: Map from callable `DefId.raw` to return sort-key `TypeId`.
+/// - [array_derived_exprs]: Expressions derived from array remaps (never genuine maps).
+/// - [array_derived_defs]: Definitions derived from array remaps.
+/// - [array_derived_fn_rets]: Callables returning array-derived remaps.
+/// - [plans]: Map from `ExprId` to [SeqOrderPlan].
+struct OrderTable {
+  expr_facts: Map(int, SeqOrderFact),
+  def_facts: Map(int, SeqOrderFact),
+  fn_ret_facts: Map(int, SeqOrderFact),
+  expr_key_types: Map(int, TypeId),
+  def_key_types: Map(int, TypeId),
+  fn_ret_key_types: Map(int, TypeId),
+  array_derived_exprs: Set(int),
+  array_derived_defs: Set(int),
+  array_derived_fn_rets: Set(int),
+  plans: Map(int, SeqOrderPlan),
+}
+
+/// Creates a fresh empty [OrderTable].
+///
+/// ## Returns
+/// Empty `OrderTable`.
+order_table_new() -> OrderTable = OrderTable(
+  expr_facts: Map(),
+  def_facts: Map(),
+  fn_ret_facts: Map(),
+  expr_key_types: Map(),
+  def_key_types: Map(),
+  fn_ret_key_types: Map(),
+  array_derived_exprs: Set(),
+  array_derived_defs: Set(),
+  array_derived_fn_rets: Set(),
+  plans: Map(),
+);
+
+/// Reads the stored [SeqOrderFact] for [id], defaulting to `#unknown`.
+///
+/// ## Params
+/// - [t]: Order table.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// [SeqOrderFact].
+order_table_expr_fact(t: OrderTable, id: ExprId) -> SeqOrderFact = t.expr_facts.get(id)
+  else #notFound -> #unknown;
+
+/// Binds [def]'s order fact, key type, and array-derived flag from expression [val_expr].
+///
+/// ## Params
+/// - [t]: Order table.
+/// - [def]: Bound definition handle.
+/// - [val_expr]: Initializer expression handle.
+///
+/// ## Returns
+/// Updated [OrderTable].
+order_table_bind_def_from_expr(t: OrderTable, def: DefId, val_expr: ExprId) -> OrderTable {
+  df = match t.expr_facts.get(val_expr) { #notFound -> t.def_facts, f -> t.def_facts.set(def.raw, f) };
+  dk = match t.expr_key_types.get(val_expr) {
+    #notFound -> t.def_key_types,
+    k -> t.def_key_types.set(def.raw, k),
+  };
+  ad = if t.array_derived_exprs.contains(val_expr) { t.array_derived_defs.insert(def.raw) } else {
+    t.array_derived_defs
+  };
+  t with { def_facts = df, def_key_types = dk, array_derived_defs = ad }
+}
+
+/// Lightweight checking inputs bundle passed into pure-Zed `order` passes.
+///
+/// ## Fields
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [interner]: String interner.
+/// - [source]: Optional raw source text for surface repairs.
+struct OrderCheckInputs {
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  interner: StringInterner,
+  source: Utf8String | #none,
+}
+
+/// Lightweight checking environment threaded through pure-Zed `order` checking and propagation.
+///
+/// ## Fields
+/// - [arena]: Semantic `TypeArena`.
+/// - [orders]: Per-unit [OrderTable].
+/// - [expr_types]: Map from `ExprId` to inferred `TypeId`.
+/// - [selected_calls]: Map from call `ExprId` to selected `DefId`.
+/// - [binder_defs]: Map from `sym:file:start:end` to binder `DefId`.
+/// - [map_keys_ops]: Set of `ExprId`s classified as `CollectionOp::MapKeys`.
+/// - [array_remap_ops]: Set of `ExprId`s classified as array-sourced `Discard`/`Rekey`.
+/// - [diags]: Accumulated diagnostic bag.
+struct OrderCheckEnv {
+  arena: TypeArena,
+  orders: OrderTable,
+  expr_types: Map(int, TypeId),
+  selected_calls: Map(int, DefId),
+  binder_defs: Map(Utf8String, DefId),
+  map_keys_ops: Set(int),
+  array_remap_ops: Set(int),
+  diags: DiagBag,
+}
+
+/// Initializes a fresh empty [OrderCheckEnv].
+///
+/// ## Returns
+/// Fresh empty `OrderCheckEnv`.
+order_check_env_new() -> OrderCheckEnv = OrderCheckEnv(
+  arena: ty_arena_new(),
+  orders: order_table_new(),
+  expr_types: Map(),
+  selected_calls: Map(),
+  binder_defs: Map(),
+  map_keys_ops: Set(),
+  array_remap_ops: Set(),
+  diags: diag_bag_new(),
+);
+
+/// Appends present call argument values onto [stack].
+///
+/// ## Params
+/// - [stack]: Worklist stack.
+/// - [args]: Call argument list.
+///
+/// ## Returns
+/// Extended worklist stack.
+push_arg_vals(stack: [ExprId], args: [CallArg]) -> [ExprId] = loop i {
+  initial .st = stack;
+  while i < args.len;
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  st' = match a.value { #none -> st, v -> st.push(v) };
+}.st;
+
+/// Pushes every direct child expression of [expr] within the same callable return scope onto [stack].
+///
+/// ## Params
+/// - [expr]: AST expression node.
+/// - [stack]: Iterative worklist stack.
+///
+/// ## Returns
+/// Extended worklist stack.
+push_expr_children(expr: Expr, stack: [ExprId]) -> [ExprId] = match expr {
+  #unary(u) -> stack.push(u.operand),
+  #annotated(a) -> stack.push(a.expr),
+  #is(ix) -> stack.push(ix.expr),
+  #field(f) -> stack.push(f.receiver),
+  #safeField(f) -> stack.push(f.receiver),
+  #readFacet(rf) -> stack.push(rf.receiver),
+  #without(wo) -> stack.push(wo.base),
+  #binary(bn) -> stack.push(bn.lhs).push(bn.rhs),
+  #infixCall(ic) -> stack.push(ic.lhs).push(ic.rhs),
+  #index(ix) -> stack.push(ix.receiver).push(ix.index),
+  #range(r) -> match r.end { #none -> stack.push(r.start), e -> stack.push(r.start).push(e) },
+  #tuple(xs) -> stack.concat(xs),
+  #array(xs) -> stack.concat(xs),
+  #parBool(pb) -> stack.concat(pb.operands),
+  #stringInterp(si) -> loop i {
+    initial .st = stack;
+    while i < si.parts.len;
+    p = si.parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+    st' = match p { #hole(h) -> st.push(h), #literal(_) -> st };
+  }.st,
+  #display(d) -> match d {
+    #empty -> stack,
+    #set(xs) -> stack.concat(xs),
+    #map(es) -> loop i {
+      initial .st = stack;
+      while i < es.len;
+      p = es[i] else #outOfBounds -> (0, 0);
+      st' = st.push(p[0]).push(p[1]);
+    }.st,
+  },
+  #call(c) -> push_arg_vals(stack.push(c.callee), c.args),
+  #methodCall(mc) -> push_arg_vals(stack.push(mc.receiver), mc.args),
+  #mutMethodCall(mc) -> push_arg_vals(stack.push(mc.receiver), mc.args),
+  #withFacet(wf) -> push_arg_vals(stack.push(wf.base), wf.args),
+  #record(fs) -> loop i {
+    initial .st = stack;
+    while i < fs.len;
+    f = fs[i] else #outOfBounds -> RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    st' = match f.value { #none -> st, v -> st.push(v) };
+  }.st,
+  #with(w) -> loop i {
+    initial .st = stack.push(w.base);
+    while i < w.updates.len;
+    u = w.updates[i] else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
+    st' = st.push(u.value);
+  }.st,
+  #if(ix) -> {
+    s1 = stack.push(ix.cond).push(ix.then_branch);
+    match ix.else_branch { #none -> s1, eb -> s1.push(eb) }
+  },
+  #else(ex) -> loop i {
+    initial .st = stack.push(ex.expr);
+    while i < ex.arms.len;
+    a = ex.arms[i] else #outOfBounds -> ElseArm(pat: #none, body: 0, span: span_synthetic());
+    st' = st.push(a.body);
+  }.st,
+  #match(mx) -> loop i {
+    initial .st = stack.push(mx.scrutinee);
+    while i < mx.arms.len;
+    a = mx.arms[i] else #outOfBounds -> MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    s1 = match a.guard { #none -> st, g -> st.push(g) };
+    st' = s1.push(a.body);
+  }.st,
+  #for(fx) -> {
+    s1 = loop i {
+      initial .st = stack;
+      while i < fx.gens.len;
+      g = fx.gens[i] else #outOfBounds -> ForGen(binders: [], iter: 0, span: span_synthetic());
+      st' = st.push(g.iter);
+    }.st;
+    s2 = match fx.guard { #none -> s1, g -> s1.push(g) };
+    s2.push(fx.body)
+  },
+  #loop(l) -> stack.push(l.body),
+  _ -> stack,
+};
+
+/// Appends index key expressions onto [stack].
+///
+/// ## Params
+/// - [keys]: Index keys.
+/// - [stack]: Worklist stack.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_index_key_exprs(keys: [IndexKey], stack: [ExprId]) -> [ExprId] = loop i {
+  initial .st = stack;
+  while i < keys.len;
+  k = keys[i] else #outOfBounds -> #expr(IndexKeyExpr(expr: 0, span: span_synthetic()));
+  st' = match k { #bound(b) -> st.push(b.iter), #expr(e) -> st.push(e.expr) };
+}.st;
+
+/// Pushes non-return child expressions of statement [stmt] onto [stack].
+///
+/// ## Params
+/// - [stmt]: Statement node.
+/// - [stack]: Worklist stack.
+///
+/// ## Returns
+/// Extended worklist stack.
+push_stmt_non_return_exprs(stmt: Stmt, stack: [ExprId]) -> [ExprId] = match stmt {
+  #bind(b) -> stack.push(b.value),
+  #while(e) -> stack.push(e),
+  #until(e) -> stack.push(e),
+  #expr(e) -> stack.push(e),
+  #emit(em) -> match em.target { #none -> stack.push(em.value), t -> stack.concat(t.keys).push(em.value) },
+  #push(p) -> stack.concat(p.target.keys).push(p.value),
+  #initial(ini) -> {
+    s1 = match ini.target {
+      #frameBoundary(fb) -> push_index_key_exprs(fb.keys, stack),
+      #indexed(ix) -> push_index_key_exprs(ix.keys, stack),
+      _ -> stack,
+    };
+    s1.push(ini.value)
+  },
+  #indexedDef(ix) -> {
+    s1 = push_index_key_exprs(ix.keys, stack).push(ix.value);
+    loop i {
+      initial .st = s1;
+      while i < ix.boundaries.len;
+      b = ix.boundaries[i]
+        else #outOfBounds -> BoundaryItem(name: SymId(raw: 0), keys: [], value: 0, span: span_synthetic());
+      st' = push_index_key_exprs(b.keys, st).push(b.value);
+    }.st
+  },
+  _ -> stack,
+};
+
+/// Returns `true` iff [root] contains any block statement other than `Stmt::Bind`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// `true` when control/discarded/push/decl statements appear.
+contains_control_or_discarded_stmt(ast: AstArena, root: ExprId) -> bool = loop {
+  initial stack: [ExprId] = [root];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  eid = stack[stack.len - 1] else #outOfBounds -> 0;
+  rest = stack.slice(0, stack.len - 1);
+  match arena_expr(ast, eid) {
+    #none -> {
+      stack' = rest;
+    },
+    #block(blk) -> {
+      step = loop i {
+        initial .st = rest;
+        initial .hit = false;
+        while i < blk.stmts.len && !hit;
+        sid = blk.stmts[i] else #outOfBounds -> 0;
+        match arena_stmt(ast, sid) {
+          #bind(b) -> {
+            st' = st.push(b.value);
+          },
+          _ -> {
+            hit' = true;
+          },
+        };
+      };
+      if step.hit {
+        found' = true;
+        stack' = rest;
+      } else {
+        stack' = match blk.tail { #none -> step.st, t -> step.st.push(t) };
+      };
+    },
+    expr -> {
+      stack' = push_expr_children(expr, rest);
+    },
+  };
+}.found;
+
+/// Iteratively collects all single-value `return` expressions in [body] plus non-single flag.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [body]: Callable body expression handle.
+///
+/// ## Returns
+/// `(single_returns, has_non_single)` pair.
+collect_callable_returns(ast: AstArena, body: ExprId) -> ([ExprId], bool) {
+  run = loop {
+    initial stack: [ExprId] = [body];
+    initial .rets: [ExprId] = [];
+    initial .non_single = false;
+    while stack.len > 0;
+    eid = stack[stack.len - 1] else #outOfBounds -> 0;
+    rest = stack.slice(0, stack.len - 1);
+    match arena_expr(ast, eid) {
+      #none -> {
+        stack' = rest;
+      },
+      #block(blk) -> {
+        s0 = match blk.tail { #none -> rest, t -> rest.push(t) };
+        step = loop i {
+          initial .st = s0;
+          initial .rs = rets;
+          initial .ns = non_single;
+          while i < blk.stmts.len;
+          sid = blk.stmts[i] else #outOfBounds -> 0;
+          (st2, rs2, ns2) = match arena_stmt(ast, sid) {
+            #none -> (st, rs, ns),
+            #return(es) -> if es.len == 1 {
+              (st.concat(es), rs.push(es[0] else #outOfBounds -> 0), ns)
+            } else { (st.concat(es), rs, true) },
+            stmt -> (push_stmt_non_return_exprs(stmt, st), rs, ns),
+          };
+          st' = st2;
+          rs' = rs2;
+          ns' = ns2;
+        };
+        stack' = step.st;
+        rets' = step.rs;
+        non_single' = step.ns;
+      },
+      expr -> {
+        stack' = push_expr_children(expr, rest);
+      },
+    };
+  };
+  (run.rets, run.non_single)
+}

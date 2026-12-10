@@ -1,0 +1,239 @@
+//! Exhaustive iterative AST child-queue push helpers for `unit_check.ast_bridge`.
+//!
+//! Mirrors: crates/zed-check/src/unit_check/ast_bridge_walk.rs
+
+import check.unit_check.ast_bridge_walk_a.{
+  AstWorkQueues,
+  push_callee_and_args,
+  push_exprs_rev,
+  push_index_keys,
+  push_indexed_def,
+  push_params,
+};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_stmt};
+
+import syntax.ast.decl.{Stmt};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{ElseArm, FieldUpdate, MatchArm, RecordField};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Pushes children of `if`, `else`, `match`, `with`, and `for` expressions onto [q].
+///
+/// ## Params
+/// - [expr]: Control-flow or update expression node.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+local push_ctrl_expr_children(expr: Expr, q: AstWorkQueues) -> AstWorkQueues = match expr {
+  #if(ix) -> {
+    e1 = match ix.else_branch { #none -> q.exprs, eb -> q.exprs.push(eb) };
+    q with { exprs = e1.push(ix.then_branch).push(ix.cond) }
+  },
+  #else(ex) -> {
+    def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
+    es = loop {
+      initial i = ex.arms.len - 1;
+      initial .out = q.exprs;
+      while i >= 0;
+      out' = out.push((ex.arms[i] else #outOfBounds -> def_ea).body);
+      i' = i - 1;
+    }.out;
+    q with { exprs = es.push(ex.expr) }
+  },
+  #match(mx) -> {
+    def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    es = loop {
+      initial i = mx.arms.len - 1;
+      initial .out = q.exprs;
+      while i >= 0;
+      a = mx.arms[i] else #outOfBounds -> def_ma;
+      o1 = out.push(a.body);
+      out' = match a.guard { #none -> o1, g -> o1.push(g) };
+      i' = i - 1;
+    }.out;
+    q with { exprs = es.push(mx.scrutinee) }
+  },
+  #with(wx) -> {
+    def_fu = FieldUpdate(path: [], value: 0, span: span_synthetic());
+    es = loop {
+      initial i = wx.updates.len - 1;
+      initial .out = q.exprs;
+      while i >= 0;
+      out' = out.push((wx.updates[i] else #outOfBounds -> def_fu).value);
+      i' = i - 1;
+    }.out;
+    q with { exprs = es.push(wx.base) }
+  },
+  #for(fx) -> {
+    def_fg = ForGen(binders: [], iter: 0, span: span_synthetic());
+    e1 = match fx.guard { #none -> q.exprs.push(fx.body), g -> q.exprs.push(fx.body).push(g) };
+    es = loop {
+      initial i = fx.gens.len - 1;
+      initial .out = e1;
+      while i >= 0;
+      out' = out.push((fx.gens[i] else #outOfBounds -> def_fg).iter);
+      i' = i - 1;
+    }.out;
+    q with { exprs = es }
+  },
+  _ -> q,
+};
+
+/// Pushes children of compound container, lambda, control-flow, and update expressions onto [q].
+///
+/// ## Params
+/// - [expr]: Compound AST expression node.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+local push_compound_expr_children(expr: Expr, q: AstWorkQueues) -> AstWorkQueues = match expr {
+  #record(fs) -> {
+    def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    es = loop {
+      initial i = fs.len - 1;
+      initial .out = q.exprs;
+      while i >= 0;
+      out' = match (fs[i] else #outOfBounds -> def_rf).value { #none -> out, v -> out.push(v) };
+      i' = i - 1;
+    }.out;
+    q with { exprs = es }
+  },
+  #display(d) -> match d {
+    #empty -> q,
+    #set(xs) -> q with { exprs = push_exprs_rev(q.exprs, xs) },
+    #map(ps) -> {
+      es = loop {
+        initial i = ps.len - 1;
+        initial .out = q.exprs;
+        while i >= 0;
+        p = ps[i] else #outOfBounds -> (0, 0);
+        out' = out.push(p[1]).push(p[0]);
+        i' = i - 1;
+      }.out;
+      q with { exprs = es }
+    },
+  },
+  #stringInterp(si) -> {
+    es = loop {
+      initial i = si.parts.len - 1;
+      initial .out = q.exprs;
+      while i >= 0;
+      p = si.parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+      out' = match p { #hole(h) -> out.push(h), #literal(_) -> out };
+      i' = i - 1;
+    }.out;
+    q with { exprs = es }
+  },
+  #lambda(l) -> {
+    q1 = push_params(l.params, q);
+    q1 with { exprs = q1.exprs.push(l.body) }
+  },
+  other -> push_ctrl_expr_children(other, q),
+};
+
+/// Pushes child nodes of one block statement [stmt] onto [q].
+///
+/// ## Params
+/// - [stmt]: Surface AST statement.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+local push_stmt_children(stmt: Stmt, q: AstWorkQueues) -> AstWorkQueues = match stmt {
+  #bind(b) -> {
+    ts = match b.ty { #none -> q.types, tid -> q.types.push((tid, #localBinding)) };
+    q with { types = ts, exprs = q.exprs.push(b.value) }
+  },
+  #initial(ini) -> {
+    q1 = match ini.target {
+      #typed(it) -> q with { types = q.types.push((it.ty, #localBinding)) },
+      #names(_) -> q,
+      #frameBoundary(fb) -> q with { exprs = push_index_keys(fb.keys, q.exprs) },
+      #indexed(ix) -> q with { exprs = push_index_keys(ix.keys, q.exprs) },
+    };
+    q1 with { exprs = q1.exprs.push(ini.value) }
+  },
+  #while(e) -> q with { exprs = q.exprs.push(e) },
+  #until(e) -> q with { exprs = q.exprs.push(e) },
+  #expr(e) -> q with { exprs = q.exprs.push(e) },
+  #indexedDef(ix) -> q with { exprs = push_indexed_def(ix.keys, ix.value, ix.boundaries, q.exprs) },
+  #return(es) -> q with { exprs = push_exprs_rev(q.exprs, es) },
+  #push(p) -> q with { exprs = push_exprs_rev(q.exprs, p.target.keys).push(p.value) },
+  #emit(em) -> match em.target {
+    #none -> q with { exprs = q.exprs.push(em.value) },
+    tgt -> q with { exprs = push_exprs_rev(q.exprs, tgt.keys).push(em.value) },
+  },
+  #decl(did) -> q with { decls = q.decls.push(did) },
+  _ -> q,
+};
+
+/// Pushes block statements and optional tail expression onto [q].
+///
+/// ## Params
+/// - [stmts]: Block statement handles.
+/// - [tail]: Optional tail expression.
+/// - [ast]: Surface AST arena.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+local push_block(stmts: [StmtId], tail: ExprId | #none, ast: AstArena, q: AstWorkQueues) -> AstWorkQueues {
+  q0 = match tail { #none -> q, t -> q with { exprs = q.exprs.push(t) } };
+  loop {
+    initial i = stmts.len - 1;
+    initial .cur = q0;
+    while i >= 0;
+    sid = stmts[i] else #outOfBounds -> 0;
+    cur' = match arena_stmt(ast, sid) { #none -> cur, st -> push_stmt_children(st, cur) };
+    i' = i - 1;
+  }.cur
+}
+
+/// Pushes all children of expression [expr] onto [q].
+///
+/// ## Params
+/// - [expr]: Surface AST expression.
+/// - [ast]: Surface AST arena.
+/// - [q]: Active work queues.
+///
+/// ## Returns
+/// Updated [AstWorkQueues].
+push_expr_children(expr: Expr, ast: AstArena, q: AstWorkQueues) -> AstWorkQueues = match expr {
+  #withFacet(wf) -> q with { exprs = push_callee_and_args(q.exprs, wf.base, wf.args) },
+  #without(wo) -> {
+    args = match wo.args { #none -> [], xs -> xs };
+    q with { exprs = push_callee_and_args(q.exprs, wo.base, args) }
+  },
+  #block(blk) -> push_block(blk.stmts, blk.tail, ast, q),
+  #unary(u) -> q with { exprs = q.exprs.push(u.operand) },
+  #annotated(a) -> q with { exprs = q.exprs.push(a.expr) },
+  #field(f) -> q with { exprs = q.exprs.push(f.receiver) },
+  #safeField(f) -> q with { exprs = q.exprs.push(f.receiver) },
+  #readFacet(f) -> q with { exprs = q.exprs.push(f.receiver) },
+  #loop(l) -> q with { exprs = q.exprs.push(l.body) },
+  #binary(b) -> q with { exprs = q.exprs.push(b.rhs).push(b.lhs) },
+  #infixCall(ic) -> q with { exprs = q.exprs.push(ic.rhs).push(ic.lhs) },
+  #index(ix) -> q with { exprs = q.exprs.push(ix.index).push(ix.receiver) },
+  #is(ix) -> q with { types = q.types.push((ix.ty, #compoundTypeArg)), exprs = q.exprs.push(ix.expr) },
+  #range(r) -> {
+    e1 = match r.end { #none -> q.exprs, hi -> q.exprs.push(hi) };
+    q with { exprs = e1.push(r.start) }
+  },
+  #call(c) -> q with { exprs = push_callee_and_args(q.exprs, c.callee, c.args) },
+  #methodCall(mc) -> q with { exprs = push_callee_and_args(q.exprs, mc.receiver, mc.args) },
+  #mutMethodCall(mc) -> q with { exprs = push_callee_and_args(q.exprs, mc.receiver, mc.args) },
+  #tuple(xs) -> q with { exprs = push_exprs_rev(q.exprs, xs) },
+  #array(xs) -> q with { exprs = push_exprs_rev(q.exprs, xs) },
+  #parBool(pb) -> q with { exprs = push_exprs_rev(q.exprs, pb.operands) },
+  other -> push_compound_expr_children(other, q),
+};

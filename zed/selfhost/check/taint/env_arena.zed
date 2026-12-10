@@ -1,0 +1,330 @@
+//! Arena-indexed immutable closure capture environments (`EnvId`, `SlotSetId`, `ClosureBinding`, lazy
+//! `SubstClosureEnv`, `PathClosureEnv`, `ClosureEnvArena`) with strictly iterative post-order DAG projection,
+//! exclusion filtering, and `$O(1)` handle sharing.
+//!
+//! Mirrors: crates/zed-check/src/taint/env_arena.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.taint.env_arena_a.{
+  ClosureBinding,
+  ClosureEnvArena,
+  EnvId,
+  MappedArgSlot,
+  PathBindingEntry,
+  PathClosureEnv,
+  SlotSetId,
+  SubstClosureEnv,
+  arena_alloc_env,
+  arena_alloc_slots,
+  arena_get_env,
+  arena_get_slots,
+  arena_make_binding,
+  env_id_empty,
+  env_id_is_empty,
+  mapped_arg_slot_plain,
+  path_binding_map_empty,
+  slot_set_id_empty,
+};
+
+import check.taint.env_arena_b.{
+  arena_merge_opt,
+  arena_project,
+  collect_subst_postorder,
+  path_binding_map_merge_one,
+};
+
+import check.taint.param_mask.{param_mask_bits, param_mask_is_empty};
+
+import check.taint.path_map_a.{path_is_excluded};
+
+import check.taint.transfer_a.{taint_val_clean, taint_val_join, taint_val_strip_param_masks};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+/// Removes excluded paths from one node [env_id].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [env_id]: Node handle.
+/// - [excluded]: Excluded field paths.
+/// - [memo]: Already-filtered child handles.
+///
+/// ## Returns
+/// `(next_arena, EnvId)` pair.
+local filter_one(arena: ClosureEnvArena, env_id: EnvId, excluded: [[SymId]], memo: Map(int, EnvId)) -> (
+  ClosureEnvArena,
+  EnvId,
+) {
+  snap = arena_get_env(arena, env_id);
+  def_pbe: PathBindingEntry = PathBindingEntry(path: [], bindings: []);
+  f_step = loop i {
+    initial .ar = arena;
+    initial .fs = path_binding_map_empty();
+    initial .hp = false;
+    while i < snap.fields.entries.len;
+    e = snap.fields.entries[i] else #outOfBounds -> def_pbe;
+    if !path_is_excluded(excluded, e.path) {
+      (ar2, fs2, _) = path_binding_map_merge_one(ar, fs, e.path, e.bindings);
+      p2 = loop k {
+        initial .p = hp;
+        while k < e.bindings.len;
+        b = e.bindings[k]
+          else #outOfBounds -> ClosureBinding(owner: -1, slots: slot_set_id_empty(), has_params: false);
+        p' = p || b.has_params;
+      }.p;
+      ar' = ar2;
+      fs' = fs2;
+      hp' = p2;
+    };
+  };
+  d_hp = loop j {
+    initial .p = f_step.hp;
+    while j < snap.direct.len;
+    b = snap.direct[j]
+      else #outOfBounds -> ClosureBinding(owner: -1, slots: slot_set_id_empty(), has_params: false);
+    p' = p || b.has_params;
+  }.p;
+  s_step = loop k {
+    initial .ss: [SubstClosureEnv] = [];
+    initial .hp = d_hp;
+    while k < snap.substs.len;
+    sc = snap.substs[k]
+      else #outOfBounds -> SubstClosureEnv(inner: env_id_empty(), args: slot_set_id_empty());
+    kept = memo.get(sc.inner.raw) else #notFound -> env_id_empty();
+    if !env_id_is_empty(kept) {
+      arg_hp = arena_make_binding(f_step.ar, 0, sc.args).has_params;
+      ss' = ss.push(SubstClosureEnv(inner: kept, args: sc.args));
+      hp' = hp || arg_hp;
+    };
+  };
+  arena_alloc_env(
+    f_step.ar,
+    PathClosureEnv(direct: snap.direct, fields: f_step.fs, substs: s_step.ss, has_params: s_step.hp),
+  )
+}
+
+/// Iteratively removes all field bindings under [excluded] paths from [root].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [root]: Root environment handle.
+/// - [excluded]: Overwritten paths.
+///
+/// ## Returns
+/// `(next_arena, EnvId)` pair.
+arena_filter_excluded(arena: ClosureEnvArena, root: EnvId, excluded: [[SymId]]) -> (
+  ClosureEnvArena,
+  EnvId,
+) = if env_id_is_empty(root) || excluded.len == 0 { (arena, root) } else {
+  order = collect_subst_postorder(arena, root);
+  run = loop i {
+    initial .ar = arena;
+    initial .memo: Map(int, EnvId) = Map();
+    while i < order.len;
+    id = order[i] else #outOfBounds -> env_id_empty();
+    (ar2, res) = filter_one(ar, id, excluded, memo);
+    ar' = ar2;
+    memo' = memo.set(id.raw, res);
+  };
+  (run.ar, run.memo.get(root.raw) else #notFound -> env_id_empty())
+};
+
+/// Instantiates a stored callee-return [env_id] against [callee_slots] in `$O(1)` using lazy frames.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [env_id]: Callee return environment handle.
+/// - [callee_slots]: Caller argument slots handle.
+///
+/// ## Returns
+/// `(next_arena, EnvId)` pair.
+arena_instantiate(arena: ClosureEnvArena, env_id: EnvId, callee_slots: SlotSetId) -> (
+  ClosureEnvArena,
+  EnvId,
+) = if env_id_is_empty(env_id) || !arena_get_env(arena, env_id).has_params { (arena, env_id) } else {
+  hp = arena_make_binding(arena, 0, callee_slots).has_params;
+  arena_alloc_env(
+    arena,
+    PathClosureEnv(
+      direct: [],
+      fields: path_binding_map_empty(),
+      substs: [SubstClosureEnv(inner: env_id, args: callee_slots)],
+      has_params: hp,
+    ),
+  )
+};
+
+/// Instantiates a single [MappedArgSlot] against [callee_slots].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [slot]: Base slot.
+/// - [callee_slots]: Substitution slots handle.
+///
+/// ## Returns
+/// `(next_arena, MappedArgSlot)` pair.
+instantiate_slot_id(arena: ClosureEnvArena, slot: MappedArgSlot, callee_slots: SlotSetId) -> (
+  ClosureEnvArena,
+  MappedArgSlot,
+) {
+  (a1, ce0) = match slot.carried_env {
+    #none -> (arena, #none),
+    ce -> {
+      (ax, inst) = arena_instantiate(arena, ce, callee_slots);
+      (ax, if env_id_is_empty(inst) then #none else inst)
+    },
+  };
+  cslots = arena_get_slots(a1, callee_slots);
+  if param_mask_is_empty(slot.val.param_mask) || cslots.len == 0 {
+    (a1, slot with { val = taint_val_strip_param_masks(slot.val), carried_env = ce0 })
+  } else {
+    bits = param_mask_bits(slot.val.param_mask);
+    scan = loop i {
+      initial .mval = taint_val_clean();
+      initial .first_idx = -1;
+      initial .cnt = 0;
+      while i < bits.len;
+      p = bits[i] else #outOfBounds -> -1;
+      if p >= 0 && p < cslots.len {
+        cs = cslots[p]
+          else #outOfBounds -> mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic());
+        mval' = taint_val_join(mval, cs.val);
+        if first_idx < 0 {
+          first_idx' = p;
+        };
+        cnt' = cnt + 1;
+      };
+    };
+    val1 = taint_val_join(taint_val_strip_param_masks(slot.val), scan.mval);
+    if scan.cnt == 1 && scan.first_idx >= 0 {
+      cs = cslots[scan.first_idx] else #outOfBounds -> slot;
+      comb = cs.src_path.concat(slot.src_path);
+      (a2, ce1) = match cs.carried_env {
+        #none -> (a1, ce0),
+        sce -> {
+          (ax, proj) = arena_project(a1, sce, slot.src_path);
+          arena_merge_opt(ax, ce0, proj)
+        },
+      };
+      (
+        a2,
+        MappedArgSlot(
+          expr: cs.expr,
+          pun_def: cs.pun_def,
+          src_path: comb,
+          val: val1,
+          span: cs.span,
+          carried_env: ce1,
+        ),
+      )
+    } else { (a1, slot with { val = val1, carried_env = ce0 }) }
+  }
+}
+
+/// Instantiates slot slice [base] sequentially through [frames] (innermost to outermost).
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [base]: Base slot set handle.
+/// - [frames]: Active substitution frames.
+///
+/// ## Returns
+/// `(next_arena, SlotSetId)` pair.
+local instantiate_slots_through_frames(arena: ClosureEnvArena, base: SlotSetId, frames: [SlotSetId]) -> (
+  ClosureEnvArena,
+  SlotSetId,
+) {
+  run = loop i {
+    initial .ar = arena;
+    initial .cur = arena_get_slots(arena, base);
+    while i < frames.len;
+    fi = frames.len - 1 - i;
+    frame = frames[fi] else #outOfBounds -> slot_set_id_empty();
+    mapped = loop j {
+      initial .a = ar;
+      initial .out: [MappedArgSlot] = [];
+      while j < cur.len;
+      s = cur[j]
+        else #outOfBounds -> mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic());
+      (a2, s2) = instantiate_slot_id(a, s, frame);
+      a' = a2;
+      out' = out.push(s2);
+    };
+    ar' = mapped.a;
+    cur' = mapped.out;
+  };
+  arena_alloc_slots(run.ar, run.cur)
+}
+
+/// Strictly iterative owner-slot lookup through direct bindings and lazy substitution chains.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [env]: Starting environment handle.
+/// - [owner_nid]: Captured owner callable node id.
+///
+/// ## Returns
+/// `(next_arena, [SlotSetId])` pair.
+collect_owner_slots(arena: ClosureEnvArena, env: EnvId, owner_nid: int) -> (
+  ClosureEnvArena,
+  [SlotSetId],
+) = if env_id_is_empty(env) { (arena, []) } else {
+  run = loop {
+    initial .ar = arena;
+    initial stack: [(EnvId, [SlotSetId])] = [(env, [])];
+    initial visited: Set(Utf8String) = Set();
+    initial .out: [SlotSetId] = [];
+    while stack.len > 0;
+    empty_frames: [SlotSetId] = [];
+    top = stack[stack.len - 1] else #outOfBounds -> (env_id_empty(), empty_frames);
+    rest = stack.slice(0, stack.len - 1);
+    cur = top[0];
+    frames = top[1];
+    last_f = if frames.len > 0 then (frames[frames.len - 1]
+      else #outOfBounds -> slot_set_id_empty()).raw else 0;
+    key = s1_int_to_str(cur.raw) ++ ":" ++ s1_int_to_str(last_f);
+    if visited.contains(key) {
+      stack' = rest;
+    } else {
+      visited' = visited.insert(key);
+      node = arena_get_env(ar, cur);
+      d_step = loop i {
+        initial .a = ar;
+        initial .o = out;
+        while i < node.direct.len;
+        b = node.direct[i]
+          else #outOfBounds -> ClosureBinding(owner: -1, slots: slot_set_id_empty(), has_params: false);
+        if b.owner == owner_nid {
+          (a2, sid) = if frames.len == 0 || !b.has_params { (a, b.slots) } else {
+            instantiate_slots_through_frames(a, b.slots, frames)
+          };
+          dup = loop k {
+            initial .found = false;
+            while k < o.len && !found;
+            if (o[k] else #outOfBounds -> slot_set_id_empty()).raw == sid.raw {
+              found' = true;
+            };
+          }.found;
+          a' = a2;
+          if !dup {
+            o' = o.push(sid);
+          };
+        };
+      };
+      w_next = loop j {
+        initial .acc = rest;
+        while j < node.substs.len;
+        sc = node.substs[j]
+          else #outOfBounds -> SubstClosureEnv(inner: env_id_empty(), args: slot_set_id_empty());
+        acc' = acc.push((sc.inner, frames.push(sc.args)));
+      }.acc;
+      ar' = d_step.a;
+      out' = d_step.o;
+      stack' = w_next;
+    };
+  };
+  (run.ar, run.out)
+};

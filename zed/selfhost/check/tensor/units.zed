@@ -1,0 +1,209 @@
+//! Compile-time-finite per-level unit maps and unit-bearing [TensorType] descriptors (`design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/tensor/units.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.tensor.lower_a.{e_tensor_level_unit_error};
+
+import check.tensor.units_a.{LevelUnitMap, TensorType, static_usize, unit_mul};
+
+import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.shape_type.{ShapeAxis, opt_sym_none, shape_rank};
+
+import domains.shapes.size_expr.{size_from_int};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{Unit, unit_eq, unit_one};
+
+import span.types.{Span};
+
+/// Computes the exact unit of entry `(indices[0], ..., indices[k-1])` (`§8.4`).
+///
+/// ## Params
+/// - [t]: Tensor type.
+/// - [indices]: Key index tuple.
+/// - [env]: Unit checking environment.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Unit)` or `#err(DiagDoc)`.
+tensor_entry_unit(t: TensorType, indices: [int], env: UnitCheckEnv, span: Span) -> #ok(Unit)
+  | #err(DiagDoc) = if indices.len != shape_rank(t.shape) {
+  #err(
+    diag_error(
+      e_tensor_level_unit_error(),
+      span,
+      "expected "
+        ++ s1_int_to_str(shape_rank(t.shape))
+        ++ " index/indices for rank-"
+        ++ s1_int_to_str(shape_rank(t.shape))
+        ++ " tensor, found "
+        ++ s1_int_to_str(indices.len),
+    ),
+  )
+} else {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  loop i {
+    initial .acc: #ok(Unit) | #err(DiagDoc) = #ok(t.leaf_unit);
+    while i < indices.len && match acc { #ok(_) -> true, #err(_) -> false };
+    key = indices[i] else #outOfBounds -> 0;
+    ax = t.shape.axes[i] else #outOfBounds -> def_ax;
+    m_opt = t.level_units[i] else #outOfBounds -> #none;
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(cur) -> {
+        oob = match static_usize(ax.extent) { #none -> false, ext -> key < 0 || key >= ext };
+        if oob {
+          #err(
+            diag_error(
+              e_tensor_level_unit_error(),
+              span,
+              "index `" ++ s1_int_to_str(key) ++ "` out of bounds for axis " ++ s1_int_to_str(i),
+            ),
+          )
+        } else {
+          match m_opt {
+            #none -> #ok(cur),
+            m -> match m.key_units[key] else #outOfBounds -> #none {
+              #none -> #err(
+                diag_error(
+                  e_tensor_level_unit_error(),
+                  span,
+                  "index `"
+                    ++ s1_int_to_str(key)
+                    ++ "` out of bounds for axis "
+                    ++ s1_int_to_str(i)
+                    ++ " unit map",
+                ),
+              ),
+              u -> unit_mul(env, cur, u, span),
+            },
+          }
+        }
+      },
+    };
+  }.acc
+};
+
+/// Checks in $O(k)$ time that a single level unit map has uniform unit across all keys.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [map]: Level unit map.
+/// - [axis_label]: Context label (`"matmul"`, `"dot"`, `"norm"`, `"cross"`).
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Unit)` or `#err(DiagDoc)`.
+check_uniform_single_map(
+  env: UnitCheckEnv,
+  map: LevelUnitMap,
+  axis_label: Utf8String,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(Unit) | #err(DiagDoc) {
+  first = map.key_units[0] else #outOfBounds -> unit_one();
+  loop j {
+    initial .res: #ok(Unit) | #err(DiagDoc) = #ok(first);
+    while j + 1 < map.key_units.len && match res { #ok(_) -> true, #err(_) -> false };
+    idx = j + 1;
+    cur = map.key_units[idx] else #outOfBounds -> first;
+    if !unit_eq(cur, first) {
+      res' = #err(
+        diag_error(
+          e_tensor_level_unit_error(),
+          span,
+          axis_label
+            ++ ": contracted/reduced index "
+            ++ s1_int_to_str(idx)
+            ++ " has unit `"
+            ++ unit_env_format_diag(env, cur, interner)
+            ++ "` which differs from index 0 unit `"
+            ++ unit_env_format_diag(env, first, interner)
+            ++ "`",
+        ),
+      );
+    };
+  }.res
+}
+
+/// Checks in $O(k)$ time that contracting two aligned axes produces one common product unit (`§8.4`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [lhs_map]: Optional left level unit map.
+/// - [rhs_map]: Optional right level unit map.
+/// - [axis_label]: Operation label.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Unit)` or `#err(DiagDoc)`.
+check_contracted_level_units(
+  env: UnitCheckEnv,
+  lhs_map: LevelUnitMap | #none,
+  rhs_map: LevelUnitMap | #none,
+  axis_label: Utf8String,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(Unit) | #err(DiagDoc) = match lhs_map {
+  #none -> match rhs_map {
+    #none -> #ok(unit_one()),
+    rm -> check_uniform_single_map(env, rm, axis_label, interner, span),
+  },
+  lm -> match rhs_map {
+    #none -> check_uniform_single_map(env, lm, axis_label, interner, span),
+    rm -> if lm.key_units.len != rm.key_units.len {
+      #err(
+        diag_error(
+          e_tensor_level_unit_error(),
+          span,
+          axis_label
+            ++ ": contracted level unit maps differ in length (`"
+            ++ s1_int_to_str(lm.key_units.len)
+            ++ "` vs `"
+            ++ s1_int_to_str(rm.key_units.len)
+            ++ "`)",
+        ),
+      )
+    } else {
+      l0 = lm.key_units[0] else #outOfBounds -> unit_one();
+      r0 = rm.key_units[0] else #outOfBounds -> unit_one();
+      match unit_mul(env, l0, r0, span) {
+        #err(d) -> #err(d),
+        #ok(first) -> loop j {
+          initial .res: #ok(Unit) | #err(DiagDoc) = #ok(first);
+          while j + 1 < lm.key_units.len && match res { #ok(_) -> true, #err(_) -> false };
+          idx = j + 1;
+          lj = lm.key_units[idx] else #outOfBounds -> unit_one();
+          rj = rm.key_units[idx] else #outOfBounds -> unit_one();
+          res' = match unit_mul(env, lj, rj, span) {
+            #err(d) -> #err(d),
+            #ok(cur) -> if !unit_eq(cur, first) {
+              #err(
+                diag_error(
+                  e_tensor_level_unit_error(),
+                  span,
+                  axis_label
+                    ++ ": contracted index "
+                    ++ s1_int_to_str(idx)
+                    ++ " produces unit `"
+                    ++ unit_env_format_diag(env, cur, interner)
+                    ++ "` which differs from index 0 unit `"
+                    ++ unit_env_format_diag(env, first, interner)
+                    ++ "` (all contracted terms must share one unit)",
+                ),
+              )
+            } else { #ok(first) },
+          };
+        }.res,
+      }
+    },
+  },
+};

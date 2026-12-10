@@ -1,0 +1,331 @@
+//! Entrywise tensor unit equality and semantic unit-kind verification ($O(\sum k_l)$).
+//!
+//! Mirrors: crates/zed-check/src/tensor/units_entry.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.tensor.lower_a.{e_tensor_level_unit_error};
+
+import check.tensor.units_a.{LevelUnitMap, TensorType, unit_div, unit_mul};
+
+import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.ops.{check_unit_op};
+
+import domains.units.registry.{reg_op_context};
+
+import domains.units.types.{
+  Unit,
+  opt_sym_eq,
+  unit_eq,
+  unit_is_dimensionless_unkinded,
+  unit_is_linear,
+  unit_one,
+};
+
+import domains.units.vec.{uvec_is_one};
+
+import span.types.{Span};
+
+/// Returns `true` when [u] is kind-neutral (`1` or `#ratio` dimensionless).
+///
+/// ## Params
+/// - [u]: Candidate unit.
+/// - [env]: Unit checking environment.
+///
+/// ## Returns
+/// `true` iff [u] preserves the other operand's kind under multiplication.
+local is_kind_neutral(u: Unit, env: UnitCheckEnv) -> bool {
+  ctx = reg_op_context(env.registry);
+  unit_is_dimensionless_unkinded(u)
+    || unit_is_linear(u) && uvec_is_one(u.vec) && ctx.ratio_kind.has && opt_sym_eq(u.kind, ctx.ratio_kind.val)
+}
+
+/// Picks a kind-neutral index (or `0`) on every axis of [t].
+///
+/// ## Params
+/// - [t]: Tensor type.
+/// - [env]: Unit checking environment.
+///
+/// ## Returns
+/// Per-axis chosen key index array.
+local pick_neutral_indices(t: TensorType, env: UnitCheckEnv) -> [int] = loop l {
+  initial .out: [int] = [];
+  while l < t.level_units.len;
+  m_opt = t.level_units[l] else #outOfBounds -> #none;
+  pick = match m_opt {
+    #none -> 0,
+    m -> loop j {
+      initial .found = 0;
+      initial .hit = false;
+      while j < m.key_units.len && !hit;
+      u = m.key_units[j] else #outOfBounds -> unit_one();
+      if is_kind_neutral(u, env) {
+        found' = j;
+        hit' = true;
+      };
+    }.found,
+  };
+  out' = out.push(pick);
+}.out;
+
+/// Returns the unit at [idx] in [opt], or `unit_one()` when [opt] is `#none`.
+///
+/// ## Params
+/// - [opt]: Optional level unit map.
+/// - [idx]: Key index.
+///
+/// ## Returns
+/// Key `Unit`.
+local axis_key_unit(opt: LevelUnitMap | #none, idx: int) -> Unit = match opt {
+  #none -> unit_one(),
+  m -> m.key_units[idx] else #outOfBounds -> unit_one(),
+};
+
+/// Multiplies two linear units ignoring errors (returning `1` on fallback).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [a]: Left unit.
+/// - [b]: Right unit.
+///
+/// ## Returns
+/// Product `Unit`.
+local mul_linear(env: UnitCheckEnv, a: Unit, b: Unit) -> Unit = match check_unit_op(
+  #mul,
+  [a, b],
+  reg_op_context(env.registry),
+) {
+  #ok(unit) -> unit,
+  _ -> unit_one(),
+};
+
+/// Compares two integer arrays for elementwise equality.
+///
+/// ## Params
+/// - [a]: Left array.
+/// - [b]: Right array.
+///
+/// ## Returns
+/// `true` iff lengths and every element match.
+local ints_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    eq' = (a[i] else #outOfBounds -> 0) == (b[i] else #outOfBounds -> 0);
+  }.eq
+};
+
+/// Verifies axis-wise unit kind agreement at fixed picks [picks] in $O(\sum k_l)$.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left tensor type.
+/// - [rhs]: Right tensor type.
+/// - [picks]: Fixed per-axis probe indices.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+local check_axis_kinds_with_picks(
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  picks: [int],
+  interner: StringInterner,
+  span: Span,
+) -> #ok | #err(DiagDoc) {
+  r = lhs.level_units.len;
+  pref = loop a {
+    initial .pl: [Unit] = [lhs.leaf_unit];
+    initial .pr: [Unit] = [rhs.leaf_unit];
+    while a < r;
+    pk = picks[a] else #outOfBounds -> 0;
+    pl_cur = pl[a] else #outOfBounds -> unit_one();
+    pr_cur = pr[a] else #outOfBounds -> unit_one();
+    pl' = pl.push(mul_linear(env, pl_cur, axis_key_unit(lhs.level_units[a] else #outOfBounds -> #none, pk)));
+    pr' = pr.push(mul_linear(env, pr_cur, axis_key_unit(rhs.level_units[a] else #outOfBounds -> #none, pk)));
+  };
+  suf_rev = loop i {
+    initial .sl: [Unit] = [unit_one()];
+    initial .sr: [Unit] = [unit_one()];
+    while i < r;
+    a = r - 1 - i;
+    pk = picks[a] else #outOfBounds -> 0;
+    sl_prev = sl[i] else #outOfBounds -> unit_one();
+    sr_prev = sr[i] else #outOfBounds -> unit_one();
+    sl' = sl.push(mul_linear(env, axis_key_unit(lhs.level_units[a] else #outOfBounds -> #none, pk), sl_prev));
+    sr' = sr.push(mul_linear(env, axis_key_unit(rhs.level_units[a] else #outOfBounds -> #none, pk), sr_prev));
+  };
+  loop l {
+    initial .res: #ok | #err(DiagDoc) = #ok;
+    while l < r && match res { #ok -> true, #err(_) -> false };
+    lm_opt = lhs.level_units[l] else #outOfBounds -> #none;
+    rm_opt = rhs.level_units[l] else #outOfBounds -> #none;
+    len = match lm_opt { #none -> match rm_opt { #none -> 0, m -> m.key_units.len }, m -> m.key_units.len };
+    if len > 0 {
+      suf_idx = r - 1 - l;
+      other_l = mul_linear(
+        env,
+        pref.pl[l] else #outOfBounds -> unit_one(),
+        suf_rev.sl[suf_idx] else #outOfBounds -> unit_one(),
+      );
+      other_r = mul_linear(
+        env,
+        pref.pr[l] else #outOfBounds -> unit_one(),
+        suf_rev.sr[suf_idx] else #outOfBounds -> unit_one(),
+      );
+      res' = loop j {
+        initial .inner: #ok | #err(DiagDoc) = #ok;
+        while j < len && match inner { #ok -> true, #err(_) -> false };
+        el = mul_linear(env, other_l, axis_key_unit(lm_opt, j));
+        er = mul_linear(env, other_r, axis_key_unit(rm_opt, j));
+        if !unit_eq(el, er) {
+          inner' = #err(
+            diag_error(
+              e_tensor_level_unit_error(),
+              span,
+              "entrywise unit kind mismatch on axis "
+                ++ s1_int_to_str(l)
+                ++ " key "
+                ++ s1_int_to_str(j)
+                ++ ": `"
+                ++ unit_env_format_diag(env, el, interner)
+                ++ "` vs `"
+                ++ unit_env_format_diag(env, er, interner)
+                ++ "`",
+            ),
+          );
+        };
+      }.inner;
+    };
+  }.res
+}
+
+///
+/// ## Params
+/// - [env]: Unit check env.
+/// - [l]: Axis index.
+/// - [lm_opt]: Left level-unit map.
+/// - [rm_opt]: Right level-unit map.
+/// - [l0]: Left key-0 unit.
+/// - [r0]: Right key-0 unit.
+/// - [len]: Number of keys on axis [l].
+/// - [interner]: String interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+local check_axis_relative_units(
+  env: UnitCheckEnv,
+  l: int,
+  lm_opt: LevelUnitMap | #none,
+  rm_opt: LevelUnitMap | #none,
+  l0: Unit,
+  r0: Unit,
+  len: int,
+  interner: StringInterner,
+  span: Span,
+) -> #ok | #err(DiagDoc) = loop k {
+  initial .inner: #ok | #err(DiagDoc) = #ok;
+  while k + 1 < len && match inner { #ok -> true, #err(_) -> false };
+  j = k + 1;
+  lj = axis_key_unit(lm_opt, j);
+  rj = axis_key_unit(rm_opt, j);
+  inner' = match unit_div(env, lj, l0, span) {
+    #err(d) -> #err(d),
+    #ok(rl) -> match unit_div(env, rj, r0, span) {
+      #err(d) -> #err(d),
+      #ok(rr) -> if !unit_eq(rl, rr) {
+        #err(
+          diag_error(
+            e_tensor_level_unit_error(),
+            span,
+            "entrywise unit mismatch on axis "
+              ++ s1_int_to_str(l)
+              ++ " key "
+              ++ s1_int_to_str(j)
+              ++ ": relative factor `"
+              ++ unit_env_format_diag(env, rl, interner)
+              ++ "` vs `"
+              ++ unit_env_format_diag(env, rr, interner)
+              ++ "`",
+          ),
+        )
+      } else { #ok },
+    },
+  };
+}.inner;
+
+/// Checks in $O(\sum k_l)$ time that two same-shape tensors carry identical entry units and kinds.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left tensor type.
+/// - [rhs]: Right tensor type.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`. Checks relative key-unit ratios across one axis `l` for
+/// [check_entrywise_units_equal].
+check_entrywise_units_equal(
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok | #err(DiagDoc) {
+  scan = loop l {
+    initial .acc: #ok((Unit, Unit)) | #err(DiagDoc) = #ok((lhs.leaf_unit, rhs.leaf_unit));
+    while l < lhs.level_units.len && match acc { #ok(_) -> true, #err(_) -> false };
+    lm_opt = lhs.level_units[l] else #outOfBounds -> #none;
+    rm_opt = rhs.level_units[l] else #outOfBounds -> #none;
+    l0 = axis_key_unit(lm_opt, 0);
+    r0 = axis_key_unit(rm_opt, 0);
+    len = match lm_opt { #none -> match rm_opt { #none -> 0, m -> m.key_units.len }, m -> m.key_units.len };
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(eff) -> match unit_mul(env, eff[0], l0, span) {
+        #err(d) -> #err(d),
+        #ok(le1) -> match unit_mul(env, eff[1], r0, span) {
+          #err(d) -> #err(d),
+          #ok(re1) -> match check_axis_relative_units(env, l, lm_opt, rm_opt, l0, r0, len, interner, span) {
+            #err(d) -> #err(d),
+            #ok -> #ok((le1, re1)),
+          },
+        },
+      },
+    };
+  }.acc;
+  match scan {
+    #err(d) -> #err(d),
+    #ok(eff) -> if !unit_eq(eff[0], eff[1]) {
+      #err(
+        diag_error(
+          e_tensor_level_unit_error(),
+          span,
+          "entrywise unit mismatch: `"
+            ++ unit_env_format_diag(env, eff[0], interner)
+            ++ "` vs `"
+            ++ unit_env_format_diag(env, eff[1], interner)
+            ++ "`",
+        ),
+      )
+    } else {
+      picks_l = pick_neutral_indices(lhs, env);
+      picks_r = pick_neutral_indices(rhs, env);
+      match check_axis_kinds_with_picks(env, lhs, rhs, picks_l, interner, span) {
+        #err(d) -> #err(d),
+        #ok -> if ints_eq(picks_r, picks_l) { #ok } else {
+          check_axis_kinds_with_picks(env, lhs, rhs, picks_r, interner, span)
+        },
+      }
+    },
+  }
+}

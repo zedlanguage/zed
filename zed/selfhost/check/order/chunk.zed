@@ -1,0 +1,247 @@
+//! Static `chunkBy` order-certificate synthesis proving global unique-key grouping (hash-grouping elision) vs
+//! contiguous-runs-only grouping (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/chunk.rs
+
+import check.order.lattice.{write_order_fact, write_order_key};
+
+import check.order.lattice_a.{
+  OrderDir,
+  OrderKeyId,
+  OrderRelation,
+  SeqOrderFact,
+  order_dir_as_str,
+  order_dir_flip,
+  order_dir_hash_tag,
+  order_key_chunk,
+  order_key_eq,
+  order_rel_strict_asc,
+};
+
+import check.order.mono_alg.{
+  Monotonicity,
+  monotonicity_as_str,
+  monotonicity_hash_tag,
+  monotonicity_is_monotone,
+};
+
+import hash.digest.{ContentAddress, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+/// Framed BLAKE3 domain tag for `chunkBy` certificates.
+local chunk_cert_tag() -> Utf8String = "zed.order.chunk_by_cert.v1";
+
+/// Proven grouping guarantee synthesized for `xs.chunkBy(key)`.
+///
+/// ## Variants
+/// - [#globalUniqueKeys(OrderDir | #none, bool)]: `(chunk_order_dir, hash_group_elided)`.
+/// - [#contiguousRunsOnly]: Contiguous equivalent-key runs only.
+type ChunkByGrouping = #globalUniqueKeys(OrderDir | #none, bool) | #contiguousRunsOnly;
+
+/// Content-addressed order certificate synthesized for `xs.chunkBy(key)`.
+///
+/// ## Fields
+/// - [key_id]: Canonical chunking key projection.
+/// - [input_order]: Input sequence order fact.
+/// - [output_order]: Proven output order fact on the outer chunk sequence.
+/// - [grouping]: Proven grouping guarantee.
+/// - [monotonicity_witness]: Optional monotonicity witness.
+/// - [rationale]: Deterministic human-readable justification.
+/// - [digest]: Framed BLAKE3-256 certificate digest (`Domain::Cert`).
+struct ChunkByCertificate {
+  key_id: OrderKeyId,
+  input_order: SeqOrderFact,
+  output_order: SeqOrderFact,
+  grouping: ChunkByGrouping,
+  monotonicity_witness: Monotonicity | #none,
+  rationale: Utf8String,
+  digest: ContentAddress,
+}
+
+/// Computes the framed BLAKE3-256 digest of a [ChunkByCertificate] matching Rust bit-for-bit.
+///
+/// ## Params
+/// - [key_id]: Chunking key id.
+/// - [input]: Input order fact.
+/// - [output]: Output order fact.
+/// - [grouping]: Grouping guarantee.
+/// - [mono]: Optional monotonicity witness.
+///
+/// ## Returns
+/// 256-bit `ContentAddress`.
+local hash_chunk_cert(
+  key_id: OrderKeyId,
+  input: SeqOrderFact,
+  output: SeqOrderFact,
+  grouping: ChunkByGrouping,
+  mono: Monotonicity | #none,
+) -> ContentAddress {
+  h0 = hasher_new(#cert).write_str(chunk_cert_tag());
+  h1 = write_order_key(h0, key_id);
+  h2 = write_order_fact(h1, input);
+  h3 = write_order_fact(h2, output);
+  h4 = match grouping {
+    #globalUniqueKeys(dir_opt, elided) -> h3
+      .write_u8(1)
+      .write_u8(match dir_opt { #none -> 0, d -> order_dir_hash_tag(d) })
+      .write_u8(if elided then 1 else 0),
+    #contiguousRunsOnly -> h3.write_u8(2),
+  };
+  h5 = h4.write_u8(match mono { #none -> 0, m -> monotonicity_hash_tag(m) });
+  h5.finish
+}
+
+/// Returns `true` iff [cert] proves globally unique keys per chunk.
+///
+/// ## Params
+/// - [cert]: Chunk certificate.
+///
+/// ## Returns
+/// `true` for `#globalUniqueKeys`.
+chunk_by_cert_is_global_unique(cert: ChunkByCertificate) -> bool = match cert.grouping {
+  #globalUniqueKeys(_, _) -> true,
+  #contiguousRunsOnly -> false,
+};
+
+/// Recomputes and verifies `cert.digest` against all semantic fields.
+///
+/// ## Params
+/// - [cert]: Chunk certificate.
+///
+/// ## Returns
+/// `true` iff digest matches.
+chunk_by_cert_verify_digest(cert: ChunkByCertificate) -> bool = digest_eq(
+  hash_chunk_cert(cert.key_id, cert.input_order, cert.output_order, cert.grouping, cert.monotonicity_witness),
+  cert.digest,
+);
+
+/// Resolves `chunkBy` grouping and output order when input is `#ordered(rel)`.
+///
+/// ## Params
+/// - [rel]: Input sequence order relation.
+/// - [req_key]: Requested chunking key.
+/// - [derived_from]: Optional `(base_key, monotonicity)` derivation.
+///
+/// ## Returns
+/// 4-tuple `(grouping, output_order, mono_witness, rationale)`.
+local chunk_ordered_outcome(
+  rel: OrderRelation,
+  req_key: OrderKeyId,
+  derived_from: (OrderKeyId, Monotonicity) | #none,
+) -> (ChunkByGrouping, SeqOrderFact, Monotonicity | #none, Utf8String) = if order_key_eq(
+  rel.key_id,
+  req_key,
+) {
+  ck = order_key_chunk(req_key);
+  out = #ordered(OrderRelation(key_id: ck, dir: rel.dir, strict: true, stable: true));
+  (
+    #globalUniqueKeys(rel.dir, true),
+    out,
+    #none,
+    "input is already "
+      ++ order_dir_as_str(rel.dir)
+      ++ " on matching key `"
+      ++ req_key.canonical
+      ++ "`; `chunkBy` produces globally unique keys per chunk without hash grouping",
+  )
+} else {
+  fallback = (
+    #contiguousRunsOnly,
+    #unknown,
+    #none,
+    "input is ordered by `"
+      ++ rel.key_id.canonical
+      ++ "` rather than `"
+      ++ req_key.canonical
+      ++ "`; `chunkBy` groups contiguous runs only",
+  );
+  match derived_from {
+    #none -> fallback,
+    df -> if order_key_eq(df[0], rel.key_id) && monotonicity_is_monotone(df[1]) {
+      mono = df[1];
+      cdir = match mono {
+        #strictIncreasing -> rel.dir,
+        #weakIncreasing -> rel.dir,
+        #strictDecreasing -> order_dir_flip(rel.dir),
+        #weakDecreasing -> order_dir_flip(rel.dir),
+        #constant -> #asc,
+        #nonMonotone -> rel.dir,
+      };
+      ck = order_key_chunk(req_key);
+      out = #ordered(OrderRelation(key_id: ck, dir: cdir, strict: true, stable: true));
+      (
+        #globalUniqueKeys(cdir, true),
+        out,
+        mono,
+        "chunk key `"
+          ++ req_key.canonical
+          ++ "` is "
+          ++ monotonicity_as_str(mono)
+          ++ " in ordered key `"
+          ++ rel.key_id.canonical
+          ++ "` ("
+          ++ order_dir_as_str(rel.dir)
+          ++ "); equivalent keys are contiguous so `chunkBy` produces globally unique keys without hash"
+          ++ " grouping",
+      )
+    } else { fallback },
+  }
+};
+
+/// Synthesizes a [ChunkByCertificate] proving global unique-key vs contiguous-runs-only grouping.
+///
+/// ## Params
+/// - [input_order]: Input sequence order fact.
+/// - [req_key]: Requested chunking key.
+/// - [derived_from]: Optional `(base_key, monotonicity)` derivation.
+///
+/// ## Returns
+/// Content-addressed [ChunkByCertificate].
+synthesize_chunk_by_cert(
+  input_order: SeqOrderFact,
+  req_key: OrderKeyId,
+  derived_from: (OrderKeyId, Monotonicity) | #none,
+) -> ChunkByCertificate {
+  (grouping, output_order, mono_w, rationale) = match input_order {
+    #trivial -> (
+      #globalUniqueKeys(#none, true),
+      #trivial,
+      #none,
+      "input has static length <= 1; `chunkBy` trivially yields unique keys with no hash grouping",
+    ),
+    #ordered(rel) -> chunk_ordered_outcome(rel, req_key, derived_from),
+    #unknown -> {
+      unk = (
+        #contiguousRunsOnly,
+        #unknown,
+        #none,
+        "input order is unknown; `chunkBy(" ++ req_key.canonical ++ ")` groups contiguous runs only",
+      );
+      match derived_from {
+        #none -> unk,
+        df -> match df[1] {
+          #constant -> (
+            #globalUniqueKeys(#asc, true),
+            #ordered(order_rel_strict_asc(order_key_chunk(req_key))),
+            #constant,
+            "constant chunk key `"
+              ++ req_key.canonical
+              ++ "` yields at most one contiguous chunk with no hash grouping",
+          ),
+          _ -> unk,
+        },
+      }
+    },
+  };
+  digest = hash_chunk_cert(req_key, input_order, output_order, grouping, mono_w);
+  ChunkByCertificate(
+    key_id: req_key,
+    input_order:,
+    output_order:,
+    grouping:,
+    monotonicity_witness: mono_w,
+    rationale:,
+    digest:,
+  )
+}

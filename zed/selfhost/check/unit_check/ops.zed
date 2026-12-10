@@ -1,0 +1,355 @@
+//! Unary, ternary, range, and length-refinement physical-unit operator checking (`§2.5.1`, `§4.1`, `§4.6`,
+//! `§4.8`, `§4.10`, `§4.12`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/ops.rs
+
+import check.unit_check.convert_a.{affine_error_to_diag};
+
+import check.unit_check.model.{make_derived_qty, unit_error_to_diag};
+
+import check.unit_check.model_a.{
+  AssumedFlagOp,
+  QuantityType,
+  UnitCheckEnv,
+  e_unit_mismatch,
+  propagate_assumed_flag,
+  qty_drop_assumed,
+  qty_effective_unit,
+  qty_is_unitless,
+  qty_strict,
+  qty_unitless,
+  qty_unitless_const,
+  unit_env_format_diag,
+};
+
+import check.unit_check.ops_bin.{check_binary_op};
+
+import check.unit_check.ops_bin_a.{BinaryUnitOp};
+
+import diag.model.{DiagDoc, diag_error, diag_with_repair};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import domains.units.expand.{expand_vec_to_base};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.ext_rat.{rat_is_one};
+
+import domains.units.ops.{check_unit_op};
+
+import domains.units.ops_rules.{UnitOp};
+
+import domains.units.prefix.{opt_int_none, opt_int_some};
+
+import domains.units.registry.{reg_op_context};
+
+import domains.units.types.{LogBase, Unit, unit_axis, unit_is_log, unit_is_point, unit_one};
+
+import domains.units.vec.{uvec_as_single_axis};
+
+import domains.units_affine.log_ops.{LogUnitOp, check_log_op};
+
+import domains.units_affine.point_ops.{AffinePointOp, check_point_op};
+
+import domains.units_affine.types.{NumericKind, opt_unit_none};
+
+import span.types.{Span};
+
+/// Unary operations checked by [check_unary_op].
+///
+/// ## Variants
+/// - [#neg], [#abs], [#round], [#numericCast], [#sqrt], [#trig], [#invTrig], [#exp], [#hyperbolic], [#log],
+///   [#sumReduce], [#prodReduce], [#bitwise].
+type UnaryUnitOp = #neg
+  | #abs
+  | #round
+  | #numericCast(NumericKind)
+  | #sqrt
+  | #trig
+  | #invTrig
+  | #exp
+  | #hyperbolic
+  | #log(LogBase)
+  | #sumReduce
+  | #prodReduce(int | #none)
+  | #bitwise;
+
+/// Ternary operations checked by [check_ternary_op].
+///
+/// ## Variants
+/// - [#fma]: Fused multiply-add `fma(a, b, c)` (drops `assumed`).
+/// - [#clamp]: Clamping `clamp(x, lo, hi)` (adopts unitless bounds and preserves `assumed`).
+type TernaryUnitOp = #fma | #clamp;
+
+/// Checks one unary physical-unit operator (`§2.5.1`, `§4.1`, `§4.6`, `§4.8`, `§4.10`, `§4.12`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Unary operator kind.
+/// - [arg]: Operand quantity type.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+check_unary_op(
+  env: UnitCheckEnv,
+  op: UnaryUnitOp,
+  arg: QuantityType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(QuantityType) | #err(DiagDoc) = match op {
+  #numericCast(dst_num) -> #ok(
+    qty_drop_assumed(arg) with { numeric = dst_num, const_val = #none, int_bounds = #none },
+  ),
+  _ -> if qty_is_unitless(arg) { check_unitless_unary(env, op, arg, span) } else {
+    u = qty_effective_unit(arg);
+    if unit_is_point(u) {
+      pt_op: AffinePointOp = match op { #abs -> #abs, #sqrt -> #sqrt, _ -> #neg };
+      match check_point_op(env.registry, interner, pt_op, u, opt_unit_none()) {
+        #err(err) -> #err(affine_error_to_diag(e_unit_mismatch(), err, span)),
+        #ok(_) -> check_linear_unary(env, op, arg, u, interner, span),
+      }
+    } else if unit_is_log(u) { check_log_unary(op, arg, u, span) } else {
+      check_linear_unary(env, op, arg, u, interner, span)
+    }
+  },
+};
+
+/// Checks a unary operator on an unannotated unitless operand.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Unary operator.
+/// - [arg]: Unitless operand quantity.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+local check_unitless_unary(env: UnitCheckEnv, op: UnaryUnitOp, arg: QuantityType, span: Span) -> #ok(
+  QuantityType,
+)
+  | #err(DiagDoc) = match op {
+  #neg -> match arg.const_val {
+    #int(n) -> #ok(qty_unitless_const(#int(0 - n))),
+    _ -> #ok(qty_unitless(arg.numeric)),
+  },
+  #invTrig -> #ok(qty_strict(arg.numeric, unit_axis(env.prelude.radian, #none), #derived)),
+  #prodReduce(clen) -> {
+    olen = match clen { #none -> opt_int_none(), k -> opt_int_some(k) };
+    match check_unit_op(#prodReduce(const_len: olen), [unit_one()], reg_op_context(env.registry)) {
+      #ok(_) -> #ok(qty_unitless(arg.numeric)),
+      err -> #err(diag_error(e_unit_mismatch(), span, unit_error_to_diag(err, span).headline)),
+    }
+  },
+  _ -> #ok(qty_unitless(arg.numeric)),
+};
+
+/// Checks a unary operator on a logarithmic unit (`§4.12`).
+///
+/// ## Params
+/// - [op]: Unary operator.
+/// - [arg]: Operand quantity.
+/// - [u]: Logarithmic `Unit`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+local check_log_unary(op: UnaryUnitOp, arg: QuantityType, u: Unit, span: Span) -> #ok(QuantityType)
+  | #err(DiagDoc) {
+  lop: LogUnitOp = match op {
+    #neg -> #neg,
+    #abs -> #abs,
+    #round -> #roundOrCast,
+    #sqrt -> #sqrt,
+    #exp -> #inverseExp(base: #natural),
+    #log(_) -> #nestedLog,
+    _ -> #pow,
+  };
+  match check_log_op(lop, u, opt_unit_none()) {
+    #err(err) -> #err(affine_error_to_diag(e_unit_mismatch(), err, span)),
+    #ok(val) -> {
+      lf: bool | #none = match arg.unit { #none -> #none, g -> g.assumed };
+      assumed = if op == #neg then propagate_assumed_flag(#negOrAbs, lf, #none) else false;
+      #ok(make_derived_qty(arg.numeric, val, assumed))
+    },
+  }
+}
+
+/// Checks a unary operator on a linear unit (`§4.1`, `§4.8`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Unary operator.
+/// - [arg]: Operand quantity.
+/// - [u]: Linear `Unit`.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+local check_linear_unary(
+  env: UnitCheckEnv,
+  op: UnaryUnitOp,
+  arg: QuantityType,
+  u: Unit,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(QuantityType) | #err(DiagDoc) {
+  uop: UnitOp = match op {
+    #neg -> #neg,
+    #abs -> #neg,
+    #round -> #roundOrCast,
+    #numericCast(_) -> #roundOrCast,
+    #sqrt -> #sqrt,
+    #trig -> #trig,
+    #invTrig -> #invTrig,
+    #exp -> #exp,
+    #hyperbolic -> #hyperbolic,
+    #log(b) -> #log(base: b),
+    #sumReduce -> #sumReduce,
+    #prodReduce(clen) -> {
+      olen = match clen { #none -> opt_int_none(), k -> opt_int_some(k) };
+      #prodReduce(const_len: olen)
+    },
+    #bitwise -> #bitwise,
+  };
+  match check_unit_op(uop, [u], reg_op_context(env.registry)) {
+    #ok(unit) -> {
+      flag_op: AssumedFlagOp = match op { #neg -> #negOrAbs, #abs -> #negOrAbs, _ -> #other };
+      lf: bool | #none = match arg.unit { #none -> #none, g -> g.assumed };
+      assumed = propagate_assumed_flag(flag_op, lf, #none);
+      #ok(make_derived_qty(arg.numeric, unit, assumed))
+    },
+    err -> #err(enrich_unary_linear_err(env, op, u, unit_error_to_diag(err, span).headline, interner, span)),
+  }
+}
+
+/// Enriches unary linear unit error with angle `.to("rad")` or kind-drop `.to("1")` repairs.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Unary operator.
+/// - [u]: Operand unit.
+/// - [reason]: Base error headline.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Enriched `DiagDoc`.
+local enrich_unary_linear_err(
+  env: UnitCheckEnv,
+  op: UnaryUnitOp,
+  u: Unit,
+  reason: Utf8String,
+  interner: StringInterner,
+  span: Span,
+) -> DiagDoc {
+  u_diag = unit_env_format_diag(env, u, interner);
+  d0 = diag_error(e_unit_mismatch(), span, reason ++ " (operand: `" ++ u_diag ++ "`)");
+  has_kind = match u.kind { #none -> false, _ -> true };
+  d1 = if op == #trig && !has_kind {
+    base_exp = expand_vec_to_base(env.registry, u.vec);
+    ctx = reg_op_context(env.registry);
+    if ctx.rad_axis.has {
+      match uvec_as_single_axis(base_exp.base_vec) {
+        #none -> d0,
+        pair -> if pair.axis == ctx.rad_axis.val.raw && rat_is_one(pair.exp) {
+          diag_with_repair(
+            d0,
+            RepairOption(
+              description: "convert angle to `rad` via `.to(\"rad\")`",
+              edits: [TextEdit(span:, replacement: "x.to(\"rad\")")],
+              safety: #behaviorPreserving,
+            ),
+          )
+        } else { d0 },
+      }
+    } else { d0 }
+  } else { d0 };
+  is_transc = match op { #trig -> true, #exp -> true, #hyperbolic -> true, #log(_) -> true, _ -> false };
+  if has_kind && is_transc {
+    diag_with_repair(
+      d1,
+      RepairOption(
+        description: "drop unit kind via `.to(\"1\")`",
+        edits: [TextEdit(span:, replacement: "x.to(\"1\")")],
+        safety: #behaviorPreserving,
+      ),
+    )
+  } else { d1 }
+}
+
+/// Checks a ternary physical-unit operator (`fma(a, b, c)` or `clamp(x, lo, hi)`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Ternary operator.
+/// - [a]: First operand.
+/// - [b]: Second operand.
+/// - [c]: Third operand.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+check_ternary_op(
+  env: UnitCheckEnv,
+  op: TernaryUnitOp,
+  a: QuantityType,
+  b: QuantityType,
+  c: QuantityType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(QuantityType) | #err(DiagDoc) = match op {
+  #fma -> match check_binary_op(env, #mul, a, b, interner, span) {
+    #err(d) -> #err(d),
+    #ok(prod) -> match check_binary_op(env, #add, qty_drop_assumed(prod), c, interner, span) {
+      #err(d) -> #err(d),
+      #ok(sum) -> #ok(qty_drop_assumed(sum)),
+    },
+  },
+  #clamp -> match check_binary_op(env, #minMax, a, b, interner, span) {
+    #err(d) -> #err(d),
+    #ok(ab) -> check_binary_op(env, #minMax, ab, c, interner, span),
+  },
+};
+
+/// Checks range bounds (`low..<high` / `low..=high`, `§4.6`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [low]: Lower bound quantity.
+/// - [high]: Upper bound quantity.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+check_range_bounds(
+  env: UnitCheckEnv,
+  low: QuantityType,
+  high: QuantityType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(QuantityType) | #err(DiagDoc) = check_binary_op(env, #minMax, low, high, interner, span);
+
+/// Checks a `len` domain refinement bound (`Utf8String[len 1..=80]`, `§4.6`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [len_qty]: Collection length quantity.
+/// - [bound_qty]: Refinement bound quantity.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+check_len_refinement(
+  env: UnitCheckEnv,
+  len_qty: QuantityType,
+  bound_qty: QuantityType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(QuantityType) | #err(DiagDoc) = check_binary_op(env, #minMax, len_qty, bound_qty, interner, span);

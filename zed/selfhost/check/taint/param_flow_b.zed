@@ -1,0 +1,429 @@
+//! Parameter-dependent callable/holder return flows, Form-2 block and `Expr::Loop` field collection,
+//! `ExprFlowVal` path projection, sink slot mapping, and collection HOF synthetic argument builders.
+//!
+//! Mirrors: crates/zed-check/src/taint/param_flow.rs
+
+import check.shared_s1.effects.{unwrap_decl_id};
+
+import check.taint.param_flow_a.{
+  ExprFlowVal,
+  FnParamRetFlow,
+  ParamFlowRef,
+  PathParamEntry,
+  attach_param_refs_under_path,
+  expr_flow_val_empty,
+  expr_flow_val_merge,
+  merge_fn_param_ret_flows,
+  path_param_map_empty,
+  path_param_map_merge_one,
+  project_param_refs_path,
+};
+
+import check.taint.path_map.{filter_int_map_excluded, path_int_map_merge_one, project_int_entries_by_path};
+
+import check.taint.path_map_a.{
+  PathIntEntry,
+  PathStrEntry,
+  add_excluded_path,
+  filter_str_map_excluded,
+  path_int_map_empty,
+  path_is_excluded,
+  path_str_map_empty,
+  path_str_map_merge_one,
+  project_str_entries_by_path,
+  sym_path_starts_with,
+  sym_path_tail,
+};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Attaches [child] flow summary under [prefix] in [dst].
+///
+/// ## Params
+/// - [dst]: Base flow summary.
+/// - [prefix]: Prefix symbol path.
+/// - [child]: Child flow summary.
+///
+/// ## Returns
+/// Updated [ExprFlowVal].
+expr_flow_val_attach_under_path(
+  dst: ExprFlowVal,
+  prefix: [SymId],
+  child: ExprFlowVal,
+) -> ExprFlowVal = if prefix.len == 0 { dst } else {
+  def_se: PathStrEntry = PathStrEntry(path: [], vals: []);
+  def_ie: PathIntEntry = PathIntEntry(path: [], vals: []);
+  (fs0, _) = path_str_map_merge_one(dst.field_sinks, prefix, child.sinks);
+  fs1 = loop i {
+    initial .cur = fs0;
+    while i < child.field_sinks.entries.len;
+    e = child.field_sinks.entries[i] else #outOfBounds -> def_se;
+    (n, _) = path_str_map_merge_one(cur, prefix.concat(e.path), e.vals);
+    cur' = n;
+  }.cur;
+  (ff0, _) = path_int_map_merge_one(dst.field_fns, prefix, child.fns);
+  ff1 = loop j {
+    initial .cur = ff0;
+    while j < child.field_fns.entries.len;
+    e = child.field_fns.entries[j] else #outOfBounds -> def_ie;
+    (n, _) = path_int_map_merge_one(cur, prefix.concat(e.path), e.vals);
+    cur' = n;
+  }.cur;
+  fpr1 = attach_param_refs_under_path(dst.field_param_refs, prefix, child.param_refs, child.field_param_refs);
+  dst with { field_sinks = fs1, field_fns = ff1, field_param_refs = fpr1 }
+};
+
+/// Projects [flow] along [path] into a fresh [ExprFlowVal].
+///
+/// ## Params
+/// - [flow]: Source flow summary.
+/// - [path]: Field path.
+///
+/// ## Returns
+/// Projected [ExprFlowVal].
+project_flow_by_path(flow: ExprFlowVal, path: [SymId]) -> ExprFlowVal = if path.len == 0 { flow } else {
+  (sinks, fs) = project_str_entries_by_path(flow.field_sinks, path, [], path_str_map_empty());
+  (fns, ff) = project_int_entries_by_path(flow.field_fns, path, [], path_int_map_empty());
+  (pr, fpr) = project_param_refs_path(
+    flow.param_refs,
+    flow.field_param_refs,
+    path,
+    [],
+    path_param_map_empty(),
+  );
+  ExprFlowVal(sinks:, fns:, field_sinks: fs, field_fns: ff, param_refs: pr, field_param_refs: fpr)
+};
+
+/// Projects [rv] along single field [field], falling back to direct targets when [allow_fallback] holds.
+///
+/// ## Params
+/// - [rv]: Receiver flow summary.
+/// - [field]: Field symbol.
+/// - [allow_fallback]: `true` when receiver is not a known structured literal.
+///
+/// ## Returns
+/// Projected [ExprFlowVal].
+project_flow_field(rv: ExprFlowVal, field: SymId, allow_fallback: bool) -> ExprFlowVal {
+  had_fields = rv.field_sinks.entries.len > 0
+    || rv.field_fns.entries.len > 0
+    || rv.field_param_refs.entries.len > 0;
+  out = project_flow_by_path(rv, [field]);
+  if !had_fields && allow_fallback { out with { sinks = rv.sinks, fns = rv.fns } } else { out }
+}
+
+/// Filters overwritten [excluded] paths out of [flow].
+///
+/// ## Params
+/// - [flow]: Base flow summary.
+/// - [excluded]: Overwritten relative paths.
+///
+/// ## Returns
+/// Filtered [ExprFlowVal].
+filter_flow_excluded(flow: ExprFlowVal, excluded: [[SymId]]) -> ExprFlowVal {
+  fs = filter_str_map_excluded(flow.field_sinks, excluded);
+  ff = filter_int_map_excluded(flow.field_fns, excluded);
+  pr = loop i {
+    initial .out: [ParamFlowRef] = [];
+    while i < flow.param_refs.len;
+    r = flow.param_refs[i]
+      else #outOfBounds -> ParamFlowRef(owner_nid: -1, param_idx: 0, src_path: [], excluded_paths: []);
+    ex = loop j {
+      initial .e = r.excluded_paths;
+      while j < excluded.len;
+      up = excluded[j] else #outOfBounds -> [];
+      e' = add_excluded_path(e, up);
+    }.e;
+    out' = out.push(r with { excluded_paths = ex });
+  }.out;
+  def_pe: PathParamEntry = PathParamEntry(path: [], refs: []);
+  def_r: ParamFlowRef = ParamFlowRef(owner_nid: -1, param_idx: 0, src_path: [], excluded_paths: []);
+  fpr = loop k {
+    initial .out = path_param_map_empty();
+    while k < flow.field_param_refs.entries.len;
+    ent = flow.field_param_refs.entries[k] else #outOfBounds -> def_pe;
+    if !path_is_excluded(excluded, ent.path) {
+      upd_refs = loop r_i {
+        initial .ro: [ParamFlowRef] = [];
+        while r_i < ent.refs.len;
+        r = ent.refs[r_i] else #outOfBounds -> def_r;
+        ex = loop u_i {
+          initial .e = r.excluded_paths;
+          while u_i < excluded.len;
+          up: [SymId] = excluded[u_i] else #outOfBounds -> [];
+          if up.len > ent.path.len && sym_path_starts_with(up, ent.path) {
+            e' = add_excluded_path(e, sym_path_tail(up, ent.path.len));
+          };
+        }.e;
+        ro' = ro.push(r with { excluded_paths = ex });
+      }.ro;
+      (m2, _) = path_param_map_merge_one(out, ent.path, upd_refs);
+      out' = m2;
+    };
+  }.out;
+  flow with { field_sinks = fs, field_fns = ff, param_refs = pr, field_param_refs = fpr }
+}
+
+/// Applies [flows] of a callee onto [slot_flows] and merges the result into [out].
+///
+/// ## Params
+/// - [flows]: Callee parameter return-flow edges.
+/// - [slot_flows]: Mapped argument flow summaries.
+/// - [out]: Base return flow summary.
+///
+/// ## Returns
+/// Updated [ExprFlowVal].
+apply_param_ret_flows(
+  flows: [FnParamRetFlow],
+  slot_flows: [ExprFlowVal],
+  out: ExprFlowVal,
+) -> ExprFlowVal = loop i {
+  initial .acc = out;
+  while i < flows.len;
+  f = flows[i]
+    else #outOfBounds -> FnParamRetFlow(dst_path: [], param_idx: -1, src_path: [], excluded_paths: []);
+  if f.param_idx >= 0 && f.param_idx < slot_flows.len {
+    af = slot_flows[f.param_idx] else #outOfBounds -> expr_flow_val_empty();
+    proj0 = project_flow_by_path(af, f.src_path);
+    proj = if f.excluded_paths.len > 0 then filter_flow_excluded(proj0, f.excluded_paths) else proj0;
+    acc' = if f.dst_path.len == 0 { expr_flow_val_merge(acc, proj) } else {
+      expr_flow_val_attach_under_path(acc, f.dst_path, proj)
+    };
+  };
+}.acc;
+
+/// Extracts [FnParamRetFlow] edges owned by [fn_nid] from [flow].
+///
+/// ## Params
+/// - [fn_nid]: Owning callable node index.
+/// - [flow]: Body flow summary.
+///
+/// ## Returns
+/// Deduplicated `[FnParamRetFlow]` list.
+extract_fn_param_ret_flows(fn_nid: int, flow: ExprFlowVal) -> [FnParamRetFlow] {
+  d0 = loop i {
+    initial .out: [FnParamRetFlow] = [];
+    while i < flow.param_refs.len;
+    r = flow.param_refs[i]
+      else #outOfBounds -> ParamFlowRef(owner_nid: -1, param_idx: 0, src_path: [], excluded_paths: []);
+    if r.owner_nid == fn_nid {
+      (n, _) = merge_fn_param_ret_flows(
+        out,
+        [
+          FnParamRetFlow(
+            dst_path: [],
+            param_idx: r.param_idx,
+            src_path: r.src_path,
+            excluded_paths: r.excluded_paths,
+          ),
+        ],
+      );
+      out' = n;
+    };
+  }.out;
+  def_pe: PathParamEntry = PathParamEntry(path: [], refs: []);
+  def_r: ParamFlowRef = ParamFlowRef(owner_nid: -1, param_idx: 0, src_path: [], excluded_paths: []);
+  loop j {
+    initial .out = d0;
+    while j < flow.field_param_refs.entries.len;
+    ent = flow.field_param_refs.entries[j] else #outOfBounds -> def_pe;
+    out' = loop k {
+      initial .acc = out;
+      while k < ent.refs.len;
+      r = ent.refs[k] else #outOfBounds -> def_r;
+      if r.owner_nid == fn_nid {
+        (n, _) = merge_fn_param_ret_flows(
+          acc,
+          [
+            FnParamRetFlow(
+              dst_path: ent.path,
+              param_idx: r.param_idx,
+              src_path: r.src_path,
+              excluded_paths: r.excluded_paths,
+            ),
+          ],
+        );
+        acc' = n;
+      };
+    }.acc;
+  }.out
+}
+
+/// Appends exposed bind target `(sym, expr)` pairs from [targets] and [value].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [targets]: Binding targets.
+/// - [value]: RHS expression handle.
+/// - [out]: Accumulated exposed field pairs.
+///
+/// ## Returns
+/// Extended pair list.
+local push_exposed_bind_fields(
+  ast: AstArena,
+  targets: [BindTarget],
+  value: ExprId,
+  out: [(SymId, ExprId)],
+) -> [(SymId, ExprId)] {
+  elems: [ExprId] | #none = match arena_expr(ast, value) {
+    #tuple(es) -> if es.len == targets.len then es else #none,
+    _ -> #none,
+  };
+  loop i {
+    initial .acc = out;
+    while i < targets.len;
+    t = targets[i] else #outOfBounds -> #wild;
+    acc' = match t {
+      #name(sym) -> {
+        v = match elems { #none -> value, es -> es[i] else #outOfBounds -> value };
+        acc.push((sym, v))
+      },
+      #wild -> acc,
+    };
+  }.acc
+}
+
+/// Collects exposed Form-2 bindings and explicit `return` expressions from a tail-less block.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [stmts]: Block statement handles.
+///
+/// ## Returns
+/// `(fields, returns)` tuple.
+collect_block_exposed_and_returns(ast: AstArena, stmts: [StmtId]) -> ([(SymId, ExprId)], [ExprId]) {
+  res = loop i {
+    initial .fields: [(SymId, ExprId)] = [];
+    initial .returns: [ExprId] = [];
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> 0;
+    (nf, nr) = match arena_stmt(ast, sid) {
+      #return(es) -> (fields, returns.concat(es)),
+      #bind(b) -> if !b.is_local {
+        (push_exposed_bind_fields(ast, b.targets, b.value, fields), returns)
+      } else { (fields, returns) },
+      #decl(did) -> {
+        inner = unwrap_decl_id(ast, did);
+        match arena_decl(ast, inner) {
+          #bind(b) -> if !b.is_local {
+            (push_exposed_bind_fields(ast, b.targets, b.value, fields), returns)
+          } else { (fields, returns) },
+          _ -> (fields, returns),
+        }
+      },
+      _ -> (fields, returns),
+    };
+    fields' = nf;
+    returns' = nr;
+  };
+  (res.fields, res.returns)
+}
+
+/// Strips a trailing `'` from [sym] and resolves the base identifier in [interner].
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [sym]: Optional primed symbol.
+///
+/// ## Returns
+/// Base `SymId` or `#none`.
+local primed_base_sym(interner: StringInterner, sym: SymId | #none) -> SymId | #none = match sym {
+  #none -> #none,
+  s -> match interner_resolve(interner, s) {
+    #none -> #none,
+    raw -> if raw.byte_len > 0 && (raw.byte_at(raw.byte_len - 1) else #outOfBounds -> 0) == 39 {
+      interner_get(interner, raw.slice(0, raw.len - 1))
+    } else { #none },
+  },
+};
+
+/// Appends primed target assignments `(base_sym, value)` to [fields].
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [targets]: Binding targets.
+/// - [value]: RHS expression.
+/// - [fields]: Accumulated field updates.
+///
+/// ## Returns
+/// Extended field list.
+local push_primed_targets(
+  interner: StringInterner,
+  targets: [BindTarget],
+  value: ExprId,
+  fields: [(SymId, ExprId)],
+) -> [(SymId, ExprId)] = loop i {
+  initial .acc = fields;
+  while i < targets.len;
+  t = targets[i] else #outOfBounds -> #wild;
+  acc' = match t {
+    #name(sym) -> match primed_base_sym(interner, sym) { #none -> acc, base -> acc.push((base, value)) },
+    #wild -> acc,
+  };
+}.acc;
+
+/// Processes one statement inside `collect_loop_flow_fields`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [sid]: Statement handle.
+/// - [fields]: Accumulated fields.
+/// - [roots]: Accumulated root expressions.
+/// - [work]: Worklist stack.
+///
+/// ## Returns
+/// `(fields, roots, work)` tuple.
+step_loop_flow_stmt(
+  ast: AstArena,
+  interner: StringInterner,
+  sid: StmtId,
+  fields: [(SymId, ExprId)],
+  roots: [ExprId],
+  work: [ExprId],
+) -> ([(SymId, ExprId)], [ExprId], [ExprId]) = match arena_stmt(ast, sid) {
+  #return(es) -> (fields, roots.concat(es), work),
+  #initial(ini) -> match ini.target {
+    #typed(t) -> (fields.push((t.name, ini.value)), roots, work),
+    #names(vs) -> {
+      f2 = loop i {
+        initial .acc = fields;
+        while i < vs.len;
+        v = vs[i] else #outOfBounds -> SymId(raw: 0);
+        acc' = acc.push((v, ini.value));
+      }.acc;
+      (f2, roots, work)
+    },
+    _ -> (fields, roots, work),
+  },
+  #bind(b) -> (push_primed_targets(interner, b.targets, b.value, fields), roots, work.push(b.value)),
+  #push(p) -> {
+    first: SymId | #none = if p.target.path.len > 0 { p.target.path[0] else #outOfBounds -> #none } else {
+      #none
+    };
+    f2 = match primed_base_sym(interner, first) { #none -> fields, base -> fields.push((base, p.value)) };
+    (f2, roots, work)
+  },
+  #expr(e) -> (fields, roots, work.push(e)),
+  #decl(did) -> {
+    inner = unwrap_decl_id(ast, did);
+    match arena_decl(ast, inner) {
+      #bind(b) -> (push_primed_targets(interner, b.targets, b.value, fields), roots, work.push(b.value)),
+      #push(p) -> {
+        first: SymId | #none = if p.target.path.len > 0 { p.target.path[0] else #outOfBounds -> #none } else {
+          #none
+        };
+        f2 = match primed_base_sym(interner, first) { #none -> fields, base -> fields.push((base, p.value)) };
+        (f2, roots, work)
+      },
+      #expr(e) -> (fields, roots, work.push(e)),
+      _ -> (fields, roots, work),
+    }
+  },
+  _ -> (fields, roots, work),
+};

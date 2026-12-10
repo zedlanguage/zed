@@ -1,0 +1,366 @@
+//! Core division-algebra types and exact [AlgebraFlags] truth table (`design/04-05 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras/model.rs
+
+import check.unit_check.model_a.{UnitCheckEnv, unit_env_format_diag};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{Unit, unit_is_dimensionless_unkinded};
+
+/// Permanent diagnostic code for mismatched scalar carriers across mixed division-algebra ops (`§8.1`).
+e_alg_carrier_mismatch() -> Utf8String = "E_ALG_CARRIER_MISMATCH";
+
+/// Permanent diagnostic code for `/` on non-commutative `quat(T)` or `oct(T)` (`§8.1`).
+e_alg_noncommutative_div() -> Utf8String = "E_ALG_NONCOMMUTATIVE_DIV";
+
+/// Permanent diagnostic code for order-independent `>< (*)` or reassociation on `oct(T)` (`§8.1`).
+e_alg_nonassoc_reduction() -> Utf8String = "E_ALG_NONASSOC_REDUCTION";
+
+/// Permanent diagnostic code for unlicensed algebraic reassociation on IEEE float carriers (`§8.1`).
+e_alg_float_law_reassoc() -> Utf8String = "E_ALG_FLOAT_LAW_REASSOC";
+
+/// Permanent diagnostic code for mismatched or non-linear physical units on division algebras (`§8.1`).
+e_alg_unit_mismatch() -> Utf8String = "E_ALG_UNIT_MISMATCH";
+
+/// Permanent diagnostic code for complex arguments on real elementary functions (`§8.1`).
+e_alg_real_domain_no_complex() -> Utf8String = "E_ALG_REAL_DOMAIN_NO_COMPLEX";
+
+/// Permanent diagnostic code for out-of-domain static integer arguments to `isqrt`/`iroot`/`ilog2`/`ilog`.
+e_alg_int_domain() -> Utf8String = "E_ALG_INT_DOMAIN";
+
+/// Permanent diagnostic code for unsupported operations or component arity on a division algebra (`§8.1`).
+e_alg_invalid_op() -> Utf8String = "E_ALG_INVALID_OP";
+
+/// Real scalar numeric carrier underlying a Hurwitz normed division algebra (`§8.1`).
+///
+/// ## Variants
+/// - [#int], [#rat], [#f16], [#bf16], [#f32], [#f64].
+type ScalarCarrier = #int | #rat | #f16 | #bf16 | #f32 | #f64;
+
+/// Returns `true` iff algebraic ring laws hold with zero rounding (`int` or `rat`).
+///
+/// ## Params
+/// - [c]: Scalar carrier.
+///
+/// ## Returns
+/// `true` for `#int` and `#rat`.
+scalar_carrier_is_exact(c: ScalarCarrier) -> bool = match c { #int -> true, #rat -> true, _ -> false };
+
+/// Returns `true` iff [c] is a binary floating-point format.
+///
+/// ## Params
+/// - [c]: Scalar carrier.
+///
+/// ## Returns
+/// `!scalar_carrier_is_exact(c)`.
+scalar_carrier_is_float(c: ScalarCarrier) -> bool = !scalar_carrier_is_exact(c);
+
+/// Returns `true` iff multiplicative inverses and `/` are supported (`rat` or float).
+///
+/// ## Params
+/// - [c]: Scalar carrier.
+///
+/// ## Returns
+/// `false` for `#int`, `true` otherwise.
+scalar_carrier_supports_div(c: ScalarCarrier) -> bool = match c { #int -> false, _ -> true };
+
+/// Parses a Zed primitive numeric type name into a [ScalarCarrier].
+///
+/// ## Params
+/// - [name]: Surface type name.
+///
+/// ## Returns
+/// Matching [ScalarCarrier] or `#none`.
+scalar_carrier_from_name(name: Utf8String) -> ScalarCarrier | #none = match name {
+  "int" -> #int,
+  "i8" -> #int,
+  "i16" -> #int,
+  "i32" -> #int,
+  "i64" -> #int,
+  "u8" -> #int,
+  "u16" -> #int,
+  "u32" -> #int,
+  "u64" -> #int,
+  "rat" -> #rat,
+  "f16" -> #f16,
+  "bf16" -> #bf16,
+  "f32" -> #f32,
+  "f64" -> #f64,
+  _ -> #none,
+};
+
+/// Canonical Zed surface name of [c].
+///
+/// ## Params
+/// - [c]: Scalar carrier.
+///
+/// ## Returns
+/// Canonical string (`"int"`, `"rat"`, `"f16"`, `"bf16"`, `"f32"`, `"f64"`).
+scalar_carrier_display(c: ScalarCarrier) -> Utf8String = match c {
+  #int -> "int",
+  #rat -> "rat",
+  #f16 -> "f16",
+  #bf16 -> "bf16",
+  #f32 -> "f32",
+  #f64 -> "f64",
+};
+
+/// The four Hurwitz normed division algebras (`R -> C -> H -> O`).
+///
+/// ## Variants
+/// - [#real]: Dimension 1 (rank 0).
+/// - [#complex]: Dimension 2 (rank 1).
+/// - [#quat]: Dimension 4 (rank 2).
+/// - [#oct]: Dimension 8 (rank 3).
+type DivisionAlgebraKind = #real | #complex | #quat | #oct;
+
+/// Real vector-space dimension (`1`, `2`, `4`, or `8`).
+///
+/// ## Params
+/// - [k]: Division algebra kind.
+///
+/// ## Returns
+/// Dimension in `{1, 2, 4, 8}`.
+div_alg_dimension(k: DivisionAlgebraKind) -> int = match k {
+  #real -> 1,
+  #complex -> 2,
+  #quat -> 4,
+  #oct -> 8,
+};
+
+/// Imaginary part dimension (`0`, `1`, `3`, or `7`).
+///
+/// ## Params
+/// - [k]: Division algebra kind.
+///
+/// ## Returns
+/// `div_alg_dimension(k) - 1`.
+div_alg_imag_dim(k: DivisionAlgebraKind) -> int = div_alg_dimension(k) - 1;
+
+/// Cayley–Dickson doubling depth (`0`, `1`, `2`, or `3`).
+///
+/// ## Params
+/// - [k]: Division algebra kind.
+///
+/// ## Returns
+/// Rank in `0..=3`.
+div_alg_rank(k: DivisionAlgebraKind) -> int = match k { #real -> 0, #complex -> 1, #quat -> 2, #oct -> 3 };
+
+/// Upward embedding join `max(a, b)` in the Hurwitz chain `R < C < H < O`.
+///
+/// ## Params
+/// - [a]: Left algebra kind.
+/// - [b]: Right algebra kind.
+///
+/// ## Returns
+/// Higher [DivisionAlgebraKind].
+div_alg_max(a: DivisionAlgebraKind, b: DivisionAlgebraKind) -> DivisionAlgebraKind = if div_alg_rank(a)
+  >= div_alg_rank(b) then a else b;
+
+/// Canonical Zed surface name for [k].
+///
+/// ## Params
+/// - [k]: Division algebra kind.
+///
+/// ## Returns
+/// `"real"`, `"complex"`, `"quat"`, or `"oct"`.
+div_alg_display(k: DivisionAlgebraKind) -> Utf8String = match k {
+  #real -> "real",
+  #complex -> "complex",
+  #quat -> "quat",
+  #oct -> "oct",
+};
+
+/// Fully resolved division-algebra type paired with its scalar carrier and optional whole-algebra unit.
+///
+/// ## Fields
+/// - [kind]: Hurwitz division algebra kind.
+/// - [carrier]: Underlying real scalar carrier.
+/// - [unit]: Optional physical unit grading all components identically (`§8.1`).
+struct AlgebraType { kind: DivisionAlgebraKind, carrier: ScalarCarrier, unit: Unit | #none }
+
+/// Constructs a unitless real scalar type `T`.
+///
+/// ## Params
+/// - [carrier]: Scalar carrier.
+///
+/// ## Returns
+/// Unitless real [AlgebraType].
+alg_type_real(carrier: ScalarCarrier) -> AlgebraType = AlgebraType(kind: #real, carrier:, unit: #none);
+
+/// Constructs a unitless `complex(T)` type.
+///
+/// ## Params
+/// - [carrier]: Scalar carrier.
+///
+/// ## Returns
+/// Unitless complex [AlgebraType].
+alg_type_complex(carrier: ScalarCarrier) -> AlgebraType = AlgebraType(kind: #complex, carrier:, unit: #none);
+
+/// Constructs a unitless `quat(T)` type.
+///
+/// ## Params
+/// - [carrier]: Scalar carrier.
+///
+/// ## Returns
+/// Unitless quaternion [AlgebraType].
+alg_type_quat(carrier: ScalarCarrier) -> AlgebraType = AlgebraType(kind: #quat, carrier:, unit: #none);
+
+/// Constructs a unitless `oct(T)` type.
+///
+/// ## Params
+/// - [carrier]: Scalar carrier.
+///
+/// ## Returns
+/// Unitless octonion [AlgebraType].
+alg_type_oct(carrier: ScalarCarrier) -> AlgebraType = AlgebraType(kind: #oct, carrier:, unit: #none);
+
+/// Attaches an optional physical unit (normalizing dimensionless unkinded `1` to `#none`).
+///
+/// ## Params
+/// - [ty]: Base algebra type.
+/// - [u]: Optional unit.
+///
+/// ## Returns
+/// Updated [AlgebraType].
+alg_type_with_unit(ty: AlgebraType, u: Unit | #none) -> AlgebraType {
+  norm: Unit | #none = match u {
+    #none -> #none,
+    unit -> if unit_is_dimensionless_unkinded(unit) then #none else unit,
+  };
+  ty with { unit = norm }
+}
+
+/// Formats [ty] for diagnostics (including its unit when present).
+///
+/// ## Params
+/// - [ty]: Algebra type.
+/// - [env]: Unit checking environment.
+/// - [interner]: Domains interner.
+///
+/// ## Returns
+/// Formatted surface type string.
+alg_type_format(ty: AlgebraType, env: UnitCheckEnv, interner: StringInterner) -> Utf8String {
+  c = scalar_carrier_display(ty.carrier);
+  base = match ty.kind {
+    #real -> c,
+    #complex -> "complex(" ++ c ++ ")",
+    #quat -> "quat(" ++ c ++ ")",
+    #oct -> "oct(" ++ c ++ ")",
+  };
+  match ty.unit {
+    #none -> base,
+    u -> base ++ " with units(\"" ++ unit_env_format_diag(env, u, interner) ++ "\")",
+  }
+}
+
+/// Exact algebraic property flags for a Hurwitz normed division algebra over a [ScalarCarrier] (`§8.1`).
+///
+/// ## Fields
+/// - [add_comm], [add_assoc], [mul_comm], [mul_assoc], [alternative], [power_assoc], [has_div], [is_field],
+///   [is_skew_field], [exact_ring_laws].
+struct AlgebraFlags {
+  add_comm: bool,
+  add_assoc: bool,
+  mul_comm: bool,
+  mul_assoc: bool,
+  alternative: bool,
+  power_assoc: bool,
+  has_div: bool,
+  is_field: bool,
+  is_skew_field: bool,
+  exact_ring_laws: bool,
+}
+
+/// Computes the exact [AlgebraFlags] for `(kind, carrier)` (`design/04-05 §8.1`).
+///
+/// ## Params
+/// - [kind]: Hurwitz division algebra kind.
+/// - [carrier]: Scalar carrier.
+///
+/// ## Returns
+/// Exact [AlgebraFlags].
+algebra_flags(kind: DivisionAlgebraKind, carrier: ScalarCarrier) -> AlgebraFlags {
+  exact = scalar_carrier_is_exact(carrier);
+  sdiv = scalar_carrier_supports_div(carrier);
+  mcomm = match kind { #real -> true, #complex -> true, _ -> false };
+  massoc = match kind { #oct -> false, _ -> true };
+  hdiv = mcomm && sdiv;
+  skew = match kind { #quat -> sdiv, _ -> false };
+  AlgebraFlags(
+    add_comm: true,
+    add_assoc: true,
+    mul_comm: mcomm,
+    mul_assoc: massoc,
+    alternative: true,
+    power_assoc: true,
+    has_div: hdiv,
+    is_field: hdiv,
+    is_skew_field: skew,
+    exact_ring_laws: exact,
+  )
+}
+
+/// Returns `true` iff additive reassociation is licensed.
+///
+/// ## Params
+/// - [f]: Algebra flags.
+/// - [opt_in_reals]: `true` when `laws: #reals` opt-in is active.
+///
+/// ## Returns
+/// Boolean license flag.
+flags_licenses_add_reassoc(f: AlgebraFlags, opt_in_reals: bool) -> bool = f.add_assoc
+  && (f.exact_ring_laws || opt_in_reals);
+
+/// Returns `true` iff multiplicative reassociation is licensed.
+///
+/// ## Params
+/// - [f]: Algebra flags.
+/// - [opt_in_reals]: `true` when `laws: #reals` opt-in is active.
+///
+/// ## Returns
+/// Boolean license flag.
+flags_licenses_mul_reassoc(f: AlgebraFlags, opt_in_reals: bool) -> bool = f.mul_assoc
+  && (f.exact_ring_laws || opt_in_reals);
+
+/// Returns `true` iff multiplicative commutation is licensed.
+///
+/// ## Params
+/// - [f]: Algebra flags.
+/// - [opt_in_reals]: `true` when `laws: #reals` opt-in is active.
+///
+/// ## Returns
+/// Boolean license flag.
+flags_licenses_mul_comm(f: AlgebraFlags, opt_in_reals: bool) -> bool = f.mul_comm
+  && (f.exact_ring_laws || opt_in_reals);
+
+/// Binary arithmetic operations checked on division algebras.
+///
+/// ## Variants
+/// - [#add], [#sub], [#mul], [#div], [#powInt].
+type AlgebraBinOp = #add | #sub | #mul | #div | #powInt(int);
+
+/// Unary operations checked on division algebras.
+///
+/// ## Variants
+/// - [#neg], [#conj], [#re], [#im], [#abs], [#normSq], [#inv].
+type AlgebraUnaryOp = #neg | #conj | #re | #im | #abs | #normSq | #inv;
+
+/// Reduction / fold form being checked for algebraic ordering laws.
+///
+/// ## Variants
+/// - [#unorderedReduce], [#orderedFoldL], [#orderedFoldR].
+type ReductionKind = #unorderedReduce | #orderedFoldL | #orderedFoldR;
+
+/// Binary combiner operator used in a reduction or fold.
+///
+/// ## Variants
+/// - [#add], [#mul].
+type ReductionOp = #add | #mul;
+
+/// Static ordering and parallelization verdict for a reduction over a division algebra.
+///
+/// ## Variants
+/// - [#commutativeAssociative], [#orderedAssociativeReadsLevelOrder], [#sequentialFoldOnly].
+type ReductionDecision = #commutativeAssociative | #orderedAssociativeReadsLevelOrder | #sequentialFoldOnly;

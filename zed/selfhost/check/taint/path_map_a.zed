@@ -1,0 +1,407 @@
+//! `O(1)` amortized path-keyed value-flow maps (`[SymId] -> [T]`) with deterministic insertion order,
+//! first-symbol bucket indexing, excluded-path algebra, and iterative `FlowWork` scheduling.
+//!
+//! Mirrors: crates/zed-check/src/taint/path_map.rs
+
+import check.shared_s1.arr.{s1_int_to_str, s1_push_unique_int, s1_push_unique_str};
+
+import intern.interner.{SymId};
+
+/// Canonical string key encoding a symbol field path `[s0, s1, ...]` for `$O(1)` `Map` indexing.
+///
+/// ## Params
+/// - [path]: Sequence of field symbols.
+///
+/// ## Returns
+/// Deterministic injective string key.
+sym_path_key(path: [SymId]) -> Utf8String = loop i {
+  initial .out = "";
+  while i < path.len;
+  s = path[i] else #outOfBounds -> SymId(raw: 0);
+  seg = s1_int_to_str(s.raw);
+  out' = if i == 0 then seg else out ++ "." ++ seg;
+}.out;
+
+/// Structural equality of two `[SymId]` field paths.
+///
+/// ## Params
+/// - [a]: Left path.
+/// - [b]: Right path.
+///
+/// ## Returns
+/// `true` iff both paths have identical length and symbols.
+sym_path_eq(a: [SymId], b: [SymId]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .same = true;
+    while i < a.len && same;
+    sa = a[i] else #outOfBounds -> SymId(raw: 0);
+    sb = b[i] else #outOfBounds -> SymId(raw: 0);
+    if sa.raw != sb.raw {
+      same' = false;
+    };
+  }.same
+};
+
+/// Returns `true` iff [path] starts with [prefix].
+///
+/// ## Params
+/// - [path]: Full symbol path.
+/// - [prefix]: Prefix symbol path.
+///
+/// ## Returns
+/// `true` when [prefix] is a prefix of [path].
+sym_path_starts_with(path: [SymId], prefix: [SymId]) -> bool = if prefix.len > path.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < prefix.len && ok;
+    sa = path[i] else #outOfBounds -> SymId(raw: 0);
+    sb = prefix[i] else #outOfBounds -> SymId(raw: 0);
+    if sa.raw != sb.raw {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Slices the suffix of [path] starting at index [offset].
+///
+/// ## Params
+/// - [path]: Source path.
+/// - [offset]: Starting index.
+///
+/// ## Returns
+/// Suffix path `path[offset..]`.
+sym_path_tail(path: [SymId], offset: int) -> [SymId] = if offset >= path.len { [] } else {
+  path.slice(offset, path.len)
+};
+
+/// Returns `true` iff any path in [excluded] is a non-empty prefix of [path].
+///
+/// ## Params
+/// - [excluded]: Excluded prefix list.
+/// - [path]: Candidate path.
+///
+/// ## Returns
+/// `true` when [path] is covered by [excluded].
+path_is_excluded(excluded: [[SymId]], path: [SymId]) -> bool = loop i {
+  initial .hit = false;
+  while i < excluded.len && !hit;
+  ex = excluded[i] else #outOfBounds -> [];
+  if ex.len > 0 && sym_path_starts_with(path, ex) {
+    hit' = true;
+  };
+}.hit;
+
+/// Adds [path] into canonical prefix-reduced [dst] excluded-path list.
+///
+/// ## Params
+/// - [dst]: Existing excluded path list.
+/// - [path]: Newly overwritten path.
+///
+/// ## Returns
+/// Updated minimal excluded-path list.
+add_excluded_path(dst: [[SymId]], path: [SymId]) -> [[SymId]] = if path.len == 0
+  || path_is_excluded(dst, path) { dst } else {
+  kept = loop i {
+    initial .out: [[SymId]] = [];
+    while i < dst.len;
+    ex = dst[i] else #outOfBounds -> [];
+    if !sym_path_starts_with(ex, path) {
+      out' = out.push(ex);
+    };
+  }.out;
+  kept.push(path)
+};
+
+/// Projects [excluded] paths along field prefix [step], returning `#none` when [step] is covered.
+///
+/// ## Params
+/// - [excluded]: Base excluded paths.
+/// - [step]: Field projection step.
+///
+/// ## Returns
+/// Remaining relative excluded paths, or `#none` when [step] is overwritten.
+project_excluded_paths(excluded: [[SymId]], step: [SymId]) -> [[SymId]] | #none = if path_is_excluded(
+  excluded,
+  step,
+) { #none } else {
+  loop i {
+    initial .rem: [[SymId]] = [];
+    while i < excluded.len;
+    ex = excluded[i] else #outOfBounds -> [];
+    if ex.len > step.len && sym_path_starts_with(ex, step) {
+      rem' = add_excluded_path(rem, sym_path_tail(ex, step.len));
+    };
+  }.rem
+};
+
+/// Computes the canonical intersection of two excluded-path lists (used when merging two branches).
+///
+/// ## Params
+/// - [a]: First excluded list.
+/// - [b]: Second excluded list.
+///
+/// ## Returns
+/// Paths excluded along BOTH branches.
+intersect_excluded_paths(a: [[SymId]], b: [[SymId]]) -> [[SymId]] = if a.len == 0 || b.len == 0 { [] } else {
+  p1 = loop i {
+    initial .out: [[SymId]] = [];
+    while i < a.len;
+    e1 = a[i] else #outOfBounds -> [];
+    if path_is_excluded(b, e1) {
+      out' = add_excluded_path(out, e1);
+    };
+  }.out;
+  loop j {
+    initial .out = p1;
+    while j < b.len;
+    e2 = b[j] else #outOfBounds -> [];
+    if path_is_excluded(a, e2) {
+      out' = add_excluded_path(out, e2);
+    };
+  }.out
+};
+
+/// Structural equality of two excluded-path lists.
+///
+/// ## Params
+/// - [a]: Left list.
+/// - [b]: Right list.
+///
+/// ## Returns
+/// `true` when identical.
+excluded_paths_eq(a: [[SymId]], b: [[SymId]]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .same = true;
+    while i < a.len && same;
+    pa = a[i] else #outOfBounds -> [];
+    pb = b[i] else #outOfBounds -> [];
+    if !sym_path_eq(pa, pb) {
+      same' = false;
+    };
+  }.same
+};
+
+/// Merges [src] strings into [dst] without duplicates, returning `(next_dst, changed)`.
+///
+/// ## Params
+/// - [dst]: Existing deduplicated strings.
+/// - [src]: Incoming strings.
+///
+/// ## Returns
+/// `(next_dst, changed)` pair.
+merge_strings(dst: [Utf8String], src: [Utf8String]) -> ([Utf8String], bool) {
+  before = dst.len;
+  next = loop i {
+    initial .acc = dst;
+    while i < src.len;
+    s = src[i] else #outOfBounds -> "";
+    acc' = s1_push_unique_str(acc, s);
+  }.acc;
+  (next, next.len != before)
+}
+
+/// Merges [src] integers into [dst] without duplicates, returning `(next_dst, changed)`.
+///
+/// ## Params
+/// - [dst]: Existing deduplicated ints.
+/// - [src]: Incoming ints.
+///
+/// ## Returns
+/// `(next_dst, changed)` pair.
+merge_ints(dst: [int], src: [int]) -> ([int], bool) {
+  before = dst.len;
+  next = loop i {
+    initial .acc = dst;
+    while i < src.len;
+    v = src[i] else #outOfBounds -> 0;
+    acc' = s1_push_unique_int(acc, v);
+  }.acc;
+  (next, next.len != before)
+}
+
+/// Entry in an indexed string-valued path map.
+///
+/// ## Fields
+/// - [path]: Field symbol path.
+/// - [vals]: Deduplicated sink names.
+struct PathStrEntry { path: [SymId], vals: [Utf8String] }
+
+/// Deterministic insertion-ordered map `[SymId] -> [Utf8String]` with `$O(1)` key & first-symbol lookup.
+///
+/// ## Fields
+/// - [entries]: Insertion-ordered entries.
+/// - [index]: Map from `sym_path_key(path)` to slot index.
+/// - [by_first]: Map from `path[0].raw` to matching slot indices.
+struct PathStrMap { entries: [PathStrEntry], index: Map(Utf8String, int), by_first: Map(int, [int]) }
+
+/// Empty [PathStrMap].
+///
+/// ## Returns
+/// Empty `PathStrMap`.
+path_str_map_empty() -> PathStrMap = PathStrMap(entries: [], index: Map(), by_first: Map());
+
+/// Looks up sink names at exact [path] in `$O(1)`.
+///
+/// ## Params
+/// - [m]: String path map.
+/// - [path]: Target path.
+///
+/// ## Returns
+/// Value slice or `#none`.
+path_str_map_get(m: PathStrMap, path: [SymId]) -> [Utf8String] | #none = match m.index.get(
+  sym_path_key(path),
+) {
+  #notFound -> #none,
+  slot -> (m.entries[slot] else #outOfBounds -> PathStrEntry(path: [], vals: [])).vals,
+};
+
+/// Merges `(path, vals)` into [m] in `$O(1)` amortized time, returning `(next_m, changed)`.
+///
+/// ## Params
+/// - [m]: String path map.
+/// - [path]: Target path.
+/// - [vals]: Incoming strings.
+///
+/// ## Returns
+/// `(next_m, changed)` pair.
+path_str_map_merge_one(m: PathStrMap, path: [SymId], vals: [Utf8String]) -> (PathStrMap, bool) = if vals.len
+  == 0 { (m, false) } else {
+  k = sym_path_key(path);
+  match m.index.get(k) {
+    #notFound -> {
+      (dedup, _) = merge_strings([], vals);
+      slot = m.entries.len;
+      bf = if path.len > 0 {
+        f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
+        prev: [int] = m.by_first.get(f0) else #notFound -> [];
+        m.by_first.set(f0, prev.push(slot))
+      } else { m.by_first };
+      (
+        PathStrMap(
+          entries: m.entries.push(PathStrEntry(path:, vals: dedup)),
+          index: m.index.set(k, slot),
+          by_first: bf,
+        ),
+        true,
+      )
+    },
+    slot -> {
+      ent = m.entries[slot] else #outOfBounds -> PathStrEntry(path:, vals: []);
+      (merged, chg) = merge_strings(ent.vals, vals);
+      if !chg { (m, false) } else {
+        ents = if slot >= 0 && slot < m.entries.len {
+          m.entries.set(slot, ent with { vals = merged }) else #outOfBounds -> []
+        } else { m.entries };
+        (m with { entries = ents }, true)
+      }
+    },
+  }
+};
+
+/// Merges all entries from [src] into [dst], returning `(next_dst, changed)`.
+///
+/// ## Params
+/// - [dst]: Destination map.
+/// - [src]: Source map.
+///
+/// ## Returns
+/// `(next_dst, changed)` pair.
+path_str_map_merge(dst: PathStrMap, src: PathStrMap) -> (PathStrMap, bool) {
+  res = loop i {
+    initial .cur = dst;
+    initial .chg = false;
+    while i < src.entries.len;
+    e = src.entries[i] else #outOfBounds -> PathStrEntry(path: [], vals: []);
+    (n, c) = path_str_map_merge_one(cur, e.path, e.vals);
+    cur' = n;
+    chg' = chg || c;
+  };
+  (res.cur, res.chg)
+}
+
+/// Projects entries of [src] along [path] into `(direct_out, sub_out)`.
+///
+/// ## Params
+/// - [src]: Source string path map.
+/// - [path]: Projection path.
+/// - [direct_out]: Existing direct strings.
+/// - [sub_out]: Existing sub-path map.
+///
+/// ## Returns
+/// `(next_direct, next_sub)` pair.
+project_str_entries_by_path(
+  src: PathStrMap,
+  path: [SymId],
+  direct_out: [Utf8String],
+  sub_out: PathStrMap,
+) -> ([Utf8String], PathStrMap) = if path.len == 0 { (direct_out, sub_out) } else {
+  f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
+  slots: [int] = src.by_first.get(f0) else #notFound -> [];
+  res = loop i {
+    initial .dir = direct_out;
+    initial .sub = sub_out;
+    while i < slots.len;
+    slot = slots[i] else #outOfBounds -> 0;
+    e = src.entries[slot] else #outOfBounds -> PathStrEntry(path: [], vals: []);
+    if sym_path_eq(e.path, path) {
+      (d2, _) = merge_strings(dir, e.vals);
+      dir' = d2;
+    } else if sym_path_starts_with(e.path, path) {
+      (s2, _) = path_str_map_merge_one(sub, sym_path_tail(e.path, path.len), e.vals);
+      sub' = s2;
+    };
+  };
+  (res.dir, res.sub)
+};
+
+/// Filters [m] removing any entry whose path is covered by [excluded].
+///
+/// ## Params
+/// - [m]: Source map.
+/// - [excluded]: Overwritten paths.
+///
+/// ## Returns
+/// Filtered `PathStrMap`.
+filter_str_map_excluded(m: PathStrMap, excluded: [[SymId]]) -> PathStrMap = loop i {
+  initial .out = path_str_map_empty();
+  while i < m.entries.len;
+  e = m.entries[i] else #outOfBounds -> PathStrEntry(path: [], vals: []);
+  if !path_is_excluded(excluded, e.path) {
+    (n, _) = path_str_map_merge_one(out, e.path, e.vals);
+    out' = n;
+  };
+}.out;
+
+/// Entry in an indexed integer-valued path map (callable node IDs).
+///
+/// ## Fields
+/// - [path]: Field symbol path.
+/// - [vals]: Deduplicated callable node IDs.
+struct PathIntEntry { path: [SymId], vals: [int] }
+
+/// Deterministic insertion-ordered map `[SymId] -> [int]` with `$O(1)` key & first-symbol lookup.
+///
+/// ## Fields
+/// - [entries]: Insertion-ordered entries.
+/// - [index]: Map from `sym_path_key(path)` to slot index.
+/// - [by_first]: Map from `path[0].raw` to matching slot indices.
+struct PathIntMap { entries: [PathIntEntry], index: Map(Utf8String, int), by_first: Map(int, [int]) }
+
+/// Empty [PathIntMap].
+///
+/// ## Returns
+/// Empty `PathIntMap`.
+path_int_map_empty() -> PathIntMap = PathIntMap(entries: [], index: Map(), by_first: Map());
+
+/// Looks up callable IDs at exact [path] in `$O(1)`.
+///
+/// ## Params
+/// - [m]: Int path map.
+/// - [path]: Target path.
+///
+/// ## Returns
+/// Value slice or `#none`.
+path_int_map_get(m: PathIntMap, path: [SymId]) -> [int] | #none = match m.index.get(sym_path_key(path)) {
+  #notFound -> #none,
+  slot -> (m.entries[slot] else #outOfBounds -> PathIntEntry(path: [], vals: [])).vals,
+};

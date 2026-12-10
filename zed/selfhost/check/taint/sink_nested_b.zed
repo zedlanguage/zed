@@ -1,0 +1,417 @@
+//! Strictly iterative path-based sink/callable value-flow evaluator across nested structs, records, `with`
+//! updates, lambdas, method/curried returns, and imported struct defaults (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/sink_nested.rs
+
+import check.shared_s1.struct_table.{supplied_struct_fields};
+
+import check.shared_s1.typed_ctx.{resolved_record_field_pun};
+
+import check.taint.field_flow.{flow_for_def_deps_in, resolve_method_nodes, try_direct_def_field_flow};
+
+import check.taint.field_flow_a.{FlowReadDeps};
+
+import check.taint.param_flow_a.{ExprFlowVal, expr_flow_val_empty};
+
+import check.taint.param_flow_b.{expr_flow_val_attach_under_path};
+
+import check.taint.path_map.{FlowWork};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_nested_a.{any_fn_has_param_ret_flows, flow_from_fn_returns, is_structured_value_expr};
+
+import check.taint.sink_val.{resolve_pun_def};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.expr.{ExprWith};
+
+import syntax.ast.expr_ops.{CallArg, FieldUpdate, RecordField};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Schedules call-argument visits for polymorphic flow instantiation.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [cnids]: Callee node IDs.
+/// - [receiver]: Optional receiver expression.
+/// - [args]: Call AST arguments.
+/// - [param_offset]: Receiver offset.
+/// - [work]: Flow worklist.
+/// - [pvals]: Precomputed pushed values pool.
+/// - [deps]: Optional dependency collector.
+///
+/// ## Returns
+/// `(next_work, next_pvals, next_deps)` triple.
+schedule_call_arg_visits(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  cnids: [int],
+  receiver: ExprId | #none,
+  args: [CallArg],
+  param_offset: int,
+  work: [FlowWork],
+  pvals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], FlowReadDeps | #none) {
+  has_recv = match receiver { #none -> false, _ -> true };
+  arg_count = args.len + (if has_recv then 1 else 0);
+  w0 = work.push(#finishCallArgs(call_eid, cnids, arg_count, param_offset));
+  step = loop i {
+    initial .w = w0;
+    initial .pv = pvals;
+    initial .dp = deps;
+    while i < args.len;
+    pos = args.len - 1 - i;
+    arg = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    (w2, pv2, d2) = match arg.value {
+      #none -> match resolve_pun_def(b.resolved, call_eid, pos, arg) {
+        #none -> (w.push(#pushVal(pv.len)), pv.push(expr_flow_val_empty()), dp),
+        d -> {
+          (fv, dx) = flow_for_def_deps_in(b, d, b.cur_eval_nid, dp);
+          (w.push(#pushVal(pv.len)), pv.push(fv), dx)
+        },
+      },
+      v -> (w.push(#visit(v)), pv, dp),
+    };
+    w' = w2;
+    pv' = pv2;
+    dp' = d2;
+  };
+  w_final = match receiver { #none -> step.w, r -> step.w.push(#visit(r)) };
+  (w_final, step.pv, step.dp)
+}
+
+/// Schedules struct constructor field flow visits.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [ctor_eid]: Constructor call expression.
+/// - [struct_decl]: Canonical struct `DeclId`.
+/// - [order]: Flattened field order.
+/// - [args]: Constructor call arguments.
+/// - [work]: Work stack.
+/// - [pvals]: Precomputed pushed values pool.
+/// - [deps]: Optional dependency tracker.
+///
+/// ## Returns
+/// `(next_work, next_pvals, next_deps)` triple.
+schedule_ctor_flow(
+  b: TaintBuilder,
+  ctor_eid: ExprId,
+  struct_decl: DeclId,
+  order: [SymId],
+  args: [CallArg],
+  work: [FlowWork],
+  pvals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], FlowReadDeps | #none) {
+  supplied = supplied_struct_fields(order, args);
+  omitted = loop i {
+    initial .om: [SymId] = [];
+    while i < order.len;
+    f = order[i] else #outOfBounds -> SymId(raw: 0);
+    if !supplied.contains(f.raw) {
+      om' = om.push(f);
+    };
+  }.om;
+  lbl_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < args.len;
+    a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    s' = match a.label { #none -> s, l -> s.insert(l.raw) };
+  }.s;
+  mapped = loop pos {
+    initial next_pos = 0;
+    initial .fields: [SymId] = [];
+    initial .srcs: [(ExprId | #none, int)] = [];
+    while pos < args.len;
+    arg = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    (fopt, np2) = match arg.label {
+      #none -> {
+        np = loop {
+          initial .p = next_pos;
+          while p < order.len && lbl_set.contains((order[p] else #outOfBounds -> SymId(raw: 0)).raw);
+          p' = p + 1;
+        }.p;
+        if np < order.len then (order[np] else #outOfBounds -> #none, np + 1) else (#none, np)
+      },
+      l -> (l, next_pos),
+    };
+    next_pos' = np2;
+    (f2, s2) = match fopt {
+      #none -> (fields, srcs),
+      fname -> (fields.push(fname), srcs.push((arg.value, pos))),
+    };
+    fields' = f2;
+    srcs' = s2;
+  };
+  w0 = work.push(#finishCtor(struct_decl, mapped.fields, omitted));
+  run = loop i {
+    initial .w = w0;
+    initial .pv = pvals;
+    initial .dp = deps;
+    while i < mapped.srcs.len;
+    idx = mapped.srcs.len - 1 - i;
+    pair = mapped.srcs[idx] else #outOfBounds -> (#none, 0);
+    (w2, pv2, d2) = match pair[0] {
+      #none -> {
+        arg = args[pair[1]] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+        match resolve_pun_def(b.resolved, ctor_eid, pair[1], arg) {
+          #none -> (w.push(#pushVal(pv.len)), pv.push(expr_flow_val_empty()), dp),
+          d -> {
+            (fv, dx) = flow_for_def_deps_in(b, d, b.cur_eval_nid, dp);
+            (w.push(#pushVal(pv.len)), pv.push(fv), dx)
+          },
+        }
+      },
+      v -> (w.push(#visit(v)), pv, dp),
+    };
+    w' = w2;
+    pv' = pv2;
+    dp' = d2;
+  };
+  (run.w, run.pv, run.dp)
+}
+
+/// Evaluates expression value flow bottom-up iteratively with optional dependency recording.
+///
+/// Attaches [fields] slice values starting at [start] into a new [ExprFlowVal].
+///
+/// ## Params
+/// - [vals]: Value stack.
+/// - [start]: Start index in [vals].
+/// - [fields]: Field symbol names.
+///
+/// ## Returns
+/// Aggregated [ExprFlowVal].
+attach_flow_fields_slice(vals: [ExprFlowVal], start: int, fields: [SymId]) -> ExprFlowVal = loop i {
+  initial .acc = expr_flow_val_empty();
+  while i < fields.len;
+  f = fields[i] else #outOfBounds -> SymId(raw: 0);
+  acc' = expr_flow_val_attach_under_path(
+    acc,
+    [f],
+    vals[start + i] else #outOfBounds -> expr_flow_val_empty(),
+  );
+}.acc;
+
+/// Schedules `#with` update expressions onto [work] in `visit_flow_expr`.
+///
+/// ## Params
+/// - [w]: With expression node.
+/// - [work]: Work stack.
+///
+/// ## Returns
+/// Extended work stack.
+schedule_with_flow(w: ExprWith, work: [FlowWork]) -> [FlowWork] {
+  def_fu = FieldUpdate(path: [], value: 0, span: span_synthetic());
+  paths = loop i {
+    initial .ps: [[SymId]] = [];
+    while i < w.updates.len;
+    ps' = ps.push((w.updates[i] else #outOfBounds -> def_fu).path);
+  }.ps;
+  w1 = loop j {
+    initial .acc = work.push(#finishWith(paths));
+    while j < w.updates.len;
+    acc' = acc.push(#visit((w.updates[w.updates.len - 1 - j] else #outOfBounds -> def_fu).value));
+  }.acc;
+  w1.push(#visit(w.base))
+}
+
+/// Handles method/mutMethod flow visits.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Call expression.
+/// - [recv]: Receiver expression.
+/// - [method]: Method symbol.
+/// - [args]: Method call arguments.
+/// - [work]: Work stack.
+/// - [vals]: Value stack.
+/// - [pvals]: Pushed values pool.
+/// - [deps]: Optional dependency tracker.
+///
+/// ## Returns
+/// Updated stacks tuple.
+visit_flow_method_call(
+  b: TaintBuilder,
+  eid: ExprId,
+  recv: ExprId,
+  method: SymId,
+  args: [CallArg],
+  work: [FlowWork],
+  vals: [ExprFlowVal],
+  pvals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) {
+  cnids = resolve_method_nodes(b, eid, method, []);
+  d1: FlowReadDeps | #none = match deps { #none -> #none, dd -> dd with { fns = dd.fns.concat(cnids) } };
+  if any_fn_has_param_ret_flows(b, cnids) {
+    (w2, pv2, d2) = schedule_call_arg_visits(b, eid, cnids, recv, args, 1, work, pvals, d1);
+    (w2, vals, pv2, d2)
+  } else { (work, vals.push(flow_from_fn_returns(b, cnids)), pvals, d1) }
+}
+
+/// Handles field/safeField flow visits with `$O(|matching|)` direct-def fast path.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [recv]: Receiver expression.
+/// - [field]: Field symbol.
+/// - [cur_fn_nid]: Optional enclosing owner.
+/// - [work]: Work stack.
+/// - [vals]: Value stack.
+/// - [pvals]: Pushed values pool.
+/// - [deps]: Optional dependency tracker.
+///
+/// ## Returns
+/// Updated stacks tuple.
+visit_flow_field_read(
+  b: TaintBuilder,
+  recv: ExprId,
+  field: SymId,
+  cur_fn_nid: int | #none,
+  work: [FlowWork],
+  vals: [ExprFlowVal],
+  pvals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) {
+  (dir_opt, d2) = try_direct_def_field_flow(b, recv, field, cur_fn_nid, deps);
+  match dir_opt {
+    #none -> {
+      allow_fb = !is_structured_value_expr(b, recv);
+      (work.push(#finishField(field, allow_fb)).push(#visit(recv)), vals, pvals, d2)
+    },
+    direct -> (work, vals.push(direct), pvals, d2),
+  }
+}
+
+/// Schedules record literal field visits.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [rec_eid]: Record expression handle.
+/// - [fields]: Record fields.
+/// - [work]: Work stack.
+/// - [vals]: Value stack.
+/// - [pvals]: Pushed values pool.
+/// - [deps]: Optional dependency tracker.
+///
+/// ## Returns
+/// Updated stacks tuple.
+schedule_record_flow(
+  b: TaintBuilder,
+  rec_eid: ExprId,
+  fields: [RecordField],
+  work: [FlowWork],
+  vals: [ExprFlowVal],
+  pvals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) {
+  names = loop i {
+    initial .ns: [SymId] = [];
+    while i < fields.len;
+    rf = fields[i]
+      else #outOfBounds -> RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    ns' = ns.push(rf.name);
+  }.ns;
+  run = loop i {
+    initial .w = work.push(#finishRecord(names));
+    initial .pv = pvals;
+    initial .dp = deps;
+    while i < fields.len;
+    pos = fields.len - 1 - i;
+    rf = fields[pos]
+      else #outOfBounds -> RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    (w2, pv2, d2) = match rf.value {
+      #none -> match resolved_record_field_pun(b.resolved, rec_eid, pos) {
+        #resSingle(d) -> {
+          (fv, dx) = flow_for_def_deps_in(b, d, b.cur_eval_nid, dp);
+          (w.push(#pushVal(pv.len)), pv.push(fv), dx)
+        },
+        _ -> (w.push(#pushVal(pv.len)), pv.push(expr_flow_val_empty()), dp),
+      },
+      v -> (w.push(#visit(v)), pv, dp),
+    };
+    w' = w2;
+    pv' = pv2;
+    dp' = d2;
+  };
+  (run.w, vals, run.pv, run.dp)
+}
+
+/// Schedules fields and roots for Form-2 blocks and loops.
+///
+/// ## Params
+/// - [fields]: Exposed field pairs.
+/// - [roots]: Return/tail expressions.
+/// - [work]: Work stack.
+/// - [vals]: Value stack.
+/// - [pvals]: Pushed values pool.
+/// - [deps]: Optional dependency tracker.
+///
+/// ## Returns
+/// Updated stacks tuple.
+schedule_fields_and_roots(
+  fields: [(SymId, ExprId)],
+  roots: [ExprId],
+  work: [FlowWork],
+  vals: [ExprFlowVal],
+  pvals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) = if fields.len == 0 && roots.len == 0 {
+  (work, vals.push(expr_flow_val_empty()), pvals, deps)
+} else {
+  names = loop i {
+    initial .ns: [SymId] = [];
+    while i < fields.len;
+    p = fields[i] else #outOfBounds -> (SymId(raw: 0), 0);
+    ns' = ns.push(p[0]);
+  }.ns;
+  w1 = loop j {
+    initial .w = work.push(#finishFieldsAndRoots(names, roots.len));
+    while j < roots.len;
+    w' = w.push(#visit(roots[roots.len - 1 - j] else #outOfBounds -> 0));
+  }.w;
+  w2 = loop k {
+    initial .w = w1;
+    while k < fields.len;
+    p = fields[fields.len - 1 - k] else #outOfBounds -> (SymId(raw: 0), 0);
+    w' = w.push(#visit(p[1]));
+  }.w;
+  (w2, vals, pvals, deps)
+};
+
+/// Schedules merged child visits for compound expressions.
+///
+/// ## Params
+/// - [kids]: Child expression handles.
+/// - [work]: Work stack.
+/// - [vals]: Value stack.
+/// - [pvals]: Pushed values pool.
+/// - [deps]: Optional dependency tracker.
+///
+/// ## Returns
+/// Updated stacks tuple.
+schedule_merged_kids(
+  kids: [ExprId],
+  work: [FlowWork],
+  vals: [ExprFlowVal],
+  pvals: [ExprFlowVal],
+  deps: FlowReadDeps | #none,
+) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) = if kids.len == 0 {
+  (work, vals.push(expr_flow_val_empty()), pvals, deps)
+} else if kids.len == 1 { (work.push(#visit(kids[0] else #outOfBounds -> 0)), vals, pvals, deps) } else {
+  w1 = loop i {
+    initial .w = work.push(#merge(kids.len));
+    while i < kids.len;
+    w' = w.push(#visit(kids[kids.len - 1 - i] else #outOfBounds -> 0));
+  }.w;
+  (w1, vals, pvals, deps)
+};

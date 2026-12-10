@@ -1,0 +1,432 @@
+//! Arena-indexed immutable closure capture environments (`EnvId`, `SlotSetId`, `ClosureBinding`, lazy
+//! `SubstClosureEnv`, `PathClosureEnv`, `ClosureEnvArena`) with strictly iterative post-order DAG projection,
+//! exclusion filtering, and `$O(1)` handle sharing.
+//!
+//! Mirrors: crates/zed-check/src/taint/env_arena.rs
+
+import check.taint.env_arena_a.{
+  ClosureBinding,
+  ClosureEnvArena,
+  EnvId,
+  PathBindingEntry,
+  PathBindingMap,
+  PathClosureEnv,
+  SubstClosureEnv,
+  arena_alloc_env,
+  arena_get_env,
+  arena_make_binding,
+  env_id_empty,
+  env_id_is_empty,
+  merge_one_binding,
+  path_binding_map_empty,
+  path_closure_env_is_empty,
+  slot_set_id_empty,
+};
+
+import check.taint.path_map_a.{sym_path_eq, sym_path_key, sym_path_starts_with, sym_path_tail};
+
+import intern.interner.{SymId};
+
+/// Merges `(path, bindings)` into [m], returning `(next_arena, next_m, changed)`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [m]: Binding path map.
+/// - [path]: Field path.
+/// - [bs]: Incoming bindings.
+///
+/// ## Returns
+/// `(next_arena, next_m, changed)` triple.
+path_binding_map_merge_one(
+  arena: ClosureEnvArena,
+  m: PathBindingMap,
+  path: [SymId],
+  bs: [ClosureBinding],
+) -> (ClosureEnvArena, PathBindingMap, bool) = if bs.len == 0 { (arena, m, false) } else {
+  k = sym_path_key(path);
+  match m.index.get(k) {
+    #notFound -> {
+      res = loop i {
+        initial .ar = arena;
+        initial .acc: [ClosureBinding] = [];
+        while i < bs.len;
+        b = bs[i]
+          else #outOfBounds -> ClosureBinding(owner: -1, slots: slot_set_id_empty(), has_params: false);
+        (ar2, acc2, _) = merge_one_binding(ar, acc, b);
+        ar' = ar2;
+        acc' = acc2;
+      };
+      slot = m.entries.len;
+      bf = if path.len > 0 {
+        f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
+        prev: [int] = m.by_first.get(f0) else #notFound -> [];
+        m.by_first.set(f0, prev.push(slot))
+      } else { m.by_first };
+      (
+        res.ar,
+        PathBindingMap(
+          entries: m.entries.push(PathBindingEntry(path:, bindings: res.acc)),
+          index: m.index.set(k, slot),
+          by_first: bf,
+        ),
+        true,
+      )
+    },
+    slot -> {
+      ent = m.entries[slot] else #outOfBounds -> PathBindingEntry(path:, bindings: []);
+      res = loop i {
+        initial .ar = arena;
+        initial .acc = ent.bindings;
+        initial .chg = false;
+        while i < bs.len;
+        b = bs[i]
+          else #outOfBounds -> ClosureBinding(owner: -1, slots: slot_set_id_empty(), has_params: false);
+        (ar2, acc2, c) = merge_one_binding(ar, acc, b);
+        ar' = ar2;
+        acc' = acc2;
+        chg' = chg || c;
+      };
+      if !res.chg { (res.ar, m, false) } else {
+        ents = if slot < m.entries.len {
+          m.entries.set(slot, ent with { bindings = res.acc }) else #outOfBounds -> []
+        } else { m.entries };
+        (res.ar, m with { entries = ents }, true)
+      }
+    },
+  }
+};
+
+/// Merges [other] into [dst] [PathClosureEnv], returning `(next_arena, next_dst, changed)`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [dst]: Base environment.
+/// - [other]: Incoming environment.
+///
+/// ## Returns
+/// `(next_arena, next_dst, changed)` triple.
+path_closure_env_merge(arena: ClosureEnvArena, dst: PathClosureEnv, other: PathClosureEnv) -> (
+  ClosureEnvArena,
+  PathClosureEnv,
+  bool,
+) = if path_closure_env_is_empty(other) { (arena, dst, false) } else {
+  d_step = loop i {
+    initial .ar = arena;
+    initial .dir = dst.direct;
+    initial .chg = false;
+    while i < other.direct.len;
+    b = other.direct[i]
+      else #outOfBounds -> ClosureBinding(owner: -1, slots: slot_set_id_empty(), has_params: false);
+    (ar2, dir2, c) = merge_one_binding(ar, dir, b);
+    ar' = ar2;
+    dir' = dir2;
+    chg' = chg || c;
+  };
+  f_step = loop j {
+    initial .ar = d_step.ar;
+    initial .fs = dst.fields;
+    initial .chg = d_step.chg;
+    while j < other.fields.entries.len;
+    e = other.fields.entries[j] else #outOfBounds -> PathBindingEntry(path: [], bindings: []);
+    (ar2, fs2, c) = path_binding_map_merge_one(ar, fs, e.path, e.bindings);
+    ar' = ar2;
+    fs' = fs2;
+    chg' = chg || c;
+  };
+  s_step = loop k {
+    initial .ss = dst.substs;
+    initial .chg = f_step.chg;
+    while k < other.substs.len;
+    sc = other.substs[k]
+      else #outOfBounds -> SubstClosureEnv(inner: env_id_empty(), args: slot_set_id_empty());
+    exists = loop m {
+      initial .found = false;
+      while m < ss.len && !found;
+      e = ss[m] else #outOfBounds -> SubstClosureEnv(inner: env_id_empty(), args: slot_set_id_empty());
+      if e.inner.raw == sc.inner.raw && e.args.raw == sc.args.raw {
+        found' = true;
+      };
+    }.found;
+    if !exists {
+      ss' = ss.push(sc);
+      chg' = true;
+    };
+  };
+  out = PathClosureEnv(
+    direct: d_step.dir,
+    fields: f_step.fs,
+    substs: s_step.ss,
+    has_params: dst.has_params || other.has_params,
+  );
+  (f_step.ar, out, s_step.chg)
+};
+
+/// Merges two arena handles [a] and [b], returning `(next_arena, merged_id)`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [a]: First environment handle.
+/// - [b]: Second environment handle.
+///
+/// ## Returns
+/// `(next_arena, EnvId)` pair.
+arena_merge_ids(arena: ClosureEnvArena, a: EnvId, b: EnvId) -> (ClosureEnvArena, EnvId) = if env_id_is_empty(
+  a,
+) { (arena, b) } else if env_id_is_empty(b) || a.raw == b.raw { (arena, a) } else {
+  ea = arena_get_env(arena, a);
+  eb = arena_get_env(arena, b);
+  (a2, merged, chg) = path_closure_env_merge(arena, ea, eb);
+  if !chg { (a2, a) } else { arena_alloc_env(a2, merged) }
+};
+
+/// Merges [src] into optional handle [dst], returning `(next_arena, next_dst)`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [dst]: Existing optional handle.
+/// - [src]: Incoming handle.
+///
+/// ## Returns
+/// `(next_arena, EnvId | #none)` pair.
+arena_merge_opt(arena: ClosureEnvArena, dst: EnvId | #none, src: EnvId) -> (
+  ClosureEnvArena,
+  EnvId | #none,
+) = if env_id_is_empty(src) { (arena, dst) } else {
+  match dst {
+    #none -> (arena, src),
+    existing -> {
+      (a2, m) = arena_merge_ids(arena, existing, src);
+      (a2, if env_id_is_empty(m) then #none else m)
+    },
+  }
+};
+
+/// Collects topological post-order of lazy substitution DAG rooted at [root].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [root]: Root handle.
+///
+/// ## Returns
+/// Post-order `[EnvId]` array.
+collect_subst_postorder(arena: ClosureEnvArena, root: EnvId) -> [EnvId] = loop {
+  initial stack: [(EnvId, bool)] = [(root, false)];
+  initial seen: Set(int) = Set();
+  initial .order: [EnvId] = [];
+  while stack.len > 0;
+  top = stack[stack.len - 1] else #outOfBounds -> (env_id_empty(), true);
+  rest = stack.slice(0, stack.len - 1);
+  id = top[0];
+  ready = top[1];
+  if ready {
+    order' = order.push(id);
+    stack' = rest;
+  } else if env_id_is_empty(id) || seen.contains(id.raw) {
+    stack' = rest;
+  } else {
+    seen' = seen.insert(id.raw);
+    env = arena_get_env(arena, id);
+    w1 = rest.push((id, true));
+    w2 = loop i {
+      initial .acc = w1;
+      while i < env.substs.len;
+      sc = env.substs[i]
+        else #outOfBounds -> SubstClosureEnv(inner: env_id_empty(), args: slot_set_id_empty());
+      if !env_id_is_empty(sc.inner) && !seen.contains(sc.inner.raw) {
+        acc' = acc.push((sc.inner, false));
+      };
+    }.acc;
+    stack' = w2;
+  };
+}.order;
+
+/// Prefixes one node [env_id] under [prefix] using optional substitution [memo].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [env_id]: Node handle.
+/// - [prefix]: Prefix symbol path.
+/// - [memo]: Already-prefixed child handles.
+///
+/// ## Returns
+/// `(next_arena, EnvId)` pair.
+local prefix_one(arena: ClosureEnvArena, env_id: EnvId, prefix: [SymId], memo: Map(int, EnvId)) -> (
+  ClosureEnvArena,
+  EnvId,
+) {
+  snap = arena_get_env(arena, env_id);
+  (a1, fs0, _) = path_binding_map_merge_one(arena, path_binding_map_empty(), prefix, snap.direct);
+  def_pbe: PathBindingEntry = PathBindingEntry(path: [], bindings: []);
+  f_step = loop i {
+    initial .ar = a1;
+    initial .fs = fs0;
+    while i < snap.fields.entries.len;
+    e = snap.fields.entries[i] else #outOfBounds -> def_pbe;
+    (ar2, fs2, _) = path_binding_map_merge_one(ar, fs, prefix.concat(e.path), e.bindings);
+    ar' = ar2;
+    fs' = fs2;
+  };
+  ss = loop j {
+    initial .out: [SubstClosureEnv] = [];
+    while j < snap.substs.len;
+    sc = snap.substs[j]
+      else #outOfBounds -> SubstClosureEnv(inner: env_id_empty(), args: slot_set_id_empty());
+    inner_id = memo.get(sc.inner.raw) else #notFound -> env_id_empty();
+    if !env_id_is_empty(inner_id) {
+      out' = out.push(SubstClosureEnv(inner: inner_id, args: sc.args));
+    };
+  }.out;
+  arena_alloc_env(
+    f_step.ar,
+    PathClosureEnv(direct: [], fields: f_step.fs, substs: ss, has_params: snap.has_params),
+  )
+}
+
+/// Iteratively prefixes all bindings in [root] under [prefix] across any lazy substitution DAG.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [root]: Root environment handle.
+/// - [prefix]: Prefix symbol path.
+///
+/// ## Returns
+/// `(next_arena, EnvId)` pair.
+arena_prefix_env(arena: ClosureEnvArena, root: EnvId, prefix: [SymId]) -> (
+  ClosureEnvArena,
+  EnvId,
+) = if env_id_is_empty(root) || prefix.len == 0 { (arena, root) } else {
+  order = collect_subst_postorder(arena, root);
+  run = loop i {
+    initial .ar = arena;
+    initial .memo: Map(int, EnvId) = Map();
+    while i < order.len;
+    id = order[i] else #outOfBounds -> env_id_empty();
+    (ar2, res) = prefix_one(ar, id, prefix, memo);
+    ar' = ar2;
+    memo' = memo.set(id.raw, res);
+  };
+  (run.ar, run.memo.get(root.raw) else #notFound -> env_id_empty())
+};
+
+/// Attaches [child_id] under [prefix] inside [dst] [PathClosureEnv].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [dst]: Destination environment.
+/// - [prefix]: Field path prefix.
+/// - [child_id]: Child environment handle.
+///
+/// ## Returns
+/// `(next_arena, next_dst, changed)` triple.
+path_closure_env_attach_under_path(
+  arena: ClosureEnvArena,
+  dst: PathClosureEnv,
+  prefix: [SymId],
+  child_id: EnvId,
+) -> (ClosureEnvArena, PathClosureEnv, bool) = if env_id_is_empty(child_id) { (arena, dst, false) } else {
+  (a1, prefixed) = arena_prefix_env(arena, child_id, prefix);
+  if env_id_is_empty(prefixed) { (a1, dst, false) } else {
+    path_closure_env_merge(a1, dst, arena_get_env(a1, prefixed))
+  }
+};
+
+/// Projects one node [env_id] along [path] using optional [memo].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [env_id]: Node handle.
+/// - [path]: Non-empty field path.
+/// - [memo]: Already-projected child handles.
+///
+/// ## Returns
+/// `(next_arena, EnvId)` pair.
+local project_one(arena: ClosureEnvArena, env_id: EnvId, path: [SymId], memo: Map(int, EnvId)) -> (
+  ClosureEnvArena,
+  EnvId,
+) {
+  snap = arena_get_env(arena, env_id);
+  f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
+  slots: [int] = snap.fields.by_first.get(f0) else #notFound -> [];
+  def_pbe: PathBindingEntry = PathBindingEntry(path: [], bindings: []);
+  step = loop i {
+    initial .ar = arena;
+    initial .dir: [ClosureBinding] = [];
+    initial .fs = path_binding_map_empty();
+    initial .hp = false;
+    while i < slots.len;
+    slot = slots[i] else #outOfBounds -> 0;
+    e = snap.fields.entries[slot] else #outOfBounds -> def_pbe;
+    if sym_path_eq(e.path, path) {
+      sub = loop k {
+        initial .a = ar;
+        initial .d = dir;
+        initial .p = hp;
+        while k < e.bindings.len;
+        b = e.bindings[k]
+          else #outOfBounds -> ClosureBinding(owner: -1, slots: slot_set_id_empty(), has_params: false);
+        (a2, d2, _) = merge_one_binding(a, d, b);
+        a' = a2;
+        d' = d2;
+        p' = p || b.has_params;
+      };
+      ar' = sub.a;
+      dir' = sub.d;
+      hp' = sub.p;
+    } else if sym_path_starts_with(e.path, path) {
+      any_hp = loop k {
+        initial .p = hp;
+        while k < e.bindings.len;
+        b = e.bindings[k]
+          else #outOfBounds -> ClosureBinding(owner: -1, slots: slot_set_id_empty(), has_params: false);
+        p' = p || b.has_params;
+      }.p;
+      (a2, fs2, _) = path_binding_map_merge_one(ar, fs, sym_path_tail(e.path, path.len), e.bindings);
+      ar' = a2;
+      fs' = fs2;
+      hp' = any_hp;
+    };
+  };
+  s_step = loop j {
+    initial .ss: [SubstClosureEnv] = [];
+    initial .hp = step.hp;
+    while j < snap.substs.len;
+    sc = snap.substs[j]
+      else #outOfBounds -> SubstClosureEnv(inner: env_id_empty(), args: slot_set_id_empty());
+    sub_proj = memo.get(sc.inner.raw) else #notFound -> env_id_empty();
+    if !env_id_is_empty(sub_proj) {
+      arg_hp = arena_make_binding(step.ar, 0, sc.args).has_params;
+      ss' = ss.push(SubstClosureEnv(inner: sub_proj, args: sc.args));
+      hp' = hp || arg_hp;
+    };
+  };
+  arena_alloc_env(
+    step.ar,
+    PathClosureEnv(direct: step.dir, fields: step.fs, substs: s_step.ss, has_params: s_step.hp),
+  )
+}
+
+/// Iteratively projects [root] along [path] in `$O(|\text{matching}|)$`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [root]: Root environment handle.
+/// - [path]: Field path.
+///
+/// ## Returns
+/// `(next_arena, EnvId)` pair.
+arena_project(arena: ClosureEnvArena, root: EnvId, path: [SymId]) -> (
+  ClosureEnvArena,
+  EnvId,
+) = if env_id_is_empty(root) || path.len == 0 { (arena, root) } else {
+  order = collect_subst_postorder(arena, root);
+  run = loop i {
+    initial .ar = arena;
+    initial .memo: Map(int, EnvId) = Map();
+    while i < order.len;
+    id = order[i] else #outOfBounds -> env_id_empty();
+    (ar2, res) = project_one(ar, id, path, memo);
+    ar' = ar2;
+    memo' = memo.set(id.raw, res);
+  };
+  (run.ar, run.memo.get(root.raw) else #notFound -> env_id_empty())
+};

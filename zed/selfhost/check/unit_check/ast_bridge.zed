@@ -1,0 +1,184 @@
+//! Surface Zed AST unit-facet bridge (`syntax.ast.AstArena`), auditing `with units(...)`,
+//! `with assumedUnits(...)`, `@units(...)`, and `@assumedUnits(...)` across every declaration, type,
+//! statement, and expression node (`§2.3`, `§4.2`, `§4.6`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/ast_bridge.rs
+
+import check.unit_check.ast_bridge_a.{
+  AstUnitCheckReport,
+  AstUnitWalker,
+  ast_unit_report_empty,
+  check_decl_annots,
+  check_expr_without,
+  check_type_facets_slice,
+  extract_single_str_arg,
+  record_decl_unit_pair,
+};
+
+import check.unit_check.ast_bridge_walk.{push_expr_children};
+
+import check.unit_check.ast_bridge_walk_a.{
+  AstWorkQueues,
+  ast_queues_is_empty,
+  push_decl_children,
+  push_type_children,
+};
+
+import check.unit_check.model_a.{UnitCheckEnv, e_unit_invalid_text};
+
+import diag.model.{diag_error};
+
+import domains.units.ext_intern as unit_it_m;
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_ty};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import types.arena.{ty_arena_new};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Processes one expression popped from `w.queues.exprs`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST string interner.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Updated [AstUnitWalker].
+local visit_ast_unit_expr(
+  w: AstUnitWalker,
+  ast: AstArena,
+  ast_it: AstInterner,
+  eid: ExprId,
+) -> AstUnitWalker = match arena_expr(ast, eid) {
+  #none -> w,
+  expr -> {
+    sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+    w2 = match expr {
+      #withFacet(wf) -> {
+        nm = match interner_resolve(ast_it, wf.facet) { #none -> "", s -> s };
+        if nm == "units" || nm == "assumedUnits" {
+          wa = w with { report = w.report with { checked_facets = w.report.checked_facets + 1 } };
+          match extract_single_str_arg(ast, wf.args, ast_it) {
+            #none -> wa with {
+              report = wa.report with {
+                diagnostics = wa.report.diagnostics.push(
+                  diag_error(
+                    e_unit_invalid_text(),
+                    sp,
+                    "`with " ++ nm ++ "(...)` requires a compile-time `UnitText` string",
+                  ),
+                ),
+              },
+            },
+            txt -> if nm == "units" { record_decl_unit_pair(wa, txt, #none, #valueExpr, sp) } else {
+              record_decl_unit_pair(wa, #none, txt, #valueExpr, sp)
+            },
+          }
+        } else { w }
+      },
+      #without(wo) -> check_expr_without(w, ast, ast_it, wo.base, wo.facet, wo.args, sp),
+      _ -> w,
+    };
+    w2 with { queues = push_expr_children(expr, ast, w2.queues) }
+  },
+};
+
+/// Audits every `with units(...)`, `with assumedUnits(...)`, `@units(...)`, and `@assumedUnits(...)` clause
+/// across a parsed `AstArena` (`§2.3`, `§4.2`, `§4.6`) using strictly iterative queues (`O(|AST|)`).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [ast_it]: AST string interner.
+/// - [unit_it]: Domains unit interner.
+///
+/// ## Returns
+/// Triple `(updated_env, updated_unit_it, AstUnitCheckReport)`.
+check_ast_unit_annotations(
+  env: UnitCheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  ast_it: AstInterner,
+  unit_it: UnitInterner,
+) -> (UnitCheckEnv, UnitInterner, AstUnitCheckReport) {
+  init_decls = loop {
+    initial i = top_decls.len - 1;
+    initial .out: [DeclId] = [];
+    while i >= 0;
+    out' = out.push(top_decls[i] else #outOfBounds -> 0);
+    i' = i - 1;
+  }.out;
+  ty_arena = ty_arena_new();
+  init_w = AstUnitWalker(
+    env:,
+    unit_it:,
+    report: ast_unit_report_empty(),
+    queues: AstWorkQueues(decls: init_decls, types: [], exprs: []),
+  );
+  done = loop {
+    initial .w = init_w;
+    while !ast_queues_is_empty(w.queues);
+    w' = if w.queues.decls.len > 0 {
+      match w.queues.decls.pop() {
+        #empty -> w,
+        pair -> {
+          w1 = w with { queues = w.queues with { decls = pair[0] } };
+          match arena_decl(ast, pair[1]) {
+            #none -> w1,
+            decl -> {
+              w2 = match decl {
+                #annotated(a) -> check_decl_annots(w1, ast, ast_it, a.annots, a.decl, ty_arena),
+                _ -> w1,
+              };
+              w2 with { queues = push_decl_children(decl, w2.queues) }
+            },
+          }
+        },
+      }
+    } else if w.queues.types.len > 0 {
+      match w.queues.types.pop() {
+        #empty -> w,
+        pair -> {
+          w1 = w with { queues = w.queues with { types = pair[0] } };
+          (tid, pos) = pair[1];
+          w2 = match arena_type_facets(ast, tid) {
+            #none -> w1,
+            fs -> check_type_facets_slice(w1, ast, ast_it, fs, pos),
+          };
+          match arena_ty(ast, tid) {
+            #none -> w2,
+            ty -> w2 with { queues = push_type_children(ty, w2.queues) },
+          }
+        },
+      }
+    } else {
+      match w.queues.exprs.pop() {
+        #empty -> w,
+        pair -> visit_ast_unit_expr(
+          w with { queues = w.queues with { exprs = pair[0] } },
+          ast,
+          ast_it,
+          pair[1],
+        ),
+      }
+    };
+  }.w;
+  (done.env, done.unit_it, done.report)
+}

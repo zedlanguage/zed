@@ -1,0 +1,412 @@
+//! Interprocedural HOF parameter-call dispatch, struct-constructor omitted-default evaluation,
+//! call/method/infix sink prechecks, and sink demand propagation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/hof_dispatch.rs
+
+import check.taint.closure_env_map.{ClosureEnvMap, ParamFnCall, cenv_merge_expr};
+
+import check.taint.dispatch_work.{apply_callee_outer_param_calls, dispatch_param_fn_call};
+
+import check.taint.dispatch_work_a.{DispatchCtx};
+
+import check.taint.env_arena_a.{EnvId, MappedArgSlot, SlotSetId, arena_alloc_env, path_closure_env_empty};
+
+import check.taint.env_arena_b.{path_closure_env_attach_under_path};
+
+import check.taint.hof_carry_a.{synth_hof_slots};
+
+import check.taint.hof_dispatch_a.{map_sink_demand_slots};
+
+import check.taint.lattice_a.{taint_set_clean, taint_set_le};
+
+import check.taint.param_flow.{make_param_sink_violation};
+
+import check.taint.param_mask.{
+  ParamMask,
+  param_mask_bits,
+  param_mask_contains,
+  param_mask_empty,
+  param_mask_is_empty,
+  param_mask_union,
+};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{CallableMeta, TaintSummary, sentinel_param_taint_info};
+
+import check.taint.sink_unresolved_a.{eval_omitted_param_default};
+
+import check.taint.sink_unresolved_b.{build_mapped_slots};
+
+import check.taint.sink_val.{record_sink_demand};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Reports a single demanding callee parameter slot if tainted.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callee node index.
+/// - [pidx]: Parameter index.
+/// - [tv]: Argument taint value.
+/// - [span]: Argument span.
+/// - [report]: `false` for lambdas (reported at inner sink).
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+local report_callee_sink_slot(
+  b: TaintBuilder,
+  nid: int,
+  pidx: int,
+  tv: TaintVal,
+  span: Span,
+  report: bool,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  b1 = record_sink_demand(b, tv);
+  actual = taint_val_effective(tv);
+  v1: [TaintViolation] | #none = match violations {
+    #none -> #none,
+    vs -> if report && !taint_set_le(actual, taint_set_clean()) {
+      meta = taint_builder_node(b1, nid);
+      pspan = if pidx >= 0 && pidx < meta.params.len {
+        (meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info()).span
+      } else { meta.span };
+      vs.push(make_param_sink_violation(meta.name, pidx, actual, span, pspan, b1.lattice))
+    } else { vs },
+  };
+  (b1, v1)
+}
+
+/// Checks callee parameter sink demands (including omitted parameter defaults) at a call site.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callee node index.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: Indirect by-index mode flag.
+/// - [recv_span]: Receiver span.
+/// - [call_span]: Call span.
+/// - [summaries]: Converged summaries.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, next_violations)` pair.
+apply_callee_sink_demands(
+  b: TaintBuilder,
+  nid: int,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  call_span: Span,
+  summaries: [TaintSummary],
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, [TaintViolation] | #none) {
+  mask0 = b.node_sink_pmask[nid] else #outOfBounds -> param_mask_empty();
+  meta = taint_builder_node(b, nid);
+  has_def_dem = loop i {
+    initial .h = false;
+    while i < meta.params.len && !h;
+    p = meta.params[i] else #outOfBounds -> sentinel_param_taint_info();
+    h' = match p.default_nid {
+      #none -> false,
+      dnid -> !param_mask_is_empty(b.node_sink_pmask[dnid] else #outOfBounds -> param_mask_empty()),
+    };
+  }.h;
+  if param_mask_is_empty(mask0) && !has_def_dem { (b, violations) } else {
+    pcount = meta.params.len;
+    s2 = map_sink_demand_slots(meta, args, arg_vals, param_offset, positional, recv_span, call_span);
+    s3 = loop pidx {
+      initial .sv = s2.sv;
+      initial .cm = mask0;
+      while pidx < pcount;
+      if !(s2.sup[pidx] else #outOfBounds -> true) {
+        p = meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+        (sv2, cm2) = match p.default_nid {
+          #none -> (sv, cm),
+          dnid -> {
+            dtv = eval_omitted_param_default(b, dnid, summaries, sv.slice(0, pidx));
+            svx = if pidx < sv.len then (sv.set(pidx, dtv) else #outOfBounds -> []) else sv;
+            (svx, param_mask_union(cm, b.node_sink_pmask[dnid] else #outOfBounds -> param_mask_empty()))
+          },
+        };
+        sv' = sv2;
+        cm' = cm2;
+      };
+    };
+    report = match meta.key { #lambdaKey(_) -> false, _ -> true };
+    bits = param_mask_bits(s3.cm);
+    p1 = loop i {
+      initial .cur = b;
+      initial .vs = violations;
+      while i < bits.len;
+      pidx = bits[i] else #outOfBounds -> -1;
+      if pidx >= 0 && pidx < pcount {
+        tv = s3.sv[pidx] else #outOfBounds -> taint_val_clean();
+        sp = s2.sp[pidx] else #outOfBounds -> call_span;
+        (c2, v2) = report_callee_sink_slot(cur, nid, pidx, tv, sp, report, vs);
+        cur' = c2;
+        vs' = v2;
+      };
+    };
+    p2 = loop j {
+      initial .cur = p1.cur;
+      initial .vs = p1.vs;
+      while j < s2.extra.len;
+      ex = s2.extra[j] else #outOfBounds -> (-1, taint_val_clean(), call_span);
+      if param_mask_contains(s3.cm, ex[0]) {
+        (c2, v2) = report_callee_sink_slot(cur, nid, ex[0], ex[1], ex[2], report, vs);
+        cur' = c2;
+        vs' = v2;
+      };
+    };
+    (p2.cur, p2.vs)
+  }
+}
+
+/// Dispatches parameter-function calls inside omitted parameter default bodies.
+///
+/// ## Params
+/// - [cur0]: Taint builder.
+/// - [meta]: Callee node metadata.
+/// - [supplied]: Supplied-parameter flags.
+/// - [slots]: Mapped call-site slot set.
+/// - [ret_mask]: Callee return-flow parameter mask.
+/// - [ctx]: Dispatch context.
+/// - [out0]: Accumulated return taint.
+/// - [vs0]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, return_taint, next_violations)` triple.
+local dispatch_omitted_default_fn_calls(
+  cur0: TaintBuilder,
+  meta: CallableMeta,
+  supplied: [bool],
+  slots: SlotSetId,
+  ret_mask: ParamMask,
+  ctx: DispatchCtx,
+  out0: TaintVal,
+  vs0: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  def_call: ParamFnCall = ParamFnCall(fn_param: 0, field_path: [], args: [], chained_args: []);
+  s2 = loop pidx {
+    initial .cur = cur0;
+    initial .out = out0;
+    initial .vs = vs0;
+    while pidx < meta.params.len;
+    is_sup = if pidx < supplied.len then (supplied[pidx] else #outOfBounds -> true) else true;
+    if !is_sup {
+      p = meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+      (c2, o2, v2) = match p.default_nid {
+        #none -> (cur, out, vs),
+        dnid -> {
+          dcalls: [ParamFnCall] = cur.node_param_fn_calls[dnid] else #outOfBounds -> [];
+          fr = param_mask_contains(ret_mask, pidx);
+          sub = loop k {
+            initial .cx = cur;
+            initial .ox = out;
+            initial .vx = vs;
+            while k < dcalls.len;
+            (cy, tv, vy) = dispatch_param_fn_call(
+              cx,
+              dcalls[k] else #outOfBounds -> def_call,
+              slots,
+              fr,
+              ctx,
+              vx,
+            );
+            cx' = cy;
+            ox' = taint_val_join(ox, tv);
+            vx' = vy;
+          };
+          (sub.cx, sub.ox, sub.vx)
+        },
+      };
+      cur' = c2;
+      out' = o2;
+      vs' = v2;
+    };
+  };
+  (s2.cur, s2.out, s2.vs)
+}
+
+/// Dispatches direct and omitted-default parameter-function calls on callee [callee_nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee_nid]: Callee node index.
+/// - [receiver_expr]: Optional receiver expression.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: Indirect by-index mode flag.
+/// - [recv_span]: Receiver span.
+/// - [ctx]: Dispatch context.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, return_taint, next_violations)` triple.
+apply_callee_param_fn_calls(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee_nid: int,
+  receiver_expr: ExprId | #none,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  ctx: DispatchCtx,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  calls: [ParamFnCall] = b.node_param_fn_calls[callee_nid] else #outOfBounds -> [];
+  meta = taint_builder_node(b, callee_nid);
+  has_def = loop i {
+    initial .h = false;
+    while i < meta.params.len && !h;
+    p = meta.params[i] else #outOfBounds -> sentinel_param_taint_info();
+    h' = match p.default_nid {
+      #none -> false,
+      dnid -> (b.node_param_fn_calls[dnid] else #outOfBounds -> []).len > 0,
+    };
+  }.h;
+  if calls.len == 0 && !has_def { (b, taint_val_clean(), violations) } else {
+    (b1, slots, supplied) = build_mapped_slots(
+      b,
+      callee_nid,
+      call_eid,
+      receiver_expr,
+      args,
+      arg_vals,
+      param_offset,
+      positional,
+      recv_span,
+      ctx.summaries,
+      ctx.closure_envs,
+    );
+    ret_mask = b1.node_ret_pmask[callee_nid] else #outOfBounds -> param_mask_empty();
+    def_call: ParamFnCall = ParamFnCall(fn_param: 0, field_path: [], args: [], chained_args: []);
+    s1 = loop i {
+      initial .cur = b1;
+      initial .out = taint_val_clean();
+      initial .vs = violations;
+      while i < calls.len;
+      call = calls[i] else #outOfBounds -> def_call;
+      (c2, tv, v2) = dispatch_param_fn_call(
+        cur,
+        call,
+        slots,
+        param_mask_contains(ret_mask, call.fn_param),
+        ctx,
+        vs,
+      );
+      cur' = c2;
+      out' = taint_val_join(out, tv);
+      vs' = v2;
+    };
+    if !has_def { (s1.cur, s1.out, s1.vs) } else {
+      dispatch_omitted_default_fn_calls(s1.cur, meta, supplied, slots, ret_mask, ctx, s1.out, s1.vs)
+    }
+  }
+}
+
+/// Dispatches captured outer calls for a collection HOF callback [nid] if present.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callback node index.
+/// - [mname]: Collection method name.
+/// - [arg_expr]: Optional callback expression.
+/// - [explicit_env]: Optional explicit closure env.
+/// - [arg_span]: Callback span.
+/// - [recv_val]: Receiver taint value.
+/// - [extra_val]: Extra/init argument taint value.
+/// - [ctx]: Dispatch context.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, outer_return_taint, next_violations)` triple.
+eval_hof_outer_calls_if_any(
+  b: TaintBuilder,
+  nid: int,
+  mname: Utf8String,
+  arg_expr: ExprId | #none,
+  explicit_env: EnvId | #none,
+  arg_span: Span,
+  recv_val: TaintVal,
+  extra_val: TaintVal,
+  ctx: DispatchCtx,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  ocalls = b.node_outer_param_fn_calls[nid] else #outOfBounds -> [];
+  if ocalls.len == 0 { (b, taint_val_clean(), violations) } else {
+    (ar2, synth) = synth_hof_slots(b.env_arena, mname, recv_val, extra_val, arg_span);
+    apply_callee_outer_param_calls(
+      b with { env_arena = ar2 },
+      nid,
+      arg_expr,
+      explicit_env,
+      synth,
+      arg_span,
+      ctx,
+      violations,
+    )
+  }
+}
+
+/// Builds the initial field closure environment on a struct constructor call [call_eid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Constructor call expression handle.
+/// - [order]: Struct field order.
+/// - [fslots0]: Mapped constructor field slots.
+/// - [closure_envs]: Active closure environment map.
+///
+/// ## Returns
+/// `(next_b, next_closure_envs)` pair.
+seed_struct_ctor_env(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  order: [SymId],
+  fslots0: Map(int, MappedArgSlot),
+  closure_envs: ClosureEnvMap,
+) -> (TaintBuilder, ClosureEnvMap) {
+  c_env = loop i {
+    initial .ar = b.env_arena;
+    initial .acc = path_closure_env_empty();
+    while i < order.len;
+    fn_sym = order[i] else #outOfBounds -> SymId(raw: 0);
+    (a2, ac2) = match fslots0.get(fn_sym.raw) {
+      #notFound -> (ar, acc),
+      sl -> match sl.carried_env {
+        #none -> (ar, acc),
+        ce -> {
+          (ax, acx, _) = path_closure_env_attach_under_path(ar, acc, [fn_sym], ce);
+          (ax, acx)
+        },
+      },
+    };
+    ar' = a2;
+    acc' = ac2;
+  };
+  (ar1, ctor_env_id) = arena_alloc_env(c_env.ar, c_env.acc);
+  (ce0, ar2) = cenv_merge_expr(closure_envs, ar1, call_eid, ctor_env_id);
+  (b with { env_arena = ar2 }, ce0)
+}

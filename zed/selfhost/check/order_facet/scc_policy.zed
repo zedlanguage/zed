@@ -1,0 +1,292 @@
+//! `@nonblocking` contract verification and stamped `$O(V + E)` capability-policy witness reconstruction
+//! (`design/03-06 §6.7`, `design/04-04 §6.2`).
+//!
+//! Mirrors: crates/zed-check/src/order_facet/scc_policy.rs
+
+import check.order_facet.alias_resolve.{build_reverse_adj, reverse_bfs_witness, trace_next_hop_chain};
+
+import check.order_facet.alias_resolve_a.{
+  CapNodeMeta,
+  OrderCapBuilder,
+  OrderCapSummary,
+  cap_builder_node,
+  order_cap_summary_empty,
+  sentinel_cap_node_meta,
+};
+
+import check.order_facet.capability.{make_capability_violation};
+
+import check.order_facet.capability_a.{
+  CapabilityViolation,
+  capability_policy_allows,
+  sort_dedup_capabilities,
+};
+
+import check.order_facet.nonblocking.{
+  NonblockingViolation,
+  make_nonblocking_violation,
+  nonblocking_is_assumed,
+  nonblocking_is_blocking,
+};
+
+import ds.graph.{DiGraph};
+
+import resolve.manifest_model.{Capability, capability_display};
+
+import span.types.{Span, span_synthetic};
+
+/// Verifies every `@nonblocking` declaration against converged [summaries] with live BFS chains.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [graph]: Call graph.
+/// - [summaries]: Converged per-node summaries.
+///
+/// ## Returns
+/// Structured `[NonblockingViolation]` list.
+check_nonblocking_contracts(
+  b: OrderCapBuilder,
+  graph: DiGraph,
+  summaries: [OrderCapSummary],
+) -> [NonblockingViolation] {
+  violating = loop nid {
+    initial .out: [int] = [];
+    while nid < b.nodes.len;
+    meta = cap_builder_node(b, nid);
+    has_body = match meta.body { #none -> false, _ -> true };
+    if meta.declared_nonblocking && has_body {
+      st = (summaries[nid] else #outOfBounds -> order_cap_summary_empty()).nonblocking;
+      if nonblocking_is_blocking(st) || b.config.strict_nonblocking && nonblocking_is_assumed(st) {
+        out' = out.push(nid);
+      };
+    };
+  }.out;
+  if violating.len == 0 { [] } else {
+    rev = build_reverse_adj(graph, b.nodes.len);
+    seeds = loop k {
+      initial .ss: [(int, Span)] = [];
+      while k < b.direct_nb_sites.len;
+      st = b.direct_nb_sites[k] else #outOfBounds -> #nonblocking;
+      if nonblocking_is_blocking(st) || b.config.strict_nonblocking && nonblocking_is_assumed(st) {
+        ss' = ss.push((k, cap_builder_node(b, k).span));
+      };
+    }.ss;
+    (next_hop, _) = reverse_bfs_witness(rev, b.nodes.len, seeds);
+    loop i {
+      initial .out: [NonblockingViolation] = [];
+      while i < violating.len;
+      nid = violating[i] else #outOfBounds -> 0;
+      meta = cap_builder_node(b, nid);
+      chain = trace_next_hop_chain(nid, next_hop, b.nodes);
+      st = (summaries[nid] else #outOfBounds -> order_cap_summary_empty()).nonblocking;
+      out' = out.push(make_nonblocking_violation(meta.name, meta.span, chain, st));
+    }.out
+  }
+}
+
+/// Reusable stamped reverse-BFS workspace avoiding `$O(n)` zeroing per denied capability.
+///
+/// ## Fields
+/// - [stamp]: Per-node visit stamp.
+/// - [cur_stamp]: Active BFS stamp counter.
+/// - [next_hop]: Next-hop node index along shortest reverse path.
+/// - [spans]: Propagated source site spans.
+local struct StampedBfsScratch {
+  stamp: [int],
+  cur_stamp: int,
+  next_hop: [int | #none],
+  spans: [Span | #none],
+}
+
+/// Initializes a [StampedBfsScratch] of size [n].
+///
+/// ## Params
+/// - [n]: Node count.
+///
+/// ## Returns
+/// Initialized workspace.
+local stamped_bfs_new(n: int) -> StampedBfsScratch {
+  init = loop i {
+    initial .st: [int] = [];
+    initial .nh: [int | #none] = [];
+    initial .sp: [Span | #none] = [];
+    while i < n;
+    st' = st.push(0);
+    nh' = nh.push(#none);
+    sp' = sp.push(#none);
+  };
+  StampedBfsScratch(stamp: init.st, cur_stamp: 0, next_hop: init.nh, spans: init.sp)
+}
+
+/// Executes one stamped reverse BFS from [sources] over [rev].
+///
+/// ## Params
+/// - [bfs]: Reusable workspace.
+/// - [rev]: Reverse adjacency lists.
+/// - [sources]: `(node_idx, site_span)` seeds.
+///
+/// ## Returns
+/// Updated [StampedBfsScratch].
+local stamped_bfs_run(bfs: StampedBfsScratch, rev: [[int]], sources: [(int, Span)]) -> StampedBfsScratch {
+  mark = bfs.cur_stamp + 1;
+  n = bfs.stamp.len;
+  s0 = loop i {
+    initial .st = bfs.stamp;
+    initial .nh = bfs.next_hop;
+    initial .sp = bfs.spans;
+    initial .q: [int] = [];
+    while i < sources.len;
+    pr = sources[i] else #outOfBounds -> (-1, span_synthetic());
+    src = pr[0];
+    if src >= 0 && src < n && (st[src] else #outOfBounds -> 0) != mark {
+      st' = st.set(src, mark) else #outOfBounds -> [];
+      nh' = nh.set(src, #none) else #outOfBounds -> [];
+      sp' = sp.set(src, pr[1]) else #outOfBounds -> [];
+      q' = q.push(src);
+    };
+  };
+  run = loop {
+    initial .st = s0.st;
+    initial .nh = s0.nh;
+    initial .sp = s0.sp;
+    initial queue = s0.q;
+    initial head = 0;
+    while head < queue.len;
+    cur = queue[head] else #outOfBounds -> 0;
+    h_next = head + 1;
+    csp: Span | #none = sp[cur] else #outOfBounds -> #none;
+    preds: [int] = rev[cur] else #outOfBounds -> [];
+    step = loop k {
+      initial .s_t = st;
+      initial .n_h = nh;
+      initial .s_p = sp;
+      initial .q = queue;
+      while k < preds.len;
+      p = preds[k] else #outOfBounds -> -1;
+      if p >= 0 && p < n && (s_t[p] else #outOfBounds -> 0) != mark {
+        s_t' = s_t.set(p, mark) else #outOfBounds -> [];
+        n_h' = n_h.set(p, cur) else #outOfBounds -> [];
+        s_p' = s_p.set(p, csp) else #outOfBounds -> [];
+        q' = q.push(p);
+      };
+    };
+    st' = step.s_t;
+    nh' = step.n_h;
+    sp' = step.s_p;
+    queue' = step.q;
+    head' = h_next;
+  };
+  StampedBfsScratch(stamp: run.st, cur_stamp: mark, next_hop: run.nh, spans: run.sp)
+}
+
+/// Traces shortest live call chain from [start] in [bfs].
+///
+/// ## Params
+/// - [bfs]: Completed stamped BFS workspace.
+/// - [start]: Caller node index.
+/// - [nodes]: Node metadata array.
+///
+/// ## Returns
+/// Ordered list of callable names.
+local stamped_bfs_trace(bfs: StampedBfsScratch, start: int, nodes: [CapNodeMeta]) -> [Utf8String] = loop {
+  initial cur: int | #none = start;
+  initial steps = 0;
+  initial .chain: [Utf8String] = [];
+  while match cur { #none -> false, _ -> true } && steps <= nodes.len;
+  i = match cur { #none -> 0, x -> x };
+  nm = (nodes[i] else #outOfBounds -> sentinel_cap_node_meta()).name;
+  chain' = chain.push(nm);
+  cur' = if (bfs.stamp[i] else #outOfBounds -> 0) == bfs.cur_stamp {
+    bfs.next_hop[i] else #outOfBounds -> #none
+  } else { #none };
+  steps' = steps + 1;
+}.chain;
+
+/// Enforces `b.config.capability_policy` across all non-lambda nodes with stamped reverse-BFS witnesses.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [graph]: Call graph.
+/// - [summaries]: Converged per-node summaries.
+///
+/// ## Returns
+/// Structured `[CapabilityViolation]` list in canonical capability order.
+check_capability_policy(
+  b: OrderCapBuilder,
+  graph: DiGraph,
+  summaries: [OrderCapSummary],
+) -> [CapabilityViolation] = if !b.config.capability_policy.enforce { [] } else {
+  coll = loop nid {
+    initial .caps_raw: [Capability] = [];
+    initial .callers_by_key: Map(Utf8String, [int]) = Map();
+    while nid < b.nodes.len;
+    meta = cap_builder_node(b, nid);
+    is_lam = match meta.key { #lambdaKey(_) -> true, _ -> false };
+    if !is_lam {
+      reqs = (summaries[nid] else #outOfBounds -> order_cap_summary_empty()).capabilities.required;
+      sub = loop j {
+        initial .cr = caps_raw;
+        initial .cbk = callers_by_key;
+        while j < reqs.len;
+        cap = reqs[j] else #outOfBounds -> #capNamed("");
+        if !capability_policy_allows(b.config.capability_policy, cap) {
+          ck = capability_display(cap);
+          prev: [int] = cbk.get(ck) else #notFound -> [];
+          cr' = cr.push(cap);
+          cbk' = cbk.set(ck, prev.push(nid));
+        };
+      };
+      caps_raw' = sub.cr;
+      callers_by_key' = sub.cbk;
+    };
+  };
+  denied_caps = sort_dedup_capabilities(coll.caps_raw);
+  if denied_caps.len == 0 { [] } else {
+    n = b.nodes.len;
+    rev = build_reverse_adj(graph, n);
+    cap_sources = loop k {
+      initial .m: Map(Utf8String, [(int, Span)]) = Map();
+      while k < b.direct_cap_sites.len;
+      sites: [(Capability, Span)] = b.direct_cap_sites[k] else #outOfBounds -> [];
+      m' = loop j {
+        initial .acc = m;
+        while j < sites.len;
+        pr = sites[j] else #outOfBounds -> (#capNamed(""), span_synthetic());
+        if !capability_policy_allows(b.config.capability_policy, pr[0]) {
+          ck = capability_display(pr[0]);
+          prev: [(int, Span)] = acc.get(ck) else #notFound -> [];
+          dup_last = prev.len > 0 && (prev[prev.len - 1] else #outOfBounds -> (-1, span_synthetic()))[0] == k;
+          if !dup_last {
+            acc' = acc.set(ck, prev.push((k, pr[1])));
+          };
+        };
+      }.acc;
+    }.m;
+    loop i {
+      initial bfs = stamped_bfs_new(n);
+      initial .out: [CapabilityViolation] = [];
+      while i < denied_caps.len;
+      cap = denied_caps[i] else #outOfBounds -> #capNamed("");
+      ck = capability_display(cap);
+      srcs: [(int, Span)] = cap_sources.get(ck) else #notFound -> [];
+      bfs2 = stamped_bfs_run(bfs, rev, srcs);
+      callers: [int] = coll.callers_by_key.get(ck) else #notFound -> [];
+      o2 = loop j {
+        initial .acc = out;
+        while j < callers.len;
+        nid = callers[j] else #outOfBounds -> 0;
+        meta = cap_builder_node(b, nid);
+        chain = stamped_bfs_trace(bfs2, nid, b.nodes);
+        sp_opt: Span | #none = if (bfs2.stamp[nid] else #outOfBounds -> 0) == bfs2.cur_stamp {
+          bfs2.spans[nid] else #outOfBounds -> #none
+        } else { #none };
+        site_span = match sp_opt { #none -> meta.span, s -> s };
+        acc' = acc.push(
+          make_capability_violation(meta.name, cap, chain, site_span, b.config.capability_policy),
+        );
+      }.acc;
+      bfs' = bfs2;
+      out' = o2;
+    }.out
+  }
+};

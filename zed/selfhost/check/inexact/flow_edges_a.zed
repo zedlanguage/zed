@@ -1,0 +1,428 @@
+//! Live-branch call-graph edge construction covering direct, overloaded, UFCS, infix, and punned references
+//! across all live AST forms for `inexact` (`design/04-05 §3`, `design/04-04 §2.5`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/flow_edges.rs
+
+import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead, unwrap_decl_id};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_expr_lookup};
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
+
+import ds.id.{NodeId, node_id};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Read-only context for constructing dead-branch-excluded call-graph edges.
+///
+/// ## Fields
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [def_to_idx]: Map from `DefId.raw` to dense graph node index.
+/// - [fn_by_name]: Map from callable `SymId.raw` to candidate `[DefId]`.
+/// - [def_by_name]: Map from binding `SymId.raw` to `DefId`.
+struct EdgeCtx {
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  def_to_idx: Map(int, int),
+  fn_by_name: Map(int, [DefId]),
+  def_by_name: Map(int, DefId),
+}
+
+/// Adds an edge `from -> def_to_idx[did]` when [did] belongs to this unit's graph.
+///
+/// ## Params
+/// - [def_to_idx]: Definition-to-node index map.
+/// - [from]: Source `NodeId`.
+/// - [did]: Target `DefId`.
+/// - [b]: Current graph builder.
+///
+/// ## Returns
+/// Updated `DiGraphBuilder`.
+local add_edge_if_known(
+  def_to_idx: Map(int, int),
+  from: NodeId,
+  did: DefId,
+  b: DiGraphBuilder,
+) -> DiGraphBuilder = match def_to_idx.get(did.raw) {
+  #notFound -> b,
+  tidx -> digraph_builder_add_edge(b, from, node_id(tidx)),
+};
+
+/// Records edges for a named method/infix call target.
+///
+/// ## Params
+/// - [ctx]: Edge context.
+/// - [eid]: Call expression handle.
+/// - [name]: Method/operator symbol.
+/// - [from]: Source node.
+/// - [b]: Graph builder.
+///
+/// ## Returns
+/// Updated `DiGraphBuilder`.
+local record_named_call_edge(
+  ctx: EdgeCtx,
+  eid: ExprId,
+  name: SymId,
+  from: NodeId,
+  b: DiGraphBuilder,
+) -> DiGraphBuilder = match ctx.typed.selected_calls.get(eid) {
+  #notFound -> match ctx.fn_by_name.get(name.raw) {
+    #notFound -> b,
+    cands -> loop i {
+      initial .cur = b;
+      while i < cands.len;
+      did = cands[i] else #outOfBounds -> DefId(raw: 0);
+      cur' = add_edge_if_known(ctx.def_to_idx, from, did, cur);
+    }.cur,
+  },
+  did -> add_edge_if_known(ctx.def_to_idx, from, did, b),
+};
+
+/// Records edges for punned call arguments (`name:` without explicit value).
+///
+/// ## Params
+/// - [ctx]: Edge context.
+/// - [args]: Call argument list.
+/// - [from]: Source node.
+/// - [b]: Graph builder.
+///
+/// ## Returns
+/// Updated `DiGraphBuilder`.
+local record_call_pun_edges(
+  ctx: EdgeCtx,
+  args: [CallArg],
+  from: NodeId,
+  b: DiGraphBuilder,
+) -> DiGraphBuilder {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  loop i {
+    initial .cur = b;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    cur' = match (a.value, a.label) {
+      (#none, sym) -> match sym {
+        #none -> cur,
+        s -> match ctx.def_by_name.get(s.raw) {
+          #notFound -> cur,
+          did -> add_edge_if_known(ctx.def_to_idx, from, did, cur),
+        },
+      },
+      _ -> cur,
+    };
+  }.cur
+}
+
+/// Records all direct/named/pun call edges originating at [eid].
+///
+/// ## Params
+/// - [ctx]: Edge context.
+/// - [eid]: Expression handle.
+/// - [expr]: Expression node.
+/// - [from]: Source node.
+/// - [b]: Graph builder.
+///
+/// ## Returns
+/// Updated `DiGraphBuilder`.
+record_expr_edges(
+  ctx: EdgeCtx,
+  eid: ExprId,
+  expr: Expr,
+  from: NodeId,
+  b: DiGraphBuilder,
+) -> DiGraphBuilder = match expr {
+  #name(_) -> match resolved_expr_lookup(ctx.resolved, eid) {
+    #resSingle(did) -> add_edge_if_known(ctx.def_to_idx, from, did, b),
+    _ -> b,
+  },
+  #call(c) -> {
+    b1 = match ctx.typed.selected_calls.get(eid) {
+      #notFound -> match resolved_expr_lookup(ctx.resolved, c.callee) {
+        #resSingle(did) -> add_edge_if_known(ctx.def_to_idx, from, did, b),
+        _ -> match arena_expr(ctx.ast, c.callee) {
+          #name(sym) -> record_named_call_edge(ctx, eid, sym, from, b),
+          _ -> b,
+        },
+      },
+      did -> add_edge_if_known(ctx.def_to_idx, from, did, b),
+    };
+    record_call_pun_edges(ctx, c.args, from, b1)
+  },
+  #methodCall(mc) -> record_call_pun_edges(
+    ctx,
+    mc.args,
+    from,
+    record_named_call_edge(ctx, eid, mc.method, from, b),
+  ),
+  #mutMethodCall(mc) -> record_call_pun_edges(
+    ctx,
+    mc.args,
+    from,
+    record_named_call_edge(ctx, eid, mc.method, from, b),
+  ),
+  #infixCall(ic) -> record_named_call_edge(ctx, eid, ic.op, from, b),
+  #record(fs) -> {
+    def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    loop i {
+      initial .cur = b;
+      while i < fs.len;
+      f = fs[i] else #outOfBounds -> def_rf;
+      cur' = match f.value {
+        #none -> match ctx.def_by_name.get(f.name.raw) {
+          #notFound -> cur,
+          did -> add_edge_if_known(ctx.def_to_idx, from, did, cur),
+        },
+        _ -> cur,
+      };
+    }.cur
+  },
+  _ -> b,
+};
+
+/// Pushes index-key expressions onto [stack].
+///
+/// ## Params
+/// - [keys]: Index keys.
+/// - [stack]: Expression work stack.
+///
+/// ## Returns
+/// Extended work stack.
+local push_index_keys(keys: [IndexKey], stack: [ExprId]) -> [ExprId] {
+  def_k: IndexKey = #expr(IndexKeyExpr(expr: 0, span: span_synthetic()));
+  loop i {
+    initial .out = stack;
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> def_k;
+    out' = match k { #bound(b) -> out.push(b.iter), #expr(e) -> out.push(e.expr) };
+  }.out
+}
+
+/// Pushes child expressions of a block onto [stack].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [stmts]: Statement handles.
+/// - [tail]: Optional tail expression.
+/// - [stack]: Expression stack.
+///
+/// ## Returns
+/// Extended stack.
+local push_block_children(ast: AstArena, stmts: [StmtId], tail: ExprId | #none, stack: [ExprId]) -> [ExprId] {
+  def_b = BoundaryItem(name: SymId(raw: 0), keys: [], value: 0, span: span_synthetic());
+  s1 = loop i {
+    initial .out = stack;
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> 0;
+    out' = match arena_stmt(ast, sid) {
+      #none -> out,
+      #bind(b) -> out.push(b.value),
+      #expr(e) -> out.push(e),
+      #while(e) -> out.push(e),
+      #until(e) -> out.push(e),
+      #return(es) -> out.concat(es),
+      #push(p) -> out.push(p.value).concat(p.target.keys),
+      #initial(ini) -> {
+        o1 = out.push(ini.value);
+        match ini.target {
+          #frameBoundary(fb) -> push_index_keys(fb.keys, o1),
+          #indexed(ix) -> push_index_keys(ix.keys, o1),
+          _ -> o1,
+        }
+      },
+      #indexedDef(ix) -> {
+        o1 = push_index_keys(ix.keys, out).push(ix.value);
+        loop j {
+          initial .acc = o1;
+          while j < ix.boundaries.len;
+          b = ix.boundaries[j] else #outOfBounds -> def_b;
+          acc' = push_index_keys(b.keys, acc).push(b.value);
+        }.acc
+      },
+      #decl(raw_did) -> {
+        did = unwrap_decl_id(ast, raw_did);
+        match arena_decl(ast, did) {
+          #bind(b) -> out.push(b.value),
+          #expr(e) -> out.push(e),
+          #push(p) -> out.push(p.value).concat(p.target.keys),
+          #indexedDef(ix) -> push_index_keys(ix.keys, out).push(ix.value),
+          _ -> out,
+        }
+      },
+      _ -> out,
+    };
+  }.out;
+  match tail { #none -> s1, t -> s1.push(t) }
+}
+
+///
+/// ## Params
+/// - [dead]: Dead-branch table.
+/// - [expr]: Compound AST expression node.
+/// - [stack]: Worklist stack.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_live_compound_children(
+  dead: DeadBranchTable,
+  expr: Expr,
+  stack: [ExprId],
+) -> [ExprId] = match expr {
+  #with(wx) -> {
+    def_fu = FieldUpdate(path: [], value: 0, span: span_synthetic());
+    loop i {
+      initial .out = stack.push(wx.base);
+      while i < wx.updates.len;
+      u = wx.updates[i] else #outOfBounds -> def_fu;
+      out' = out.push(u.value);
+    }.out
+  },
+  #for(fx) -> {
+    def_fg = ForGen(binders: [], iter: 0, span: span_synthetic());
+    o1 = loop i {
+      initial .out = stack;
+      while i < fx.gens.len;
+      g = fx.gens[i] else #outOfBounds -> def_fg;
+      out' = out.push(g.iter);
+    }.out;
+    o2 = match fx.guard { #none -> o1, g -> o1.push(g) };
+    o2.push(fx.body)
+  },
+  #tuple(xs) -> stack.concat(xs),
+  #array(xs) -> stack.concat(xs),
+  #parBool(pb) -> loop i {
+    initial .out = stack;
+    while i < pb.operands.len;
+    e = pb.operands[i] else #outOfBounds -> 0;
+    if !dead_branch_is_dead(dead, e) {
+      out' = out.push(e);
+    };
+  }.out,
+  #display(d) -> match d {
+    #empty -> stack,
+    #set(xs) -> stack.concat(xs),
+    #map(ps) -> loop i {
+      initial .out = stack;
+      while i < ps.len;
+      p = ps[i] else #outOfBounds -> (0, 0);
+      out' = out.push(p[0]).push(p[1]);
+    }.out,
+  },
+  #record(fs) -> {
+    def_rf = RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    loop i {
+      initial .out = stack;
+      while i < fs.len;
+      f = fs[i] else #outOfBounds -> def_rf;
+      out' = match f.value { #none -> out, v -> out.push(v) };
+    }.out
+  },
+  #stringInterp(si) -> loop i {
+    initial .out = stack;
+    while i < si.parts.len;
+    p = si.parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+    out' = match p { #hole(h) -> out.push(h), #literal(_) -> out };
+  }.out,
+  _ -> stack,
+};
+
+/// Appends present call argument values onto [stack].
+///
+/// ## Params
+/// - [stack]: Expression stack.
+/// - [args]: Call argument slice.
+///
+/// ## Returns
+/// Extended stack.
+local push_arg_values(stack: [ExprId], args: [CallArg]) -> [ExprId] {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  loop i {
+    initial .out = stack;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    out' = match a.value { #none -> out, v -> out.push(v) };
+  }.out
+}
+
+/// Pushes all live children of [expr] onto [stack], pruning dead branches per [dead].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [dead]: Dead branch table.
+/// - [expr]: Expression node.
+/// - [stack]: Expression work stack.
+///
+/// ## Returns
+/// Extended work stack. Pushes live child expressions of container/display/record/for/with forms onto
+/// [stack].
+push_live_children(
+  ast: AstArena,
+  dead: DeadBranchTable,
+  expr: Expr,
+  stack: [ExprId],
+) -> [ExprId] = match expr {
+  #unary(u) -> stack.push(u.operand),
+  #is(x) -> stack.push(x.expr),
+  #field(f) -> stack.push(f.receiver),
+  #safeField(f) -> stack.push(f.receiver),
+  #readFacet(f) -> stack.push(f.receiver),
+  #withFacet(wf) -> stack.push(wf.base),
+  #annotated(a) -> stack.push(a.expr),
+  #loop(l) -> stack.push(l.body),
+  #lambda(l) -> stack.push(l.body),
+  #binary(b) -> {
+    s1 = stack.push(b.lhs);
+    if (b.op == #and || b.op == #or) && dead_branch_is_dead(dead, b.rhs) then s1 else s1.push(b.rhs)
+  },
+  #infixCall(ic) -> stack.push(ic.lhs).push(ic.rhs),
+  #range(r) -> match r.end { #none -> stack.push(r.start), e -> stack.push(r.start).push(e) },
+  #if(ix) -> {
+    s1 = stack.push(ix.cond);
+    s2 = if dead_branch_is_dead(dead, ix.then_branch) then s1 else s1.push(ix.then_branch);
+    match ix.else_branch { #none -> s2, eb -> if dead_branch_is_dead(dead, eb) then s2 else s2.push(eb) }
+  },
+  #match(mx) -> {
+    def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    loop i {
+      initial .out = stack.push(mx.scrutinee);
+      while i < mx.arms.len;
+      a = mx.arms[i] else #outOfBounds -> def_ma;
+      if !dead_branch_is_dead(dead, a.body) {
+        o1 = match a.guard { #none -> out, g -> if dead_branch_is_dead(dead, g) then out else out.push(g) };
+        out' = o1.push(a.body);
+      };
+    }.out
+  },
+  #else(ex) -> {
+    def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
+    loop i {
+      initial .out = stack.push(ex.expr);
+      while i < ex.arms.len;
+      a = ex.arms[i] else #outOfBounds -> def_ea;
+      if !dead_branch_is_dead(dead, a.body) {
+        out' = out.push(a.body);
+      };
+    }.out
+  },
+  #call(c) -> push_arg_values(stack.push(c.callee), c.args),
+  #methodCall(mc) -> push_arg_values(stack.push(mc.receiver), mc.args),
+  #mutMethodCall(mc) -> push_arg_values(stack.push(mc.receiver), mc.args),
+  #index(ix) -> stack.push(ix.receiver).push(ix.index),
+  #block(blk) -> push_block_children(ast, blk.stmts, blk.tail, stack),
+  other -> push_live_compound_children(dead, other, stack),
+};

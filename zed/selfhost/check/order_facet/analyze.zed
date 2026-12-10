@@ -1,0 +1,229 @@
+//! Top-level driver and dense [OrderCapTable] finalization for dead-branch-excluded ordering, `@nonblocking`,
+//! and capability-flow analysis (`R6-01b/order-cap`, `design/04-04 §5 & §6.2`).
+//!
+//! Mirrors: crates/zed-check/src/order_facet/analyze.rs
+
+import check.order.ast_walk_a.{OrderTable};
+
+import check.order_facet.alias_resolve.{resolve_collected_aliases};
+
+import check.order_facet.alias_resolve_a.{
+  OrderCapBuilder,
+  OrderCapConfig,
+  OrderCapSummary,
+  OrderCapTable,
+  cap_builder_node,
+  compute_order_cap_digest,
+  order_cap_builder_new,
+  order_cap_config_default,
+  order_cap_summary_empty,
+};
+
+import check.order_facet.capability_a.{
+  CapabilitySummary,
+  CapabilityViolation,
+  capability_summary_refresh_digest,
+};
+
+import check.order_facet.collect.{collect_order_cap_unit};
+
+import check.order_facet.eval.{evaluate_all_orders_and_main};
+
+import check.order_facet.nonblocking.{NonblockingViolation};
+
+import check.order_facet.order_rules.{validate_order_facet_args};
+
+import check.order_facet.scc.{solve_scc_graph};
+
+import check.order_facet.scc_policy.{check_capability_policy, check_nonblocking_contracts};
+
+import check.shared_s1.effects.{EffectTable, effect_table_def_effects};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
+
+import diag.bag.{DiagBag, diag_bag_new, diag_bag_push};
+
+import diag.model.{diag_error};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+/// Runs dead-branch-excluded `$O(|AST| + V + E)` ordering, `@nonblocking`, and capability-flow analysis with
+/// default [OrderCapConfig].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Optional checked typed unit context.
+/// - [order_table]: Optional sequence order table.
+/// - [effects]: Unit external-effect and dead-branch table.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Immutable [OrderCapTable].
+analyze_unit_order_cap(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx | #none,
+  order_table: OrderTable | #none,
+  effects: EffectTable,
+  interner: StringInterner,
+) -> OrderCapTable = analyze_unit_order_cap_with_config(
+  ast,
+  top_decls,
+  resolved,
+  typed,
+  order_table,
+  effects,
+  interner,
+  order_cap_config_default(),
+);
+
+/// Runs dead-branch-excluded `$O(|AST| + V + E)` ordering, `@nonblocking`, and capability-flow analysis with
+/// explicit [config].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Optional checked typed unit context.
+/// - [order_table]: Optional sequence order table.
+/// - [effects]: Unit external-effect and dead-branch table.
+/// - [interner]: String interner.
+/// - [config]: Active [OrderCapConfig].
+///
+/// ## Returns
+/// Immutable [OrderCapTable].
+analyze_unit_order_cap_with_config(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx | #none,
+  order_table: OrderTable | #none,
+  effects: EffectTable,
+  interner: StringInterner,
+  config: OrderCapConfig,
+) -> OrderCapTable {
+  b0 = order_cap_builder_new(ast, resolved, typed, order_table, effects, interner, config);
+  b1 = collect_order_cap_unit(b0, top_decls);
+  b2 = resolve_collected_aliases(b1);
+  (b3, graph, sccs, sums0) = solve_scc_graph(b2);
+  d0 = validate_order_facet_args(ast, interner, []);
+  (b4, sums1, expr_summaries, extra_diags) = evaluate_all_orders_and_main(b3, sccs, sums0, d0);
+  nb_vs = check_nonblocking_contracts(b4, graph, sums1);
+  cap_vs = check_capability_policy(b4, graph, sums1);
+  bag0 = loop i {
+    initial .bag = diag_bag_new();
+    while i < extra_diags.len;
+    bag' = diag_bag_push(bag, extra_diags[i] else #outOfBounds -> diag_error("", span_synthetic(), ""));
+  }.bag;
+  bag1 = loop i {
+    initial .bag = bag0;
+    while i < nb_vs.len;
+    v = nb_vs[i]
+      else #outOfBounds -> NonblockingViolation(
+        fn_name: "",
+        fn_span: span_synthetic(),
+        call_chain: [],
+        status: #nonblocking,
+        diag: diag_error("", span_synthetic(), ""),
+      );
+    bag' = diag_bag_push(bag, v.diag);
+  }.bag;
+  bag2 = loop i {
+    initial .bag = bag1;
+    while i < cap_vs.len;
+    v = cap_vs[i]
+      else #outOfBounds -> CapabilityViolation(
+        decl_name: "",
+        capability: #capNamed(""),
+        call_chain: [],
+        span: span_synthetic(),
+        suggested_grant_line: "",
+        diag: diag_error("", span_synthetic(), ""),
+      );
+    bag' = diag_bag_push(bag, v.diag);
+  }.bag;
+  finish_order_cap_table(b4, sums1, expr_summaries, nb_vs, cap_vs, bag2)
+}
+
+/// Finalizes all converged per-def, per-lambda, and per-expression summaries into [OrderCapTable].
+///
+/// ## Params
+/// - [b]: Completed order/cap builder.
+/// - [summaries]: Converged per-node summaries.
+/// - [expr_summaries]: Per-expression summaries map.
+/// - [nb_vs]: Nonblocking violations.
+/// - [cap_vs]: Capability violations.
+/// - [diags]: Diagnostic bag.
+///
+/// ## Returns
+/// Immutable [OrderCapTable].
+local finish_order_cap_table(
+  b: OrderCapBuilder,
+  summaries: [OrderCapSummary],
+  expr_summaries: Map(int, OrderCapSummary),
+  nb_vs: [NonblockingViolation],
+  cap_vs: [CapabilityViolation],
+  diags: DiagBag,
+) -> OrderCapTable {
+  p0 = loop nid {
+    initial .ds: Map(int, OrderCapSummary) = Map();
+    initial .ls: Map(int, OrderCapSummary) = Map();
+    initial .dkeys: [DefId] = [];
+    while nid < b.nodes.len;
+    meta = cap_builder_node(b, nid);
+    sum = summaries[nid] else #outOfBounds -> order_cap_summary_empty();
+    (ds2, ls2, dk2) = match meta.key {
+      #defKey(d) -> (ds.set(d.raw, sum), ls, if ds.contains(d.raw) then dkeys else dkeys.push(d)),
+      #lambdaKey(e) -> (ds, ls.set(e, sum), dkeys),
+      #topDeclKey(_) -> (ds, ls, dkeys),
+    };
+    ds' = ds2;
+    ls' = ls2;
+    dkeys' = dk2;
+  };
+  p1 = loop i {
+    initial .ds = p0.ds;
+    initial .dkeys = p0.dkeys;
+    while i < b.def_order_keys.len;
+    d = b.def_order_keys[i] else #outOfBounds -> DefId(raw: 0);
+    if !ds.contains(d.raw) {
+      ord = b.def_orders.get(d.raw) else #notFound -> #unordered;
+      eff = effect_table_def_effects(b.effects, d);
+      cs = capability_summary_refresh_digest(
+        CapabilitySummary(effects: eff, required: [], passed_port_params: [], digest: digest_zero()),
+      );
+      s0 = OrderCapSummary(
+        effects: eff,
+        order: ord,
+        nonblocking: #nonblocking,
+        capabilities: cs,
+        digest: digest_zero(),
+      );
+      s1 = s0 with { digest = compute_order_cap_digest(s0) };
+      ds' = ds.set(d.raw, s1);
+      dkeys' = dkeys.push(d);
+    };
+  };
+  OrderCapTable(
+    def_summaries: p1.ds,
+    expr_summaries:,
+    lambda_summaries: p0.ls,
+    def_summary_keys: p1.dkeys,
+    nonblocking_violations: nb_vs,
+    capability_violations: cap_vs,
+    diags:,
+  )
+}

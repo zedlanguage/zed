@@ -1,0 +1,190 @@
+//! AST parsing helpers for `with inexact(...)`, `with precision(...)`, `@approx(...)`, transitive `Quant`
+//! type-alias recognition, exact float literal checks, and interval extraction for `inexact`.
+//!
+//! Mirrors: crates/zed-check/src/inexact/ast_parse.rs
+
+import check.inexact.ast_parse_a.{expr_exact_const_rat};
+
+import check.inexact.lattice.{is_rat_cast_proved_exact, parse_decimal_rat_exact};
+
+import check.shared_s1.lit.{parse_int_lexeme};
+
+import check.shared_s1.typed_ctx.{TypedUnitCtx, typed_expr_ty};
+
+import domains.interval.{Interval, iv_hi, iv_lo, iv_singleton};
+
+import domains.units.parse_num_utf8.{str_ends_with};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.int.{int_as_small, int_from_zed};
+
+import num.rat.{Rat, rat_from_int};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.float_domain.{FloatKind, float_domain_kind};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Returns `true` iff [ty_id] denotes a float carrier (`f64`/`f32`/`f16`/`bf16`).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [ty_id]: Surface type handle.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// `true` when float type.
+ast_type_is_float(ast: AstArena, ty_id: AstTypeId, interner: StringInterner) -> bool = loop {
+  initial cur = ty_id;
+  initial done = false;
+  initial .res = false;
+  while !done;
+  match arena_ty(ast, cur) {
+    #range(r) -> {
+      cur' = r.base;
+    },
+    #name(path) -> {
+      p0 = path[0] else #outOfBounds -> SymId(raw: 0);
+      nm = match interner_resolve(interner, p0) { #none -> "", s -> s };
+      res' = path.len == 1 && (nm == "f64" || nm == "f32" || nm == "f16" || nm == "bf16");
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.res;
+
+/// Extracts `FloatKind` from semantic [tid] inside [typed].
+///
+/// ## Params
+/// - [typed]: Typed unit context.
+/// - [tid]: Semantic `TypeId`.
+///
+/// ## Returns
+/// `FloatKind | #none`.
+type_float_kind(typed: TypedUnitCtx, tid: TypeId) -> FloatKind | #none = match arena_get(typed.arena, tid) {
+  #float(fd) -> float_domain_kind(fd),
+  _ -> #none,
+};
+
+/// Determines target `FloatKind` for a float literal lexeme (`f16`, `bf16`, `f32`, default `f64`).
+///
+/// ## Params
+/// - [raw]: Float literal lexeme.
+///
+/// ## Returns
+/// Target `FloatKind`.
+float_literal_kind(raw: Utf8String) -> FloatKind = if str_ends_with(raw, "bf16") {
+  #bf16
+} else if str_ends_with(raw, "f16") { #f16 } else if str_ends_with(raw, "f32") { #f32 } else { #f64 };
+
+/// Infers `FloatKind` of expression [eid] from [typed] or a float literal lexeme.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [typed]: Typed unit context.
+/// - [eid]: Expression handle.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// `FloatKind | #none`.
+expr_float_kind(ast: AstArena, typed: TypedUnitCtx, eid: ExprId, interner: StringInterner) -> FloatKind
+  | #none {
+  from_ty: FloatKind | #none = match typed_expr_ty(typed, eid) {
+    #none -> #none,
+    tid -> type_float_kind(typed, tid),
+  };
+  match from_ty {
+    #none -> match arena_expr(ast, eid) {
+      #float(sym) -> float_literal_kind(match interner_resolve(interner, sym) { #none -> "", s -> s }),
+      _ -> #none,
+    },
+    k -> k,
+  }
+}
+
+/// Returns `true` iff decimal float literal [raw] is exactly representable in its target binary float.
+///
+/// ## Params
+/// - [raw]: Float literal lexeme.
+///
+/// ## Returns
+/// `true` iff exact.
+is_float_literal_exact(raw: Utf8String) -> bool {
+  kind = float_literal_kind(raw);
+  match parse_decimal_rat_exact(raw) { #none -> false, r -> is_rat_cast_proved_exact(r, kind) }
+}
+
+/// Extracts an exact integer `Interval` from [typed] or an integer literal AST node.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [typed]: Typed unit context.
+/// - [eid]: Expression handle.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// `Interval | #none`.
+expr_int_interval(ast: AstArena, typed: TypedUnitCtx, eid: ExprId, interner: StringInterner) -> Interval
+  | #none {
+  from_ty: Interval | #none = match typed_expr_ty(typed, eid) {
+    #none -> #none,
+    tid -> match arena_get(typed.arena, tid) { #int(id) -> id.interval, _ -> #none },
+  };
+  match from_ty {
+    #none -> match arena_expr(ast, eid) {
+      #int(sym) -> match interner_resolve(interner, sym) {
+        #none -> #none,
+        s -> match parse_int_lexeme(s, false) {
+          #none -> #none,
+          iv -> match int_as_small(iv) { #none -> #none, n -> iv_singleton(n) },
+        },
+      },
+      _ -> #none,
+    },
+    iv -> iv,
+  }
+}
+
+/// Extracts a finite non-NaN rational interval `(lo, hi)` from [typed] or constant literals.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [typed]: Typed unit context.
+/// - [eid]: Expression handle.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// `(Rat, Rat) | #none`.
+expr_finite_rat_bounds(ast: AstArena, typed: TypedUnitCtx, eid: ExprId, interner: StringInterner) -> (
+  Rat,
+  Rat,
+)
+  | #none = match expr_exact_const_rat(ast, eid, interner) {
+  #none -> match typed_expr_ty(typed, eid) {
+    #none -> #none,
+    tid -> match arena_get(typed.arena, tid) {
+      #int(id) -> match iv_lo(id.interval) {
+        #finite(lo) -> match iv_hi(id.interval) {
+          #finite(hi) -> if lo <= hi {
+            (rat_from_int(int_from_zed(lo)), rat_from_int(int_from_zed(hi)))
+          } else { #none },
+          _ -> #none,
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+  },
+  r -> (r, r),
+};

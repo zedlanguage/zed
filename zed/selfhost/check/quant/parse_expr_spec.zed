@@ -1,0 +1,110 @@
+//! Expression-position parser for inline `Quant(elem:, scale:, rounding:)` specs passed to
+//! `quantize(to: Quant(...))` (`design/04-05 §6`).
+//!
+//! Mirrors: crates/zed-check/src/quant/parse_expr_spec.rs
+
+import check.quant.guard_a.{e_quant_invalid_spec, quant_type_error_to_diag};
+
+import check.quant.parse_expr_spec_a.{parse_rounding_expr, parse_scale_expr};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import types.quant.elem.{QuantElem, quant_elem_parse};
+
+import types.quant.scale.{QuantScale};
+
+import types.quant.spec.{QuantRounding, QuantSpec, quant_spec_new};
+
+/// Parses an inline `Quant(elem:, scale:, rounding:)` call-expression argument list into `QuantSpec`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [args]: Inline call arguments.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// `#ok(QuantSpec)` or `#err(DiagDoc)`.
+parse_quant_spec_expr(ast: AstArena, interner: StringInterner, args: [CallArg], span: Span) -> #ok(QuantSpec)
+  | #err(DiagDoc) {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  scan = loop idx {
+    initial .acc: #ok((QuantElem | #none, QuantScale, QuantRounding)) | #err(DiagDoc) = #ok(
+      (#none, #none, #nearestEven),
+    );
+    while idx < args.len && match acc { #ok(_) -> true, #err(_) -> false };
+    a = args[idx] else #outOfBounds -> def_a;
+    lbl_opt = match a.label { #none -> #none, s -> interner_resolve(interner, s) };
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(st) -> match a.value {
+        #none -> #err(
+          diag_error(e_quant_invalid_spec(), a.span, "missing value for inline `Quant` argument"),
+        ),
+        val -> match lbl_opt {
+          #none -> if idx == 0 {
+            match arena_expr(ast, val) {
+              #atom(sym) -> match quant_elem_parse(
+                match interner_resolve(interner, sym) { #none -> "", s -> s },
+              ) {
+                #ok(el) -> #ok((el, st[1], st[2])),
+                #err(e) -> #err(quant_type_error_to_diag(e, a.span)),
+              },
+              _ -> #err(diag_error(e_quant_invalid_spec(), a.span, "`Quant` `elem:` must be a carrier atom")),
+            }
+          } else if idx == 1 {
+            match parse_scale_expr(ast, interner, val, a.span) {
+              #err(d) -> #err(d),
+              #ok(sc) -> #ok((st[0], sc, st[2])),
+            }
+          } else if idx == 2 {
+            match parse_rounding_expr(ast, interner, val, a.span) {
+              #err(d) -> #err(d),
+              #ok(rd) -> #ok((st[0], st[1], rd)),
+            }
+          } else { #err(diag_error(e_quant_invalid_spec(), a.span, "unexpected extra `Quant` argument")) },
+          "elem" -> match arena_expr(ast, val) {
+            #atom(sym) -> match quant_elem_parse(
+              match interner_resolve(interner, sym) { #none -> "", s -> s },
+            ) {
+              #ok(el) -> #ok((el, st[1], st[2])),
+              #err(e) -> #err(quant_type_error_to_diag(e, a.span)),
+            },
+            _ -> #err(diag_error(e_quant_invalid_spec(), a.span, "`Quant` `elem:` must be a carrier atom")),
+          },
+          "scale" -> match parse_scale_expr(ast, interner, val, a.span) {
+            #err(d) -> #err(d),
+            #ok(sc) -> #ok((st[0], sc, st[2])),
+          },
+          "rounding" -> match parse_rounding_expr(ast, interner, val, a.span) {
+            #err(d) -> #err(d),
+            #ok(rd) -> #ok((st[0], st[1], rd)),
+          },
+          other -> #err(
+            diag_error(e_quant_invalid_spec(), a.span, "unknown `Quant` parameter `" ++ other ++ "`"),
+          ),
+        },
+      },
+    };
+  }.acc;
+  match scan {
+    #err(d) -> #err(d),
+    #ok(st) -> match st[0] {
+      #none -> #err(
+        diag_error(e_quant_invalid_spec(), span, "`Quant(...)` requires an explicit `elem:` carrier atom"),
+      ),
+      e -> match quant_spec_new(e, st[1], st[2]) {
+        #ok(spec) -> #ok(spec),
+        #err(err) -> #err(quant_type_error_to_diag(err, span)),
+      },
+    },
+  }
+}

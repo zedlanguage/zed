@@ -1,0 +1,159 @@
+//! Polymorphic unit call instantiation enforcing `§4.1`, `§4.7` (no unit-variable rescaling), `§4.10.3` (no
+//! point unit in product), and `§4.12.5` (no log unit var).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/poly_call.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.unit_check.model_a.{QuantityType, UnitCheckEnv, e_unit_polymorphic_error};
+
+import check.unit_check.poly.{InstantiatedCall, PolyParamSpec, PolyUnitScheme, poly_unit_var};
+
+import check.unit_check.poly_call_a.{
+  CallInstState,
+  bind_one_arg,
+  materialize_ret_unit,
+  poly_call_mismatch_diag,
+};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units.ext_intern.{StringInterner, SymId};
+
+import domains.units.infer.{solver_ensure_vars, solver_new, solver_solve};
+
+import domains.units.infer_terms.{UnitSolution, usol_get, uterm_is_concrete};
+
+import domains.units.types.{GradedUnit, Unit, UnitVarId, unit_linear, unit_one};
+
+import span.types.{Span};
+
+/// Instantiates a polymorphic [PolyUnitScheme] against concrete call arguments (`§4.1`, `§4.7`, `§4.10.3`).
+/// Materializes solved concrete bindings for every quantified unit variable in [scheme].
+///
+/// ## Params
+/// - [scheme]: Generalized polymorphic scheme.
+/// - [sol]: Solved substitution.
+/// - [st]: Final call instantiation state.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok([(UnitVarId, Unit)])` or `#err(DiagDoc)`.
+local collect_var_bindings(scheme: PolyUnitScheme, sol: UnitSolution, st: CallInstState, span: Span) -> #ok(
+  [(UnitVarId, Unit)],
+)
+  | #err(DiagDoc) = loop i {
+  initial .res: #ok([(UnitVarId, Unit)]) | #err(DiagDoc) = #ok([]);
+  while i < scheme.quantified_vars.len && match res { #ok(_) -> true, #err(_) -> false };
+  v = scheme.quantified_vars[i] else #outOfBounds -> UnitVarId(raw: 0);
+  res' = match res {
+    #err(d) -> #err(d),
+    #ok(xs) -> match st.point_bindings.get(v.raw) {
+      #notFound -> match usol_get(sol, v) {
+        #none -> #ok(xs.push((v, unit_one()))),
+        t -> if !uterm_is_concrete(t) {
+          #err(
+            diag_error(
+              e_unit_polymorphic_error(),
+              span,
+              "unit variable `u" ++ s1_int_to_str(v.raw) ++ "` is unconstrained at call site",
+            ),
+          )
+        } else {
+          k = st.kind_bindings.get(v.raw) else #notFound -> #none;
+          #ok(xs.push((v, unit_linear(t.known, k))))
+        },
+      },
+      pt -> #ok(xs.push((v, pt))),
+    },
+  };
+}.res;
+
+/// Instantiates a polymorphic [PolyUnitScheme] at a call site with concrete [args].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [scheme]: Generalized polymorphic scheme.
+/// - [args]: Concrete argument quantities.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(InstantiatedCall)` or `#err(DiagDoc)`.
+instantiate_poly_call(
+  env: UnitCheckEnv,
+  scheme: PolyUnitScheme,
+  args: [QuantityType],
+  interner: StringInterner,
+  span: Span,
+) -> #ok(InstantiatedCall) | #err(DiagDoc) = if args.len != scheme.params.len {
+  #err(
+    diag_error(
+      e_unit_polymorphic_error(),
+      span,
+      "call arity mismatch: expected "
+        ++ s1_int_to_str(scheme.params.len)
+        ++ " argument(s), found "
+        ++ s1_int_to_str(args.len),
+    ),
+  )
+} else {
+  max_var = loop i {
+    initial .mv = 0;
+    while i < scheme.quantified_vars.len;
+    mv' = max(mv, (scheme.quantified_vars[i] else #outOfBounds -> UnitVarId(raw: 0)).raw + 1);
+  }.mv;
+  init_st = CallInstState(
+    solver: solver_ensure_vars(solver_new(), max_var),
+    point_bindings: Map(),
+    kind_bindings: Map(),
+    arg_rescales: [],
+  );
+  def_p = PolyParamSpec(
+    name: SymId(raw: 0),
+    numeric: #int,
+    unit: poly_unit_var(UnitVarId(raw: 0)),
+    assumed: false,
+  );
+  def_a = QuantityType(
+    numeric: #int,
+    unit: #none,
+    origin: #unitless,
+    written: #none,
+    const_val: #none,
+    int_bounds: #none,
+  );
+  bound = loop i {
+    initial .acc: #ok(CallInstState) | #err(DiagDoc) = #ok(init_st);
+    while i < args.len && match acc { #ok(_) -> true, #err(_) -> false };
+    p = scheme.params[i] else #outOfBounds -> def_p;
+    a = args[i] else #outOfBounds -> def_a;
+    acc' = match acc { #err(d) -> #err(d), #ok(cur) -> bind_one_arg(env, scheme, p, a, cur, interner, span) };
+  }.acc;
+  match bound {
+    #err(d) -> #err(d),
+    #ok(st) -> match solver_solve(st.solver) {
+      #ok(sol) -> match collect_var_bindings(scheme, sol, st, span) {
+        #err(d) -> #err(d),
+        #ok(var_bindings) -> match materialize_ret_unit(scheme.ret_unit, sol, st, scheme.product_vars, span) {
+          #err(d) -> #err(d),
+          #ok(ret_u) -> #ok(
+            InstantiatedCall(
+              var_bindings:,
+              arg_rescales: st.arg_rescales,
+              result: QuantityType(
+                numeric: scheme.ret_numeric,
+                unit: GradedUnit(unit: ret_u, assumed: scheme.ret_assumed),
+                origin: #derived,
+                written: #none,
+                const_val: #none,
+                int_bounds: #none,
+              ),
+            ),
+          ),
+        },
+      },
+      err -> #err(poly_call_mismatch_diag(env, err, interner, span)),
+    },
+  }
+};

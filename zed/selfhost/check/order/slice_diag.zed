@@ -1,0 +1,416 @@
+//! Range-slice view plan synthesis, key-order requirement discharge, and structured `E_UNPROVED_KEY_ORDER`
+//! diagnostics with surface repairs (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/slice_diag.rs
+
+import check.order.lattice.{seq_order_describe, seq_order_refine_trivial, write_order_fact, write_order_key};
+
+import check.order.lattice_a.{
+  OrderDir,
+  OrderKeyId,
+  SeqOrderFact,
+  order_dir_as_str,
+  order_dir_hash_tag,
+  order_key_eq,
+  order_key_identity,
+  order_key_surface_lambda_hint,
+};
+
+import check.shared_s1.rat_fmt.{s1_span_is_synthetic};
+
+import diag.model.{DiagDoc, diag_error, diag_with_derivation_step, diag_with_note, diag_with_repair};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import hash.digest.{ContentAddress, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import span.types.{BytePos, Span, span_new};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops_union.{arena_union};
+
+/// Stable diagnostic code when `sliceByKey` lacks a statically proved compatible key order.
+e_unproved_key_order() -> Utf8String = "E_UNPROVED_KEY_ORDER";
+
+/// Framed BLAKE3 domain tag for range-slice plans.
+local slice_plan_tag() -> Utf8String = "zed.order.range_slice.v1";
+
+/// Classification of a range-slice view operation.
+///
+/// ## Variants
+/// - [#positional]: Positional rank/index slice (`slice`, `take`, `drop`).
+/// - [#keyOrdered(OrderKeyId, OrderDir | #none)]: Key-ordered PAM range-slice view.
+type RangeSliceKind = #positional | #keyOrdered(OrderKeyId, OrderDir | #none);
+
+/// Content-addressed static plan for a range-slice view operation.
+///
+/// ## Fields
+/// - [kind]: Slice view kind.
+/// - [input_order]: Input sequence order fact.
+/// - [output_order]: Output slice order fact.
+/// - [order_proven]: `true` when every static order precondition was satisfied.
+/// - [key_fn_may_fail]: `true` when explicit key callback may produce failure atoms.
+/// - [key_proj_identity]: `true` when callback is a pure identity/key projection eligible for `O(log n)`.
+/// - [rationale]: Deterministic justification.
+/// - [digest]: Framed BLAKE3-256 plan digest (`Domain::Cert`).
+struct RangeSlicePlan {
+  kind: RangeSliceKind,
+  input_order: SeqOrderFact,
+  output_order: SeqOrderFact,
+  order_proven: bool,
+  key_fn_may_fail: bool,
+  key_proj_identity: bool,
+  rationale: Utf8String,
+  digest: ContentAddress,
+}
+
+/// Computes the framed BLAKE3-256 digest of a [RangeSlicePlan] matching Rust bit-for-bit.
+///
+/// ## Params
+/// - [kind]: Slice view kind.
+/// - [input]: Input order fact.
+/// - [output]: Output order fact.
+/// - [order_proven]: Precondition satisfaction flag.
+/// - [key_fn_may_fail]: Callback failure-atom flag.
+/// - [key_proj_identity]: Identity/key projection flag.
+///
+/// ## Returns
+/// 256-bit `ContentAddress`.
+local hash_slice_plan(
+  kind: RangeSliceKind,
+  input: SeqOrderFact,
+  output: SeqOrderFact,
+  order_proven: bool,
+  key_fn_may_fail: bool,
+  key_proj_identity: bool,
+) -> ContentAddress {
+  h0 = hasher_new(#cert).write_str(slice_plan_tag());
+  h1 = match kind {
+    #positional -> h0.write_u8(1),
+    #keyOrdered(key_id, dir_opt) -> write_order_key(h0.write_u8(2), key_id).write_u8(
+      match dir_opt { #none -> 0, d -> order_dir_hash_tag(d) },
+    ),
+  };
+  h2 = write_order_fact(h1, input);
+  h3 = write_order_fact(h2, output)
+    .write_u8(if order_proven then 1 else 0)
+    .write_u8(if key_fn_may_fail then 1 else 0)
+    .write_u8(if key_proj_identity then 1 else 0);
+  h3.finish
+}
+
+/// Recomputes and verifies `plan.digest` against all semantic fields.
+///
+/// ## Params
+/// - [plan]: Range slice plan.
+///
+/// ## Returns
+/// `true` iff digest matches.
+range_slice_plan_verify_digest(plan: RangeSlicePlan) -> bool = digest_eq(
+  hash_slice_plan(
+    plan.kind,
+    plan.input_order,
+    plan.output_order,
+    plan.order_proven,
+    plan.key_fn_may_fail,
+    plan.key_proj_identity,
+  ),
+  plan.digest,
+);
+
+/// Attaches explicit `sliceByKey` callback purity/projection flags and updates `plan.digest`.
+///
+/// ## Params
+/// - [plan]: Base plan.
+/// - [key_fn_may_fail]: Failure-atom flag.
+/// - [key_proj_identity]: Identity/key projection flag.
+///
+/// ## Returns
+/// Updated re-digested [RangeSlicePlan].
+range_slice_plan_with_flags(
+  plan: RangeSlicePlan,
+  key_fn_may_fail: bool,
+  key_proj_identity: bool,
+) -> RangeSlicePlan {
+  digest = hash_slice_plan(
+    plan.kind,
+    plan.input_order,
+    plan.output_order,
+    plan.order_proven,
+    key_fn_may_fail,
+    key_proj_identity,
+  );
+  plan with { key_fn_may_fail = key_fn_may_fail, key_proj_identity = key_proj_identity, digest = digest }
+}
+
+/// Constructs a verified positional slice plan preserving [input_order].
+///
+/// ## Params
+/// - [input_order]: Input sequence order fact.
+/// - [output_trivial]: `true` when output length `<= 1` is proven.
+/// - [rationale]: Justification text.
+///
+/// ## Returns
+/// Digested positional [RangeSlicePlan].
+range_slice_plan_positional(
+  input_order: SeqOrderFact,
+  output_trivial: bool,
+  rationale: Utf8String,
+) -> RangeSlicePlan {
+  output_order = seq_order_refine_trivial(input_order, output_trivial);
+  digest = hash_slice_plan(#positional, input_order, output_order, true, false, false);
+  RangeSlicePlan(
+    kind: #positional,
+    input_order:,
+    output_order:,
+    order_proven: true,
+    key_fn_may_fail: false,
+    key_proj_identity: false,
+    rationale:,
+    digest:,
+  )
+}
+
+/// Widens a refined scalar key type (e.g. `int[1..=5]`) to its base order-comparable carrier.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [root]: Key type handle.
+///
+/// ## Returns
+/// `(next_arena, widened_type_id)` pair.
+widen_to_order_carrier(arena: TypeArena, root: TypeId) -> (TypeArena, TypeId) {
+  out = loop {
+    initial work: [TypeId] = [root];
+    initial .acc: [TypeId] = [];
+    while work.len > 0;
+    ty = work[work.len - 1] else #outOfBounds -> root;
+    rest = work.slice(0, work.len - 1);
+    (nw, na) = match arena_get(arena, ty) {
+      #int(_) -> (rest, acc.push(arena.int_ty)),
+      #boolLit(_) -> (rest, acc.push(arena.bool_ty)),
+      #float(fd) -> match fd.kind {
+        #f64 -> (rest, acc.push(arena.f64_ty)),
+        #f32 -> (rest, acc.push(arena.f32_ty)),
+        _ -> (rest, acc.push(ty)),
+      },
+      #union(members) -> if members.len > 0 then (rest.concat(members), acc) else (rest, acc.push(ty)),
+      _ -> (rest, acc.push(ty)),
+    };
+    work' = nw;
+    acc' = na;
+  }.acc;
+  if out.len == 1 { (arena, out[0] else #outOfBounds -> root) } else {
+    res = arena_union(arena, out);
+    (res.arena, res.id)
+  }
+}
+
+/// Context needed to diagnose and synthesize repairs when `sliceByKey` lacks a proven key order.
+///
+/// ## Fields
+/// - [call_span]: Span of the entire `sliceByKey(...)` call.
+/// - [receiver_span]: Span of the receiver expression.
+/// - [source]: Optional raw source text.
+/// - [explicit_key_text]: Optional surface text of explicit key lambda.
+/// - [offer_positional_slice_hint]: `true` when positional `.slice(...)` is an alternative.
+struct SliceByKeyDiagCtx {
+  call_span: Span,
+  receiver_span: Span,
+  source: Utf8String | #none,
+  explicit_key_text: Utf8String | #none,
+  offer_positional_slice_hint: bool,
+}
+
+/// Result of checking `sliceByKey`'s static order requirement.
+///
+/// ## Variants
+/// - [#proven(RangeSlicePlan)]: Precondition satisfied.
+/// - [#rejected(RangeSlicePlan, DiagDoc)]: Rejected with plan and `E_UNPROVED_KEY_ORDER` diagnostic.
+type SliceByKeyCheck = #proven(RangeSlicePlan) | #rejected(RangeSlicePlan, DiagDoc);
+
+/// Finds the byte offset of substring `.sliceByKey(` inside [s], or `-1` if absent.
+///
+/// ## Params
+/// - [s]: Source slice covering the call.
+///
+/// ## Returns
+/// Byte offset or `-1`.
+local find_slice_by_key_method(s: Utf8String) -> int {
+  needle = ".sliceByKey(";
+  nlen = needle.byte_len;
+  loop i {
+    initial .hit = -1;
+    while i + nlen <= s.byte_len && hit < 0;
+    if s.slice(i, i + nlen) == needle {
+      hit' = i;
+    };
+  }.hit
+}
+
+/// Builds the structured `E_UNPROVED_KEY_ORDER` diagnostic with surface repairs.
+///
+/// ## Params
+/// - [observed]: Observed receiver order fact.
+/// - [req_key]: Required key identifier.
+/// - [ctx]: Diagnostic context.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+local build_unproved_key_order_diag(
+  observed: SeqOrderFact,
+  req_key: OrderKeyId,
+  ctx: SliceByKeyDiagCtx,
+) -> DiagDoc {
+  key_expr = match ctx.explicit_key_text { #none -> order_key_surface_lambda_hint(req_key), s -> s };
+  headline = "`sliceByKey` requires a sequence statically ordered by `"
+    ++ req_key.canonical
+    ++ "`, but found "
+    ++ seq_order_describe(observed);
+  d0 = diag_error(e_unproved_key_order(), ctx.call_span, headline);
+  d1 = diag_with_derivation_step(
+    diag_with_derivation_step(
+      d0,
+      ctx.receiver_span,
+      "observed static order on receiver: " ++ seq_order_describe(observed),
+    ),
+    ctx.call_span,
+    "`sliceByKey` requires input ordered by `" ++ req_key.canonical ++ "` (`asc` or `desc`)",
+  );
+  d2 = diag_with_note(
+    d1,
+    "establish the required order with `.sortBy("
+      ++ key_expr
+      ++ ")` before calling `.sliceByKey(...)`, or use positional `.slice(...)` for index ranges",
+  );
+  d3 = if !s1_span_is_synthetic(ctx.receiver_span) {
+    ins = span_new(ctx.receiver_span.file, ctx.receiver_span.end, ctx.receiver_span.end);
+    rep = repair_with_safety(
+      repair_single(
+        ins,
+        ".sortBy(" ++ key_expr ++ ")",
+        "sort sequence first via `.sortBy(" ++ key_expr ++ ")`",
+      ),
+      #localControlOrFallback,
+    );
+    diag_with_repair(d2, rep)
+  } else { d2 };
+  if ctx.offer_positional_slice_hint && !s1_span_is_synthetic(ctx.call_span) {
+    match ctx.source {
+      #none -> d3,
+      src -> if ctx.call_span.end.raw <= src.byte_len && ctx.call_span.start.raw <= ctx.call_span.end.raw {
+        sl = src.slice(ctx.call_span.start.raw, ctx.call_span.end.raw);
+        rel = find_slice_by_key_method(sl);
+        if rel >= 0 {
+          abs_s = ctx.call_span.start.raw + rel + 1;
+          msp = span_new(ctx.call_span.file, BytePos(raw: abs_s), BytePos(raw: abs_s + 10));
+          rep = repair_with_safety(
+            repair_single(msp, "slice", "replace `.sliceByKey(...)` with positional `.slice(...)`"),
+            #localControlOrFallback,
+          );
+          diag_with_repair(d3, rep)
+        } else { d3 }
+      } else { d3 },
+    }
+  } else { d3 }
+}
+
+/// Verifies that [input_order] satisfies `sliceByKey`'s key-order precondition for [required_key]. Builds a
+/// rejected [SliceByKeyCheck] plan and diagnostic for unproved key order.
+///
+/// ## Params
+/// - [input_order]: Observed receiver order fact.
+/// - [required_key]: Required key id.
+/// - [output_trivial]: `true` when output length `<= 1` is proven.
+/// - [ctx]: Diagnostic context.
+///
+/// ## Returns
+/// `#rejected(plan, diag)` [SliceByKeyCheck].
+local reject_slice_by_key(
+  input_order: SeqOrderFact,
+  required_key: OrderKeyId | #none,
+  output_trivial: bool,
+  ctx: SliceByKeyDiagCtx,
+) -> SliceByKeyCheck {
+  req_key = match required_key { #none -> order_key_identity(), k -> k };
+  kind: RangeSliceKind = #keyOrdered(req_key, #none);
+  out = seq_order_refine_trivial(#unknown, output_trivial);
+  digest = hash_slice_plan(kind, input_order, out, false, false, false);
+  plan = RangeSlicePlan(
+    kind:,
+    input_order:,
+    output_order: out,
+    order_proven: false,
+    key_fn_may_fail: false,
+    key_proj_identity: false,
+    rationale: "`sliceByKey` requires sequence ordered by `"
+      ++ req_key.canonical
+      ++ "`, found "
+      ++ seq_order_describe(input_order),
+    digest:,
+  );
+  #rejected(plan, build_unproved_key_order_diag(input_order, req_key, ctx))
+}
+
+/// Checks `.sliceByKey` order precondition and emits a proven or rejected [SliceByKeyCheck].
+///
+/// ## Params
+/// - [input_order]: Observed receiver order fact.
+/// - [required_key]: Required key id (`#none` accepts any proven order).
+/// - [output_trivial]: `true` when output length `<= 1` is proven.
+/// - [ctx]: Diagnostic context.
+///
+/// ## Returns
+/// [SliceByKeyCheck] (`#proven` or `#rejected`).
+check_slice_by_key_requirement(
+  input_order: SeqOrderFact,
+  required_key: OrderKeyId | #none,
+  output_trivial: bool,
+  ctx: SliceByKeyDiagCtx,
+) -> SliceByKeyCheck = match input_order {
+  #trivial -> {
+    key_id = match required_key { #none -> order_key_identity(), k -> k };
+    kind: RangeSliceKind = #keyOrdered(key_id, #none);
+    digest = hash_slice_plan(kind, #trivial, #trivial, true, false, false);
+    #proven(
+      RangeSlicePlan(
+        kind:,
+        input_order: #trivial,
+        output_order: #trivial,
+        order_proven: true,
+        key_fn_may_fail: false,
+        key_proj_identity: false,
+        rationale: "input has static length <= 1; `sliceByKey` order precondition holds vacuously",
+        digest:,
+      ),
+    )
+  },
+  #ordered(rel) -> {
+    matches_req = match required_key { #none -> true, k -> order_key_eq(k, rel.key_id) };
+    if matches_req {
+      kind: RangeSliceKind = #keyOrdered(rel.key_id, rel.dir);
+      out = seq_order_refine_trivial(input_order, output_trivial);
+      digest = hash_slice_plan(kind, input_order, out, true, false, false);
+      #proven(
+        RangeSlicePlan(
+          kind:,
+          input_order:,
+          output_order: out,
+          order_proven: true,
+          key_fn_may_fail: false,
+          key_proj_identity: false,
+          rationale: "input is statically proven "
+            ++ order_dir_as_str(rel.dir)
+            ++ " by `"
+            ++ rel.key_id.canonical
+            ++ "`; `sliceByKey` executes as O(log n) PAM split",
+          digest:,
+        ),
+      )
+    } else { reject_slice_by_key(input_order, required_key, output_trivial, ctx) }
+  },
+  #unknown -> reject_slice_by_key(#unknown, required_key, output_trivial, ctx),
+};

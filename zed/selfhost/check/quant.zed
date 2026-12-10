@@ -1,0 +1,94 @@
+//! Static overflow checking for `Fixed(m, n)` / `UFixed(m, n)` via `domains` and static `storageOnly`, CDNA3
+//! `fnuz` non-aliasing, and deterministic `#stochastic(seed:)` guards for `Quant(elem, scale, rounding)`
+//! (`R6-01b/fixed-quant`, `design/04-05 §5–§6`).
+//!
+//! Mirrors: crates/zed-check/src/quant.rs
+
+import check.inexact.lattice_a.{PrecisionLevel};
+
+import check.quant.ast_check as qac;
+
+import check.quant.fixed_check as qfc;
+
+import check.quant.fixed_witness as qfw;
+
+import check.quant.guard_a as qgd_a;
+
+import check.quant.parse_ty as qpt;
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+import types.quant.fixed.{FixedSpec};
+
+import types.quant.spec.{QuantSpec};
+
+/// Re-exported unit quant check report (`qgd_a.QuantCheckReport`).
+type QuantCheckReport = qgd_a.QuantCheckReport;
+
+/// Re-exported quant scalar arithmetic op (`qgd_a.QuantArithOp`).
+type QuantArithOp = qgd_a.QuantArithOp;
+
+/// Re-exported fixed-point DAG node (`qfw.FixedExpr`).
+type FixedExpr = qfw.FixedExpr;
+
+/// Re-exported fixed-point check summary (`qfc.FixedCheckSummary`).
+type FixedCheckSummary = qfc.FixedCheckSummary;
+
+/// Re-exported parsed quant/fixed carrier (`qpt.QuantCarrierType`).
+type QuantCarrierType = qpt.QuantCarrierType;
+
+/// Facade entry checking direct scalar arithmetic on quantized carriers (`§6.2`).
+///
+/// ## Params
+/// - [op]: Arithmetic operator.
+/// - [lhs]: Left quantized spec.
+/// - [rhs]: Optional right quantized spec.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(#quantized)` or `#err(DiagDoc)`.
+quant_check_scalar_op(op: QuantArithOp, lhs: QuantSpec, rhs: QuantSpec | #none, span: Span) -> #ok(
+  PrecisionLevel,
+)
+  | #err(DiagDoc) = qgd_a.check_quant_scalar_op(op, lhs, rhs, span);
+
+/// Facade entry checking `Fixed`/`UFixed` DAG overflow in $O(V + E)$ (`§5`).
+///
+/// ## Params
+/// - [nodes]: Topologically ordered `FixedExpr` DAG.
+/// - [target]: Target `FixedSpec`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(FixedCheckSummary)` or `#err(DiagDoc)`.
+quant_check_fixed_overflow(nodes: [FixedExpr], target: FixedSpec, span: Span) -> #ok(FixedCheckSummary)
+  | #err(DiagDoc) = qfc.check_fixed_overflow(nodes, target, span);
+
+/// Facade entry checking all `Fixed`/`UFixed` and `Quant` items across a unit.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// Complete [QuantCheckReport].
+quant_check_unit(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+) -> QuantCheckReport = qac.check_unit_fixed_quant(ast, top_decls, resolved, typed, interner);

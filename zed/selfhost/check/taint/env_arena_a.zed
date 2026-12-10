@@ -1,0 +1,376 @@
+//! Arena-indexed immutable closure capture environments (`EnvId`, `SlotSetId`, `ClosureBinding`, lazy
+//! `SubstClosureEnv`, `PathClosureEnv`, `ClosureEnvArena`) with strictly iterative post-order DAG projection,
+//! exclusion filtering, and `$O(1)` handle sharing.
+//!
+//! Mirrors: crates/zed-check/src/taint/env_arena.rs
+
+import check.taint.param_mask.{param_mask_is_empty};
+
+import check.taint.path_map_a.{sym_path_eq};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_eq, taint_val_join};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{ExprId};
+
+/// Compact handle into [ClosureEnvArena] (`env_id_empty() == EnvId(raw: 0)`).
+///
+/// ## Fields
+/// - [raw]: Dense arena index.
+struct EnvId { raw: int }
+
+/// Empty [EnvId] sentinel (`0`).
+///
+/// ## Returns
+/// `EnvId(raw: 0)`.
+env_id_empty() -> EnvId = EnvId(raw: 0);
+
+/// Returns `true` iff [id] is empty (`id.raw == 0`).
+///
+/// ## Params
+/// - [id]: Environment handle.
+///
+/// ## Returns
+/// `id.raw == 0`.
+env_id_is_empty(id: EnvId) -> bool = id.raw == 0;
+
+/// Compact handle to an immutable mapped argument-slot slice in [ClosureEnvArena].
+///
+/// ## Fields
+/// - [raw]: Dense arena index (`0` = empty).
+struct SlotSetId { raw: int }
+
+/// Empty [SlotSetId] sentinel (`0`).
+///
+/// ## Returns
+/// `SlotSetId(raw: 0)`.
+slot_set_id_empty() -> SlotSetId = SlotSetId(raw: 0);
+
+/// Mapped argument slot carrying expression/pun identity, projected field path, taint value, span, and
+/// optional arena closure capture environment.
+///
+/// ## Fields
+/// - [expr]: Optional explicit argument expression handle.
+/// - [pun_def]: Optional punned argument `DefId`.
+/// - [src_path]: Projected relative field path.
+/// - [val]: Evaluated [TaintVal].
+/// - [span]: Source span.
+/// - [carried_env]: Optional arena [EnvId].
+struct MappedArgSlot {
+  expr: ExprId | #none,
+  pun_def: DefId | #none,
+  src_path: [SymId],
+  val: TaintVal,
+  span: Span,
+  carried_env: EnvId | #none,
+}
+
+/// Constructs a plain [MappedArgSlot] with empty `src_path` and no `carried_env`.
+///
+/// ## Params
+/// - [expr]: Optional expression handle.
+/// - [pun_def]: Optional punned def id.
+/// - [val]: Evaluated taint value.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Plain [MappedArgSlot].
+mapped_arg_slot_plain(
+  expr: ExprId | #none,
+  pun_def: DefId | #none,
+  val: TaintVal,
+  span: Span,
+) -> MappedArgSlot = MappedArgSlot(expr:, pun_def:, src_path: [], val:, span:, carried_env: #none);
+
+/// Resolved argument for higher-order `ParamFnCall` / `OuterParamFnCall` dispatch.
+///
+/// ## Fields
+/// - [label]: Optional argument label symbol.
+/// - [slot]: Mapped argument slot.
+struct ResolvedCallArg { label: SymId | #none, slot: MappedArgSlot }
+
+/// Single captured-owner binding (`owner -> slots`).
+///
+/// ## Fields
+/// - [owner]: Captured callable node index.
+/// - [slots]: Arena [SlotSetId] handle.
+/// - [has_params]: `true` when any slot references an enclosing parameter.
+struct ClosureBinding { owner: int, slots: SlotSetId, has_params: bool }
+
+/// Lazy explicit-substitution closure environment frame (`O(1)` creation).
+///
+/// ## Fields
+/// - [inner]: Inner [EnvId].
+/// - [args]: Substitution [SlotSetId].
+struct SubstClosureEnv { inner: EnvId, args: SlotSetId }
+
+/// Field-path bucket entry stored inside [PathBindingMap].
+///
+/// ## Fields
+/// - [path]: Field path.
+/// - [bindings]: Captured [ClosureBinding] list.
+struct PathBindingEntry { path: [SymId], bindings: [ClosureBinding] }
+
+/// Deterministic insertion-ordered map `[SymId] -> [ClosureBinding]` with `$O(1)` lookup.
+///
+/// ## Fields
+/// - [entries]: Insertion-ordered entries.
+/// - [index]: Map from `sym_path_key(path)` to slot index.
+/// - [by_first]: Map from `path[0].raw` to slot indices.
+struct PathBindingMap { entries: [PathBindingEntry], index: Map(Utf8String, int), by_first: Map(int, [int]) }
+
+/// Empty [PathBindingMap].
+///
+/// ## Returns
+/// Empty `PathBindingMap`.
+path_binding_map_empty() -> PathBindingMap = PathBindingMap(entries: [], index: Map(), by_first: Map());
+
+/// Field-sensitive closure capture environment stored in [ClosureEnvArena].
+///
+/// ## Fields
+/// - [direct]: Direct owner bindings.
+/// - [fields]: Path-keyed nested owner bindings.
+/// - [substs]: Lazy explicit-substitution frames.
+/// - [has_params]: `true` iff any binding or substitution depends on enclosing parameters.
+struct PathClosureEnv {
+  direct: [ClosureBinding],
+  fields: PathBindingMap,
+  substs: [SubstClosureEnv],
+  has_params: bool,
+}
+
+/// Empty [PathClosureEnv].
+///
+/// ## Returns
+/// Empty `PathClosureEnv`.
+path_closure_env_empty() -> PathClosureEnv = PathClosureEnv(
+  direct: [],
+  fields: path_binding_map_empty(),
+  substs: [],
+  has_params: false,
+);
+
+/// Returns `true` iff [env] has no direct bindings, field bindings, or substitutions.
+///
+/// ## Params
+/// - [env]: Closure environment.
+///
+/// ## Returns
+/// `true` when empty.
+path_closure_env_is_empty(env: PathClosureEnv) -> bool = env.direct.len == 0
+  && env.fields.entries.len == 0
+  && env.substs.len == 0;
+
+/// Hash-consed arena storing immutable [PathClosureEnv] DAG nodes and `[MappedArgSlot]` slices.
+///
+/// ## Fields
+/// - [envs]: Dense environment table (`envs[0]` is empty).
+/// - [slots]: Dense slot-slice table (`slots[0]` is empty).
+struct ClosureEnvArena { envs: [PathClosureEnv], slots: [[MappedArgSlot]] }
+
+/// Initializes a fresh [ClosureEnvArena] with canonical empty sentinel entries at index `0`.
+///
+/// ## Returns
+/// Fresh [ClosureEnvArena].
+closure_env_arena_new() -> ClosureEnvArena = ClosureEnvArena(envs: [path_closure_env_empty()], slots: [[]]);
+
+/// Retrieves the [PathClosureEnv] referenced by [id] in `$O(1)`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [id]: Environment handle.
+///
+/// ## Returns
+/// Stored [PathClosureEnv].
+arena_get_env(arena: ClosureEnvArena, id: EnvId) -> PathClosureEnv = arena.envs[id.raw]
+  else #outOfBounds -> path_closure_env_empty();
+
+/// Retrieves the `[MappedArgSlot]` slice referenced by [id] in `$O(1)`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [id]: Slot-set handle.
+///
+/// ## Returns
+/// Stored slot array.
+arena_get_slots(arena: ClosureEnvArena, id: SlotSetId) -> [MappedArgSlot] = arena.slots[id.raw]
+  else #outOfBounds -> [];
+
+/// Returns `true` iff [slot] depends on an enclosing parameter directly or via `carried_env`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [slot]: Mapped argument slot.
+///
+/// ## Returns
+/// `true` when parameter-dependent.
+mapped_slot_has_params(arena: ClosureEnvArena, slot: MappedArgSlot) -> bool = !param_mask_is_empty(
+  slot.val.param_mask,
+)
+  || match slot.carried_env { #none -> false, ce -> arena_get_env(arena, ce).has_params };
+
+/// Allocates a `[MappedArgSlot]` slice in [arena], returning `(next_arena, id)`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [slots]: Argument slots.
+///
+/// ## Returns
+/// `(next_arena, SlotSetId)` pair.
+arena_alloc_slots(arena: ClosureEnvArena, slots: [MappedArgSlot]) -> (
+  ClosureEnvArena,
+  SlotSetId,
+) = if slots.len == 0 { (arena, slot_set_id_empty()) } else {
+  id = SlotSetId(raw: arena.slots.len);
+  (arena with { slots = arena.slots.push(slots) }, id)
+};
+
+/// Allocates a [PathClosureEnv] in [arena], returning `(next_arena, id)`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [env]: Closure environment node.
+///
+/// ## Returns
+/// `(next_arena, EnvId)` pair.
+arena_alloc_env(arena: ClosureEnvArena, env: PathClosureEnv) -> (
+  ClosureEnvArena,
+  EnvId,
+) = if path_closure_env_is_empty(env) { (arena, env_id_empty()) } else {
+  id = EnvId(raw: arena.envs.len);
+  (arena with { envs = arena.envs.push(env) }, id)
+};
+
+/// Constructs a [ClosureBinding] for `(owner, slots)` with precomputed `has_params`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [owner]: Captured callable node id.
+/// - [slots]: Slot-set handle.
+///
+/// ## Returns
+/// Populated [ClosureBinding].
+arena_make_binding(arena: ClosureEnvArena, owner: int, slots: SlotSetId) -> ClosureBinding {
+  sl = arena_get_slots(arena, slots);
+  hp = loop i {
+    initial .found = false;
+    while i < sl.len && !found;
+    s = sl[i] else #outOfBounds -> mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic());
+    if mapped_slot_has_params(arena, s) {
+      found' = true;
+    };
+  }.found;
+  ClosureBinding(owner:, slots:, has_params: hp)
+}
+
+/// Allocates a single direct-binding [PathClosureEnv] for `(owner, slots)`.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [owner]: Captured callable node id.
+/// - [slots]: Slot-set handle.
+///
+/// ## Returns
+/// `(next_arena, EnvId)` pair.
+arena_single_direct(arena: ClosureEnvArena, owner: int, slots: SlotSetId) -> (ClosureEnvArena, EnvId) {
+  b = arena_make_binding(arena, owner, slots);
+  arena_alloc_env(
+    arena,
+    PathClosureEnv(direct: [b], fields: path_binding_map_empty(), substs: [], has_params: b.has_params),
+  )
+}
+
+/// Checks whether two slot sets share identical origin expressions, defs, paths, and carried envs.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [a]: First slot set handle.
+/// - [b]: Second slot set handle.
+///
+/// ## Returns
+/// `true` when slot origins match pairwise.
+local slots_same_origin(arena: ClosureEnvArena, a: SlotSetId, b: SlotSetId) -> bool = if a.raw == b.raw {
+  true
+} else {
+  sa = arena_get_slots(arena, a);
+  sb = arena_get_slots(arena, b);
+  if sa.len != sb.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < sa.len && ok;
+      x = sa[i] else #outOfBounds -> mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic());
+      y = sb[i] else #outOfBounds -> mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic());
+      same_e = match (x.expr, y.expr) { (#none, #none) -> true, (e1, e2) -> e1 == e2, _ -> false };
+      same_p = match (x.pun_def, y.pun_def) {
+        (#none, #none) -> true,
+        (p1, p2) -> p1.raw == p2.raw,
+        _ -> false,
+      };
+      same_c = match (x.carried_env, y.carried_env) {
+        (#none, #none) -> true,
+        (c1, c2) -> c1.raw == c2.raw,
+        _ -> false,
+      };
+      if !same_e || !same_p || !same_c || !sym_path_eq(x.src_path, y.src_path) {
+        ok' = false;
+      };
+    }.ok
+  }
+};
+
+/// Merges one [ClosureBinding] into [dst], joining slot taints when origins match.
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [dst]: Existing binding array.
+/// - [src]: Incoming binding.
+///
+/// ## Returns
+/// `(next_arena, next_dst, changed)` triple.
+merge_one_binding(arena: ClosureEnvArena, dst: [ClosureBinding], src: ClosureBinding) -> (
+  ClosureEnvArena,
+  [ClosureBinding],
+  bool,
+) {
+  pos = loop i {
+    initial .hit = -1;
+    while i < dst.len && hit < 0;
+    b = dst[i] else #outOfBounds -> ClosureBinding(owner: -1, slots: slot_set_id_empty(), has_params: false);
+    if b.owner == src.owner && slots_same_origin(arena, b.slots, src.slots) {
+      hit' = i;
+    };
+  }.hit;
+  if pos < 0 { (arena, dst.push(src), true) } else {
+    cur = dst[pos] else #outOfBounds -> src;
+    if cur.slots.raw == src.slots.raw { (arena, dst, false) } else {
+      cs = arena_get_slots(arena, cur.slots);
+      ss = arena_get_slots(arena, src.slots);
+      upd = loop j {
+        initial .out: [MappedArgSlot] = [];
+        initial .chg = false;
+        while j < cs.len;
+        c = cs[j]
+          else #outOfBounds -> mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic());
+        s = ss[j] else #outOfBounds -> c;
+        joined = taint_val_join(c.val, s.val);
+        if !taint_val_eq(joined, c.val) {
+          out' = out.push(c with { val = joined });
+          chg' = true;
+        } else {
+          out' = out.push(c);
+        };
+      };
+      if !upd.chg { (arena, dst, false) } else {
+        (a2, sid) = arena_alloc_slots(arena, upd.out);
+        nb = ClosureBinding(owner: cur.owner, slots: sid, has_params: cur.has_params || src.has_params);
+        d2 = if pos < dst.len then (dst.set(pos, nb) else #outOfBounds -> []) else dst;
+        (a2, d2, true)
+      }
+    }
+  }
+}

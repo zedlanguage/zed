@@ -1,0 +1,363 @@
+//! Strictly iterative bottom-up expression taint evaluation (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/eval.rs
+
+import check.taint.bind_helpers.{bind_for_gen_locals};
+
+import check.taint.bind_helpers_b.{BindLocalState, bind_match_arm_locals, bind_stmt_locals};
+
+import check.taint.call_chains.{call_chain_map_empty};
+
+import check.taint.closure_env_map.{closure_env_map_empty};
+
+import check.taint.closure_env_prop.{propagate_call_chain_non_call};
+
+import check.taint.closure_env_prop_a.{propagate_closure_env_non_call};
+
+import check.taint.env_arena_a.{env_id_empty, env_id_is_empty};
+
+import check.taint.env_arena_b.{arena_merge_ids};
+
+import check.taint.eval_a.{
+  EvalWork,
+  build_local_by_name,
+  eval_non_call_expr,
+  finish_facet_expr,
+  push_enter_children,
+};
+
+import check.taint.eval_call.{eval_call_taint, eval_infix_taint};
+
+import check.taint.eval_call_a.{eval_method_taint};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_flow_a.{TaintSummary};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer.{direct_external_source_taint};
+
+import check.taint.transfer_a.{
+  TaintVal,
+  extract_secret_subset,
+  taint_val_clean,
+  taint_val_from_set,
+  taint_val_join,
+};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Finishes a method or mut-method call expression for [finish_call_expr].
+///
+/// ## Params
+/// - [st], [eid], [receiver], [method], [args], [in_cs], [summaries], [expr_vals], [violations].
+///
+/// ## Returns
+/// `(next_st, result_tv, next_violations)` triple.
+local finish_method_expr(
+  st: BindLocalState,
+  eid: ExprId,
+  receiver: ExprId,
+  method: SymId,
+  args: [CallArg],
+  in_cs: bool,
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (BindLocalState, TaintVal, [TaintViolation] | #none) {
+  (b1, tv, ce1, vx) = eval_method_taint(
+    st.b,
+    eid,
+    receiver,
+    method,
+    args,
+    in_cs,
+    summaries,
+    st.locals,
+    st.param_paths,
+    expr_vals,
+    st.closure_envs,
+    st.call_chains,
+    violations,
+  );
+  (st with { b = b1, closure_envs = ce1 }, tv, vx)
+}
+
+/// Finishes a call, method-call, or infix-call expression in [finish_expr].
+///
+/// ## Params
+/// - [st]: Local binding/env state.
+/// - [eid]: Expression handle.
+/// - [expr]: Call expression node.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged callable summaries.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_st, result_tv, next_violations)` triple.
+local finish_call_expr(
+  st: BindLocalState,
+  eid: ExprId,
+  expr: Expr,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (BindLocalState, TaintVal, [TaintViolation] | #none) = match expr {
+  #call(c) -> {
+    (b1, tv, ce1, cc1, vx) = eval_call_taint(
+      st.b,
+      eid,
+      c.callee,
+      c.args,
+      in_cs,
+      summaries,
+      st.locals,
+      st.param_paths,
+      expr_vals,
+      st.closure_envs,
+      st.call_chains,
+      violations,
+    );
+    (st with { b = b1, closure_envs = ce1, call_chains = cc1 }, tv, vx)
+  },
+  #methodCall(mc) -> finish_method_expr(
+    st,
+    eid,
+    mc.receiver,
+    mc.method,
+    mc.args,
+    in_cs,
+    summaries,
+    expr_vals,
+    violations,
+  ),
+  #mutMethodCall(mc) -> finish_method_expr(
+    st,
+    eid,
+    mc.receiver,
+    mc.method,
+    mc.args,
+    in_cs,
+    summaries,
+    expr_vals,
+    violations,
+  ),
+  #infixCall(ic) -> {
+    (b1, tv, ce1, vx) = eval_infix_taint(
+      st.b,
+      eid,
+      ic.op,
+      ic.lhs,
+      ic.rhs,
+      in_cs,
+      summaries,
+      st.param_paths,
+      st.call_chains,
+      expr_vals,
+      st.closure_envs,
+      violations,
+    );
+    (st with { b = b1, closure_envs = ce1 }, tv, vx)
+  },
+  _ -> (st, taint_val_clean(), violations),
+};
+
+/// Finishes bottom-up taint evaluation for expression [eid].
+///
+/// ## Params
+/// - [st]: Current local binding/env state.
+/// - [eid]: Expression handle.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged callable summaries.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_st, result_tv, next_violations)` triple.
+local finish_expr(
+  st: BindLocalState,
+  eid: ExprId,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (BindLocalState, TaintVal, [TaintViolation] | #none) = match arena_expr(st.b.ast, eid) {
+  #none -> (st, taint_val_clean(), violations),
+  expr -> {
+    src_t = direct_external_source_taint(
+      st.b.ast,
+      st.b.resolved,
+      st.b.effects,
+      st.b.port_defs,
+      eid,
+      st.b.interner,
+    );
+    base_val = taint_val_from_set(src_t, extract_secret_subset(src_t, st.b.lattice));
+    (st1, computed, v1) = match expr {
+      #call(_) -> finish_call_expr(st, eid, expr, in_cs, summaries, expr_vals, violations),
+      #methodCall(_) -> finish_call_expr(st, eid, expr, in_cs, summaries, expr_vals, violations),
+      #mutMethodCall(_) -> finish_call_expr(st, eid, expr, in_cs, summaries, expr_vals, violations),
+      #infixCall(_) -> finish_call_expr(st, eid, expr, in_cs, summaries, expr_vals, violations),
+      #withFacet(_) -> {
+        (sx, tv) = finish_facet_expr(st, eid, expr, expr_vals);
+        (sx, tv, violations)
+      },
+      #without(_) -> {
+        (sx, tv) = finish_facet_expr(st, eid, expr, expr_vals);
+        (sx, tv, violations)
+      },
+      _ -> {
+        (b1, ce1) = propagate_closure_env_non_call(st.b, st.closure_envs, eid);
+        cc1 = propagate_call_chain_non_call(b1, eid, expr, st.call_chains);
+        (b2, tv) = eval_non_call_expr(b1, eid, expr, st.locals, expr_vals);
+        (st with { b = b2, closure_envs = ce1, call_chains = cc1 }, tv, violations)
+      },
+    };
+    (st1, taint_val_join(base_val, computed), v1)
+  },
+};
+
+/// Result record returned by [eval_expr_tree].
+///
+/// ## Fields
+/// - [b]: Updated [TaintBuilder].
+/// - [val]: Evaluated root [TaintVal].
+/// - [locals]: Updated local taint map.
+/// - [expr_vals]: Updated expression taint map.
+/// - [expr_keys]: Updated expression key list.
+/// - [violations]: Updated optional violations accumulator.
+struct EvalExprResult {
+  b: TaintBuilder,
+  val: TaintVal,
+  locals: Map(int, TaintVal),
+  expr_vals: Map(int, TaintVal),
+  expr_keys: [ExprId],
+  violations: [TaintViolation] | #none,
+}
+
+/// Merges the root expression's returned closure environment into `b.node_ret_closure_env`.
+///
+/// ## Params
+/// - [st]: Final local binding/env state.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+local record_root_ret_closure_env(st: BindLocalState, root: ExprId) -> TaintBuilder = if !st.b.record_flows {
+  st.b
+} else {
+  match st.b.cur_eval_nid {
+    #none -> st.b,
+    cur_nid -> match st.closure_envs.expr_env.get(root) {
+      #notFound -> st.b,
+      ret_env -> if env_id_is_empty(ret_env) { st.b } else {
+        prev = st.b.node_ret_closure_env[cur_nid] else #outOfBounds -> env_id_empty();
+        (ar2, next) = arena_merge_ids(st.b.env_arena, prev, ret_env);
+        if next.raw != prev.raw {
+          nre = if cur_nid < st.b.node_ret_closure_env.len {
+            st.b.node_ret_closure_env.set(cur_nid, next) else #outOfBounds -> []
+          } else { st.b.node_ret_closure_env };
+          st.b with { env_arena = ar2, node_ret_closure_env = nre, ret_env_changed = true }
+        } else { st.b with { env_arena = ar2 } }
+      },
+    },
+  }
+};
+
+/// Strictly iterative bottom-up expression taint evaluation over [root].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [root]: Root expression handle.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Current callable summaries.
+/// - [locals]: Seeded local taint map.
+/// - [local_defs]: Seeded local `DefId` keys.
+/// - [expr_vals]: Expression taint cache.
+/// - [expr_keys]: Expression cache key list.
+/// - [violations]: Optional violations accumulator (`#none` during fixpoint passes).
+///
+/// ## Returns
+/// Populated [EvalExprResult].
+eval_expr_tree(
+  b: TaintBuilder,
+  root: ExprId,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  locals: Map(int, TaintVal),
+  local_defs: [DefId],
+  expr_vals: Map(int, TaintVal),
+  expr_keys: [ExprId],
+  violations: [TaintViolation] | #none,
+) -> EvalExprResult {
+  init_st = BindLocalState(
+    b:,
+    locals:,
+    local_by_name: build_local_by_name(b, local_defs),
+    param_paths: Map(),
+    closure_envs: closure_env_map_empty(),
+    call_chains: call_chain_map_empty(),
+  );
+  run = loop {
+    initial stack: [EvalWork] = [#enter(root)];
+    initial .st = init_st;
+    initial .ev = expr_vals;
+    initial .ek = expr_keys;
+    initial .vs = violations;
+    while stack.len > 0;
+    item = stack[stack.len - 1] else #outOfBounds -> #finish(root);
+    rest = stack.slice(0, stack.len - 1);
+    match item {
+      #bindStmt(sid) -> {
+        st' = bind_stmt_locals(st, sid, ev);
+        stack' = rest;
+      },
+      #bindMatchArm(pat, src) -> {
+        st' = bind_match_arm_locals(st, pat, src, ev);
+        stack' = rest;
+      },
+      #bindForGen(binders, iter, sp) -> {
+        st' = bind_for_gen_locals(st, binders, iter, sp, ev);
+        stack' = rest;
+      },
+      #enter(eid) -> {
+        (s2, ev2, ek2) = push_enter_children(st.b, eid, rest, ev, ek);
+        stack' = s2;
+        ev' = ev2;
+        ek' = ek2;
+      },
+      #finish(eid) -> {
+        (st2, tv, v2) = finish_expr(st, eid, in_cs, summaries, ev, vs);
+        ek2 = if ev.contains(eid) then ek else ek.push(eid);
+        st' = st2;
+        ev' = ev.set(eid, tv);
+        ek' = ek2;
+        vs' = v2;
+        stack' = rest;
+      },
+    };
+  };
+  b_final = record_root_ret_closure_env(run.st, root);
+  root_val = run.ev.get(root) else #notFound -> taint_val_clean();
+  EvalExprResult(
+    b: b_final,
+    val: root_val,
+    locals: run.st.locals,
+    expr_vals: run.ev,
+    expr_keys: run.ek,
+    violations: run.vs,
+  )
+}

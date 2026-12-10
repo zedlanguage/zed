@@ -1,0 +1,463 @@
+//! Strictly iterative bottom-up `order(...)` facet preservation, join-conflict checking, and live `main`
+//! misuse checking (`design/04-04 §5`, `design/03-06 §6.4`).
+//!
+//! Mirrors: crates/zed-check/src/order_facet/eval.rs
+
+import check.order.ast_walk_a.{order_table_expr_fact};
+
+import check.order.lattice_a.{SeqOrderFact, order_key_identity, order_rel_strict_asc, seq_order_is_unknown};
+
+import check.order_facet.alias_resolve_a.{OrderCapBuilder, OrderCapSummary, compute_order_cap_digest};
+
+import check.order_facet.capability.{make_main_misuse_diag};
+
+import check.order_facet.capability_a.{CapabilitySummary, capability_summary_refresh_digest};
+
+import check.order_facet.eval_ops.{
+  bind_match_arm_order,
+  bind_order_stmt,
+  eval_order_call,
+  eval_order_method,
+  live_order,
+};
+
+import check.order_facet.order_rules_a.{OrderLevelFacet, order_facet_join_branch, parse_order_facet_args};
+
+import check.shared_s1.effects.{
+  ExternalEffects,
+  effect_table_expr_effects,
+  effect_table_is_branch_dead,
+  push_non_block_children,
+  push_stmt_body_exprs,
+};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import diag.model.{DiagDoc};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+
+/// Explicit work item for iterative bottom-up order-facet evaluation.
+///
+/// ## Variants
+/// - [#enter(ExprId)], [#finish(ExprId)], [#bindStmt(StmtId)], [#bindMatchArm(PatId, ExprId)].
+local type OrderWork = #enter(ExprId) | #finish(ExprId) | #bindStmt(StmtId) | #bindMatchArm(PatId, ExprId);
+
+/// Returns `true` iff `(eid, sym)` refers to the program entry point `main` (not a local/param shadow).
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [eid]: Name expression handle.
+/// - [sym]: Identifier symbol.
+///
+/// ## Returns
+/// `true` for program entry `main`.
+local is_entry_main_expr(b: OrderCapBuilder, eid: ExprId, sym: SymId) -> bool = match interner_resolve(
+  b.interner,
+  sym,
+) {
+  "main" -> match resolved_expr_lookup(b.resolved, eid) {
+    #resSingle(d) -> match b.resolved.def_kinds.get(d.raw) {
+      #dkLocal -> false,
+      #dkParam -> false,
+      _ -> true,
+    },
+    _ -> true,
+  },
+  _ -> false,
+};
+
+/// Builds a digested expression-level [OrderCapSummary].
+///
+/// ## Params
+/// - [effects]: Expression external effects.
+/// - [order]: Computed order level facet.
+///
+/// ## Returns
+/// Digested [OrderCapSummary].
+local build_expr_order_summary(effects: ExternalEffects, order: OrderLevelFacet) -> OrderCapSummary {
+  cap_sum = capability_summary_refresh_digest(
+    CapabilitySummary(effects:, required: [], passed_port_params: [], digest: digest_zero()),
+  );
+  s0 = OrderCapSummary(
+    effects:,
+    order:,
+    nonblocking: #nonblocking,
+    capabilities: cap_sum,
+    digest: digest_zero(),
+  );
+  s0 with { digest = compute_order_cap_digest(s0) }
+}
+
+/// Joins live branch orders across [branches] and optional [extra].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [branches]: Branch expression handles.
+/// - [extra]: Optional tail/else expression handle.
+/// - [expr_orders]: Evaluated expression order map.
+///
+/// ## Returns
+/// Joined [OrderLevelFacet].
+local join_live_branches(
+  b: OrderCapBuilder,
+  branches: [ExprId],
+  extra: ExprId | #none,
+  expr_orders: Map(int, OrderLevelFacet),
+) -> OrderLevelFacet {
+  all = match extra { #none -> branches, e -> branches.push(e) };
+  res = loop i {
+    initial .acc: OrderLevelFacet | #none = #none;
+    while i < all.len;
+    br = all[i] else #outOfBounds -> 0;
+    if !effect_table_is_branch_dead(b.effects, br) {
+      bo = live_order(b, br, expr_orders);
+      acc' = match acc { #none -> bo, prev -> order_facet_join_branch(prev, bo) };
+    };
+  }.acc;
+  match res { #none -> #unordered, o -> o }
+}
+
+/// Expands one `#enter(eid)` work item, detecting forbidden `main(...)` calls along live paths.
+///
+/// Schedules block, match, or else children for [push_order_enter].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [expr]: Compound expression node.
+/// - [s0]: Work stack with `#finish(eid)` already pushed.
+///
+/// ## Returns
+/// Extended work stack.
+local push_order_ctrl_enter(b: OrderCapBuilder, expr: Expr, s0: [OrderWork]) -> [OrderWork] = match expr {
+  #block(blk) -> {
+    st0 = match blk.tail { #none -> s0, t -> s0.push(#enter(t)) };
+    loop i {
+      initial .st = st0;
+      while i < blk.stmts.len;
+      sid = blk.stmts[blk.stmts.len - 1 - i] else #outOfBounds -> 0;
+      ks = push_stmt_body_exprs(b.ast, sid, []);
+      st' = loop j {
+        initial .sub = st.push(#bindStmt(sid));
+        while j < ks.len;
+        sub' = sub.push(#enter(ks[ks.len - 1 - j] else #outOfBounds -> 0));
+      }.sub;
+    }.st
+  },
+  #match(mx) -> {
+    def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    st1 = loop i {
+      initial .st = s0;
+      while i < mx.arms.len;
+      arm = mx.arms[mx.arms.len - 1 - i] else #outOfBounds -> def_ma;
+      s_a = if !effect_table_is_branch_dead(b.effects, arm.body) then st.push(#enter(arm.body)) else st;
+      s_b = match arm.guard {
+        #none -> s_a,
+        g -> if !effect_table_is_branch_dead(b.effects, g) then s_a.push(#enter(g)) else s_a,
+      };
+      st' = s_b.push(#bindMatchArm(arm.pat, mx.scrutinee));
+    }.st;
+    st1.push(#enter(mx.scrutinee))
+  },
+  #else(ex) -> {
+    def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
+    st1 = loop i {
+      initial .st = s0;
+      while i < ex.arms.len;
+      arm = ex.arms[ex.arms.len - 1 - i] else #outOfBounds -> def_ea;
+      if !effect_table_is_branch_dead(b.effects, arm.body) {
+        s_a = st.push(#enter(arm.body));
+        st' = match arm.pat { #none -> s_a, p -> s_a.push(#bindMatchArm(p, ex.expr)) };
+      };
+    }.st;
+    st1.push(#enter(ex.expr))
+  },
+  _ -> s0,
+};
+
+/// Schedules expression [eid] and its live sub-expressions onto [stack] during order evaluation.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [eid]: Expression handle.
+/// - [stack]: Work stack.
+/// - [expr_orders]: Expression order map.
+/// - [diags]: Accumulated diagnostics.
+///
+/// ## Returns
+/// `(next_stack, next_expr_orders, next_diags)` triple.
+local push_order_enter(
+  b: OrderCapBuilder,
+  eid: ExprId,
+  stack: [OrderWork],
+  expr_orders: Map(int, OrderLevelFacet),
+  diags: [DiagDoc],
+) -> ([OrderWork], Map(int, OrderLevelFacet), [DiagDoc]) = if effect_table_is_branch_dead(b.effects, eid) {
+  (stack, expr_orders.set(eid, #unordered), diags)
+} else {
+  match arena_expr(b.ast, eid) {
+    #none -> (stack, expr_orders, diags),
+    #lambda(_) -> (stack, expr_orders.set(eid, #unordered), diags),
+    expr -> {
+      s0 = stack.push(#finish(eid));
+      match expr {
+        #block(_) -> (push_order_ctrl_enter(b, expr, s0), expr_orders, diags),
+        #match(_) -> (push_order_ctrl_enter(b, expr, s0), expr_orders, diags),
+        #else(_) -> (push_order_ctrl_enter(b, expr, s0), expr_orders, diags),
+        #readFacet(rf) -> {
+          is_legal_main = match arena_expr(b.ast, rf.receiver) {
+            #name(s) -> is_entry_main_expr(b, rf.receiver, s)
+              && match interner_resolve(b.interner, rf.facet) { "args" -> true, "files" -> true, _ -> false },
+            _ -> false,
+          };
+          st1 = if !is_legal_main && !effect_table_is_branch_dead(b.effects, rf.receiver) {
+            s0.push(#enter(rf.receiver))
+          } else { s0 };
+          (st1, expr_orders, diags)
+        },
+        #call(c) -> {
+          is_main_call = match arena_expr(b.ast, c.callee) {
+            #name(s) -> is_entry_main_expr(b, c.callee, s),
+            _ -> false,
+          };
+          (st1, d1) = if is_main_call {
+            csp = match arena_expr_span(b.ast, eid) { #none -> span_synthetic(), s -> s };
+            (s0, diags.push(make_main_misuse_diag(#calledAsFunction, csp)))
+          } else if !effect_table_is_branch_dead(b.effects, c.callee) {
+            (s0.push(#enter(c.callee)), diags)
+          } else { (s0, diags) };
+          def_ca = CallArg(label: #none, value: #none, span: span_synthetic());
+          st2 = loop i {
+            initial .st = st1;
+            while i < c.args.len;
+            ag = c.args[c.args.len - 1 - i] else #outOfBounds -> def_ca;
+            st' = match ag.value {
+              #none -> st,
+              v -> if !effect_table_is_branch_dead(b.effects, v) then st.push(#enter(v)) else st,
+            };
+          }.st;
+          (st2, expr_orders, d1)
+        },
+        _ -> {
+          kids = push_non_block_children(expr, []);
+          st1 = loop i {
+            initial .st = s0;
+            while i < kids.len;
+            k = kids[kids.len - 1 - i] else #outOfBounds -> 0;
+            if !effect_table_is_branch_dead(b.effects, k) {
+              st' = st.push(#enter(k));
+            };
+          }.st;
+          (st1, expr_orders, diags)
+        },
+      }
+    },
+  }
+};
+
+/// Joins order facets across block, `if`, `match`, or `else` branches.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [expr]: Branching expression node.
+/// - [expr_orders]: Evaluated expression order map.
+///
+/// ## Returns
+/// Joined [OrderLevelFacet].
+local finish_order_branch_expr(
+  b: OrderCapBuilder,
+  expr: Expr,
+  expr_orders: Map(int, OrderLevelFacet),
+) -> OrderLevelFacet = match expr {
+  #block(blk) -> {
+    rets = loop i {
+      initial .rs: [ExprId] = [];
+      while i < blk.stmts.len;
+      rs' = match arena_stmt(b.ast, blk.stmts[i] else #outOfBounds -> 0) {
+        #return(vs) -> if vs.len > 0 then rs.push(vs[0] else #outOfBounds -> 0) else rs,
+        _ -> rs,
+      };
+    }.rs;
+    join_live_branches(b, rets, blk.tail, expr_orders)
+  },
+  #if(ix) -> join_live_branches(b, [ix.then_branch], ix.else_branch, expr_orders),
+  #match(mx) -> {
+    def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    bodies = loop i {
+      initial .bs: [ExprId] = [];
+      while i < mx.arms.len;
+      bs' = bs.push((mx.arms[i] else #outOfBounds -> def_ma).body);
+    }.bs;
+    join_live_branches(b, bodies, #none, expr_orders)
+  },
+  #else(ex) -> {
+    def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
+    bs = loop i {
+      initial .acc: [ExprId] = [ex.expr];
+      while i < ex.arms.len;
+      acc' = acc.push((ex.arms[i] else #outOfBounds -> def_ea).body);
+    }.acc;
+    join_live_branches(b, bs, #none, expr_orders)
+  },
+  _ -> #unordered,
+};
+
+/// Evaluates one finished expression [eid] for order preservation, join conflicts, and `main` value use.
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [eid]: Expression handle.
+/// - [summaries]: Converged callable summaries.
+/// - [locals]: Active local order map.
+/// - [expr_orders]: Evaluated expression order map.
+/// - [diags]: Accumulated diagnostics.
+///
+/// ## Returns
+/// `(OrderLevelFacet, next_diags)` pair.
+local finish_order_expr(
+  b: OrderCapBuilder,
+  eid: ExprId,
+  summaries: [OrderCapSummary],
+  locals: Map(int, OrderLevelFacet),
+  expr_orders: Map(int, OrderLevelFacet),
+  diags: [DiagDoc],
+) -> (OrderLevelFacet, [DiagDoc]) = match arena_expr(b.ast, eid) {
+  #none -> (#unordered, diags),
+  expr -> {
+    sp = match arena_expr_span(b.ast, eid) { #none -> span_synthetic(), s -> s };
+    typed_seq: SeqOrderFact | #none = match b.order_table {
+      #none -> #none,
+      ot -> {
+        f = order_table_expr_fact(ot, eid);
+        if seq_order_is_unknown(f) then #none else f
+      },
+    };
+    fallback: OrderLevelFacet = match typed_seq { #none -> #unordered, f -> #sequence(f) };
+    match expr {
+      #name(sym) -> if is_entry_main_expr(b, eid, sym) {
+        (#unordered, diags.push(make_main_misuse_diag(#usedAsValue, sp)))
+      } else {
+        match resolved_expr_lookup(b.resolved, eid) {
+          #resSingle(d) -> match locals.get(d.raw) {
+            #notFound -> match b.def_orders.get(d.raw) {
+              #notFound -> (fallback, diags),
+              do_ -> (do_, diags),
+            },
+            lo -> (lo, diags),
+          },
+          _ -> (fallback, diags),
+        }
+      },
+      #withFacet(wf) -> {
+        nm = match interner_resolve(b.interner, wf.facet) { #none -> "", s -> s };
+        if nm == "order" {
+          match parse_order_facet_args(b.ast, wf.args, b.interner) {
+            #none -> (live_order(b, wf.base, expr_orders), diags),
+            ord -> (ord, diags),
+          }
+        } else { (live_order(b, wf.base, expr_orders), diags) }
+      },
+      #block(_) -> (finish_order_branch_expr(b, expr, expr_orders), diags),
+      #if(_) -> (finish_order_branch_expr(b, expr, expr_orders), diags),
+      #match(_) -> (finish_order_branch_expr(b, expr, expr_orders), diags),
+      #else(_) -> (finish_order_branch_expr(b, expr, expr_orders), diags),
+      #call(c) -> eval_order_call(b, eid, c.callee, c.args, summaries, locals, expr_orders, sp, diags),
+      #methodCall(mc) -> eval_order_method(
+        b,
+        eid,
+        mc.receiver,
+        mc.method,
+        mc.args,
+        summaries,
+        locals,
+        expr_orders,
+        sp,
+        diags,
+      ),
+      #range(_) -> (
+        #sequence(match typed_seq { #none -> #ordered(order_rel_strict_asc(order_key_identity())), f -> f }),
+        diags,
+      ),
+      #array(xs) -> if xs.len <= 1 then (#sequence(#trivial), diags) else (fallback, diags),
+      _ -> (fallback, diags),
+    }
+  },
+};
+
+/// Evaluates order facets iteratively over one expression tree [root].
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [root]: Root expression handle.
+/// - [summaries]: Current callable summaries.
+/// - [locals]: Seeded parameter local orders.
+/// - [expr_orders]: Accumulated expression orders map.
+/// - [expr_summaries]: Accumulated expression summaries map.
+/// - [diags]: Accumulated diagnostics.
+///
+/// ## Returns
+/// `(root_order, next_locals, next_expr_orders, next_expr_summaries, next_diags)` tuple.
+eval_order_tree(
+  b: OrderCapBuilder,
+  root: ExprId,
+  summaries: [OrderCapSummary],
+  locals: Map(int, OrderLevelFacet),
+  expr_orders: Map(int, OrderLevelFacet),
+  expr_summaries: Map(int, OrderCapSummary),
+  diags: [DiagDoc],
+) -> (
+  OrderLevelFacet,
+  Map(int, OrderLevelFacet),
+  Map(int, OrderLevelFacet),
+  Map(int, OrderCapSummary),
+  [DiagDoc],
+) {
+  run = loop {
+    initial stack: [OrderWork] = [#enter(root)];
+    initial .locs = locals;
+    initial .eo = expr_orders;
+    initial .es = expr_summaries;
+    initial .ds = diags;
+    while stack.len > 0;
+    item = stack[stack.len - 1] else #outOfBounds -> #finish(root);
+    rest = stack.slice(0, stack.len - 1);
+    match item {
+      #bindStmt(sid) -> {
+        locs' = bind_order_stmt(b, sid, eo, locs);
+        stack' = rest;
+      },
+      #bindMatchArm(pat, src) -> {
+        locs' = bind_match_arm_order(b, pat, src, eo, locs);
+        stack' = rest;
+      },
+      #enter(eid) -> {
+        (s2, eo2, d2) = push_order_enter(b, eid, rest, eo, ds);
+        stack' = s2;
+        eo' = eo2;
+        ds' = d2;
+      },
+      #finish(eid) -> {
+        (ord, d2) = finish_order_expr(b, eid, summaries, locs, eo, ds);
+        sum = build_expr_order_summary(effect_table_expr_effects(b.effects, eid), ord);
+        eo' = eo.set(eid, ord);
+        es' = es.set(eid, sum);
+        ds' = d2;
+        stack' = rest;
+      },
+    };
+  };
+  root_ord = run.eo.get(root) else #notFound -> #unordered;
+  (root_ord, run.locs, run.eo, run.es, run.ds)
+}

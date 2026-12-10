@@ -1,0 +1,447 @@
+//! Flat arena IR, checking modes, contexts, and side-table types for the bidirectional physical-unit
+//! expression and declaration checker (`§4.1`, `§4.6`–`§4.13`).
+//!
+//! Mirrors: crates/zed-check/src/unit_check/bidir.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.rat_fmt.{s1_ext_rat_to_string};
+
+import check.unit_check.convert_a.{CheckedComparison, CheckedConversion, CheckedRescale, check_arg_rescale};
+
+import check.unit_check.model.{RescaleSite, UnitFnSig, describe_opt_graded};
+
+import check.unit_check.model_a.{
+  QuantityType,
+  UnitCheckEnv,
+  e_unit_mismatch,
+  qty_unitless,
+  unit_env_format_base,
+};
+
+import check.unit_check.ops.{TernaryUnitOp, UnaryUnitOp};
+
+import check.unit_check.ops_bin_a.{BinaryUnitOp};
+
+import check.unit_check.poly.{InstantiatedCall, PolyUnitScheme};
+
+import diag.model.{DiagDoc, diag_error, diag_with_repair};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import domains.units.ext_intern.{StringInterner, SymId};
+
+import domains.units.ext_rat.{Rat};
+
+import domains.units.types.{GradedUnit, unit_eq, unit_is_dimensionless_unkinded, unit_is_log, unit_is_point};
+
+import domains.units_affine.types.{CmpKind, ConstNumericVal, NumericKind, nkind_name};
+
+import span.types.{Span, span_synthetic};
+
+/// Dense handle into a [UnitArena].
+///
+/// ## Fields
+/// - [raw]: Zero-based node index.
+struct UnitExprId { raw: int }
+
+/// Bidirectional checking mode for `check_unit_expr`.
+///
+/// ## Variants
+/// - [#synth]: Synthesize quantity type bottom-up.
+/// - [#check]: Check against expected numeric carrier, optional graded unit, and optional rescale site.
+type UnitCheckMode = #synth | #check(NumericKind, GradedUnit | #none, RescaleSite | #none);
+
+/// Payload for `#let` in [UnitExpr].
+///
+/// ## Fields
+/// - [name]: Bound variable name.
+/// - [declared_units]: Optional strict `units(...)` annotation.
+/// - [declared_assumed]: Optional (illegal) `assumedUnits(...)` annotation.
+/// - [init]: Initializer expression handle.
+/// - [body]: Body expression handle.
+struct UnitLetExpr {
+  name: SymId,
+  declared_units: Utf8String | #none,
+  declared_assumed: Utf8String | #none,
+  init: UnitExprId,
+  body: UnitExprId,
+}
+
+/// Expression node in the flat unit-checking arena ([UnitArena]).
+///
+/// ## Variants
+/// - [#lit], [#var], [#withUnits], [#withoutUnits], [#to], [#unary], [#binary], [#cmp], [#ternary], [#range],
+///   [#lenRefinement], [#callConcrete], [#callPoly], [#structInit], [#morphismIndex], [#annotArg],
+///   [#letExpr], [#ifExpr], [#readUnits], [#interpolate], [#opaque].
+type UnitExpr = #lit(QuantityType)
+  | #var(SymId)
+  | #withUnits(UnitExprId, Utf8String)
+  | #withoutUnits(UnitExprId, Utf8String)
+  | #to(UnitExprId, Utf8String)
+  | #unary(UnaryUnitOp, UnitExprId)
+  | #binary(BinaryUnitOp, UnitExprId, UnitExprId)
+  | #cmp(CmpKind, UnitExprId, UnitExprId)
+  | #ternary(TernaryUnitOp, UnitExprId, UnitExprId, UnitExprId)
+  | #range(UnitExprId, UnitExprId)
+  | #lenRefinement(UnitExprId, UnitExprId)
+  | #callConcrete(SymId, [UnitExprId])
+  | #callPoly(SymId, [UnitExprId])
+  | #structInit(SymId, [(SymId, UnitExprId)])
+  | #morphismIndex(NumericKind, GradedUnit, UnitExprId)
+  | #annotArg(NumericKind, GradedUnit, UnitExprId)
+  | #letExpr(UnitLetExpr)
+  | #ifExpr(UnitExprId, UnitExprId, UnitExprId)
+  | #readUnits(UnitExprId)
+  | #interpolate(UnitExprId)
+  | #opaque(QuantityType, [UnitExprId]);
+
+/// Flat arena storing [UnitExpr] nodes and their source spans.
+///
+/// ## Fields
+/// - [nodes]: Parallel array of expression nodes.
+/// - [spans]: Parallel array of source spans.
+struct UnitArena { nodes: [UnitExpr], spans: [Span] }
+
+/// Creates an empty [UnitArena].
+///
+/// ## Returns
+/// Fresh empty [UnitArena].
+unit_arena_new() -> UnitArena = UnitArena(nodes: [], spans: []);
+
+/// Allocates one expression node in [arena] and returns `(updated_arena, id)`.
+///
+/// ## Params
+/// - [arena]: Target unit arena.
+/// - [expr]: Expression node.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Pair `(updated_arena, UnitExprId)`.
+unit_arena_alloc(arena: UnitArena, expr: UnitExpr, span: Span) -> (UnitArena, UnitExprId) {
+  id = UnitExprId(raw: arena.nodes.len);
+  (UnitArena(nodes: arena.nodes.push(expr), spans: arena.spans.push(span)), id)
+}
+
+/// Returns the expression node at [id], or `#none` when out of bounds.
+///
+/// ## Params
+/// - [arena]: Unit arena.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// `UnitExpr | #none`.
+unit_arena_get(arena: UnitArena, id: UnitExprId) -> UnitExpr | #none = arena.nodes[id.raw]
+  else #outOfBounds -> #none;
+
+/// Returns the source span at [id], falling back to synthetic span.
+///
+/// ## Params
+/// - [arena]: Unit arena.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// Source `Span`.
+unit_arena_span(arena: UnitArena, id: UnitExprId) -> Span = arena.spans[id.raw]
+  else #outOfBounds -> span_synthetic();
+
+/// Field descriptor inside a unit-checked struct definition.
+///
+/// ## Fields
+/// - [name]: Field symbol name.
+/// - [numeric]: Scalar numeric kind.
+/// - [unit]: Optional declared graded unit.
+struct UnitStructField { name: SymId, numeric: NumericKind, unit: GradedUnit | #none }
+
+/// Unit-checked struct signature registered in [UnitCheckContext].
+///
+/// ## Fields
+/// - [name]: Struct symbol name.
+/// - [fields]: Declared fields in order.
+struct UnitStructSig { name: SymId, fields: [UnitStructField] }
+
+/// Lexical & declaration context for `check_unit_expr` and `check_unit_fn_decl`.
+///
+/// ## Fields
+/// - [vars]: Map from `SymId.raw` to in-scope `QuantityType`.
+/// - [fns]: Map from `SymId.raw` to concrete `UnitFnSig`.
+/// - [poly_fns]: Map from `SymId.raw` to polymorphic `PolyUnitScheme`.
+/// - [structs]: Map from `SymId.raw` to `UnitStructSig`.
+struct UnitCheckContext {
+  vars: Map(int, QuantityType),
+  fns: Map(int, UnitFnSig),
+  poly_fns: Map(int, PolyUnitScheme),
+  structs: Map(int, UnitStructSig),
+}
+
+/// Creates an empty [UnitCheckContext].
+///
+/// ## Returns
+/// Empty context.
+unit_check_ctx_new() -> UnitCheckContext = UnitCheckContext(
+  vars: Map(),
+  fns: Map(),
+  poly_fns: Map(),
+  structs: Map(),
+);
+
+/// Side-table output of `check_unit_expr`.
+///
+/// ## Fields
+/// - [ty]: Synthesized/checked root quantity type.
+/// - [rescales]: Compiled implicit rescale plans.
+/// - [conversions]: Compiled explicit `.to(t)` plans.
+/// - [comparisons]: Compiled exact cross-unit comparison plans.
+/// - [point_scales]: Exact rational scale factors for affine point binary ops.
+/// - [poly_calls]: Polymorphic call instantiations.
+/// - [unit_reads]: Compile-time `::units` metadata strings.
+/// - [interpolations]: String interpolation `"${x}"` outputs.
+struct CheckedUnitExpr {
+  ty: QuantityType,
+  rescales: [(UnitExprId, CheckedRescale)],
+  conversions: [(UnitExprId, CheckedConversion)],
+  comparisons: [(UnitExprId, CheckedComparison)],
+  point_scales: [(UnitExprId, Rat)],
+  poly_calls: [(UnitExprId, InstantiatedCall)],
+  unit_reads: [(UnitExprId, Utf8String)],
+  interpolations: [(UnitExprId, Utf8String)],
+}
+
+/// Creates an empty [CheckedUnitExpr] seeded with unitless `#int`.
+///
+/// ## Returns
+/// Empty [CheckedUnitExpr].
+checked_unit_expr_empty() -> CheckedUnitExpr = CheckedUnitExpr(
+  ty: qty_unitless(#int),
+  rescales: [],
+  conversions: [],
+  comparisons: [],
+  point_scales: [],
+  poly_calls: [],
+  unit_reads: [],
+  interpolations: [],
+);
+
+/// Single parameter declaration inside a [UnitFnDecl].
+///
+/// ## Fields
+/// - [name]: Parameter symbol name.
+/// - [numeric]: Scalar numeric kind.
+/// - [units_text]: Optional strict `units(...)` text.
+/// - [assumed_units_text]: Optional `assumedUnits(...)` text.
+/// - [span]: Parameter source span.
+struct UnitFnParamDecl {
+  name: SymId,
+  numeric: NumericKind,
+  units_text: Utf8String | #none,
+  assumed_units_text: Utf8String | #none,
+  span: Span,
+}
+
+/// Function declaration checked end-to-end by `check_unit_fn_decl`.
+///
+/// ## Fields
+/// - [name]: Function symbol name.
+/// - [params]: Parameter declarations.
+/// - [ret_numeric]: Return numeric kind.
+/// - [ret_units]: Optional strict return `units(...)`.
+/// - [ret_assumed]: Optional return `assumedUnits(...)`.
+/// - [body]: Body expression handle in `UnitArena`.
+/// - [span]: Declaration source span.
+struct UnitFnDecl {
+  name: SymId,
+  params: [UnitFnParamDecl],
+  ret_numeric: NumericKind,
+  ret_units: Utf8String | #none,
+  ret_assumed: Utf8String | #none,
+  body: UnitExprId,
+  span: Span,
+}
+
+/// Verified function signature and checked body output from `check_unit_fn_decl`.
+///
+/// ## Fields
+/// - [sig]: Verified concrete `UnitFnSig`.
+/// - [body]: Checked body result and side tables.
+struct CheckedUnitFn { sig: UnitFnSig, body: CheckedUnitExpr }
+
+/// Checks strict unit equality (`§4.7`: return values, local bindings, and `if` branches never rescale).
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [actual]: Synthesized quantity type.
+/// - [expected]: Optional expected graded unit.
+/// - [expected_numeric]: Expected scalar numeric kind.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(QuantityType)` or `#err(DiagDoc)`.
+check_strict_unit_match(
+  env: UnitCheckEnv,
+  actual: QuantityType,
+  expected: GradedUnit | #none,
+  expected_numeric: NumericKind,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(QuantityType) | #err(DiagDoc) = if actual.numeric != expected_numeric {
+  #err(
+    diag_error(
+      e_unit_mismatch(),
+      span,
+      "numeric mismatch: expected `"
+        ++ nkind_name(expected_numeric)
+        ++ "`, found `"
+        ++ nkind_name(actual.numeric)
+        ++ "`",
+    ),
+  )
+} else {
+  match expected {
+    #none -> match actual.unit {
+      #none -> #ok(actual),
+      au -> if unit_is_dimensionless_unkinded(au.unit) { #ok(actual) } else {
+        strict_mismatch_err(env, expected, actual.unit, interner, span)
+      },
+    },
+    eu -> match actual.unit {
+      #none -> if !eu.assumed && unit_is_dimensionless_unkinded(eu.unit)
+        || eu.assumed && !unit_is_point(eu.unit) && !unit_is_log(eu.unit) {
+        #ok(
+          QuantityType(
+            numeric: expected_numeric,
+            unit: eu,
+            origin: #derived,
+            written: #none,
+            const_val: actual.const_val,
+            int_bounds: actual.int_bounds,
+          ),
+        )
+      } else { strict_mismatch_err(env, expected, actual.unit, interner, span) },
+      au -> if unit_eq(eu.unit, au.unit) {
+        #ok(actual with { unit = GradedUnit(unit: au.unit, assumed: eu.assumed || au.assumed) })
+      } else { strict_mismatch_err(env, expected, actual.unit, interner, span) },
+    },
+  }
+};
+
+/// Builds a strict unit mismatch diagnostic offering explicit `.to(...)` conversion.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [expected]: Expected optional graded unit.
+/// - [actual]: Actual optional graded unit.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#err(DiagDoc)`.
+local strict_mismatch_err(
+  env: UnitCheckEnv,
+  expected: GradedUnit | #none,
+  actual: GradedUnit | #none,
+  interner: StringInterner,
+  span: Span,
+) -> #err(DiagDoc) {
+  exp_s = describe_opt_graded(env, expected, interner);
+  act_s = describe_opt_graded(env, actual, interner);
+  d0 = diag_error(
+    e_unit_mismatch(),
+    span,
+    "strict unit mismatch: expected `"
+      ++ exp_s
+      ++ "`, found `"
+      ++ act_s
+      ++ "` (return values, bindings, and branches never rescale implicitly)",
+  );
+  d1 = match expected {
+    #none -> d0,
+    eu -> {
+      dst_b = unit_env_format_base(env, eu.unit, interner);
+      diag_with_repair(
+        d0,
+        RepairOption(
+          description: "convert explicitly via `.to(\"" ++ dst_b ++ "\")`",
+          edits: [TextEdit(span:, replacement: ".to(\"" ++ dst_b ++ "\")")],
+          safety: #behaviorPreserving,
+        ),
+      )
+    },
+  };
+  #err(d1)
+}
+
+/// Applies [mode] to synthesized quantity [synth] at [root].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [root]: Root expression handle.
+/// - [synth]: Synthesized quantity type.
+/// - [mode]: Bidirectional checking mode.
+/// - [rescales]: Existing rescale log.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((QuantityType, [(UnitExprId, CheckedRescale)]))` or `#err(DiagDoc)`.
+apply_check_mode(
+  env: UnitCheckEnv,
+  root: UnitExprId,
+  synth: QuantityType,
+  mode: UnitCheckMode,
+  rescales: [(UnitExprId, CheckedRescale)],
+  interner: StringInterner,
+  span: Span,
+) -> #ok((QuantityType, [(UnitExprId, CheckedRescale)])) | #err(DiagDoc) = match mode {
+  #synth -> #ok((synth, rescales)),
+  #check(exp_num, exp_unit, site_opt) -> match site_opt {
+    #none -> match check_strict_unit_match(env, synth, exp_unit, exp_num, interner, span) {
+      #ok(q) -> #ok((q, rescales)),
+      #err(d) -> #err(d),
+    },
+    site -> match check_arg_rescale(env, synth, exp_unit, exp_num, false, site, interner, span) {
+      #err(d) -> #err(d),
+      #ok(resc) -> #ok((resc.result, rescales.push((root, resc)))),
+    },
+  },
+};
+
+/// Pops one quantity off [vals], returning `(rest, popped)`.
+///
+/// ## Params
+/// - [vals]: Value stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_qty)`.
+pop_qty(vals: [QuantityType]) -> ([QuantityType], QuantityType) = match vals.pop() {
+  #empty -> ([], qty_unitless(#int)),
+  pair -> pair,
+};
+
+/// Pops the last [n] quantities off [vals] in original order, returning `(rest, popped_slice)`.
+///
+/// ## Params
+/// - [vals]: Value stack.
+/// - [n]: Count to pop.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_items)`.
+pop_n(vals: [QuantityType], n: int) -> ([QuantityType], [QuantityType]) {
+  split_at = if n >= vals.len then 0 else vals.len - n;
+  (vals.slice(0, split_at), vals.slice(split_at, vals.len))
+}
+
+/// Formats an optional `ConstNumericVal` for `"${x}"` string interpolation.
+///
+/// ## Params
+/// - [val]: Optional constant numeric value.
+///
+/// ## Returns
+/// Numeric string (`"0"` when non-constant).
+format_const_num(val: ConstNumericVal | #none) -> Utf8String = match val {
+  #none -> "0",
+  #int(n) -> s1_int_to_str(n),
+  #rat(r) -> s1_ext_rat_to_string(r),
+  #f64(f) -> s1_int_to_str(f.bits),
+  #f32(f) -> s1_int_to_str(f.bits),
+};

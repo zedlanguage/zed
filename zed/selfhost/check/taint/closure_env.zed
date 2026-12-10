@@ -1,0 +1,289 @@
+//! Collection-HOF parameter-callback recording, transitive capturing-closure detection, slot call forwarding,
+//! and chained-return target collection (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/closure_env.rs
+
+import check.taint.call_chains.{CallChainMap, cchain_get_expr_or_def};
+
+import check.taint.closure_env_a.{forward_call_chain_slot, returns_capturing_closure};
+
+import check.taint.closure_env_map.{ClosureEnvMap, ParamFnCall, cenv_get_expr_or_def};
+
+import check.taint.env_arena.{arena_instantiate};
+
+import check.taint.env_arena_a.{
+  EnvId,
+  MappedArgSlot,
+  ResolvedCallArg,
+  SlotSetId,
+  arena_alloc_slots,
+  arena_get_slots,
+  arena_single_direct,
+  env_id_empty,
+  env_id_is_empty,
+  mapped_arg_slot_plain,
+};
+
+import check.taint.env_arena_b.{arena_merge_opt, arena_project};
+
+import check.taint.field_flow_a.{extract_param_field_access};
+
+import check.taint.outer_calls_b.{forward_outer_slot_call};
+
+import check.taint.param_flow.{ParamFnCallArg};
+
+import check.taint.param_flow_a.{FnParamRetFlow, ParamPathBind};
+
+import check.taint.param_mask.{ParamMask, param_mask_bits, param_mask_is_empty};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_nested.{collect_slot_fn_targets, collect_slot_path_flows, collect_slot_sinks};
+
+import check.taint.sink_val.{push_param_fn_call};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+/// Forwards a local parameter call into `b.cur_eval_nid`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [fn_pmask]: Caller's parameter mask.
+/// - [field_path]: Combined field path.
+/// - [resolved_args]: Call arguments.
+/// - [remaining_chain]: Remaining chained calls.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+local forward_param_fn_call(
+  b: TaintBuilder,
+  fn_pmask: ParamMask,
+  field_path: [SymId],
+  resolved_args: [ResolvedCallArg],
+  remaining_chain: [[ResolvedCallArg]],
+) -> TaintBuilder = match b.cur_eval_nid {
+  #none -> b,
+  cur_nid -> {
+    to_pa = (r: ResolvedCallArg) -> ParamFnCallArg(
+      label: #none,
+      param_mask: r.slot.val.param_mask,
+      taint: taint_val_effective(r.slot.val),
+    );
+    fwd_args = loop i {
+      initial .pa: [ParamFnCallArg] = [];
+      while i < resolved_args.len;
+      pa' = pa.push(
+        to_pa(
+          resolved_args[i]
+            else #outOfBounds -> ResolvedCallArg(
+              label: #none,
+              slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+            ),
+        ),
+      );
+    }.pa;
+    fwd_chain = loop j {
+      initial .pc: [[ParamFnCallArg]] = [];
+      while j < remaining_chain.len;
+      st: [ResolvedCallArg] = remaining_chain[j] else #outOfBounds -> [];
+      ps = loop k {
+        initial .pa: [ParamFnCallArg] = [];
+        while k < st.len;
+        pa' = pa.push(
+          to_pa(
+            st[k]
+              else #outOfBounds -> ResolvedCallArg(
+                label: #none,
+                slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+              ),
+          ),
+        );
+      }.pa;
+      pc' = pc.push(ps);
+    }.pc;
+    bits = param_mask_bits(fn_pmask);
+    loop i {
+      initial .cur = b;
+      while i < bits.len;
+      p = bits[i] else #outOfBounds -> 0;
+      cur' = push_param_fn_call(
+        cur,
+        cur_nid,
+        ParamFnCall(fn_param: p, field_path:, args: fwd_args, chained_args: fwd_chain),
+      );
+    }.cur
+  },
+};
+
+/// Forwards parameter, outer-parameter, or chained-call invocations on [fn_slot] to `b.cur_eval_nid`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [fn_slot]: Mapped callable slot.
+/// - [callee_path]: Field path inside slot.
+/// - [resolved_args]: Call arguments.
+/// - [remaining_chain]: Remaining chained calls.
+/// - [param_paths]: Local parameter-path map.
+/// - [call_chains]: Active call-chain map.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+maybe_forward_slot_call(
+  b: TaintBuilder,
+  fn_slot: MappedArgSlot,
+  callee_path: [SymId],
+  resolved_args: [ResolvedCallArg],
+  remaining_chain: [[ResolvedCallArg]],
+  param_paths: Map(int, ParamPathBind),
+  call_chains: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+) -> TaintBuilder {
+  ch_hit = if callee_path.len == 0 && fn_slot.src_path.len == 0 {
+    cchain_get_expr_or_def(call_chains, fn_slot.expr, fn_slot.pun_def)
+  } else { #none };
+  match ch_hit {
+    #none -> {
+      access: (ParamMask, [SymId]) | #none = match fn_slot.expr {
+        #none -> match fn_slot.pun_def {
+          #none -> if !param_mask_is_empty(fn_slot.val.param_mask) { (fn_slot.val.param_mask, []) } else {
+            #none
+          },
+          d -> match param_paths.get(d.raw) {
+            #notFound -> if !param_mask_is_empty(fn_slot.val.param_mask) {
+              (fn_slot.val.param_mask, [])
+            } else { #none },
+            pb -> (pb.pmask, pb.prefix),
+          },
+        },
+        e -> extract_param_field_access(b, e, param_paths, expr_vals),
+      };
+      b1 = match access {
+        #none -> b,
+        acc -> if !param_mask_is_empty(acc[0]) {
+          forward_param_fn_call(
+            b,
+            acc[0],
+            acc[1].concat(fn_slot.src_path).concat(callee_path),
+            resolved_args,
+            remaining_chain,
+          )
+        } else { b },
+      };
+      if fn_slot.val.outer.entries.len > 0 {
+        forward_outer_slot_call(
+          b1,
+          fn_slot.val.outer,
+          fn_slot.src_path.concat(callee_path),
+          resolved_args,
+          remaining_chain,
+        )
+      } else { b1 }
+    },
+    chain -> forward_call_chain_slot(b, chain, resolved_args, remaining_chain),
+  }
+}
+
+/// Collects returned sinks, callable targets, and closure env for chained call step on [tid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [tid]: Target callable node index.
+/// - [slot_env_proj]: Projected closure env on the called slot.
+/// - [cb_slots]: Callback argument slots handle.
+///
+/// ## Returns
+/// `(next_b, ret_sinks, ret_fns, ret_env)` tuple.
+collect_chain_return_targets(
+  b: TaintBuilder,
+  tid: int,
+  slot_env_proj: EnvId | #none,
+  cb_slots: SlotSetId,
+) -> (TaintBuilder, [Utf8String], [int], EnvId | #none) {
+  rs0 = b.flows.fn_ret_sinks.get(tid) else #notFound -> [];
+  rf0 = b.flows.fn_ret_fns.get(tid) else #notFound -> [];
+  stored = b.node_ret_closure_env[tid] else #outOfBounds -> env_id_empty();
+  (ar1, re1) = if env_id_is_empty(stored) { (b.env_arena, #none) } else {
+    (ax, inst) = arena_instantiate(b.env_arena, stored, cb_slots);
+    (ax, if env_id_is_empty(inst) then #none else inst)
+  };
+  (ar2, re2) = match slot_env_proj {
+    #none -> (ar1, re1),
+    pe -> if rf0.len > 0 then arena_merge_opt(ar1, re1, pe) else (ar1, re1),
+  };
+  (ar3, re3) = if returns_capturing_closure(b, tid).len > 0 {
+    (ax, bind_env) = arena_single_direct(ar2, tid, cb_slots);
+    arena_merge_opt(ax, re2, bind_env)
+  } else { (ar2, re2) };
+  pflows: [FnParamRetFlow] = b.flows.fn_ret_param_flows.get(tid) else #notFound -> [];
+  def_pf: FnParamRetFlow = FnParamRetFlow(dst_path: [], param_idx: -1, src_path: [], excluded_paths: []);
+  slots = arena_get_slots(ar3, cb_slots);
+  run = loop i {
+    initial .ar = ar3;
+    initial .rs = rs0;
+    initial .rf = rf0;
+    initial .re = re3;
+    while i < pflows.len;
+    pf = pflows[i] else #outOfBounds -> def_pf;
+    if pf.dst_path.len == 0 && pf.param_idx >= 0 && pf.param_idx < slots.len {
+      arg_slot = slots[pf.param_idx]
+        else #outOfBounds -> mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic());
+      (rs2, rf2) = if pf.src_path.len == 0 && arg_slot.src_path.len == 0 {
+        (collect_slot_sinks(b, arg_slot, rs), collect_slot_fn_targets(b, arg_slot, rf))
+      } else { collect_slot_path_flows(b, arg_slot, pf.src_path, rs, rf) };
+      (ar4, re4) = match arg_slot.carried_env {
+        #none -> (ar, re),
+        ce -> {
+          (ax, proj) = arena_project(ar, ce, arg_slot.src_path.concat(pf.src_path));
+          arena_merge_opt(ax, re, proj)
+        },
+      };
+      ar' = ar4;
+      rs' = rs2;
+      rf' = rf2;
+      re' = re4;
+    };
+  };
+  (b with { env_arena = run.ar }, run.rs, run.rf, run.re)
+}
+
+/// Allocates callback argument slots from [resolved_args], filling missing `carried_env` from [closure_envs].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [resolved_args]: Resolved call arguments.
+/// - [closure_envs]: Active closure environment map.
+///
+/// ## Returns
+/// `(next_b, SlotSetId)` pair.
+build_resolved_cb_slots(b: TaintBuilder, resolved_args: [ResolvedCallArg], closure_envs: ClosureEnvMap) -> (
+  TaintBuilder,
+  SlotSetId,
+) {
+  slots = loop i {
+    initial .out: [MappedArgSlot] = [];
+    while i < resolved_args.len;
+    r = resolved_args[i]
+      else #outOfBounds -> ResolvedCallArg(
+        label: #none,
+        slot: mapped_arg_slot_plain(#none, #none, taint_val_clean(), span_synthetic()),
+      );
+    ce = match r.slot.carried_env {
+      #none -> cenv_get_expr_or_def(
+        closure_envs,
+        r.slot.expr,
+        r.slot.pun_def,
+        b.value_bind_nodes,
+        b.node_ret_closure_env,
+      ),
+      existing -> existing,
+    };
+    out' = out.push(r.slot with { carried_env = ce });
+  }.out;
+  (ar2, sid) = arena_alloc_slots(b.env_arena, slots);
+  (b with { env_arena = ar2 }, sid)
+}

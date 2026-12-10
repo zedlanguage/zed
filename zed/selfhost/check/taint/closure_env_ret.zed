@@ -1,0 +1,418 @@
+//! Returned-closure environment forwarding (`record_returned_closure_env`), curried callee-env forwarding,
+//! omitted struct-default closure attachment, and non-sanitizer callee finalization.
+//!
+//! Mirrors: crates/zed-check/src/taint/closure_env_ret.rs
+
+import check.taint.closure_env_map.{ClosureEnvMap, cenv_get_expr_or_def};
+
+import check.taint.env_arena_a.{arena_alloc_env, arena_get_env, path_closure_env_empty};
+
+import check.taint.env_arena_b.{path_closure_env_attach_under_path, path_closure_env_merge};
+
+import check.taint.flow_worklist.{record_user_sanitizer_use};
+
+import check.taint.hof_carry.{apply_captured_outer};
+
+import check.taint.hof_carry_a.{carried_for_sanitizer_hof};
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join};
+
+import check.taint.outer_calls_b.{apply_closure_env_captures};
+
+import check.taint.param_mask.{
+  outer_captures_empty,
+  outer_captures_join,
+  param_mask_bits,
+  param_mask_empty,
+  param_mask_is_empty,
+  param_mask_union,
+};
+
+import check.taint.sink_demand_a.{map_call_arg_param_indices_mode};
+
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+
+import check.taint.sink_flow_a.{
+  CallableMeta,
+  TaintSummary,
+  sentinel_param_taint_info,
+  taint_summary_effective,
+};
+
+import check.taint.sink_unresolved_a.{eval_omitted_param_default, record_lambda_param_taint};
+
+import check.taint.sink_unresolved_b.{check_callee_param_bounds};
+
+import check.taint.sink_val.{resolve_pun_def};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer_a.{
+  TaintVal,
+  extract_secret_subset,
+  taint_val_clean,
+  taint_val_effective,
+  taint_val_join,
+};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Evaluates a `@sanitizer` passed as a collection HOF callback.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [mname]: Collection method name.
+/// - [arg_pos]: Callback positional index.
+/// - [arg_label]: Optional callback label.
+/// - [nid]: Sanitizer node index.
+/// - [cb]: Sanitizer summary.
+/// - [recv_val]: Receiver taint value.
+/// - [extra_val]: Extra/init argument taint value.
+/// - [cb_arg_taints]: Callback argument taint sets.
+/// - [carried_secret]: Carried secret subset.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [count_use]: `true` during final check pass.
+///
+/// ## Returns
+/// `(next_b, TaintVal)` pair.
+eval_hof_sanitizer_cb(
+  b: TaintBuilder,
+  mname: Utf8String,
+  arg_pos: int,
+  arg_label: SymId | #none,
+  nid: int,
+  cb: TaintSummary,
+  recv_val: TaintVal,
+  extra_val: TaintVal,
+  cb_arg_taints: [TaintSet],
+  carried_secret: TaintSet,
+  in_cs: bool,
+  count_use: bool,
+) -> (TaintBuilder, TaintVal) {
+  carry = carried_for_sanitizer_hof(mname, arg_pos, arg_label, b.interner, recv_val, extra_val);
+  b1 = if count_use {
+    joined = loop i {
+      initial .acc = taint_set_clean();
+      while i < cb_arg_taints.len;
+      acc' = taint_set_join(acc, cb_arg_taints[i] else #outOfBounds -> taint_set_clean());
+    }.acc;
+    record_user_sanitizer_use(b, nid, joined)
+  } else { b };
+  out_t = match cb.declared_return_taint { #none -> taint_set_clean(), t -> t };
+  sec = if in_cs && b1.config.strict_cryptosafe_secrets {
+    taint_set_join(carried_secret, cb.secret_taint)
+  } else { extract_secret_subset(out_t, b1.lattice) };
+  tv = TaintVal(
+    val: taint_set_join(out_t, carry.val),
+    domain: taint_set_join(recv_val.domain, carry.domain),
+    secret: taint_set_join(sec, carry.secret),
+    param_mask: carry.param_mask,
+    outer: carry.outer,
+  );
+  (b1, tv)
+}
+
+/// Maps call arguments and omitted parameter defaults into per-parameter taint slots.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [meta]: Callee node metadata.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: Indirect by-index mode flag.
+/// - [all_in_secret]: Joined secret taint of all arguments.
+/// - [summaries]: Converged callable summaries.
+///
+/// ## Returns
+/// `(slot_vals, merged_secret)` pair.
+local build_callee_param_taint_slots(
+  b: TaintBuilder,
+  meta: CallableMeta,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  all_in_secret: TaintSet,
+  summaries: [TaintSummary],
+) -> ([TaintVal], TaintSet) {
+  pidxs = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+  max_idx = loop i {
+    initial .mx = 0;
+    while i < pidxs.len;
+    p = pidxs[i] else #outOfBounds -> 0;
+    if p + 1 > mx {
+      mx' = p + 1;
+    };
+  }.mx;
+  sc = max(max(meta.params.len, arg_vals.len), max_idx);
+  init = loop _i {
+    initial .sup: [bool] = [];
+    initial .sv: [TaintVal] = [];
+    while _i < sc;
+    sup' = sup.push(false);
+    sv' = sv.push(taint_val_clean());
+  };
+  s1 = loop idx {
+    initial .sup = init.sup;
+    initial .sv = init.sv;
+    while idx < min(param_offset, arg_vals.len);
+    av = arg_vals[idx] else #outOfBounds -> taint_val_clean();
+    cur = sv[idx] else #outOfBounds -> taint_val_clean();
+    sup' = if idx < sup.len then (sup.set(idx, true) else #outOfBounds -> []) else sup;
+    sv' = if idx < sv.len then (sv.set(idx, taint_val_join(cur, av)) else #outOfBounds -> []) else sv;
+  };
+  s2 = loop pos {
+    initial .sup = s1.sup;
+    initial .sv = s1.sv;
+    while pos < pidxs.len;
+    pidx = pidxs[pos] else #outOfBounds -> -1;
+    if pidx >= 0 && pidx < sc && pos + param_offset < arg_vals.len {
+      av = arg_vals[pos + param_offset] else #outOfBounds -> taint_val_clean();
+      cur = sv[pidx] else #outOfBounds -> taint_val_clean();
+      sup' = if pidx < sup.len then (sup.set(pidx, true) else #outOfBounds -> []) else sup;
+      sv' = if pidx < sv.len then (sv.set(pidx, taint_val_join(cur, av)) else #outOfBounds -> []) else sv;
+    };
+  };
+  s3 = loop pidx {
+    initial .sv = s2.sv;
+    initial .in_sec = all_in_secret;
+    while pidx < min(meta.params.len, sc);
+    if !(s2.sup[pidx] else #outOfBounds -> true) {
+      p = meta.params[pidx] else #outOfBounds -> sentinel_param_taint_info();
+      (sv2, sec2) = match p.default_nid {
+        #none -> (sv, in_sec),
+        dnid -> {
+          dtv = eval_omitted_param_default(b, dnid, summaries, sv.slice(0, pidx));
+          cur = sv[pidx] else #outOfBounds -> taint_val_clean();
+          svx = if pidx < sv.len then (sv.set(pidx, taint_val_join(cur, dtv))
+            else #outOfBounds -> []) else sv;
+          (svx, taint_set_join(in_sec, dtv.secret))
+        },
+      };
+      sv' = sv2;
+      in_sec' = sec2;
+    };
+  };
+  (s3.sv, s3.in_sec)
+}
+
+/// Evaluates mapped return taint and lambda parameter taints for one resolved callee [nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callee node index.
+/// - [sum]: Callee summary.
+/// - [args]: Call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: Indirect by-index mode flag.
+/// - [all_in_secret]: Joined secret taint of all arguments.
+/// - [summaries]: Converged callable summaries.
+///
+/// ## Returns
+/// `(result_tv, lambda_mapped_taints)` pair.
+apply_single_callee_mapped(
+  b: TaintBuilder,
+  nid: int,
+  sum: TaintSummary,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  all_in_secret: TaintSet,
+  summaries: [TaintSummary],
+) -> (TaintVal, [TaintSet]) {
+  meta = taint_builder_node(b, nid);
+  (slot_vals, merged_sec) = build_callee_param_taint_slots(
+    b,
+    meta,
+    args,
+    arg_vals,
+    param_offset,
+    positional,
+    all_in_secret,
+    summaries,
+  );
+  ret_mask = b.node_ret_pmask[nid] else #outOfBounds -> param_mask_empty();
+  bits = param_mask_bits(ret_mask);
+  acc = loop i {
+    initial .res_t = taint_summary_effective(sum);
+    initial .res_pm = param_mask_empty();
+    initial .res_ou = outer_captures_empty();
+    while i < bits.len;
+    idx = bits[i] else #outOfBounds -> -1;
+    if idx >= 0 && idx < slot_vals.len {
+      sv = slot_vals[idx] else #outOfBounds -> taint_val_clean();
+      res_t' = taint_set_join(res_t, taint_val_effective(sv));
+      res_pm' = param_mask_union(res_pm, sv.param_mask);
+      res_ou' = outer_captures_join(res_ou, sv.outer);
+    };
+  };
+  res_sec = taint_set_join(
+    sum.secret_taint,
+    if !param_mask_is_empty(ret_mask) then merged_sec else taint_set_clean(),
+  );
+  is_lam = match meta.key { #lambdaKey(_) -> true, _ -> false };
+  mapped_taints = if b.record_flows && is_lam {
+    loop i {
+      initial .mt: [TaintSet] = [];
+      while i < slot_vals.len;
+      mt' = mt.push(taint_val_effective(slot_vals[i] else #outOfBounds -> taint_val_clean()));
+    }.mt
+  } else { [] };
+  (
+    TaintVal(
+      val: acc.res_t,
+      domain: sum.domain_taint,
+      secret: res_sec,
+      param_mask: acc.res_pm,
+      outer: acc.res_ou,
+    ),
+    mapped_taints,
+  )
+}
+
+/// Finalizes a non-sanitizer resolved callee invocation (param bounds, captures, closure envs).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callee node index.
+/// - [sum]: Callee summary.
+/// - [callee_expr]: Optional callee expression.
+/// - [callee_val]: Callee taint value.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: Indirect positional mode flag.
+/// - [recv_span]: Receiver span.
+/// - [call_span]: Call span.
+/// - [all_in_secret]: Joined secret taint.
+/// - [summaries]: Converged summaries.
+/// - [closure_envs]: Active closure environment map.
+/// - [violations]: Optional violations accumulator.
+/// - [cb_ret]: Callback return taint.
+/// - [outer_ret]: Outer call return taint.
+///
+/// ## Returns
+/// `(next_b, result_tv, next_violations)` triple.
+finish_non_sanitizer_callee(
+  b: TaintBuilder,
+  nid: int,
+  sum: TaintSummary,
+  callee_expr: ExprId | #none,
+  callee_val: TaintVal,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  call_span: Span,
+  all_in_secret: TaintSet,
+  summaries: [TaintSummary],
+  closure_envs: ClosureEnvMap,
+  violations: [TaintViolation] | #none,
+  cb_ret: TaintVal,
+  outer_ret: TaintVal,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  v1: [TaintViolation] | #none = match violations {
+    #none -> #none,
+    vs -> check_callee_param_bounds(
+      b,
+      nid,
+      args,
+      arg_vals,
+      param_offset,
+      positional,
+      recv_span,
+      call_span,
+      summaries,
+      vs,
+    ),
+  };
+  (cv0, mapped_taints) = apply_single_callee_mapped(
+    b,
+    nid,
+    sum,
+    args,
+    arg_vals,
+    param_offset,
+    positional,
+    all_in_secret,
+    summaries,
+  );
+  cv1 = apply_captured_outer(b, nid, cv0);
+  b1 = if b.record_flows {
+    match taint_builder_node(b, nid).key {
+      #lambdaKey(lam_eid) -> loop slot {
+        initial .cur = b;
+        while slot < mapped_taints.len;
+        cur' = record_lambda_param_taint(
+          cur,
+          lam_eid,
+          slot,
+          mapped_taints[slot] else #outOfBounds -> taint_set_clean(),
+        );
+      }.cur,
+      _ -> b,
+    }
+  } else { b };
+  (b2, cv2) = apply_closure_env_captures(b1, nid, callee_expr, #none, callee_val, closure_envs, cv1);
+  (b2, taint_val_join(taint_val_join(cv2, cb_ret), outer_ret), v1)
+}
+
+/// Propagates closure environments from payload atom constructor arguments (`#box(f: wrap(s))`).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Atom constructor call handle.
+/// - [args]: Constructor arguments.
+/// - [closure_envs]: Active closure environment map.
+///
+/// ## Returns
+/// `(next_b, next_closure_envs)` pair.
+propagate_atom_ctor_closure_envs(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  args: [CallArg],
+  closure_envs: ClosureEnvMap,
+) -> (TaintBuilder, ClosureEnvMap) {
+  base = match closure_envs.expr_env.get(call_eid) {
+    #notFound -> path_closure_env_empty(),
+    id -> arena_get_env(b.env_arena, id),
+  };
+  run = loop pos {
+    initial .ar = b.env_arena;
+    initial .acc = base;
+    initial .chg = false;
+    while pos < args.len;
+    arg = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    pun_def = resolve_pun_def(b.resolved, call_eid, pos, arg);
+    (a2, ac2, c2) = match cenv_get_expr_or_def(
+      closure_envs,
+      arg.value,
+      pun_def,
+      b.value_bind_nodes,
+      b.node_ret_closure_env,
+    ) {
+      #none -> (ar, acc, false),
+      ce -> match arg.label {
+        #none -> path_closure_env_merge(ar, acc, arena_get_env(ar, ce)),
+        lbl -> path_closure_env_attach_under_path(ar, acc, [lbl], ce),
+      },
+    };
+    ar' = a2;
+    acc' = ac2;
+    chg' = chg || c2;
+  };
+  if !run.chg { (b with { env_arena = run.ar }, closure_envs) } else {
+    (ar2, id) = arena_alloc_env(run.ar, run.acc);
+    (b with { env_arena = ar2 }, closure_envs with { expr_env = closure_envs.expr_env.set(call_eid, id) })
+  }
+}

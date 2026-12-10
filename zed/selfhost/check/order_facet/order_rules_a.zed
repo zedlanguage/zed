@@ -1,0 +1,412 @@
+//! Ordering-preservation level facet (`order(...)`) typing, join-conflict rejection, `without order(...)`
+//! validation, and equality-invariance rules (`design/04-04 §2.1, §2.3.5, §5`).
+//!
+//! Mirrors: crates/zed-check/src/order_facet/order_rules.rs
+
+import check.order.lattice.{seq_order_digest, seq_order_join, seq_order_reverse};
+
+import check.order.lattice_a.{
+  SeqOrderFact,
+  order_key_identity,
+  order_rel_stable_asc,
+  order_rel_stable_desc,
+  order_rel_strict_asc,
+  order_rel_strict_desc,
+  seq_order_is_unknown,
+};
+
+import check.order.mono_alg.{Monotonicity, propagate_monotone_order};
+
+import check.shared_s1.facet_ops_a.{apply_without_checked};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import hash.hasher.{Hasher};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{Span, span_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import types.facet.facet_set.{facet_set_attach, facet_set_new};
+
+import types.facet.facet_set_types.{FacetAttachment};
+
+import types.facet.registry.{facet_registry_id_by_name, facet_registry_with_prelude};
+
+/// Permanent diagnostic code emitted when a collection join combines conflicting `order(...)` facets.
+e_order_join_conflict() -> Utf8String = "E_ORDER_JOIN_CONFLICT";
+
+/// Permanent diagnostic code emitted for invalid `without order(...)` removal.
+e_order_invalid_without() -> Utf8String = "E_ORDER_INVALID_WITHOUT";
+
+/// Permanent diagnostic code emitted when a `@nonblocking` function reaches a blocking operation.
+e_nonblocking_violation() -> Utf8String = "E_NONBLOCKING_VIOLATION";
+
+/// Permanent diagnostic code emitted under `--strict` for assumed FFI `@nonblocking`.
+e_nonblocking_assumed_strict() -> Utf8String = "E_NONBLOCKING_ASSUMED_STRICT";
+
+/// Permanent diagnostic code emitted when live code reaches an ungranted ambient capability.
+e_capability_denied() -> Utf8String = "E_CAPABILITY_DENIED";
+
+/// Permanent diagnostic code emitted when `main` is called or used as a first-class value.
+e_capability_main_value() -> Utf8String = "E_CAPABILITY_MAIN_VALUE";
+
+/// Diagnostic code emitted for invalid `order(...)` facet arguments.
+e_order_facet_arg_invalid() -> Utf8String = "E_FACET_ARG_INVALID";
+
+/// Framed BLAKE3 tag for quiescent `OrderCapSummary` content digests.
+order_cap_summary_hash_tag() -> Utf8String = "zed.check.order_cap.summary.v1";
+
+/// Output-port stream ordering mode (`design/03-06 §6.1 & §6.6`).
+///
+/// ## Variants
+/// - [#keypath]: Deterministic keypath output ordering.
+/// - [#wave]: Relaxed per-wave interleaving (`with order(#wave)`).
+/// - [#arrival]: Relaxed arrival-order interleaving (`with order(#arrival)`).
+type PortOrderMode = #keypath | #wave | #arrival;
+
+/// Canonical surface atom label of [m].
+///
+/// ## Params
+/// - [m]: Port ordering mode.
+///
+/// ## Returns
+/// `"#keypath"`, `"#wave"`, or `"#arrival"`.
+port_order_mode_as_str(m: PortOrderMode) -> Utf8String = match m {
+  #keypath -> "#keypath",
+  #wave -> "#wave",
+  #arrival -> "#arrival",
+};
+
+/// Discriminant tag byte for hashing [m].
+///
+/// ## Params
+/// - [m]: Port ordering mode.
+///
+/// ## Returns
+/// Tag `1`, `2`, or `3`.
+local port_order_mode_hash_tag(m: PortOrderMode) -> int = match m {
+  #keypath -> 1,
+  #wave -> 2,
+  #arrival -> 3,
+};
+
+/// Level-order facet attached to a collection type/value or output port (`design/04-04 §5`).
+///
+/// ## Variants
+/// - [#unordered]: No explicit `order(...)` facet attached.
+/// - [#sequence(SeqOrderFact)]: Total key order backed by [SeqOrderFact].
+/// - [#named(Utf8String)]: Named declarative level ordering (`#insertion`, `#declared`, ...).
+/// - [#portMode(PortOrderMode)]: Output port ordering policy.
+type OrderLevelFacet = #unordered | #sequence(SeqOrderFact) | #named(Utf8String) | #portMode(PortOrderMode);
+
+/// Returns `true` iff [f] is `#unordered` or `#sequence(#unknown)`.
+///
+/// ## Params
+/// - [f]: Order level facet.
+///
+/// ## Returns
+/// `true` when unordered.
+order_facet_is_unordered(f: OrderLevelFacet) -> bool = match f {
+  #unordered -> true,
+  #sequence(s) -> seq_order_is_unknown(s),
+  _ -> false,
+};
+
+/// Returns canonical human-readable spelling for diagnostics and `without` matching.
+///
+/// ## Params
+/// - [f]: Order level facet.
+///
+/// ## Returns
+/// Canonical label starting with `#`.
+order_facet_canonical_label(f: OrderLevelFacet) -> Utf8String = match f {
+  #unordered -> "#unordered",
+  #sequence(s) -> match s {
+    #unknown -> "#unordered",
+    #trivial -> "#trivial",
+    #ordered(rel) -> {
+      pref = if rel.strict then "strict_" else "";
+      "#" ++ pref ++ match rel.dir { #asc -> "asc", #desc -> "desc" } ++ ":" ++ rel.key_id.canonical
+    },
+  },
+  #named(n) -> "#" ++ n,
+  #portMode(m) -> port_order_mode_as_str(m),
+};
+
+/// Writes a canonical interner-independent representation of [f] into [h].
+///
+/// ## Params
+/// - [f]: Order level facet.
+/// - [h]: Framed BLAKE3 hasher.
+///
+/// ## Returns
+/// Updated [Hasher].
+order_facet_write_hash(f: OrderLevelFacet, h: Hasher) -> Hasher = match f {
+  #unordered -> h.write_tag(0),
+  #sequence(fact) -> if seq_order_is_unknown(fact) { h.write_tag(0) } else {
+    h.write_tag(1).write_digest(seq_order_digest(fact))
+  },
+  #named(nm) -> h.write_tag(2).write_str(nm),
+  #portMode(m) -> h.write_tag(3).write_tag(port_order_mode_hash_tag(m)),
+};
+
+/// Transfer rule for subsequence-preserving operations (`where`, `filter`, `slice`, ...).
+///
+/// ## Params
+/// - [f]: Input order facet.
+///
+/// ## Returns
+/// Preserved [OrderLevelFacet].
+order_facet_preserve_subsequence(f: OrderLevelFacet) -> OrderLevelFacet = f;
+
+/// Transfer rule for sequence reversal (`reverse` / `rev`).
+///
+/// ## Params
+/// - [f]: Input order facet.
+///
+/// ## Returns
+/// Reversed [OrderLevelFacet].
+order_facet_preserve_reverse(f: OrderLevelFacet) -> OrderLevelFacet = match f {
+  #sequence(s) -> #sequence(seq_order_reverse(s)),
+  #named(_) -> #unordered,
+  other -> other,
+};
+
+/// Transfer rule for element-wise `.map` given the lambda's [Monotonicity].
+///
+/// ## Params
+/// - [f]: Input order facet.
+/// - [mono]: Classified monotonicity.
+///
+/// ## Returns
+/// Output [OrderLevelFacet].
+order_facet_preserve_map(f: OrderLevelFacet, mono: Monotonicity) -> OrderLevelFacet = match f {
+  #sequence(s) -> #sequence(propagate_monotone_order(s, mono)),
+  #named(n) -> match mono {
+    #strictIncreasing -> #named(n),
+    #weakIncreasing -> #named(n),
+    #constant -> #named(n),
+    _ -> #unordered,
+  },
+  other -> other,
+};
+
+/// Joins orders across live control-flow branches, degrading mismatched branches to `#unordered`.
+///
+/// ## Params
+/// - [a]: First branch order facet.
+/// - [b]: Second branch order facet.
+///
+/// ## Returns
+/// Joined [OrderLevelFacet].
+order_facet_join_branch(a: OrderLevelFacet, b: OrderLevelFacet) -> OrderLevelFacet = match (a, b) {
+  (#sequence(#trivial), x) -> x,
+  (x, #sequence(#trivial)) -> x,
+  (#sequence(sa), #sequence(sb)) -> {
+    j = seq_order_join(sa, sb);
+    if seq_order_is_unknown(j) then #unordered else #sequence(j)
+  },
+  (#named(na), #named(nb)) -> if na == nb then #named(na) else #unordered,
+  (#portMode(ma), #portMode(mb)) -> if ma == mb then #portMode(ma) else #unordered,
+  _ -> #unordered,
+};
+
+/// Normative predicate (`design/04-04 §2.1 & §5`): `order(...)` ALWAYS participates in typing.
+///
+/// ## Returns
+/// `true`.
+order_participates_in_typing() -> bool = true;
+
+/// Normative predicate (`design/04-04 §2.1 & §5`): `order(...)` NEVER participates in value equality.
+///
+/// ## Returns
+/// `false`.
+order_participates_in_value_equality() -> bool = false;
+
+/// Builds the `E_ORDER_JOIN_CONFLICT` diagnostic with explicit `without order(...)` repair.
+///
+/// ## Params
+/// - [lhs]: Left order facet.
+/// - [rhs]: Right order facet.
+/// - [span]: Join expression span.
+///
+/// ## Returns
+/// Error [DiagDoc].
+local order_conflict_diag(lhs: OrderLevelFacet, rhs: OrderLevelFacet, span: Span) -> DiagDoc {
+  l = order_facet_canonical_label(lhs);
+  r = order_facet_canonical_label(rhs);
+  ins = span_new(span.file, span.end, span.end);
+  rep = repair_with_safety(
+    repair_single(
+      ins,
+      " without order(" ++ r ++ ")",
+      "drop conflicting `order(" ++ r ++ ")` explicitly before joining",
+    ),
+    #localControlOrFallback,
+  );
+  diag_with_repair(
+    diag_with_note(
+      diag_error(
+        e_order_join_conflict(),
+        span,
+        "conflicting collection `order(...)` facets on join: left carries `order("
+          ++ l
+          ++ ")`, right carries `order("
+          ++ r
+          ++ ")`",
+      ),
+      "reconcile collection orders explicitly via `.sortBy(...)` or strip an explicit order with `without"
+        ++ " order(...)`",
+    ),
+    rep,
+  )
+}
+
+/// Verifies order compatibility on a collection join (`join`, `zip`, `merge`, `intervalJoin`).
+///
+/// ## Params
+/// - [lhs]: Left order facet.
+/// - [rhs]: Right order facet.
+/// - [span]: Join call span.
+///
+/// ## Returns
+/// `#ok(OrderLevelFacet)` or `#err(DiagDoc)`.
+check_order_join(lhs: OrderLevelFacet, rhs: OrderLevelFacet, span: Span) -> #ok(OrderLevelFacet)
+  | #err(DiagDoc) = if order_facet_is_unordered(lhs) && order_facet_is_unordered(rhs) {
+  #ok(#unordered)
+} else {
+  match (lhs, rhs) {
+    (#sequence(#trivial), x) -> #ok(x),
+    (x, #sequence(#trivial)) -> #ok(x),
+    (#sequence(a), #sequence(b)) -> {
+      j = seq_order_join(a, b);
+      if !seq_order_is_unknown(j) then #ok(#sequence(j)) else #err(order_conflict_diag(lhs, rhs, span))
+    },
+    (#named(a), #named(b)) -> if a == b then #ok(#named(a)) else #err(order_conflict_diag(lhs, rhs, span)),
+    (#portMode(a), #portMode(b)) -> if a == b then #ok(#portMode(a)) else #err(
+      order_conflict_diag(lhs, rhs, span),
+    ),
+    _ -> #err(order_conflict_diag(lhs, rhs, span)),
+  }
+};
+
+/// Strips leading `#` from [s] if present.
+///
+/// ## Params
+/// - [s]: Label string.
+///
+/// ## Returns
+/// String without leading `#`.
+local strip_hash(s: Utf8String) -> Utf8String = if s.byte_len > 0
+  && (s.byte_at(0) else #outOfBounds -> 0) == 35 { s.slice(1, s.len) } else { s };
+
+/// Validates `x without order(requested)` through the canonical prelude `FacetRegistry`.
+///
+/// ## Params
+/// - [current]: Carried order facet.
+/// - [requested]: Argument written in `without order(...)`.
+/// - [on_type]: `true` when written on a type rather than a value expression.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(#unordered)` or `#err(DiagDoc)` with `E_ORDER_INVALID_WITHOUT`.
+check_order_without(current: OrderLevelFacet, requested: OrderLevelFacet, on_type: bool, span: Span) -> #ok(
+  OrderLevelFacet,
+)
+  | #err(DiagDoc) {
+  reg = facet_registry_with_prelude();
+  match facet_registry_id_by_name(reg, "order") {
+    #none -> #ok(#unordered),
+    order_id -> {
+      s0 = facet_set_new();
+      s1 = if !order_facet_is_unordered(current) {
+        att = FacetAttachment(
+          facet_id: order_id,
+          arg: #atom(strip_hash(order_facet_canonical_label(current))),
+          origin: #written,
+          site: #none,
+        );
+        match facet_set_attach(s0, reg, att, #none) { #ok(out) -> out.set, #err(_) -> s0 }
+      } else { s0 };
+      req_arg = #atom(strip_hash(order_facet_canonical_label(requested)));
+      match apply_without_checked(reg, s1, order_id, req_arg, on_type, span) {
+        #ok(_) -> #ok(#unordered),
+        #err(err) -> #err(
+          diag_with_note(
+            diag_error(
+              e_order_invalid_without(),
+              span,
+              "invalid `without order(" ++ order_facet_canonical_label(requested) ++ ")`: " ++ err.headline,
+            ),
+            "value currently carries `order("
+              ++ order_facet_canonical_label(current)
+              ++ ")`; `without` requires exact argument match and applies only to value expressions",
+          ),
+        ),
+      }
+    },
+  }
+}
+
+/// Strips surrounding ASCII quotes from a string literal lexeme.
+///
+/// ## Params
+/// - [s]: Raw string literal text.
+///
+/// ## Returns
+/// Unquoted string content.
+local unquote_str(s: Utf8String) -> Utf8String = if s.byte_len >= 2
+  && (s.byte_at(0) else #outOfBounds -> 0) == 34
+  && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == 34 { s.slice(1, s.len - 1) } else { s };
+
+/// Parses arguments of `with order(...)` or `@order(...)` into [OrderLevelFacet].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [args]: Facet/annotation arguments.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// [OrderLevelFacet] or `#none` when invalid.
+parse_order_facet_args(ast: AstArena, args: [CallArg], interner: StringInterner) -> OrderLevelFacet
+  | #none = if args.len != 1 { #none } else {
+  a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  match a0.value {
+    #none -> #none,
+    first -> {
+      parsed: (Utf8String, bool) | #none = match arena_expr(ast, first) {
+        #atom(s) -> match interner_resolve(interner, s) { #none -> #none, r -> (r, false) },
+        #name(s) -> match interner_resolve(interner, s) { #none -> #none, r -> (r, false) },
+        #string(s) -> match interner_resolve(interner, s) { #none -> #none, r -> (unquote_str(r), true) },
+        _ -> #none,
+      };
+      match parsed {
+        #none -> #none,
+        pr -> {
+          key = strip_hash(pr[0]);
+          is_str = pr[1];
+          match key {
+            "asc" -> #sequence(#ordered(order_rel_stable_asc(order_key_identity()))),
+            "desc" -> #sequence(#ordered(order_rel_stable_desc(order_key_identity()))),
+            "strictAsc" -> #sequence(#ordered(order_rel_strict_asc(order_key_identity()))),
+            "strictDesc" -> #sequence(#ordered(order_rel_strict_desc(order_key_identity()))),
+            "keypath" -> #portMode(#keypath),
+            "wave" -> #portMode(#wave),
+            "arrival" -> #portMode(#arrival),
+            "unordered" -> #unordered,
+            "insertion" -> #named("insertion"),
+            "declared" -> #named("declared"),
+            other -> if is_str && other.byte_len > 0 then #named(other) else #none,
+          }
+        },
+      }
+    },
+  }
+};

@@ -1,0 +1,382 @@
+//! Compile-time-finite per-level unit maps and unit-bearing [TensorType] descriptors (`design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/tensor/units.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.tensor.lower_a.{e_tensor_level_unit_error};
+
+import check.unit_check.model.{unit_env_resolve_text, unit_error_to_diag};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, shape_rank};
+
+import domains.shapes.size_expr.{SizeExpr, size_as_const, size_display, size_from_int};
+
+import domains.units.ext_intern.{StringInterner, SymId};
+
+import domains.units.ops.{check_unit_op};
+
+import domains.units.ops_rules.{UnitOp};
+
+import domains.units.registry.{reg_op_context};
+
+import domains.units.types.{Unit, unit_is_log, unit_is_point, unit_one};
+
+import span.types.{Span};
+
+/// Scalar carrier type for tensor elements (`§8.4`).
+///
+/// ## Variants
+/// - [#int], [#rat], [#f64], [#f32], [#f16], [#bf16], [#complex], [#quat], [#oct].
+type TensorCarrier = #int | #rat | #f64 | #f32 | #f16 | #bf16 | #complex | #quat | #oct;
+
+/// Returns `true` iff `solve` and `inv` are defined over [c] (`§8.4`: never `oct` or `int`).
+///
+/// ## Params
+/// - [c]: Tensor scalar carrier.
+///
+/// ## Returns
+/// `true` for `rat`, floats, `complex`, and `quat`.
+tensor_carrier_supports_inv_solve(c: TensorCarrier) -> bool = match c {
+  #rat -> true,
+  #f64 -> true,
+  #f32 -> true,
+  #f16 -> true,
+  #bf16 -> true,
+  #complex -> true,
+  #quat -> true,
+  #int -> false,
+  #oct -> false,
+};
+
+/// Returns `true` iff scalar multiplication is non-commutative (`quat`, `oct`).
+///
+/// ## Params
+/// - [c]: Tensor scalar carrier.
+///
+/// ## Returns
+/// `true` for `#quat` and `#oct`.
+tensor_carrier_is_non_commutative(c: TensorCarrier) -> bool = match c {
+  #quat -> true,
+  #oct -> true,
+  _ -> false,
+};
+
+/// Canonical Zed carrier spelling for [c].
+///
+/// ## Params
+/// - [c]: Tensor scalar carrier.
+///
+/// ## Returns
+/// Canonical surface name.
+tensor_carrier_as_str(c: TensorCarrier) -> Utf8String = match c {
+  #int -> "int",
+  #rat -> "rat",
+  #f64 -> "f64",
+  #f32 -> "f32",
+  #f16 -> "f16",
+  #bf16 -> "bf16",
+  #complex -> "complex",
+  #quat -> "quat",
+  #oct -> "oct",
+};
+
+/// Per-key unit map attached to a compile-time-finite tensor level (`§8.4`).
+///
+/// ## Fields
+/// - [axis_name]: Optional level/axis symbol name.
+/// - [key_units]: Resolved canonical linear unit for each finite key `0..len`.
+struct LevelUnitMap { axis_name: SymId | #none, key_units: [Unit] }
+
+/// Extracts a non-negative static integer extent from [expr], or `#none`.
+///
+/// ## Params
+/// - [expr]: Axis size expression.
+///
+/// ## Returns
+/// Non-negative integer extent or `#none`.
+static_usize(expr: SizeExpr) -> int | #none = match size_as_const(expr) {
+  #none -> #none,
+  c -> if c >= 0 then c else #none,
+};
+
+/// Evaluates a linear `UnitOp` against [args] in [env], mapping domain errors to `E_TENSOR_LEVEL_UNIT_ERROR`.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [op]: Linear unit operator.
+/// - [args]: Operand units.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Unit)` or `#err(DiagDoc)`.
+eval_unit_op(env: UnitCheckEnv, op: UnitOp, args: [Unit], span: Span) -> #ok(Unit)
+  | #err(DiagDoc) = match check_unit_op(op, args, reg_op_context(env.registry)) {
+  #ok(unit) -> #ok(unit),
+  err -> #err(diag_error(e_tensor_level_unit_error(), span, unit_error_to_diag(err, span).headline)),
+};
+
+/// Multiplies two linear units under [env].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left unit.
+/// - [rhs]: Right unit.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Unit)` or `#err(DiagDoc)`.
+unit_mul(env: UnitCheckEnv, lhs: Unit, rhs: Unit, span: Span) -> #ok(Unit) | #err(DiagDoc) = eval_unit_op(
+  env,
+  #mul,
+  [lhs, rhs],
+  span,
+);
+
+/// Divides two linear units under [env].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [lhs]: Numerator unit.
+/// - [rhs]: Denominator unit.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(Unit)` or `#err(DiagDoc)`.
+unit_div(env: UnitCheckEnv, lhs: Unit, rhs: Unit, span: Span) -> #ok(Unit) | #err(DiagDoc) = eval_unit_op(
+  env,
+  #div,
+  [lhs, rhs],
+  span,
+);
+
+/// Parses and validates a compile-time-finite array of `UnitText` strings into a [LevelUnitMap].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [texts]: Unit text strings per finite key.
+/// - [axis_name]: Optional axis symbol name.
+/// - [expected_len]: Optional expected finite extent.
+/// - [interner]: Domains unit interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((UnitCheckEnv, StringInterner, LevelUnitMap))` or `#err(DiagDoc)`.
+level_unit_map_from_texts(
+  env: UnitCheckEnv,
+  texts: [Utf8String],
+  axis_name: SymId | #none,
+  expected_len: int | #none,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((UnitCheckEnv, StringInterner, LevelUnitMap)) | #err(DiagDoc) {
+  len_err = match expected_len {
+    #none -> #none,
+    exp -> if texts.len != exp {
+      diag_error(
+        e_tensor_level_unit_error(),
+        span,
+        "level unit map length mismatch: axis has finite extent `"
+          ++ s1_int_to_str(exp)
+          ++ "`, found `"
+          ++ s1_int_to_str(texts.len)
+          ++ "` unit entries",
+      )
+    } else { #none },
+  };
+  match len_err {
+    #none -> if texts.len == 0 {
+      #err(
+        diag_error(
+          e_tensor_level_unit_error(),
+          span,
+          "level unit map `units([...])` must specify at least one finite key unit",
+        ),
+      )
+    } else {
+      scan = loop idx {
+        initial .acc: #ok((UnitCheckEnv, StringInterner, [Unit])) | #err(DiagDoc) = #ok((env, interner, []));
+        while idx < texts.len && match acc { #ok(_) -> true, #err(_) -> false };
+        txt = texts[idx] else #outOfBounds -> "";
+        acc' = match acc {
+          #err(d) -> #err(d),
+          #ok(st) -> match unit_env_resolve_text(st[0], txt, st[1], span) {
+            #err(d) -> #err(d),
+            #ok(r) -> if unit_is_point(r[2]) || unit_is_log(r[2]) {
+              #err(
+                diag_error(
+                  e_tensor_level_unit_error(),
+                  span,
+                  "level unit entry "
+                    ++ s1_int_to_str(idx)
+                    ++ " (`"
+                    ++ txt
+                    ++ "`) must be a multiplicative linear unit (affine point/log units cannot form"
+                    ++ " level-unit products)",
+                ),
+              )
+            } else { #ok((r[0], r[1], st[2].push(r[2]))) },
+          },
+        };
+      }.acc;
+      match scan {
+        #err(d) -> #err(d),
+        #ok(r) -> #ok((r[0], r[1], LevelUnitMap(axis_name:, key_units: r[2]))),
+      }
+    },
+    d -> #err(d),
+  }
+}
+
+/// Computes elementwise reciprocal level units $u_k^{-1}$ for matrix/operator inversion (`§8.4`).
+///
+/// ## Params
+/// - [map]: Source level unit map.
+/// - [env]: Unit checking environment.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LevelUnitMap)` or `#err(DiagDoc)`.
+level_unit_map_invert(map: LevelUnitMap, env: UnitCheckEnv, span: Span) -> #ok(LevelUnitMap) | #err(DiagDoc) {
+  one = unit_one();
+  res = loop i {
+    initial .acc: #ok([Unit]) | #err(DiagDoc) = #ok([]);
+    while i < map.key_units.len && match acc { #ok(_) -> true, #err(_) -> false };
+    u = map.key_units[i] else #outOfBounds -> one;
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(xs) -> match unit_div(env, one, u, span) { #err(d) -> #err(d), #ok(iu) -> #ok(xs.push(iu)) },
+    };
+  }.acc;
+  match res { #err(d) -> #err(d), #ok(inv) -> #ok(LevelUnitMap(axis_name: map.axis_name, key_units: inv)) }
+}
+
+/// Complete checked tensor type combining scalar carrier, dependent shape, leaf unit, and per-level units.
+///
+/// ## Fields
+/// - [carrier]: Leaf scalar carrier.
+/// - [shape]: Dependent $k$-level tensor shape.
+/// - [leaf_unit]: Leaf physical unit (defaults to `1`).
+/// - [level_units]: Per-level optional finite unit map parallel to `shape.axes`.
+struct TensorType {
+  carrier: TensorCarrier,
+  shape: TensorShape,
+  leaf_unit: Unit,
+  level_units: [LevelUnitMap | #none],
+}
+
+/// Constructs a unitless [TensorType] with no per-level unit maps.
+///
+/// ## Params
+/// - [carrier]: Scalar carrier.
+/// - [shape]: Tensor shape.
+///
+/// ## Returns
+/// Plain unitless [TensorType].
+tensor_type_plain(carrier: TensorCarrier, shape: TensorShape) -> TensorType {
+  lu = loop i {
+    initial .out: [LevelUnitMap | #none] = [];
+    while i < shape_rank(shape);
+    out' = out.push(#none);
+  }.out;
+  TensorType(carrier:, shape:, leaf_unit: unit_one(), level_units: lu)
+}
+
+/// Validates that `t.level_units.len == shape_rank(t.shape)` and every mapped axis has matching finite
+/// extent.
+///
+/// ## Params
+/// - [t]: Tensor type to validate.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+tensor_validate_level_units(t: TensorType, span: Span) -> #ok | #err(DiagDoc) = if t.level_units.len
+  != shape_rank(t.shape) {
+  #err(
+    diag_error(
+      e_tensor_level_unit_error(),
+      span,
+      "level unit vector length `"
+        ++ s1_int_to_str(t.level_units.len)
+        ++ "` does not match tensor rank `"
+        ++ s1_int_to_str(shape_rank(t.shape))
+        ++ "`",
+    ),
+  )
+} else {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  loop i {
+    initial .res: #ok | #err(DiagDoc) = #ok;
+    while i < t.shape.axes.len && match res { #ok -> true, #err(_) -> false };
+    ax = t.shape.axes[i] else #outOfBounds -> def_ax;
+    m_opt = t.level_units[i] else #outOfBounds -> #none;
+    res' = match m_opt {
+      #none -> #ok,
+      m -> if m.key_units.len == 0 {
+        #err(
+          diag_error(
+            e_tensor_level_unit_error(),
+            span,
+            "level unit map on axis " ++ s1_int_to_str(i) ++ " must be non-empty",
+          ),
+        )
+      } else {
+        match static_usize(ax.extent) {
+          #none -> #err(
+            diag_error(
+              e_tensor_level_unit_error(),
+              span,
+              "level unit map on axis "
+                ++ s1_int_to_str(i)
+                ++ " requires a compile-time-finite static extent, found `"
+                ++ size_display(ax.extent)
+                ++ "`",
+            ),
+          ),
+          ext -> if ext != m.key_units.len {
+            #err(
+              diag_error(
+                e_tensor_level_unit_error(),
+                span,
+                "level unit map on axis "
+                  ++ s1_int_to_str(i)
+                  ++ " has `"
+                  ++ s1_int_to_str(m.key_units.len)
+                  ++ "` entries, expected static extent `"
+                  ++ s1_int_to_str(ext)
+                  ++ "`",
+              ),
+            )
+          } else { #ok },
+        }
+      },
+    };
+  }.res
+};
+
+/// Constructs a [TensorType] with explicit leaf unit and per-level maps, validating all mapped extents.
+///
+/// ## Params
+/// - [carrier]: Scalar carrier.
+/// - [shape]: Tensor shape.
+/// - [leaf_unit]: Leaf physical unit.
+/// - [level_units]: Per-level unit maps.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(TensorType)` or `#err(DiagDoc)`.
+tensor_type_with_units(
+  carrier: TensorCarrier,
+  shape: TensorShape,
+  leaf_unit: Unit,
+  level_units: [LevelUnitMap | #none],
+  span: Span,
+) -> #ok(TensorType) | #err(DiagDoc) {
+  t = TensorType(carrier:, shape:, leaf_unit:, level_units:);
+  match tensor_validate_level_units(t, span) { #err(d) -> #err(d), #ok -> #ok(t) }
+}

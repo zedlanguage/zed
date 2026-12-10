@@ -1,0 +1,325 @@
+//! Call, UFCS method, infix call, `@sanitizer` accounting, and resolved callee taint evaluation
+//! (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/eval_call.rs
+
+import check.taint.call_chains.{CallChainMap};
+
+import check.taint.closure_env_map.{ClosureEnvMap};
+
+import check.taint.closure_env_prop.{is_indirect_call_site};
+
+import check.taint.defaults.{collect_arg_vals, eval_unresolved_call_taint};
+
+import check.taint.eval_call_a.{apply_resolved_callees};
+
+import check.taint.field_flow.{resolve_call_nodes};
+
+import check.taint.field_flow_a.{live_expr_val};
+
+import check.taint.flow_worklist.{try_prelude_sanitizer};
+
+import check.taint.hof_dispatch_a.{check_call_sinks, check_infix_sink_or_sanitizer};
+
+import check.taint.outer_calls_a.{record_callee_param_calls};
+
+import check.taint.param_flow_a.{ParamPathBind};
+
+import check.taint.param_mask.{param_mask_union};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_flow_a.{TaintSummary};
+
+import check.taint.sink_nested.{collect_expr_fn_targets};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_join};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Dispatches either unresolved or resolved callees for [finish_non_san_call].
+///
+/// ## Params
+/// - [b3], [call_eid], [callee], [callee_val], [targets], [args], [arg_vals], [joined_args], [positional],
+///   [in_cs], [summaries], [param_paths], [cc1], [expr_vals], [closure_envs], [v1].
+///
+/// ## Returns
+/// `(next_b, tv0, next_ce, next_violations)` tuple.
+local dispatch_call_targets(
+  b3: TaintBuilder,
+  call_eid: ExprId,
+  callee: ExprId,
+  callee_val: TaintVal,
+  targets: [int],
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  joined_args: TaintVal,
+  positional: bool,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  param_paths: Map(int, ParamPathBind),
+  cc1: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+  closure_envs: ClosureEnvMap,
+  v1: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, ClosureEnvMap, [TaintViolation] | #none) = if targets.len == 0 {
+  eval_unresolved_call_taint(
+    b3,
+    call_eid,
+    callee,
+    callee_val,
+    args,
+    arg_vals,
+    joined_args,
+    in_cs,
+    summaries,
+    param_paths,
+    cc1,
+    expr_vals,
+    closure_envs,
+    v1,
+  )
+} else {
+  apply_resolved_callees(
+    b3,
+    call_eid,
+    callee,
+    callee_val,
+    targets,
+    #none,
+    args,
+    arg_vals,
+    0,
+    positional,
+    span_synthetic(),
+    in_cs,
+    summaries,
+    param_paths,
+    cc1,
+    expr_vals,
+    closure_envs,
+    v1,
+  )
+};
+
+/// Finishes a non-sanitizer call site after sink and parameter-call checks.
+///
+/// ## Params
+/// - [b1], [call_eid], [callee], [callee_val], [targets], [args], [arg_vals], [joined_args], [positional],
+///   [in_cs], [summaries], [param_paths], [expr_vals], [closure_envs], [call_chains], [violations].
+///
+/// ## Returns
+/// `(next_b, result_tv, next_closure_envs, next_call_chains, next_violations)` tuple.
+local finish_non_san_call(
+  b1: TaintBuilder,
+  call_eid: ExprId,
+  callee: ExprId,
+  callee_val: TaintVal,
+  targets: [int],
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  joined_args: TaintVal,
+  positional: bool,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  param_paths: Map(int, ParamPathBind),
+  expr_vals: Map(int, TaintVal),
+  closure_envs: ClosureEnvMap,
+  call_chains: CallChainMap,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, ClosureEnvMap, CallChainMap, [TaintViolation] | #none) {
+  call_span = match arena_expr_span(b1.ast, call_eid) { #none -> span_synthetic(), s -> s };
+  (b2, v1) = check_call_sinks(
+    b1,
+    callee,
+    targets,
+    args,
+    arg_vals,
+    positional,
+    call_span,
+    summaries,
+    expr_vals,
+    violations,
+  );
+  (b3, cc1, extra_pmask) = record_callee_param_calls(
+    b2,
+    call_eid,
+    callee,
+    callee_val,
+    targets.len == 0,
+    args,
+    arg_vals,
+    param_paths,
+    call_chains,
+    expr_vals,
+  );
+  (b4, tv0, ce1, v2) = dispatch_call_targets(
+    b3,
+    call_eid,
+    callee,
+    callee_val,
+    targets,
+    args,
+    arg_vals,
+    joined_args,
+    positional,
+    in_cs,
+    summaries,
+    param_paths,
+    cc1,
+    expr_vals,
+    closure_envs,
+    v1,
+  );
+  (b4, tv0 with { param_mask = param_mask_union(tv0.param_mask, extra_pmask) }, ce1, cc1, v2)
+}
+
+/// Evaluates taint for a direct or indirect call expression `callee(args...)`.
+///
+/// ## Params
+/// - [b], [call_eid], [callee], [args], [in_cs], [summaries], [locals], [param_paths], [expr_vals],
+///   [closure_envs], [call_chains], [violations].
+///
+/// ## Returns
+/// `(next_b, result_tv, next_closure_envs, next_call_chains, next_violations)` tuple.
+eval_call_taint(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+  in_cs: bool,
+  summaries: [TaintSummary],
+  locals: Map(int, TaintVal),
+  param_paths: Map(int, ParamPathBind),
+  expr_vals: Map(int, TaintVal),
+  closure_envs: ClosureEnvMap,
+  call_chains: CallChainMap,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, ClosureEnvMap, CallChainMap, [TaintViolation] | #none) {
+  callee_val = live_expr_val(b, callee, expr_vals);
+  (b0, arg_vals) = collect_arg_vals(b, call_eid, args, locals, expr_vals);
+  joined_args = loop i {
+    initial .acc = taint_val_clean();
+    while i < arg_vals.len;
+    acc' = taint_val_join(acc, arg_vals[i] else #outOfBounds -> taint_val_clean());
+  }.acc;
+  t0 = resolve_call_nodes(b0, call_eid, callee, []);
+  targets = if t0.len == 0 then collect_expr_fn_targets(b0, callee, []) else t0;
+  positional = is_indirect_call_site(b0, call_eid, callee);
+  rec_use = match violations { #none -> false, _ -> true };
+  (b1, pre_san) = if targets.len == 0 {
+    try_prelude_sanitizer(b0, call_eid, callee, joined_args, in_cs, rec_use)
+  } else { (b0, #none) };
+  match pre_san {
+    #none -> finish_non_san_call(
+      b1,
+      call_eid,
+      callee,
+      callee_val,
+      targets,
+      args,
+      arg_vals,
+      joined_args,
+      positional,
+      in_cs,
+      summaries,
+      param_paths,
+      expr_vals,
+      closure_envs,
+      call_chains,
+      violations,
+    ),
+    san_tv -> (b1, san_tv, closure_envs, call_chains, violations),
+  }
+}
+
+/// Evaluates taint for an infix call `lhs ~op~ rhs`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [eid]: Infix call expression handle.
+/// - [op]: Operator symbol.
+/// - [lhs]: Left operand expression.
+/// - [rhs]: Right operand expression.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged callable summaries.
+/// - [param_paths]: Local parameter-path map.
+/// - [call_chains]: Active call-chain map.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [closure_envs]: Active closure environment map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, result_tv, next_closure_envs, next_violations)` tuple.
+eval_infix_taint(
+  b: TaintBuilder,
+  eid: ExprId,
+  op: SymId,
+  lhs: ExprId,
+  rhs: ExprId,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  param_paths: Map(int, ParamPathBind),
+  call_chains: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+  closure_envs: ClosureEnvMap,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, ClosureEnvMap, [TaintViolation] | #none) {
+  lv = live_expr_val(b, lhs, expr_vals);
+  rv = live_expr_val(b, rhs, expr_vals);
+  arg_vals = [lv, rv];
+  lsp = match arena_expr_span(b.ast, lhs) { #none -> span_synthetic(), s -> s };
+  rsp = match arena_expr_span(b.ast, rhs) { #none -> span_synthetic(), s -> s };
+  csp = match arena_expr_span(b.ast, eid) { #none -> span_synthetic(), s -> s };
+  synth = [CallArg(label: #none, value: lhs, span: lsp), CallArg(label: #none, value: rhs, span: rsp)];
+  (b1, san_opt, v1) = check_infix_sink_or_sanitizer(
+    b,
+    eid,
+    op,
+    synth,
+    arg_vals,
+    csp,
+    in_cs,
+    summaries,
+    expr_vals,
+    violations,
+  );
+  match san_opt {
+    #none -> {
+      targets = resolve_call_nodes(b1, eid, #none, []);
+      if targets.len == 0 { (b1, taint_val_join(lv, rv), closure_envs, v1) } else {
+        apply_resolved_callees(
+          b1,
+          eid,
+          #none,
+          taint_val_clean(),
+          targets,
+          #none,
+          synth,
+          arg_vals,
+          0,
+          false,
+          span_synthetic(),
+          in_cs,
+          summaries,
+          param_paths,
+          call_chains,
+          expr_vals,
+          closure_envs,
+          v1,
+        )
+      }
+    },
+    san_tv -> (b1, san_tv, closure_envs, v1),
+  }
+}

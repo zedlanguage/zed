@@ -1,0 +1,422 @@
+//! Strictly iterative AST-to-`FixedExpr` DAG lowering with lazy parameter seeding,
+//! block/branch/float/`abs`/`min`/`max` support, and topological root compaction (`design/04-05 §5`).
+//!
+//! Mirrors: crates/zed-check/src/quant/fixed_lower.rs
+
+import check.inexact.lattice.{parse_decimal_rat_exact};
+
+import check.quant.ast_call_a.{QuantWalkCtx, resolve_q_call_def, resolve_q_named_def};
+
+import check.quant.fixed_site.{ParamBound, unwrap_annots};
+
+import check.quant.fixed_witness.{FixedExpr, FixedInputNode};
+
+import check.shared_s1.effects.{DeadBranchTable, dead_branch_is_dead};
+
+import check.shared_s1.lit.{parse_int_lexeme, parse_rat_lit};
+
+import domains.core_rat.{Rat, rat_from_int, rat_new};
+
+import intern.interner.{SymId, interner_resolve};
+
+import num.int.{int_as_small};
+
+import num.rat as nrat;
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{BinOp, CallArg};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.quant.fixed.{fixed_spec_max_rat, fixed_spec_min_rat};
+
+/// Local alias for `num.rat.Rat`.
+local type BigRat = nrat.Rat;
+
+/// Worklist step for iterative fixed-point DAG lowering.
+///
+/// ## Variants
+/// - [#eval], [#pushNone], [#bindLocal], [#shadow], [#exitScope], [#recordReturn], [#unaryNeg], [#binary],
+///   [#absOp], [#minOp], [#maxOp], [#join].
+type LowerStep = #eval(ExprId)
+  | #pushNone
+  | #bindLocal(SymId)
+  | #shadow([SymId])
+  | #exitScope(int)
+  | #recordReturn
+  | #unaryNeg
+  | #binary(BinOp)
+  | #absOp
+  | #minOp
+  | #maxOp
+  | #join;
+
+/// Iterative lowering state for `lower_fixed_body_dag`.
+///
+/// ## Fields
+/// - [nodes]: Accumulated `FixedExpr` nodes.
+/// - [locals]: Map `SymId.raw -> int | #none`.
+/// - [undo]: Scope undo stack `(SymId.raw, previous_node_opt, had_key)`.
+/// - [param_bounds]: Lazily materialized parameter bounds.
+/// - [this_bound]: Optional `this` bound.
+/// - [this_node]: Optional materialized `this` node index.
+/// - [return_nodes]: Lowered `return` expression node indices.
+/// - [unlowerable_return]: `true` if any `return` failed lowering.
+/// - [stack]: Pending `LowerStep` stack.
+/// - [vals]: Operand node index stack (`int | #none`).
+struct LowerState {
+  nodes: [FixedExpr],
+  locals: Map(int, int | #none),
+  undo: [(int, int | #none, bool)],
+  param_bounds: Map(int, ParamBound),
+  this_bound: ParamBound | #none,
+  this_node: int | #none,
+  return_nodes: [int],
+  unlowerable_return: bool,
+  stack: [LowerStep],
+  vals: [int | #none],
+}
+
+/// Converts a `num.rat.Rat` into a `domains.core_rat.Rat` when both numerator and denominator fit in `int`.
+///
+/// ## Params
+/// - [br]: Arbitrary-precision `BigRat`.
+///
+/// ## Returns
+/// `Rat | #none`.
+local big_rat_to_core_rat(br: BigRat) -> Rat | #none = match (int_as_small(br.num), int_as_small(br.den)) {
+  (#none, _) -> #none,
+  (_, #none) -> #none,
+  (n, d) -> match rat_new(n, d) { #divByZero -> #none, r -> r },
+};
+
+/// Pushes a unary `FixedExpr` node onto [st].
+///
+/// ## Params
+/// - [st]: Lowering state.
+/// - [is_abs]: `true` for `#abs`, `false` for `#neg`.
+///
+/// ## Returns
+/// Updated [LowerState].
+push_unary_node(st: LowerState, is_abs: bool) -> LowerState {
+  empty_vs: [int | #none] = [];
+  (vs1, a_opt) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
+  match a_opt {
+    #none -> st with { vals = vs1.push(#none) },
+    a -> {
+      id = st.nodes.len;
+      nd: FixedExpr = if is_abs then #abs(a) else #neg(a);
+      st with { nodes = st.nodes.push(nd), vals = vs1.push(id) }
+    },
+  }
+}
+
+/// Pushes a binary `FixedExpr` node (`0=add, 1=sub, 2=mul, 3=min, 4=max, 5=join`) onto [st].
+///
+/// ## Params
+/// - [st]: Lowering state.
+/// - [tag]: Op tag in `0..=5`.
+///
+/// ## Returns
+/// Updated [LowerState].
+push_pair_node(st: LowerState, tag: int) -> LowerState {
+  empty_vs: [int | #none] = [];
+  (vs1, b_opt) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
+  (vs2, a_opt) = match vs1.pop() { #empty -> (empty_vs, #none), p -> p };
+  match a_opt {
+    #none -> st with { vals = vs2.push(#none) },
+    x -> match b_opt {
+      #none -> st with { vals = vs2.push(#none) },
+      y -> {
+        id = st.nodes.len;
+        nd: FixedExpr = if tag == 0 { #add(x, y) } else if tag == 1 { #sub(x, y) } else if tag == 2 {
+          #mul(x, y)
+        } else if tag == 3 { #minOp(x, y) } else if tag == 4 { #maxOp(x, y) } else { #join(x, y) };
+        st with { nodes = st.nodes.push(nd), vals = vs2.push(id) }
+      },
+    },
+  }
+}
+
+/// Schedules binding targets for [sched_lower_block].
+///
+/// ## Params
+/// - [stk]: Current work stack.
+/// - [targets]: Binding targets.
+/// - [value]: Initializer expression.
+///
+/// ## Returns
+/// Extended work stack.
+local push_lower_bind(stk: [LowerStep], targets: [BindTarget], value: ExprId) -> [LowerStep] = if targets.len
+  == 1 {
+  t0 = targets[0] else #outOfBounds -> #none;
+  match t0 { #name(sym) -> stk.push(#bindLocal(sym)).push(#eval(value)), _ -> stk }
+} else {
+  syms = loop i {
+    initial .ss: [SymId] = [];
+    while i < targets.len;
+    t_opt = targets[i] else #outOfBounds -> #none;
+    ss' = match t_opt { #name(s) -> ss.push(s), _ -> ss };
+  }.ss;
+  if syms.len > 0 then stk.push(#shadow(syms)) else stk
+};
+
+/// Schedules lowering of a block's statements and tail expression.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [st]: Lowering state.
+/// - [stmts]: Block statements.
+/// - [tail]: Optional tail expression.
+///
+/// ## Returns
+/// Updated [LowerState].
+local sched_lower_block(ast: AstArena, st: LowerState, stmts: [StmtId], tail: ExprId | #none) -> LowerState {
+  s0 = st.stack.push(#exitScope(st.undo.len));
+  s1 = match tail { #none -> s0.push(#pushNone), t -> s0.push(#eval(t)) };
+  res = loop {
+    initial i = stmts.len - 1;
+    initial .stk = s1;
+    initial .unlow = st.unlowerable_return;
+    while i >= 0;
+    sid = stmts[i] else #outOfBounds -> 0;
+    (stk2, unlow2) = match arena_stmt(ast, sid) {
+      #bind(b) -> (push_lower_bind(stk, b.targets, b.value), unlow),
+      #decl(raw_did) -> {
+        did = unwrap_annots(ast, raw_did);
+        (match arena_decl(ast, did) { #bind(b) -> push_lower_bind(stk, b.targets, b.value), _ -> stk }, unlow)
+      },
+      #initial(ini) -> (
+        match ini.target {
+          #typed(it) -> stk.push(#bindLocal(it.name)).push(#eval(ini.value)),
+          #names(ns) -> if ns.len > 0 then stk.push(#shadow(ns)) else stk,
+          _ -> stk,
+        },
+        unlow,
+      ),
+      #return(es) -> if es.len == 1 {
+        (stk.push(#recordReturn).push(#eval(es[0] else #outOfBounds -> 0)), unlow)
+      } else { (stk, true) },
+      _ -> (stk, unlow),
+    };
+    stk' = stk2;
+    unlow' = unlow2;
+    i' = i - 1;
+  };
+  st with { stack = res.stk, unlowerable_return = res.unlow }
+}
+
+/// Schedules lowering of one expression `eid`.
+///
+/// Pushes a `#constVal(r)` node if [r_opt] is present, else `#none`.
+///
+/// ## Params
+/// - [st]: Lowering state.
+/// - [r_opt]: Optional rational constant.
+///
+/// ## Returns
+/// Updated [LowerState].
+local push_const_opt(st: LowerState, r_opt: Rat | #none) -> LowerState = match r_opt {
+  #none -> st with { vals = st.vals.push(#none) },
+  r -> st with { nodes = st.nodes.push(#constVal(r)), vals = st.vals.push(st.nodes.len) },
+};
+
+/// Schedules lowering of `abs`/`min`/`max` or a `Fixed`-returning helper call.
+///
+/// ## Params
+/// - [ctx]: Walk context.
+/// - [st]: Lowering state.
+/// - [eid]: Call expression handle.
+/// - [callee]: Callee expression handle.
+/// - [args]: Call arguments.
+///
+/// ## Returns
+/// Updated [LowerState].
+local sched_lower_call(
+  ctx: QuantWalkCtx,
+  st: LowerState,
+  eid: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+) -> LowerState {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  arg_ids = loop i {
+    initial .out: [ExprId] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    out' = match a.value { #none -> out, v -> out.push(v) };
+  }.out;
+  builtin_done: LowerState | #none = match arena_expr(ctx.ast, callee) {
+    #name(sym) -> if arg_ids.len == args.len {
+      nm = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+      if nm == "abs" && arg_ids.len == 1 {
+        st with { stack = st.stack.push(#absOp).push(#eval(arg_ids[0] else #outOfBounds -> 0)) }
+      } else if nm == "min" && arg_ids.len == 2 {
+        st with {
+          stack = st.stack
+            .push(#minOp)
+            .push(#eval(arg_ids[1] else #outOfBounds -> 0))
+            .push(#eval(arg_ids[0] else #outOfBounds -> 0)),
+        }
+      } else if nm == "max" && arg_ids.len == 2 {
+        st with {
+          stack = st.stack
+            .push(#maxOp)
+            .push(#eval(arg_ids[1] else #outOfBounds -> 0))
+            .push(#eval(arg_ids[0] else #outOfBounds -> 0)),
+        }
+      } else { #none }
+    } else { #none },
+    _ -> #none,
+  };
+  match builtin_done {
+    #none -> match resolve_q_call_def(ctx, eid, callee) {
+      #none -> st with { vals = st.vals.push(#none) },
+      did -> match ctx.fn_sigs.get(did.raw) {
+        #notFound -> st with { vals = st.vals.push(#none) },
+        sig -> match sig.ret {
+          #fixed(fs) -> {
+            cname = match ctx.resolved.def_names.get(did.raw) {
+              #notFound -> "call",
+              s -> match interner_resolve(ctx.interner, s) { #none -> "call", t -> t },
+            };
+            id = st.nodes.len;
+            nd: FixedExpr = #input(
+              FixedInputNode(name: cname, lo: fixed_spec_min_rat(fs), hi: fixed_spec_max_rat(fs), spec: fs),
+            );
+            st with { nodes = st.nodes.push(nd), vals = st.vals.push(id) }
+          },
+          _ -> st with { vals = st.vals.push(#none) },
+        },
+      },
+    },
+    nxt -> nxt,
+  }
+}
+
+/// Lowers a `Fixed`-returning method call as a bounded input leaf.
+///
+/// ## Params
+/// - [ctx]: Walk context.
+/// - [st]: Lowering state.
+/// - [eid]: Method call handle.
+/// - [method]: Method symbol.
+///
+/// ## Returns
+/// Updated [LowerState].
+local lower_fixed_named_call(
+  ctx: QuantWalkCtx,
+  st: LowerState,
+  eid: ExprId,
+  method: SymId,
+) -> LowerState = match resolve_q_named_def(ctx, eid, method) {
+  #none -> st with { vals = st.vals.push(#none) },
+  did -> match ctx.fn_sigs.get(did.raw) {
+    #notFound -> st with { vals = st.vals.push(#none) },
+    sig -> match sig.ret {
+      #fixed(fs) -> {
+        mname = match interner_resolve(ctx.interner, method) { #none -> "method", s -> s };
+        id = st.nodes.len;
+        nd: FixedExpr = #input(
+          FixedInputNode(name: mname, lo: fixed_spec_min_rat(fs), hi: fixed_spec_max_rat(fs), spec: fs),
+        );
+        st with { nodes = st.nodes.push(nd), vals = st.vals.push(id) }
+      },
+      _ -> st with { vals = st.vals.push(#none) },
+    },
+  },
+};
+
+/// Schedules lowering of one expression handle [eid] into [st].
+///
+/// ## Params
+/// - [ctx]: Quant walk context.
+/// - [dead]: Dead branch table.
+/// - [st]: Lowering state.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Updated [LowerState].
+sched_lower_expr(
+  ctx: QuantWalkCtx,
+  dead: DeadBranchTable,
+  st: LowerState,
+  eid: ExprId,
+) -> LowerState = if dead_branch_is_dead(dead, eid) { st with { vals = st.vals.push(#none) } } else {
+  match arena_expr(ctx.ast, eid) {
+    #none -> st with { vals = st.vals.push(#none) },
+    #name(sym) -> match st.locals.get(sym.raw) {
+      #notFound -> match st.param_bounds.get(sym.raw) {
+        #notFound -> st with { vals = st.vals.push(#none) },
+        pb -> {
+          id = st.nodes.len;
+          nd: FixedExpr = #input(FixedInputNode(name: pb.name, lo: pb.lo, hi: pb.hi, spec: pb.spec));
+          st with { nodes = st.nodes.push(nd), locals = st.locals.set(sym.raw, id), vals = st.vals.push(id) }
+        },
+      },
+      loc -> st with { vals = st.vals.push(loc) },
+    },
+    #this -> match st.this_node {
+      #none -> match st.this_bound {
+        #none -> st with { vals = st.vals.push(#none) },
+        tb -> {
+          id = st.nodes.len;
+          nd: FixedExpr = #input(FixedInputNode(name: tb.name, lo: tb.lo, hi: tb.hi, spec: tb.spec));
+          st with { nodes = st.nodes.push(nd), this_node = id, vals = st.vals.push(id) }
+        },
+      },
+      id -> st with { vals = st.vals.push(id) },
+    },
+    #int(sym) -> {
+      raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+      r_opt: Rat | #none = match parse_int_lexeme(raw, false) {
+        #none -> #none,
+        iv -> match int_as_small(iv) { #none -> #none, n -> rat_from_int(n) },
+      };
+      push_const_opt(st, r_opt)
+    },
+    #rat(sym) -> {
+      raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+      push_const_opt(st, match parse_rat_lit(raw, false) { #none -> #none, br -> big_rat_to_core_rat(br) })
+    },
+    #float(sym) -> {
+      raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+      push_const_opt(st, match parse_decimal_rat_exact(raw) { #none -> #none, br -> big_rat_to_core_rat(br) })
+    },
+    #unary(u) -> if u.op == #neg {
+      st with { stack = st.stack.push(#unaryNeg).push(#eval(u.operand)) }
+    } else { st with { vals = st.vals.push(#none) } },
+    #binary(b) -> if b.op == #add || b.op == #sub || b.op == #mul {
+      st with { stack = st.stack.push(#binary(b.op)).push(#eval(b.rhs)).push(#eval(b.lhs)) }
+    } else { st with { vals = st.vals.push(#none) } },
+    #call(c) -> sched_lower_call(ctx, st, eid, c.callee, c.args),
+    #methodCall(mc) -> lower_fixed_named_call(ctx, st, eid, mc.method),
+    #mutMethodCall(mc) -> lower_fixed_named_call(ctx, st, eid, mc.method),
+    #if(ix) -> {
+      lt: ExprId | #none = if dead_branch_is_dead(dead, ix.then_branch) then #none else ix.then_branch;
+      le: ExprId | #none = match ix.else_branch {
+        #none -> #none,
+        eb -> if dead_branch_is_dead(dead, eb) then #none else eb,
+      };
+      match lt {
+        #none -> match le {
+          #none -> st with { vals = st.vals.push(#none) },
+          e -> st with { stack = st.stack.push(#eval(e)) },
+        },
+        t -> match le {
+          #none -> st with { stack = st.stack.push(#eval(t)) },
+          e -> st with { stack = st.stack.push(#join).push(#eval(e)).push(#eval(t)) },
+        },
+      }
+    },
+    #block(blk) -> sched_lower_block(ctx.ast, st, blk.stmts, blk.tail),
+    #annotated(a) -> st with { stack = st.stack.push(#eval(a.expr)) },
+    #withFacet(wf) -> st with { stack = st.stack.push(#eval(wf.base)) },
+    _ -> st with { vals = st.vals.push(#none) },
+  }
+};

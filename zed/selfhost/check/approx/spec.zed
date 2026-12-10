@@ -1,0 +1,300 @@
+//! `@approx(...)` argument parsing, closed parameter/hint/strategy vocabularies, exact constant tolerance
+//! classification, and core report data model (`design/04-05 §4.1`).
+//!
+//! Mirrors: crates/zed-check/src/approx/spec.rs
+
+import check.approx.spec_a.{
+  ApproxAnnotSpec,
+  approx_prefer_from_atom,
+  approx_strategy_from_atom,
+  e_approx_duplicate_param,
+  e_approx_missing_tolerance,
+  e_approx_positional_arg,
+  e_approx_unknown_param,
+  e_approx_unknown_prefer,
+  e_approx_unknown_strategy,
+  e_approx_zero_tolerance,
+  param_slot,
+  strip_leading_hash,
+};
+
+import check.approx.spec_b.{ApproxParseAcc, validate_tolerance};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import num.rat.{Rat, rat_is_positive, rat_is_zero};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Parses a `prefer:` or `strategy:` vocabulary atom into [acc].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [acc]: Parse accumulator.
+/// - [slot]: `2` for `prefer`, `3` for `strategy`.
+/// - [val]: Value expression handle.
+/// - [sp]: Argument span.
+///
+/// ## Returns
+/// Updated [ApproxParseAcc].
+local parse_approx_vocab_slot(
+  ast: AstArena,
+  interner: StringInterner,
+  acc: ApproxParseAcc,
+  slot: int,
+  val: ExprId,
+  sp: Span,
+) -> ApproxParseAcc {
+  raw_atom: Utf8String | #none = match arena_expr(ast, val) {
+    #atom(s) -> interner_resolve(interner, s),
+    #name(s) -> interner_resolve(interner, s),
+    _ -> #none,
+  };
+  clean = match raw_atom { #none -> "?", nm -> strip_leading_hash(nm) };
+  if slot == 2 {
+    p_opt = approx_prefer_from_atom(clean);
+    d2 = match p_opt {
+      #none -> acc.diags.push(
+        diag_with_note(
+          diag_error(e_approx_unknown_prefer(), sp, "unrecognized `@approx` atom `" ++ clean ++ "`"),
+          "accepted atoms: #fixed, #f32, #f16, #bf16, #fp8, #i8, #i4, #t1_58, #speed, #area, #fast",
+        ),
+      ),
+      _ -> acc.diags,
+    };
+    acc with { prefer = p_opt, diags = d2 }
+  } else {
+    s_opt = approx_strategy_from_atom(clean);
+    d2 = match s_opt {
+      #none -> acc.diags.push(
+        diag_with_note(
+          diag_error(e_approx_unknown_strategy(), sp, "unrecognized `@approx` atom `" ++ clean ++ "`"),
+          "accepted atoms: #auto, #poly, #lut, #newton, #cordic, #strassen, #quantize, #ozaki2, #tf32,"
+            ++ " #pwl, #schraudolph",
+        ),
+      ),
+      _ -> acc.diags,
+    };
+    acc with { strategy = s_opt, diags = d2 }
+  }
+}
+
+/// Builds a duplicate-parameter diagnostic for `@approx`.
+///
+/// ## Params
+/// - [lbl], [first], [dup].
+///
+/// ## Returns
+/// Error `DiagDoc`.
+local approx_dup_param_diag(lbl: Utf8String, first: Span, dup: Span) -> DiagDoc = diag_with_repair(
+  diag_with_secondary_label(
+    diag_error(e_approx_duplicate_param(), dup, "duplicate `@approx` parameter `" ++ lbl ++ "`"),
+    first,
+    "first occurrence here",
+  ),
+  repair_single(dup, "", "remove the duplicate argument"),
+);
+
+/// Processes one named `@approx` argument into [acc].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [acc]: Parse accumulator.
+/// - [arg]: Call argument node.
+///
+/// ## Returns
+/// Updated [ApproxParseAcc].
+local parse_one_approx_arg(
+  ast: AstArena,
+  interner: StringInterner,
+  acc: ApproxParseAcc,
+  arg: CallArg,
+) -> ApproxParseAcc {
+  note = "accepted parameters: `relErr:`, `absErr:`, `prefer:`, `strategy:`";
+  lbl_opt: Utf8String | #none = match arg.label { #none -> #none, s -> interner_resolve(interner, s) };
+  match lbl_opt {
+    #none -> acc with {
+      diags = acc.diags.push(
+        diag_with_note(
+          diag_error(
+            e_approx_positional_arg(),
+            arg.span,
+            "`@approx` argument `positional` must be written as `name: value`",
+          ),
+          note,
+        ),
+      ),
+    },
+    lbl -> {
+      slot = param_slot(lbl);
+      if slot < 0 {
+        acc with {
+          diags = acc.diags.push(
+            diag_with_note(
+              diag_error(e_approx_unknown_param(), arg.span, "unknown `@approx` parameter `" ++ lbl ++ "`"),
+              note,
+            ),
+          ),
+        }
+      } else {
+        first_opt: Span | #none = acc.seen[slot] else #outOfBounds -> #none;
+        match first_opt {
+          #none -> {
+            seen1 = if slot < acc.seen.len then (acc.seen.set(slot, arg.span)
+              else #outOfBounds -> []) else acc.seen;
+            a1 = acc with { seen = seen1 };
+            match arg.value {
+              #none -> a1 with {
+                diags = a1.diags.push(
+                  diag_with_note(
+                    diag_error(
+                      e_approx_positional_arg(),
+                      arg.span,
+                      "`@approx` argument `" ++ lbl ++ "` must be written as `name: value`",
+                    ),
+                    note,
+                  ),
+                ),
+              },
+              val -> if slot == 0 || slot == 1 {
+                (ropt, d2) = validate_tolerance(ast, interner, lbl, val, arg.span, a1.diags);
+                if slot == 0 {
+                  a1 with { diags = d2, rel = match ropt { #none -> a1.rel, r -> (r, arg.span) } }
+                } else {
+                  a1 with { diags = d2, abs_t = match ropt { #none -> a1.abs_t, r -> (r, arg.span) } }
+                }
+              } else { parse_approx_vocab_slot(ast, interner, a1, slot, val, arg.span) },
+            }
+          },
+          first -> acc with { diags = acc.diags.push(approx_dup_param_diag(lbl, first, arg.span)) },
+        }
+      }
+    },
+  }
+}
+
+/// Validates missing-tolerance and zero-without-companion rules on [scan].
+///
+/// ## Params
+/// - [annot]: Annotation AST node.
+/// - [scan]: Completed argument accumulator.
+///
+/// ## Returns
+/// Final diagnostics list.
+local check_companion_tolerances(annot: Annot, scan: ApproxParseAcc) -> [DiagDoc] {
+  s0_none = match scan.seen[0] else #outOfBounds -> #none { #none -> true, _ -> false };
+  s1_none = match scan.seen[1] else #outOfBounds -> #none { #none -> true, _ -> false };
+  if s0_none && s1_none {
+    rep = repair_with_safety(
+      repair_single(annot.span, "@approx(relErr: 1e-6)", "state a relative budget"),
+      #precisionOrOrderRelaxing,
+    );
+    scan.diags.push(
+      diag_with_repair(
+        diag_error(
+          e_approx_missing_tolerance(),
+          annot.span,
+          "`@approx(...)` requires at least one of `relErr:` or `absErr:`",
+        ),
+        rep,
+      ),
+    )
+  } else {
+    rel_pos = match scan.rel { #none -> false, p -> rat_is_positive(p[0]) };
+    abs_pos = match scan.abs_t { #none -> false, p -> rat_is_positive(p[0]) };
+    d1 = match scan.rel {
+      #none -> scan.diags,
+      p -> if rat_is_zero(p[0]) && !abs_pos {
+        scan.diags.push(
+          diag_with_note(
+            diag_error(
+              e_approx_zero_tolerance(),
+              p[1],
+              "zero `relErr` requires a strictly positive companion tolerance",
+            ),
+            "a zero-only budget demands the exact result: remove `@approx` instead",
+          ),
+        )
+      } else { scan.diags },
+    };
+    match scan.abs_t {
+      #none -> d1,
+      p -> if rat_is_zero(p[0]) && !rel_pos {
+        d1.push(
+          diag_with_note(
+            diag_error(
+              e_approx_zero_tolerance(),
+              p[1],
+              "zero `absErr` requires a strictly positive companion tolerance",
+            ),
+            "a zero-only budget demands the exact result: remove `@approx` instead",
+          ),
+        )
+      } else { d1 },
+    }
+  }
+}
+
+/// Parses and validates `@approx` arguments, returning `(ApproxAnnotSpec | #none, [DiagDoc])`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [annot]: Annotation AST node.
+///
+/// ## Returns
+/// `(spec_opt, diagnostics)` pair. Accumulator threaded across argument parsing in [parse_approx_args].
+parse_approx_args(ast: AstArena, interner: StringInterner, annot: Annot) -> (
+  ApproxAnnotSpec | #none,
+  [DiagDoc],
+) {
+  init = ApproxParseAcc(
+    diags: [],
+    seen: [#none, #none, #none, #none],
+    rel: #none,
+    abs_t: #none,
+    prefer: #none,
+    strategy: #none,
+  );
+  scan = loop i {
+    initial .acc = init;
+    while i < annot.args.len;
+    arg = annot.args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: annot.span);
+    acc' = parse_one_approx_arg(ast, interner, acc, arg);
+  }.acc;
+  d_final = check_companion_tolerances(annot, scan);
+  if d_final.len > 0 { (#none, d_final) } else {
+    rel_f: Rat | #none = match scan.rel {
+      #none -> #none,
+      p -> if rat_is_positive(p[0]) then p[0] else #none,
+    };
+    abs_f: Rat | #none = match scan.abs_t {
+      #none -> #none,
+      p -> if rat_is_positive(p[0]) then p[0] else #none,
+    };
+    (
+      ApproxAnnotSpec(
+        rel_err: rel_f,
+        abs_err: abs_f,
+        prefer: scan.prefer,
+        strategy: scan.strategy,
+        span: annot.span,
+      ),
+      d_final,
+    )
+  }
+}

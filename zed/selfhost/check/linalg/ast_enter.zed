@@ -1,0 +1,167 @@
+//! Exhaustive iterative AST entry, linalg type lowering, and statement worklist dispatch for
+//! `linalg.ast_eval` (zero native call-stack recursion, every function `<= 80` LOC).
+//!
+//! Mirrors: crates/zed-check/src/linalg/ast_enter.rs
+
+import check.linalg.ast_enter_a.{LinalgEvalCtx, ast_linalg_dense};
+
+import check.linalg.ast_enter_b.{
+  bind_params_and_defaults,
+  collect_call_args,
+  enter_call_args,
+  enter_expr_discard_forms,
+  push_stmt,
+};
+
+import check.tensor.units_a.{tensor_type_plain};
+
+import domains.shapes.shape_type.{shape_scalar};
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId};
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Enters block or branching (`if`, `else`, `match`) control-flow expressions onto [ctx].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [eid]: Expression handle.
+/// - [expr]: Control-flow expression node.
+///
+/// ## Returns
+/// Updated [LinalgEvalCtx].
+local enter_ctrl_expr(
+  ctx: LinalgEvalCtx,
+  ast: AstArena,
+  ast_it: AstInterner,
+  eid: ExprId,
+  expr: Expr,
+) -> LinalgEvalCtx = match expr {
+  #block(blk) -> {
+    ul = ctx.scope_undo.len;
+    has_t = match blk.tail { #none -> false, _ -> true };
+    w0 = match blk.tail {
+      #none -> ctx.work.push(#finishBlock(has_t, ul)),
+      t -> ctx.work.push(#finishBlock(has_t, ul)).push(#enter(t)),
+    };
+    loop {
+      initial i = blk.stmts.len - 1;
+      initial .c = ctx with { work = w0 };
+      while i >= 0;
+      sid = blk.stmts[i] else #outOfBounds -> 0;
+      c' = match arena_stmt(ast, sid) { #none -> c, st -> push_stmt(c, ast, ast_it, st) };
+      i' = i - 1;
+    }.c
+  },
+  #if(ix) -> {
+    has_e = match ix.else_branch { #none -> false, _ -> true };
+    w0 = match ix.else_branch {
+      #none -> ctx.work.push(#finishIf(eid, has_e)),
+      eb -> ctx.work.push(#finishIf(eid, has_e)).push(#enter(eb)),
+    };
+    ctx with { work = w0.push(#enter(ix.then_branch)).push(#enter(ix.cond)) }
+  },
+  #else(ex) -> {
+    def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
+    w0 = loop {
+      initial i = ex.arms.len - 1;
+      initial .out = ctx.work.push(#finishBranchMerge(eid, ex.arms.len + 1));
+      while i >= 0;
+      out' = out.push(#enter((ex.arms[i] else #outOfBounds -> def_ea).body));
+      i' = i - 1;
+    }.out;
+    ctx with { work = w0.push(#enter(ex.expr)) }
+  },
+  #match(mx) -> {
+    def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+    w0 = loop {
+      initial i = mx.arms.len - 1;
+      initial .out = ctx.work.push(#finishBranchMerge(eid, mx.arms.len));
+      while i >= 0;
+      a = mx.arms[i] else #outOfBounds -> def_ma;
+      o1 = out.push(#enter(a.body));
+      out' = match a.guard { #none -> o1, g -> o1.push(#dropValue).push(#enter(g)) };
+      i' = i - 1;
+    }.out;
+    ctx with { work = w0.push(#dropValue).push(#enter(mx.scrutinee)) }
+  },
+  _ -> ctx,
+};
+
+/// Enters one expression handle [eid] in the iterative linalg worklist.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Updated [LinalgEvalCtx].
+enter_expr(ctx: LinalgEvalCtx, ast: AstArena, ast_it: AstInterner, eid: ExprId) -> LinalgEvalCtx {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, eid) {
+    #none -> ctx with { vals = ctx.vals.push(#none) },
+    #name(sym) -> match ctx.locals.get(sym.raw) {
+      #notFound -> ctx with { vals = ctx.vals.push(#none) },
+      found -> ctx with {
+        report = ctx.report with { expr_types = ctx.report.expr_types.set(eid, found) },
+        vals = ctx.vals.push(found),
+      },
+    },
+    #float(_) -> ctx with { vals = ctx.vals.push(ast_linalg_dense(tensor_type_plain(#f64, shape_scalar()))) },
+    #int(_) -> ctx with { vals = ctx.vals.push(ast_linalg_dense(tensor_type_plain(#int, shape_scalar()))) },
+    #block(blk) -> enter_ctrl_expr(ctx, ast, ast_it, eid, #block(blk)),
+    #if(ix) -> enter_ctrl_expr(ctx, ast, ast_it, eid, #if(ix)),
+    #else(ex) -> enter_ctrl_expr(ctx, ast, ast_it, eid, #else(ex)),
+    #match(mx) -> enter_ctrl_expr(ctx, ast, ast_it, eid, #match(mx)),
+    #unary(u) -> ctx with { work = ctx.work.push(#finishUnary(eid, u.op, sp)).push(#enter(u.operand)) },
+    #binary(b) -> ctx with {
+      work = ctx.work.push(#finishBinary(eid, b.op, sp)).push(#enter(b.rhs)).push(#enter(b.lhs)),
+    },
+    #array(es) -> ctx with {
+      work = loop {
+        initial i = es.len - 1;
+        initial .out = ctx.work.push(#finishArray(eid, es.len, sp));
+        while i >= 0;
+        out' = out.push(#enter(es[i] else #outOfBounds -> 0));
+        i' = i - 1;
+      }.out,
+    },
+    #call(c) -> {
+      (cname, walk_c) = match arena_expr(ast, c.callee) {
+        #name(sym) -> (match interner_resolve(ast_it, sym) { #none -> "", s -> s }, false),
+        _ -> ("", true),
+      };
+      (aes, ans) = collect_call_args(c.args, ast_it);
+      c1 = enter_call_args(ctx, eid, cname, aes, ans, sp);
+      if walk_c then c1 with { work = c1.work.push(#dropValue).push(#enter(c.callee)) } else c1
+    },
+    #methodCall(mc) -> {
+      cname = match interner_resolve(ast_it, mc.method) { #none -> "", s -> s };
+      (rest_e, rest_n) = collect_call_args(mc.args, ast_it);
+      enter_call_args(ctx, eid, cname, [mc.receiver].concat(rest_e), [#none].concat(rest_n), sp)
+    },
+    #lambda(l) -> {
+      ul = ctx.scope_undo.len;
+      c1 = ctx with { work = ctx.work.push(#finishDiscard(1, ul)).push(#enter(l.body)) };
+      bind_params_and_defaults(c1, ast, ast_it, l.params)
+    },
+    other -> enter_expr_discard_forms(ctx, ast_it, other),
+  }
+}

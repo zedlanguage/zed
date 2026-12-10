@@ -1,0 +1,184 @@
+//! Facet attachment validation, `without` checking, checker-stage enforcement, and reduction fixpoint helpers
+//! shared by facet/domain checker modules (`unit_check`, `layout`, `taint`, `order_facet`, `inexact`).
+//!
+//! Imports `types.facet.*`, `types.arena_node`, `diag.model`, and `span.types` directly with zero shadow
+//! copies (`PortCaps = []`).
+
+import check.shared_s1.facet_ops_a.{
+  ReductionReport,
+  e_facet_reduction_non_monotone,
+  is_reduction_monotone,
+  sentinel_red_def,
+};
+
+import diag.model.{DiagDoc, diag_error};
+
+import span.types.{Span};
+
+import types.facet.defs.{ReductionDef, reduction_def_apply};
+
+import types.facet.lattice.{lattice_le};
+
+import types.facet.registry.{FacetRegistry, facet_registry_get_by_id, facet_registry_ordered_reductions};
+
+import types.facet.types.{ReductionId, facet_id_hex_key};
+
+/// State threaded through [collect_active_reductions].
+///
+/// ## Fields
+/// - [err]: First monotonicity error encountered, or `#none`.
+/// - [active]: Collected active monotone reductions.
+local struct CollectRedState { err: DiagDoc | #none, active: [ReductionDef] }
+
+/// One active-reduction validation pass before fixpoint iteration.
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [reds]: Ordered reductions.
+/// - [initial_state]: Initial state map.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok([ReductionDef])` of active monotone reductions, or `#err(DiagDoc)`.
+local collect_active_reductions(
+  reg: FacetRegistry,
+  reds: [ReductionDef],
+  initial_state: Map(Utf8String, int),
+  span: Span,
+) -> #ok([ReductionDef]) | #err(DiagDoc) {
+  def_rd = sentinel_red_def();
+  empty_reds: [ReductionDef] = [];
+  scan = loop i {
+    initial .st: CollectRedState = CollectRedState(err: #none, active: empty_reds);
+    while i < reds.len && match st.err { #none -> true, _ -> false };
+    r = reds[i] else #outOfBounds -> def_rd;
+    of_k = facet_id_hex_key(r.of);
+    fr_k = facet_id_hex_key(r.from);
+    if initial_state.contains(of_k) && initial_state.contains(fr_k) {
+      of_opt = facet_registry_get_by_id(reg, r.of);
+      fr_opt = facet_registry_get_by_id(reg, r.from);
+      st' = match of_opt {
+        #none -> st,
+        of_def -> match fr_opt {
+          #none -> st,
+          from_def -> if !is_reduction_monotone(r, of_def.lattice, from_def.lattice) {
+            st with {
+              err = diag_error(
+                e_facet_reduction_non_monotone(),
+                span,
+                "reduction `" ++ r.name ++ "` violates `reduceMono`",
+              ),
+            }
+          } else { st with { active = st.active.push(r) } },
+        },
+      };
+    };
+  }.st;
+  match scan.err { #none -> #ok(scan.active), d -> #err(d) }
+}
+
+/// State threaded through [run_reduction_sweep].
+///
+/// ## Fields
+/// - [s]: Current facet element state map.
+/// - [app]: Applied reduction ids.
+/// - [chg]: `true` when any state entry refined strictly downward.
+/// - [e]: First non-reductive error, or `#none`.
+local struct SweepRedState { s: Map(Utf8String, int), app: [ReductionId], chg: bool, e: DiagDoc | #none }
+
+/// Runs one reduction sweep over [active] reductions against [st].
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [active]: Monotone active reductions.
+/// - [st]: Current lattice state.
+/// - [applied]: Applied reduction log.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((Map(Utf8String, int), [ReductionId], bool))` or `#err(DiagDoc)`.
+local run_reduction_sweep(
+  reg: FacetRegistry,
+  active: [ReductionDef],
+  st: Map(Utf8String, int),
+  applied: [ReductionId],
+  span: Span,
+) -> #ok((Map(Utf8String, int), [ReductionId], bool)) | #err(DiagDoc) {
+  def_rd = sentinel_red_def();
+  sweep = loop j {
+    initial .cur: SweepRedState = SweepRedState(s: st, app: applied, chg: false, e: #none);
+    while j < active.len && match cur.e { #none -> true, _ -> false };
+    rd = active[j] else #outOfBounds -> def_rd;
+    of_k = facet_id_hex_key(rd.of);
+    fr_k = facet_id_hex_key(rd.from);
+    cur_e = cur.s.get(of_k) else #notFound -> 0;
+    cur_r = cur.s.get(fr_k) else #notFound -> 0;
+    cur' = match facet_registry_get_by_id(reg, rd.of) {
+      #none -> cur,
+      of_def -> match reduction_def_apply(rd, cur_e, cur_r) {
+        #none -> cur,
+        next_e -> if !lattice_le(of_def.lattice, next_e, cur_e) {
+          cur with {
+            e = diag_error(
+              e_facet_reduction_non_monotone(),
+              span,
+              "reduction `" ++ rd.name ++ "` is not reductive",
+            ),
+          }
+        } else if next_e != cur_e {
+          SweepRedState(s: cur.s.set(of_k, next_e), app: cur.app.push(rd.id), chg: true, e: #none)
+        } else { cur },
+      },
+    };
+  }.cur;
+  match sweep.e { #none -> #ok((sweep.s, sweep.app, sweep.chg)), d -> #err(d) }
+}
+
+/// Runs all active reductions in canonical ascending `ReductionId` digest order until fixpoint.
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [initial_state]: Initial map from facet hex key to lattice element index.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(ReductionReport)` or `#err(DiagDoc)` on non-monotone/non-reductive reduction.
+apply_reductions(reg: FacetRegistry, initial_state: Map(Utf8String, int), span: Span) -> #ok(ReductionReport)
+  | #err(DiagDoc) {
+  reds = facet_registry_ordered_reductions(reg);
+  match collect_active_reductions(reg, reds, initial_state, span) {
+    #err(d) -> #err(d),
+    #ok(active) -> {
+      run = loop {
+        initial .st = initial_state;
+        initial .iters = 0;
+        initial .applied: [ReductionId] = [];
+        initial .err: DiagDoc | #none = #none;
+        initial changed = true;
+        while changed && match err { #none -> true, _ -> false };
+        match run_reduction_sweep(reg, active, st, applied, span) {
+          #err(d) -> {
+            err' = d;
+          },
+          #ok(out) -> {
+            st' = out[0];
+            applied' = out[1];
+            changed' = out[2];
+            iters' = iters + 1;
+          },
+        };
+      };
+      match run.err {
+        #none -> #ok(
+          ReductionReport(
+            state: run.st,
+            iterations: run.iters,
+            applied: run.applied,
+            max_possible_descents: 0,
+          ),
+        ),
+        d -> #err(d),
+      }
+    },
+  }
+}

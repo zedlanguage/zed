@@ -1,0 +1,422 @@
+//! Strictly iterative $O(|\text{AST}| + V + E)$ precision-contamination flow orchestration with dead-branch
+//! exclusion and Tarjan-SCC worklist-quiescent inter-procedural propagation (`R6-01b/inexact-lat`,
+//! `design/04-05 §3`, `design/04-04 §2.5`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/flow.rs
+
+import check.inexact.ast_parse.{ast_type_is_float, type_float_kind};
+
+import check.inexact.ast_parse_a.{extract_type_precision};
+
+import check.inexact.eval.{eval_decl_body};
+
+import check.inexact.eval_stmt_a.{DeclItem};
+
+import check.inexact.lattice.{PrecisionSummary, PrecisionTable, precision_table_new};
+
+import check.inexact.lattice_a.{PrecisionLevel};
+
+import check.inexact.transfer_a.{TransferCtx};
+
+import check.shared_s1.arr.{s1_set_bool, s1_set_int};
+
+import check.shared_s1.effects.{DeadBranchTable, push_non_block_children, push_stmt_body_exprs};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_decl_def, typed_def_ty};
+
+import ds.graph.{DiGraph, digraph_successors};
+
+import ds.id.{NodeId, node_id};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_node.{arena_get};
+
+/// Unwraps leading `@annot` wrappers on [raw_did] and builds a [DeclItem] when applicable.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [raw_did]: Declaration handle.
+/// - [resolved]: Resolved unit context.
+/// - [interner]: AST interner.
+/// - [include_binds]: `true` for top-level bindings, `false` for nested block decls.
+///
+/// ## Returns
+/// `DeclItem | #none`.
+local unwrap_and_build_item(
+  ast: AstArena,
+  raw_did: DeclId,
+  resolved: ResolvedUnitCtx,
+  interner: StringInterner,
+  include_binds: bool,
+) -> DeclItem | #none {
+  unw = loop {
+    initial .did = raw_did;
+    initial .annots: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(ast, did) {
+      #annotated(a) -> {
+        annots' = annots.concat(a.annots);
+        did' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  sp = match arena_decl_span(ast, unw.did) { #none -> span_synthetic(), s -> s };
+  match resolved_decl_def(resolved, unw.did) {
+    #none -> #none,
+    def_id -> match arena_decl(ast, unw.did) {
+      #function(f) -> DeclItem(
+        def_id:,
+        sym: f.name,
+        name: match interner_resolve(interner, f.name) { #none -> "fn", s -> s },
+        receiver_sym: #none,
+        params: f.params,
+        ret_ty: f.ret_ty,
+        annots: unw.annots,
+        body: f.body,
+        is_fn: true,
+        span: sp,
+      ),
+      #method(m) -> DeclItem(
+        def_id:,
+        sym: m.name,
+        name: match interner_resolve(interner, m.name) { #none -> "method", s -> s },
+        receiver_sym: m.receiver,
+        params: m.params,
+        ret_ty: m.ret_ty,
+        annots: unw.annots,
+        body: m.body,
+        is_fn: true,
+        span: sp,
+      ),
+      #bind(b) -> if !include_binds { #none } else {
+        t0 = b.targets[0] else #outOfBounds -> #none;
+        (sym_opt, nm) = match t0 {
+          #name(s) -> (s, match interner_resolve(interner, s) { #none -> "bind", t -> t }),
+          _ -> (#none, "bind"),
+        };
+        DeclItem(
+          def_id:,
+          sym: sym_opt,
+          name: nm,
+          receiver_sym: #none,
+          params: [],
+          ret_ty: b.ty,
+          annots: unw.annots,
+          body: b.value,
+          is_fn: false,
+          span: sp,
+        )
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Collects all top-level and nested block-local callable declarations iteratively.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// Ordered `[DeclItem]` array.
+collect_all_decls(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  interner: StringInterner,
+) -> [DeclItem] {
+  seed = loop i {
+    initial .ds: [DeclItem] = [];
+    initial .es: [int] = [];
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> 0;
+    item_opt = unwrap_and_build_item(ast, did, resolved, interner, true);
+    if item_opt is not #none {
+      ds' = ds.push(item_opt);
+      es' = es.push(item_opt.body);
+    };
+  };
+  loop {
+    initial .out = seed.ds;
+    initial work = seed.es;
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      pair -> {
+        w1 = pair[0];
+        eid = pair[1];
+        match arena_expr(ast, eid) {
+          #none -> {
+            work' = w1;
+          },
+          #block(blk) -> {
+            w2 = match blk.tail { #none -> w1, t -> w1.push(t) };
+            blk_res = loop j {
+              initial .o = out;
+              initial .w = w2;
+              while j < blk.stmts.len;
+              sid = blk.stmts[j] else #outOfBounds -> 0;
+              match arena_stmt(ast, sid) {
+                #decl(raw_did) -> match unwrap_and_build_item(ast, raw_did, resolved, interner, false) {
+                  #none -> {
+                    w' = push_stmt_body_exprs(ast, sid, w);
+                  },
+                  item -> {
+                    o' = o.push(item);
+                    w' = w.push(item.body);
+                  },
+                },
+                _ -> {
+                  w' = push_stmt_body_exprs(ast, sid, w);
+                },
+              };
+            };
+            out' = blk_res.o;
+            work' = blk_res.w;
+          },
+          expr -> {
+            work' = push_non_block_children(expr, w1);
+          },
+        };
+      },
+    };
+  }.out
+}
+
+/// Seeds initial `PrecisionSummary` for callable [item].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+/// - [item]: Callable `DeclItem`.
+///
+/// ## Returns
+/// Initialized `PrecisionSummary`.
+local seed_fn_summary(
+  ast: AstArena,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  item: DeclItem,
+) -> PrecisionSummary {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  init_names: [SymId | #none] = match item.receiver_sym { #none -> [], _ -> [#none] };
+  init_caps: [PrecisionLevel | #none] = match item.receiver_sym { #none -> [], _ -> [#none] };
+  init_props: [bool] = match item.receiver_sym { #none -> [], _ -> [false] };
+  built = loop i {
+    initial .pnames = init_names;
+    initial .pcaps = init_caps;
+    initial .pprops = init_props;
+    while i < item.params.len;
+    p = item.params[i] else #outOfBounds -> def_p;
+    cap: PrecisionLevel | #none = match p.ty {
+      #none -> #none,
+      tid -> extract_type_precision(ast, tid, interner).upper_bound,
+    };
+    pnames' = pnames.push(p.name);
+    pcaps' = pcaps.push(cap);
+    pprops' = pprops.push(false);
+  };
+  ret_cap: PrecisionLevel | #none = match item.ret_ty {
+    #none -> #none,
+    tid -> extract_type_precision(ast, tid, interner).upper_bound,
+  };
+  ret_f_ast = match item.ret_ty { #none -> false, tid -> ast_type_is_float(ast, tid, interner) };
+  ret_f_ty = match typed_def_ty(typed, item.def_id) {
+    #none -> false,
+    tid -> match arena_get(typed.arena, tid) {
+      #fnTy(_, rt) -> match type_float_kind(typed, rt) { #none -> false, _ -> true },
+      _ -> false,
+    },
+  };
+  PrecisionSummary(
+    return_level: #exact,
+    return_origin: #none,
+    returns_float: ret_f_ast || ret_f_ty,
+    param_names: built.pnames,
+    propagates_param: built.pprops,
+    param_constraints: built.pcaps,
+    return_constraint: ret_cap,
+  )
+}
+
+///
+/// ## Returns
+/// Empty sentinel [DeclItem].
+sentinel_decl_item() -> DeclItem = DeclItem(
+  def_id: DefId(raw: 0),
+  sym: #none,
+  name: "",
+  receiver_sym: #none,
+  params: [],
+  ret_ty: #none,
+  annots: [],
+  body: 0,
+  is_fn: false,
+  span: span_synthetic(),
+);
+
+/// Builds SCC-local reverse adjacency map `v_loc -> [u_loc]` for cyclic SCC worklist.
+///
+/// ## Params
+/// - [graph]: Unit call graph.
+/// - [comp]: SCC nodes.
+///
+/// ## Returns
+/// Map from local index to predecessor local indices.
+local build_scc_rev_adj(graph: DiGraph, comp: [NodeId]) -> Map(int, [int]) {
+  n = comp.len;
+  node_to_local = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < n;
+    m' = m.set((comp[i] else #outOfBounds -> node_id(0)).raw, i);
+  }.m;
+  loop u_loc {
+    initial .adj: Map(int, [int]) = Map();
+    while u_loc < n;
+    succs = digraph_successors(graph, comp[u_loc] else #outOfBounds -> node_id(0));
+    adj' = loop k {
+      initial .a = adj;
+      while k < succs.len;
+      v = succs[k] else #outOfBounds -> node_id(0);
+      a' = match node_to_local.get(v.raw) {
+        #notFound -> a,
+        v_loc -> {
+          prev_ls: [int] = a.get(v_loc) else #notFound -> [];
+          a.set(v_loc, prev_ls.push(u_loc))
+        },
+      };
+    }.a;
+  }.adj
+}
+
+/// Converges a cyclic SCC to its least fixpoint using an intra-SCC reverse-edge FIFO worklist.
+///
+/// ## Params
+/// - [ctx]: Quiet transfer context (`emit_diags = false`).
+/// - [dead]: Dead branch table.
+/// - [graph]: Unit call graph.
+/// - [comp]: SCC member nodes.
+/// - [items]: Unit declaration array.
+/// - [table]: Precision table.
+///
+/// ## Returns
+/// Updated `PrecisionTable`. Sentinel [DeclItem] for unreachable `#outOfBounds` fallbacks.
+solve_cyclic_scc(
+  ctx: TransferCtx,
+  dead: DeadBranchTable,
+  graph: DiGraph,
+  comp: [NodeId],
+  items: [DeclItem],
+  table: PrecisionTable,
+) -> PrecisionTable {
+  n = comp.len;
+  rev_adj = build_scc_rev_adj(graph, comp);
+  init = loop i {
+    initial .q: [int] = [];
+    initial .bs: [bool] = [];
+    initial .xs: [int] = [];
+    while i < n;
+    q' = q.push(i);
+    bs' = bs.push(true);
+    xs' = xs.push(0);
+  };
+  def_item = sentinel_decl_item();
+  loop {
+    initial head = 0;
+    initial queue = init.q;
+    initial inq = init.bs;
+    initial au = init.xs;
+    initial .t = table;
+    while head < queue.len;
+    loc = queue[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    inq1 = s1_set_bool(inq, loc, false);
+    nd = comp[loc] else #outOfBounds -> node_id(0);
+    item = items[nd.raw] else #outOfBounds -> def_item;
+    cur_au = au[loc] else #outOfBounds -> 0;
+    (t1, next_au, changed) = eval_decl_body(ctx, dead, item, t, cur_au, true);
+    t' = t1;
+    au' = s1_set_int(au, loc, next_au);
+    if changed {
+      callers: [int] = rev_adj.get(loc) else #notFound -> [];
+      enq = loop k {
+        initial .q = queue;
+        initial .iq = inq1;
+        while k < callers.len;
+        cl = callers[k] else #outOfBounds -> 0;
+        if !(iq[cl] else #outOfBounds -> true) {
+          iq' = s1_set_bool(iq, cl, true);
+          q' = q.push(cl);
+        };
+      };
+      queue' = enq.q;
+      inq' = enq.iq;
+    } else {
+      inq' = inq1;
+    };
+  }.t
+}
+
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [typed]: Typed unit context.
+/// - [interner]: String interner.
+/// - [items]: Collected unit declarations.
+///
+/// ## Returns
+/// 4-tuple `(PrecisionTable, def_to_idx, fn_by_name, def_by_name)`.
+seed_decl_indexes(ast: AstArena, typed: TypedUnitCtx, interner: StringInterner, items: [DeclItem]) -> (
+  PrecisionTable,
+  Map(int, int),
+  Map(int, [DefId]),
+  Map(int, DefId),
+) {
+  def_item = sentinel_decl_item();
+  loop i {
+    initial .acc = (precision_table_new(), Map(), Map(), Map());
+    while i < items.len;
+    it = items[i] else #outOfBounds -> def_item;
+    d2i1 = acc[1].set(it.def_id.raw, i);
+    (fbn1, dbn1) = match it.sym {
+      #none -> (acc[2], acc[3]),
+      s -> {
+        dbn_n = if !acc[3].contains(s.raw) then acc[3].set(s.raw, it.def_id) else acc[3];
+        fbn_n = if it.is_fn {
+          prev: [DefId] = acc[2].get(s.raw) else #notFound -> [];
+          acc[2].set(s.raw, prev.push(it.def_id))
+        } else { acc[2] };
+        (fbn_n, dbn_n)
+      },
+    };
+    t1 = if it.is_fn {
+      acc[0] with {
+        def_summaries = acc[0].def_summaries.set(it.def_id.raw, seed_fn_summary(ast, typed, interner, it)),
+      }
+    } else { acc[0] };
+    acc' = (t1, d2i1, fbn1, dbn1);
+  }.acc
+}

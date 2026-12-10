@@ -1,0 +1,361 @@
+//! Per-evaluation closure environment map (`ClosureEnvMap`) and higher-order parameter-call records
+//! (`ParamFnCall`, `OuterParamFnCall`, `HofCallback`) over [ClosureEnvArena] handles.
+//!
+//! Mirrors: crates/zed-check/src/taint/closure_env_map.rs
+
+import check.taint.env_arena_a.{
+  ClosureEnvArena,
+  EnvId,
+  SlotSetId,
+  arena_alloc_env,
+  arena_get_env,
+  arena_single_direct,
+  env_id_is_empty,
+  path_closure_env_empty,
+};
+
+import check.taint.env_arena_b.{arena_merge_ids, path_closure_env_attach_under_path};
+
+import check.taint.lattice_a.{TaintSet};
+
+import check.taint.param_flow.{ParamFnCallArg};
+
+import check.taint.param_mask.{OuterCaptures, ParamMask, outer_captures_eq, param_mask_eq};
+
+import check.taint.path_map_a.{sym_path_eq};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Per-evaluation field-sensitive capture environment map storing compact [EnvId] handles.
+///
+/// ## Fields
+/// - [expr_env]: Map from `ExprId` to [EnvId].
+/// - [local_env]: Map from `DefId.raw` to [EnvId].
+struct ClosureEnvMap { expr_env: Map(int, EnvId), local_env: Map(int, EnvId) }
+
+/// Empty [ClosureEnvMap].
+///
+/// ## Returns
+/// Empty `ClosureEnvMap`.
+closure_env_map_empty() -> ClosureEnvMap = ClosureEnvMap(expr_env: Map(), local_env: Map());
+
+/// Returns `true` iff [m] has neither expression nor local environment bindings.
+///
+/// ## Params
+/// - [m]: Closure environment map.
+///
+/// ## Returns
+/// `true` when both maps are empty.
+closure_env_map_is_empty(m: ClosureEnvMap) -> bool = m.expr_env.len == 0 && m.local_env.len == 0;
+
+/// Merges [env] into an existing optional handle [cur].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [cur]: Optional current handle.
+/// - [env]: Incoming handle.
+///
+/// ## Returns
+/// `(next_arena, EnvId | #none)` pair.
+local next_merged_env(arena: ClosureEnvArena, cur: EnvId | #none, env: EnvId) -> (
+  ClosureEnvArena,
+  EnvId | #none,
+) = if env_id_is_empty(env) { (arena, #none) } else {
+  match cur {
+    #none -> (arena, env),
+    existing -> if existing.raw == env.raw { (arena, #none) } else {
+      (a2, merged) = arena_merge_ids(arena, existing, env);
+      (a2, merged)
+    },
+  }
+};
+
+/// Merges [env] into `m.expr_env[eid]`.
+///
+/// ## Params
+/// - [m]: Closure environment map.
+/// - [arena]: Closure environment arena.
+/// - [eid]: Target expression handle.
+/// - [env]: Incoming environment handle.
+///
+/// ## Returns
+/// `(next_m, next_arena)` pair.
+cenv_merge_expr(m: ClosureEnvMap, arena: ClosureEnvArena, eid: ExprId, env: EnvId) -> (
+  ClosureEnvMap,
+  ClosureEnvArena,
+) {
+  cur: EnvId | #none = m.expr_env.get(eid) else #notFound -> #none;
+  (a2, nxt) = next_merged_env(arena, cur, env);
+  match nxt { #none -> (m, a2), id -> (m with { expr_env = m.expr_env.set(eid, id) }, a2) }
+}
+
+/// Pushes a direct `(owner, slots)` binding onto `m.expr_env[eid]`.
+///
+/// ## Params
+/// - [m]: Closure environment map.
+/// - [arena]: Closure environment arena.
+/// - [eid]: Target expression handle.
+/// - [owner]: Captured owner node id.
+/// - [slots]: Argument slots handle.
+///
+/// ## Returns
+/// `(next_m, next_arena)` pair.
+cenv_push_expr_binding(
+  m: ClosureEnvMap,
+  arena: ClosureEnvArena,
+  eid: ExprId,
+  owner: int,
+  slots: SlotSetId,
+) -> (ClosureEnvMap, ClosureEnvArena) {
+  (a1, single) = arena_single_direct(arena, owner, slots);
+  cenv_merge_expr(m, a1, eid, single)
+}
+
+/// Merges [env] into `m.local_env[def_id.raw]`.
+///
+/// ## Params
+/// - [m]: Closure environment map.
+/// - [arena]: Closure environment arena.
+/// - [def_id]: Target definition handle.
+/// - [env]: Incoming environment handle.
+///
+/// ## Returns
+/// `(next_m, next_arena)` pair.
+cenv_merge_local(m: ClosureEnvMap, arena: ClosureEnvArena, def_id: DefId, env: EnvId) -> (
+  ClosureEnvMap,
+  ClosureEnvArena,
+) {
+  cur: EnvId | #none = m.local_env.get(def_id.raw) else #notFound -> #none;
+  (a2, nxt) = next_merged_env(arena, cur, env);
+  match nxt { #none -> (m, a2), id -> (m with { local_env = m.local_env.set(def_id.raw, id) }, a2) }
+}
+
+/// Attaches [child] under [path] on `m.expr_env[eid]`.
+///
+/// ## Params
+/// - [m]: Closure environment map.
+/// - [arena]: Closure environment arena.
+/// - [eid]: Target expression handle.
+/// - [path]: Field path prefix.
+/// - [child]: Child environment handle.
+///
+/// ## Returns
+/// `(next_m, next_arena)` pair.
+cenv_attach_expr_field(
+  m: ClosureEnvMap,
+  arena: ClosureEnvArena,
+  eid: ExprId,
+  path: [SymId],
+  child: EnvId,
+) -> (ClosureEnvMap, ClosureEnvArena) = if env_id_is_empty(child) { (m, arena) } else if path.len == 0 {
+  cenv_merge_expr(m, arena, eid, child)
+} else {
+  base = match m.expr_env.get(eid) { #notFound -> path_closure_env_empty(), id -> arena_get_env(arena, id) };
+  (a1, next, chg) = path_closure_env_attach_under_path(arena, base, path, child);
+  if !chg { (m, a1) } else {
+    (a2, nid) = arena_alloc_env(a1, next);
+    (m with { expr_env = m.expr_env.set(eid, nid) }, a2)
+  }
+};
+
+/// Looks up a definition's closure environment from locals or top-level value-bind nodes.
+///
+/// ## Params
+/// - [m]: Closure environment map.
+/// - [def_id]: Definition handle.
+/// - [value_bind_nodes]: Map from `DefId.raw` to value-bind node id.
+/// - [node_ret_closure_env]: Per-node returned [EnvId] array.
+///
+/// ## Returns
+/// Non-empty [EnvId] or `#none`.
+cenv_get_def(
+  m: ClosureEnvMap,
+  def_id: DefId,
+  value_bind_nodes: Map(int, int),
+  node_ret_closure_env: [EnvId],
+) -> EnvId | #none = match m.local_env.get(def_id.raw) {
+  #notFound -> match value_bind_nodes.get(def_id.raw) {
+    #notFound -> #none,
+    vnid -> {
+      e = node_ret_closure_env[vnid] else #outOfBounds -> EnvId(raw: 0);
+      if env_id_is_empty(e) then #none else e
+    },
+  },
+  id -> if env_id_is_empty(id) then #none else id,
+};
+
+/// Looks up a closure environment by optional expression or punned definition handle.
+///
+/// ## Params
+/// - [m]: Closure environment map.
+/// - [expr]: Optional expression handle.
+/// - [pun_def]: Optional punned definition handle.
+/// - [value_bind_nodes]: Value-bind lookup map.
+/// - [node_ret_closure_env]: Per-node returned environments.
+///
+/// ## Returns
+/// Non-empty [EnvId] or `#none`.
+cenv_get_expr_or_def(
+  m: ClosureEnvMap,
+  expr: ExprId | #none,
+  pun_def: DefId | #none,
+  value_bind_nodes: Map(int, int),
+  node_ret_closure_env: [EnvId],
+) -> EnvId | #none = match expr {
+  #none -> match pun_def { #none -> #none, d -> cenv_get_def(m, d, value_bind_nodes, node_ret_closure_env) },
+  e -> match m.expr_env.get(e) { #notFound -> #none, id -> if env_id_is_empty(id) then #none else id },
+};
+
+/// Copies `m.expr_env[from]` onto `m.expr_env[to]`.
+///
+/// ## Params
+/// - [m]: Closure environment map.
+/// - [arena]: Closure environment arena.
+/// - [from]: Source expression.
+/// - [to]: Destination expression.
+///
+/// ## Returns
+/// `(next_m, next_arena)` pair.
+cenv_copy_expr_to_expr(m: ClosureEnvMap, arena: ClosureEnvArena, from: ExprId, to: ExprId) -> (
+  ClosureEnvMap,
+  ClosureEnvArena,
+) = match m.expr_env.get(from) { #notFound -> (m, arena), env -> cenv_merge_expr(m, arena, to, env) };
+
+/// Copies `m.expr_env[from]` onto `m.local_env[to.raw]`.
+///
+/// ## Params
+/// - [m]: Closure environment map.
+/// - [arena]: Closure environment arena.
+/// - [from]: Source expression.
+/// - [to]: Destination definition.
+///
+/// ## Returns
+/// `(next_m, next_arena)` pair.
+cenv_copy_expr_to_local(m: ClosureEnvMap, arena: ClosureEnvArena, from: ExprId, to: DefId) -> (
+  ClosureEnvMap,
+  ClosureEnvArena,
+) = match m.expr_env.get(from) { #notFound -> (m, arena), env -> cenv_merge_local(m, arena, to, env) };
+
+/// Copies `m.local_env[from.raw]` onto `m.expr_env[to]`.
+///
+/// ## Params
+/// - [m]: Closure environment map.
+/// - [arena]: Closure environment arena.
+/// - [from]: Source definition.
+/// - [to]: Destination expression.
+///
+/// ## Returns
+/// `(next_m, next_arena)` pair.
+cenv_copy_local_to_expr(m: ClosureEnvMap, arena: ClosureEnvArena, from: DefId, to: ExprId) -> (
+  ClosureEnvMap,
+  ClosureEnvArena,
+) = match m.local_env.get(from.raw) { #notFound -> (m, arena), env -> cenv_merge_expr(m, arena, to, env) };
+
+/// Recorded call through parameter `fn_param` (or nested `field_path`), with optional chained steps.
+///
+/// ## Fields
+/// - [fn_param]: Callable parameter index.
+/// - [field_path]: Field path inside parameter.
+/// - [args]: First call step arguments.
+/// - [chained_args]: Subsequent chained call step arguments.
+struct ParamFnCall {
+  fn_param: int,
+  field_path: [SymId],
+  args: [ParamFnCallArg],
+  chained_args: [[ParamFnCallArg]],
+}
+
+/// Argument inside a recorded call to a captured outer callable parameter.
+///
+/// ## Fields
+/// - [label]: Optional label symbol.
+/// - [param_mask]: Local parameter dependencies.
+/// - [outer]: Enclosing outer captures.
+/// - [taint]: Direct taint set.
+struct OuterParamFnCallArg {
+  label: SymId | #none,
+  param_mask: ParamMask,
+  outer: OuterCaptures,
+  taint: TaintSet,
+}
+
+/// Recorded inner call to `fn_param`/`field_path` of enclosing `owner_nid`, with optional chained calls.
+///
+/// ## Fields
+/// - [owner_nid]: Enclosing owner callable node id.
+/// - [fn_param]: Owner's parameter index.
+/// - [field_path]: Projected field path.
+/// - [args]: First step outer call args.
+/// - [chained_args]: Subsequent chained call args.
+struct OuterParamFnCall {
+  owner_nid: int,
+  fn_param: int,
+  field_path: [SymId],
+  args: [OuterParamFnCallArg],
+  chained_args: [[OuterParamFnCallArg]],
+}
+
+/// Compares two [OuterParamFnCallArg] slices for identical label/param_mask/outer shape.
+///
+/// ## Params
+/// - [a]: Left arg slice.
+/// - [b]: Right arg slice.
+///
+/// ## Returns
+/// `true` when argument shapes match pairwise.
+local same_outer_arg_shapes(a: [OuterParamFnCallArg], b: [OuterParamFnCallArg]) -> bool = if a.len != b.len {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    x = a[i]
+      else #outOfBounds -> OuterParamFnCallArg(
+        label: #none,
+        param_mask: ParamMask(lo: 0, hi: []),
+        outer: OuterCaptures(entries: []),
+        taint: TaintSet(w0: 0, w1: 0, w2: 0),
+      );
+    y = b[i] else #outOfBounds -> x;
+    same_lbl = match (x.label, y.label) { (#none, #none) -> true, (l1, l2) -> l1.raw == l2.raw, _ -> false };
+    if !same_lbl || !param_mask_eq(x.param_mask, y.param_mask) || !outer_captures_eq(x.outer, y.outer) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Returns `true` iff two [OuterParamFnCall] entries have identical owner/param/path/argument shape.
+///
+/// ## Params
+/// - [a]: Left outer call.
+/// - [b]: Right outer call.
+///
+/// ## Returns
+/// `true` when shapes match (allowing taint join in place).
+same_outer_call_shape(a: OuterParamFnCall, b: OuterParamFnCall) -> bool = a.owner_nid == b.owner_nid
+  && a.fn_param == b.fn_param
+  && sym_path_eq(a.field_path, b.field_path)
+  && same_outer_arg_shapes(a.args, b.args)
+  && a.chained_args.len == b.chained_args.len
+  && loop i {
+    initial .ok = true;
+    while i < a.chained_args.len && ok;
+    sa = a.chained_args[i] else #outOfBounds -> [];
+    sb = b.chained_args[i] else #outOfBounds -> [];
+    if !same_outer_arg_shapes(sa, sb) {
+      ok' = false;
+    };
+  }.ok;
+
+/// Higher-order collection callback target classification.
+///
+/// ## Variants
+/// - [#node]: `(nid, lam_eid, arg_span)` resolved callable or lambda node.
+/// - [#sink]: `(name, span)` clean-only sink function.
+type HofCallback = #node(int, ExprId | #none, Span) | #sink(Utf8String, Span);

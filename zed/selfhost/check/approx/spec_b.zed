@@ -1,0 +1,432 @@
+//! `@approx(...)` argument parsing, closed parameter/hint/strategy vocabularies, exact constant tolerance
+//! classification, and core report data model (`design/04-05 §4.1`).
+//!
+//! Mirrors: crates/zed-check/src/approx/spec.rs
+
+import check.approx.spec_a.{
+  ApproxPreferHint,
+  ApproxStrategy,
+  ToleranceValue,
+  e_approx_below_roundoff,
+  e_approx_negative_tolerance,
+  e_approx_nonconst_tolerance,
+  e_approx_nonfinite_tolerance,
+  max_decimal_exp,
+};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import check.shared_s1.error_bounds_a.{carrier_max_finite};
+
+import check.shared_s1.lit.{parse_int_lexeme, parse_rat_lit};
+
+import check.shared_s1.rat_fmt.{nrat_as_opt};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{repair_single};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import num.int.{int_from_zed};
+
+import num.rat.{
+  Rat,
+  rat_abs,
+  rat_cmp,
+  rat_div,
+  rat_from_int,
+  rat_is_negative,
+  rat_is_zero,
+  rat_mul,
+  rat_neg,
+  rat_one,
+  rat_to_string,
+  rat_zero,
+};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Computes $10^{\text{exp}}$ as an exact `Rat` by binary exponentiation.
+///
+/// ## Params
+/// - [exp]: Non-negative decimal exponent.
+///
+/// ## Returns
+/// Exact `Rat` equal to $10^{\text{exp}}$.
+local pow10_rat(exp: int) -> Rat = loop {
+  initial rem = exp;
+  initial base = rat_from_int(int_from_zed(10));
+  initial .acc = rat_one();
+  while rem > 0;
+  if rem mod 2 == 1 {
+    acc' = rat_mul(acc, base);
+  };
+  rem' = rem div 2;
+  if rem > 1 {
+    base' = rat_mul(base, base);
+  };
+}.acc;
+
+/// Returns `true` iff `|r| > f64::MAX`.
+///
+/// ## Params
+/// - [r]: Rational value.
+///
+/// ## Returns
+/// `true` when [r] exceeds binary64 finite range.
+local exceeds_f64_max(r: Rat) -> bool = match carrier_max_finite(#f64) {
+  #none -> false,
+  mx -> match rat_cmp(rat_abs(r), mx) { #gt -> true, _ -> false },
+};
+
+/// Strips trailing float/rat literal suffix (`bf16`, `f64`, `f32`, `f16`, `r`).
+///
+/// ## Params
+/// - [s]: Underscore-free lexeme.
+///
+/// ## Returns
+/// Body without numeric suffix.
+local strip_num_suffix(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  if n >= 4 && s.slice(n - 4, n) == "bf16" { s.slice(0, n - 4) } else if n >= 3
+    && (s.slice(n - 3, n) == "f64" || s.slice(n - 3, n) == "f32" || s.slice(n - 3, n) == "f16") {
+    s.slice(0, n - 3)
+  } else if n >= 1 && (s.byte_at(n - 1) else #outOfBounds -> 0) == 114 { s.slice(0, n - 1) } else { s }
+}
+
+/// Parses a signed decimal exponent string into `int | #none`.
+///
+/// ## Params
+/// - [s]: Exponent digits with optional `+`/`-`.
+///
+/// ## Returns
+/// Signed integer exponent or `#none`.
+local parse_signed_exp(s: Utf8String) -> int | #none = if s.byte_len == 0 { #none } else {
+  b0 = s.byte_at(0) else #outOfBounds -> 0;
+  (neg, start) = if b0 == 45 { (true, 1) } else if b0 == 43 { (false, 1) } else { (false, 0) };
+  if start >= s.byte_len { #none } else {
+    scan = loop i {
+      initial idx = start;
+      initial .acc = 0;
+      initial .ok = true;
+      while idx < s.byte_len && ok;
+      ch = s.byte_at(idx) else #outOfBounds -> 0;
+      if ch >= 48 && ch <= 57 {
+        acc' = acc * 10 + (ch - 48);
+        idx' = idx + 1;
+      } else {
+        ok' = false;
+      };
+    };
+    if !scan.ok { #none } else if neg { 0 - scan.acc } else { scan.acc }
+  }
+};
+
+/// Exactly parses a decimal numeric lexeme (`1e-4`, `2.5E3f32`, `0.125r`, `0x10`).
+///
+/// ## Params
+/// - [raw]: Raw literal lexeme.
+///
+/// ## Returns
+/// [ToleranceValue] classification.
+local parse_decimal_exact(raw: Utf8String) -> ToleranceValue {
+  clean = loop i {
+    initial .out = "";
+    while i < raw.byte_len;
+    b = raw.byte_at(i) else #outOfBounds -> 0;
+    if b != 95 {
+      out' = out ++ raw.slice(i, i + 1);
+    };
+  }.out;
+  is_pref = clean.byte_len >= 2
+    && (clean.byte_at(0) else #outOfBounds -> 0) == 48
+    && ((clean.byte_at(1) else #outOfBounds -> 0) == 120
+      || (clean.byte_at(1) else #outOfBounds -> 0) == 111
+      || (clean.byte_at(1) else #outOfBounds -> 0) == 98);
+  if is_pref {
+    match parse_int_lexeme(clean, false) { #none -> #nonConst, iv -> #finite(rat_from_int(iv)) }
+  } else {
+    body = strip_num_suffix(clean);
+    e_pos = loop i {
+      initial .hit = -1;
+      while i < body.byte_len && hit < 0;
+      b = body.byte_at(i) else #outOfBounds -> 0;
+      if b == 101 || b == 69 {
+        hit' = i;
+      };
+    }.hit;
+    (mant, exp_opt) = if e_pos >= 0 {
+      (body.slice(0, e_pos), parse_signed_exp(body.slice(e_pos + 1, body.byte_len)))
+    } else { (body, 0) };
+    match parse_rat_lit(mant, false) {
+      #none -> #nonConst,
+      m -> match exp_opt {
+        #none -> #nonConst,
+        exp -> if rat_is_zero(m) { #finite(rat_zero()) } else if abs(exp) > max_decimal_exp() {
+          if exp > 0 then #infinite(rat_is_negative(m)) else #underflow(rat_is_negative(m))
+        } else {
+          scale = pow10_rat(abs(exp));
+          v_opt: Rat | #none = if exp >= 0 { rat_mul(m, scale) } else { nrat_as_opt(rat_div(m, scale)) };
+          match v_opt {
+            #none -> #nonConst,
+            v -> if exceeds_f64_max(v) then #infinite(rat_is_negative(v)) else #finite(v),
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Applies optional negation [neg] to [v].
+///
+/// ## Params
+/// - [v]: Base tolerance classification.
+/// - [neg]: Negation flag.
+///
+/// ## Returns
+/// Signed [ToleranceValue].
+local apply_sign(v: ToleranceValue, neg: bool) -> ToleranceValue = if !neg { v } else {
+  match v {
+    #finite(r) -> #finite(rat_neg(r)),
+    #underflow(n) -> #underflow(!n),
+    #infinite(n) -> #infinite(!n),
+    other -> other,
+  }
+};
+
+/// Classifies a leaf numeric literal or `inf`/`nan` identifier.
+///
+/// ## Params
+/// - [e]: AST expression node.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// [ToleranceValue].
+local classify_leaf(e: Expr, interner: StringInterner) -> ToleranceValue = match e {
+  #int(s) -> match interner_resolve(interner, s) { #none -> #nonConst, raw -> parse_decimal_exact(raw) },
+  #float(s) -> match interner_resolve(interner, s) { #none -> #nonConst, raw -> parse_decimal_exact(raw) },
+  #rat(s) -> match interner_resolve(interner, s) { #none -> #nonConst, raw -> parse_decimal_exact(raw) },
+  #name(s) -> match interner_resolve(interner, s) {
+    #none -> #nonConst,
+    "inf" -> #infinite(false),
+    "infinity" -> #infinite(false),
+    "Infinity" -> #infinite(false),
+    "nan" -> #nan,
+    "NaN" -> #nan,
+    _ -> #nonConst,
+  },
+  _ -> #nonConst,
+};
+
+/// Evaluates a signed leaf expression (peeling unary `-`).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// [ToleranceValue].
+local classify_signed_leaf(ast: AstArena, interner: StringInterner, id: ExprId) -> ToleranceValue {
+  walk = loop {
+    initial .cur = id;
+    initial .neg = false;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #unary(u) -> match u.op {
+        #neg -> {
+          neg' = !neg;
+          cur' = u.operand;
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match arena_expr(ast, walk.cur) {
+    #none -> #nonConst,
+    e -> apply_sign(classify_leaf(e, interner), walk.neg),
+  }
+}
+
+/// Iteratively classifies a constant tolerance expression exactly.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [root]: Tolerance expression handle.
+///
+/// ## Returns
+/// Exact [ToleranceValue].
+classify_tolerance(ast: AstArena, interner: StringInterner, root: ExprId) -> ToleranceValue {
+  walk = loop {
+    initial .cur = root;
+    initial .neg = false;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #unary(u) -> match u.op {
+        #neg -> {
+          neg' = !neg;
+          cur' = u.operand;
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  base = match arena_expr(ast, walk.cur) {
+    #none -> #nonConst,
+    #binary(bn) -> match bn.op {
+      #div -> {
+        lv = classify_signed_leaf(ast, interner, bn.lhs);
+        rv = classify_signed_leaf(ast, interner, bn.rhs);
+        match (lv, rv) {
+          (#finite(a), #finite(b)) -> match rat_div(a, b) {
+            #divByZero -> if rat_is_zero(a) then #nan else #infinite(rat_is_negative(a)),
+            res -> match nrat_as_opt(res) {
+              #none -> #nonConst,
+              q -> if exceeds_f64_max(q) then #infinite(rat_is_negative(q)) else #finite(q),
+            },
+          },
+          (#finite(a), #underflow(rn)) -> if rat_is_zero(a) { #finite(rat_zero()) } else {
+            #infinite(rat_is_negative(a) != rn)
+          },
+          (#underflow(ln), #finite(b)) -> if rat_is_zero(b) { #infinite(ln) } else {
+            #underflow(ln != rat_is_negative(b))
+          },
+          (#nan, _) -> #nan,
+          (_, #nan) -> #nan,
+          _ -> #nonConst,
+        }
+      },
+      _ -> #nonConst,
+    },
+    e -> classify_leaf(e, interner),
+  };
+  apply_sign(base, walk.neg)
+}
+
+/// Validates one tolerance argument and emits diagnostics on failure.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [label]: `"relErr"` or `"absErr"`.
+/// - [val]: Value expression handle.
+/// - [span]: Argument span.
+/// - [diags]: Accumulated diagnostics.
+///
+/// ## Returns
+/// `(Rat | #none, next_diags)` pair.
+validate_tolerance(
+  ast: AstArena,
+  interner: StringInterner,
+  label: Utf8String,
+  val: ExprId,
+  span: Span,
+  diags: [DiagDoc],
+) -> (Rat | #none, [DiagDoc]) = match classify_tolerance(ast, interner, val) {
+  #finite(r) -> if rat_is_negative(r) {
+    fixed = rat_to_string(rat_abs(r));
+    d = diag_with_repair(
+      diag_error(
+        e_approx_negative_tolerance(),
+        span,
+        "`" ++ label ++ "` must be non-negative, got " ++ rat_to_string(r),
+      ),
+      repair_single(span, label ++ ": " ++ fixed, "use the magnitude"),
+    );
+    (#none, diags.push(d))
+  } else { (r, diags) },
+  #underflow(neg) -> if neg {
+    (
+      #none,
+      diags.push(diag_error(e_approx_negative_tolerance(), span, "`" ++ label ++ "` must be non-negative")),
+    )
+  } else {
+    (
+      #none,
+      diags.push(
+        diag_error(
+          e_approx_below_roundoff(),
+          span,
+          "`"
+            ++ label
+            ++ "` underflows below representable error budgets (< 1e-"
+            ++ s1_int_to_str(max_decimal_exp())
+            ++ ")",
+        ),
+      ),
+    )
+  },
+  #infinite(_) -> (
+    #none,
+    diags.push(
+      diag_with_note(
+        diag_error(
+          e_approx_nonfinite_tolerance(),
+          span,
+          "`" ++ label ++ "` must be finite (NaN and infinite budgets are meaningless)",
+        ),
+        "an unbounded budget is not a contract: state a finite tolerance",
+      ),
+    ),
+  ),
+  #nan -> (
+    #none,
+    diags.push(
+      diag_with_note(
+        diag_error(
+          e_approx_nonfinite_tolerance(),
+          span,
+          "`" ++ label ++ "` must be finite (NaN and infinite budgets are meaningless)",
+        ),
+        "an unbounded budget is not a contract: state a finite tolerance",
+      ),
+    ),
+  ),
+  #nonConst -> (
+    #none,
+    diags.push(
+      diag_error(
+        e_approx_nonconst_tolerance(),
+        span,
+        "`" ++ label ++ "` must be a compile-time numeric constant",
+      ),
+    ),
+  ),
+};
+
+///
+/// ## Fields
+/// - [diags]: Accumulated diagnostics.
+/// - [seen]: First occurrence span per slot (`0..=3`).
+/// - [rel]: Parsed `relErr` rational and span.
+/// - [abs_t]: Parsed `absErr` rational and span.
+/// - [prefer]: Parsed `prefer:` hint.
+/// - [strategy]: Parsed `strategy:` hint.
+struct ApproxParseAcc {
+  diags: [DiagDoc],
+  seen: [Span | #none],
+  rel: (Rat, Span) | #none,
+  abs_t: (Rat, Span) | #none,
+  prefer: ApproxPreferHint | #none,
+  strategy: ApproxStrategy | #none,
+}

@@ -1,0 +1,394 @@
+//! Per-site `@approx` context, secret/cryptosafe, specification, strategy, and static error-budget checks
+//! invoked by the iterative unit walker (`design/04-05 §4`).
+//!
+//! Mirrors: crates/zed-check/src/approx/check_site.rs
+
+import check.approx.budget.{verify_expr_direct};
+
+import check.approx.check_site_a.{
+  ApproxChecker,
+  ApproxCtx,
+  approx_checker_error,
+  approx_checker_push_site,
+  depends_on_secret,
+  is_whole_body,
+  sentinel_approx_owner,
+  target_enters_cryptosafe,
+};
+
+import check.approx.compat.{
+  below_roundoff,
+  declared_target,
+  prefer_unsatisfiable,
+  return_precision_conflict,
+  strategy_mismatch,
+  target_conflict,
+};
+
+import check.approx.compat_a.{
+  DeclaredTarget,
+  def_ret_carrier,
+  is_clearly_non_numeric,
+  scan_op_families,
+  site_carrier,
+};
+
+import check.approx.spec.{parse_approx_args};
+
+import check.approx.spec_a.{
+  ApproxAnnotSpec,
+  ApproxSiteKind,
+  BudgetVerdict,
+  e_approx_below_roundoff,
+  e_approx_cryptosafe,
+  e_approx_impure,
+  e_approx_missing_tolerance,
+  e_approx_non_numeric,
+  e_approx_secret_dependent,
+  e_approx_strategy_mismatch,
+  e_approx_strict_conflict,
+  e_approx_target_conflict,
+  e_approx_unverified_budget,
+  w_approx_prefer_unsatisfiable,
+};
+
+import check.shared_s1.effects.{effect_table_expr_effects};
+
+import check.shared_s1.error_bounds_a.{NumericCarrier, carrier_unit_roundoff};
+
+import diag.bag.{diag_bag_push};
+
+import diag.model.{diag_error, diag_warning, diag_with_note, diag_with_repair};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import num.rat.{rat_to_string};
+
+import resolve.model.{DefId};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+/// Validates context rules (`@cryptosafe`, `#secret` dependency, numeric carrier, purity) on a site.
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [kind]: Site kind.
+/// - [annot]: Annotation AST node.
+/// - [ctx]: Active context.
+/// - [target]: Target expression handle.
+///
+/// ## Returns
+/// `(next_c, error_count)` pair.
+local check_context(c: ApproxChecker, kind: ApproxSiteKind, annot: Annot, ctx: ApproxCtx, target: ExprId) -> (
+  ApproxChecker,
+  int,
+) {
+  rem_rep = repair_single(annot.span, "", "remove `@approx` to keep strict IEEE semantics");
+  (c1, e1) = if ctx.in_cs || target_enters_cryptosafe(c.ast, c.typed.effects, c.interner, target) {
+    approx_checker_error(
+      c,
+      diag_with_repair(
+        diag_with_note(
+          diag_error(e_approx_cryptosafe(), annot.span, "`@approx` is forbidden inside `@cryptosafe` scopes"),
+          "approximate lowerings may select data-dependent sequences that leak timing",
+        ),
+        rem_rep,
+      ),
+    )
+  } else { (c, 0) };
+  (c2, e2) = if c1.config.check_secret_flows {
+    (cx, sec) = depends_on_secret(c1, kind, ctx, target);
+    if sec {
+      (cy, n) = approx_checker_error(
+        cx,
+        diag_with_repair(
+          diag_with_note(
+            diag_error(e_approx_secret_dependent(), annot.span, "`@approx` value depends on `#secret` data"),
+            "approximate lowerings on secret-dependent paths may leak through timing or result variance",
+          ),
+          rem_rep,
+        ),
+      );
+      (cy, e1 + n)
+    } else { (cx, e1) }
+  } else { (c1, e1) };
+  (c3, e3) = if is_clearly_non_numeric(c2.typed, target) {
+    (cx, n) = approx_checker_error(
+      c2,
+      diag_error(
+        e_approx_non_numeric(),
+        annot.span,
+        "`@approx` requires a numeric (float, integer, rational, or tensor) value",
+      ),
+    );
+    (cx, e2 + n)
+  } else { (c2, e2) };
+  eff = effect_table_expr_effects(c3.typed.effects, target);
+  if eff.reads_external || eff.writes_external {
+    (c4, n) = approx_checker_error(
+      c3,
+      diag_with_note(
+        diag_error(e_approx_impure(), annot.span, "`@approx` applies only to pure numeric computations"),
+        "hoist port reads and writes out of the approximated expression",
+      ),
+    );
+    (c4, e3 + n)
+  } else { (c3, e3) }
+}
+
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [spec]: Validated contract.
+/// - [target]: Target expression handle.
+/// - [carrier]: Detected numeric carrier.
+/// - [tgt_kind]: Declared target kind.
+/// - [errs0]: Prior error count.
+///
+/// ## Returns
+/// `(next_c, total_errors)` pair.
+local check_spec_strategy_and_prefer(
+  c: ApproxChecker,
+  spec: ApproxAnnotSpec,
+  target: ExprId,
+  carrier: NumericCarrier | #none,
+  tgt_kind: DeclaredTarget,
+  errs0: int,
+) -> (ApproxChecker, int) {
+  (c1, e1) = match spec.strategy {
+    #none -> (c, errs0),
+    strat -> {
+      ops = scan_op_families(c.ast, c.typed.effects, c.interner, target);
+      match strategy_mismatch(strat, ops, carrier, spec.prefer, tgt_kind) {
+        #none -> (c, errs0),
+        why -> {
+          (cx, n) = approx_checker_error(
+            c,
+            diag_with_note(
+              diag_error(e_approx_strategy_mismatch(), spec.span, why),
+              "`strategy: #auto` lets the compiler select a compliant lowering",
+            ),
+          );
+          (cx, errs0 + n)
+        },
+      }
+    },
+  };
+  c2 = match prefer_unsatisfiable(spec) {
+    #none -> c1,
+    why -> c1 with {
+      report = c1.report with {
+        diags = diag_bag_push(c1.report.diags, diag_warning(w_approx_prefer_unsatisfiable(), spec.span, why)),
+      },
+    },
+  };
+  (c2, e1)
+}
+
+/// Validates specification compatibility (roundoff floor, `prefer: #fixed`, targets, precision, strategy).
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [kind]: Site kind.
+/// - [spec]: Validated contract.
+/// - [ctx]: Active context.
+/// - [target]: Target expression handle.
+/// - [carrier]: Detected numeric carrier.
+///
+/// ## Returns
+/// `(next_c, error_count)` pair. Checks strategy applicability and unsatisfiable `prefer:` warning on [spec].
+local check_spec(
+  c: ApproxChecker,
+  kind: ApproxSiteKind,
+  spec: ApproxAnnotSpec,
+  ctx: ApproxCtx,
+  target: ExprId,
+  carrier: NumericCarrier | #none,
+) -> (ApproxChecker, int) {
+  (c1, e1) = match carrier {
+    #none -> (c, 0),
+    car -> match below_roundoff(spec, car) {
+      #none -> (c, 0),
+      why -> {
+        u = carrier_unit_roundoff(car);
+        rep = repair_with_safety(
+          repair_single(
+            spec.span,
+            "@approx(relErr: " ++ rat_to_string(u) ++ ")",
+            "raise the budget to the carrier unit roundoff",
+          ),
+          #precisionOrOrderRelaxing,
+        );
+        approx_checker_error(c, diag_with_repair(diag_error(e_approx_below_roundoff(), spec.span, why), rep))
+      },
+    },
+  };
+  pref_fixed = match spec.prefer { #fixed -> true, _ -> false };
+  abs_missing = match spec.abs_err { #none -> true, _ -> false };
+  (c2, e2) = if pref_fixed && abs_missing {
+    (cx, n) = approx_checker_error(
+      c1,
+      diag_error(
+        e_approx_missing_tolerance(),
+        spec.span,
+        "`@approx(..., prefer: #fixed)` requires a strictly positive `absErr:` budget",
+      ),
+    );
+    (cx, e1 + n)
+  } else { (c1, e1) };
+  ret_ty: TypeId | #none = match ctx.owner {
+    #none -> #none,
+    idx -> {
+      o = c2.owners[idx] else #outOfBounds -> sentinel_approx_owner();
+      if is_whole_body(kind, target, o) then o.ret_ty else #none
+    },
+  };
+  tgt_kind = declared_target(c2.ast, c2.interner, ret_ty, c2.aliases);
+  (c3, e3) = match target_conflict(spec.prefer, tgt_kind) {
+    #none -> (c2, e2),
+    why -> {
+      (cx, n) = approx_checker_error(c2, diag_error(e_approx_target_conflict(), spec.span, why));
+      (cx, e2 + n)
+    },
+  };
+  (c4, e4) = if return_precision_conflict(c3.ast, c3.interner, ret_ty, spec) {
+    (cx, n) = approx_checker_error(
+      c3,
+      diag_with_note(
+        diag_error(
+          e_approx_strict_conflict(),
+          spec.span,
+          "`@approx` result cannot satisfy the stricter declared return precision facet",
+        ),
+        "results carry `#approx(relErr, absErr)`, which stricter precision bounds refuse",
+      ),
+    );
+    (cx, e3 + n)
+  } else { (c3, e3) };
+  check_spec_strategy_and_prefer(c4, spec, target, carrier, tgt_kind, e4)
+}
+
+/// Bridges one validated `@approx` site to symbolic Taylor budget verification.
+///
+/// ## Params
+/// - [c]: Approx checker.
+/// - [s]: Validated contract.
+/// - [ctx]: Active context.
+/// - [target]: Target expression handle.
+/// - [carrier]: Detected numeric carrier.
+/// - [errs0]: Prior error count.
+///
+/// ## Returns
+/// `(next_c, BudgetVerdict, total_errors)` triple.
+local bridge_site_budget(
+  c: ApproxChecker,
+  s: ApproxAnnotSpec,
+  ctx: ApproxCtx,
+  target: ExprId,
+  carrier: NumericCarrier | #none,
+  errs0: int,
+) -> (ApproxChecker, BudgetVerdict, int) = if errs0 != 0 || !c.config.verify_budgets {
+  (c, #notChecked, errs0)
+} else {
+  (c1, bv) = match ctx.owner {
+    #none -> (c, #notChecked),
+    oidx -> match carrier {
+      #none -> (c, #notChecked),
+      car -> {
+        o = c.owners[oidx] else #outOfBounds -> sentinel_approx_owner();
+        (rep2, v) = verify_expr_direct(
+          c.ast,
+          c.resolved,
+          c.typed,
+          c.interner,
+          o.def,
+          o.is_method,
+          o.params,
+          target,
+          car,
+          s,
+          c.report,
+        );
+        (c with { report = rep2 }, v)
+      },
+    },
+  };
+  match bv {
+    #refused(_) -> (c1, bv, errs0 + 1),
+    #notChecked -> {
+      (c2, n) = approx_checker_error(
+        c1,
+        diag_with_repair(
+          diag_with_note(
+            diag_error(
+              e_approx_unverified_budget(),
+              s.span,
+              "`@approx` error budget could not be statically verified",
+            ),
+            "narrow input domains, simplify the expression to verifiable pure arithmetic, or remove"
+              ++ " `@approx`",
+          ),
+          repair_single(s.span, "", "remove `@approx` to keep strict IEEE semantics"),
+        ),
+      );
+      (c2, bv, errs0 + n)
+    },
+    #verified(_) -> (c1, bv, errs0),
+  }
+};
+
+/// Parses, checks, and records one `@approx(...)` site on [target].
+///
+/// ## Params
+/// - [c]: Approx checker state.
+/// - [kind]: Site kind (`#fnDecl`, `#methodDecl`, `#bindDecl`, `#expr`).
+/// - [annot]: `@approx` annotation.
+/// - [ctx]: Enclosing context.
+/// - [target]: Target expression handle.
+/// - [had_dup]: `true` when duplicate `@approx` annotation was already diagnosed.
+///
+/// ## Returns
+/// Updated [ApproxChecker].
+process_approx_site(
+  c: ApproxChecker,
+  kind: ApproxSiteKind,
+  annot: Annot,
+  ctx: ApproxCtx,
+  target: ExprId,
+  had_dup: bool,
+) -> ApproxChecker {
+  (spec_opt, diags) = parse_approx_args(c.ast, c.interner, annot);
+  err0 = diags.len + (if had_dup then 1 else 0);
+  d0 = loop i {
+    initial .bag = c.report.diags;
+    while i < diags.len;
+    bag' = diag_bag_push(
+      bag,
+      diags[i] else #outOfBounds -> diag_error(e_approx_non_numeric(), annot.span, ""),
+    );
+  }.bag;
+  c0 = c with { report = c.report with { diags = d0 } };
+  ret_def: DefId | #none = match ctx.owner {
+    #none -> #none,
+    idx -> {
+      o = c0.owners[idx] else #outOfBounds -> sentinel_approx_owner();
+      if is_whole_body(kind, target, o) then o.def else #none
+    },
+  };
+  carrier: NumericCarrier | #none = match site_carrier(c0.typed, target) {
+    #none -> match ret_def { #none -> #none, d -> def_ret_carrier(c0.typed, d) },
+    car -> car,
+  };
+  (c1, ctx_errs) = check_context(c0, kind, annot, ctx, target);
+  errs1 = err0 + ctx_errs;
+  (c_final, budget, errs_final) = match spec_opt {
+    #none -> (c1, #notChecked, errs1),
+    s -> {
+      (c2, spec_errs) = check_spec(c1, kind, s, ctx, target, carrier);
+      bridge_site_budget(c2, s, ctx, target, carrier, errs1 + spec_errs)
+    },
+  };
+  approx_checker_push_site(c_final, kind, spec_opt, carrier, ctx, budget, errs_final == 0)
+}

@@ -1,0 +1,458 @@
+//! Dead-branch-excluded structural capability summaries ([CapabilitySummary]), manifest-driven capability
+//! policy enforcement, structural port-parameter exemption, and `main` non-value checking
+//! (`design/04-04 §6.2`, `design/03-06 §6.2, §6.4 & §6.10`).
+//!
+//! Mirrors: crates/zed-check/src/order_facet/capability.rs
+
+import check.shared_s1.arr.{s1_join_strs, s1_sort_dedup_ints};
+
+import check.shared_s1.effects.{
+  ExternalEffects,
+  FactSummary,
+  effects_join,
+  effects_pure,
+  fact_summary_empty,
+  fact_summary_join,
+};
+
+import diag.model.{DiagDoc};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import resolve.manifest.{manifest_format_grant_addition, manifest_granted_for_unit};
+
+import resolve.manifest_model.{
+  Capability,
+  PackageManifest,
+  capability_cmp,
+  capability_display,
+  capability_eq,
+  capability_parse,
+  manifest_default,
+};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+/// Framed BLAKE3 tag for quiescent [CapabilitySummary] digests.
+local cap_summary_hash_tag() -> Utf8String = "zed.check.cap.summary.v1";
+
+/// Quiescent, dead-branch-excluded capability summary published per definition, expression, or lambda.
+///
+/// ## Fields
+/// - [effects]: External effects inherited from `EffectTable`.
+/// - [required]: Canonically sorted, deduplicated ambient capabilities demanded on live paths.
+/// - [passed_port_params]: Structural port parameter `SymId`s (require no ambient grant).
+/// - [digest]: Framed BLAKE3 digest over `(effects, required)` for `$O(1)` early cutoff.
+struct CapabilitySummary {
+  effects: ExternalEffects,
+  required: [Capability],
+  passed_port_params: [SymId],
+  digest: Digest,
+}
+
+/// Empty pure [CapabilitySummary].
+///
+/// ## Returns
+/// Pure empty `CapabilitySummary`.
+capability_summary_empty() -> CapabilitySummary = CapabilitySummary(
+  effects: effects_pure(),
+  required: [],
+  passed_port_params: [],
+  digest: digest_zero(),
+);
+
+/// Returns `true` in `$O(\log k)$` iff [cap] is present in sorted `s.required`.
+///
+/// ## Params
+/// - [s]: Capability summary.
+/// - [cap]: Target capability.
+///
+/// ## Returns
+/// `true` when [cap] is demanded.
+capability_summary_has_capability(s: CapabilitySummary, cap: Capability) -> bool = loop {
+  initial lo = 0;
+  initial hi = s.required.len;
+  initial .found = false;
+  while lo < hi && !found;
+  mid = lo + (hi - lo) div 2;
+  c = s.required[mid] else #outOfBounds -> #capNamed("");
+  ord = capability_cmp(c, cap);
+  if ord == 0 {
+    found' = true;
+  } else if ord < 0 {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.found;
+
+/// Merges two canonically sorted, deduplicated `[Capability]` arrays in `$O(n + m)`.
+///
+/// ## Params
+/// - [a]: First sorted capability array.
+/// - [b]: Second sorted capability array.
+///
+/// ## Returns
+/// Merged sorted deduplicated `[Capability]` array.
+merge_sorted_capabilities(a: [Capability], b: [Capability]) -> [Capability] = if a.len == 0 {
+  b
+} else if b.len == 0 { a } else {
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [Capability] = [];
+    while i < a.len || j < b.len;
+    if i < a.len && j < b.len {
+      ca = a[i] else #outOfBounds -> #capNamed("");
+      cb = b[j] else #outOfBounds -> #capNamed("");
+      ord = capability_cmp(ca, cb);
+      if ord < 0 {
+        out' = out.push(ca);
+        i' = i + 1;
+      } else if ord > 0 {
+        out' = out.push(cb);
+        j' = j + 1;
+      } else {
+        out' = out.push(ca);
+        i' = i + 1;
+        j' = j + 1;
+      };
+    } else if i < a.len {
+      out' = out.push(a[i] else #outOfBounds -> #capNamed(""));
+      i' = i + 1;
+    } else {
+      out' = out.push(b[j] else #outOfBounds -> #capNamed(""));
+      j' = j + 1;
+    };
+  }.out
+};
+
+/// Sorts and deduplicates a `[Capability]` array in `$O(n \log n)$` using iterative merge sort.
+///
+/// ## Params
+/// - [xs]: Raw capability array.
+///
+/// ## Returns
+/// Canonically sorted deduplicated `[Capability]` array.
+sort_dedup_capabilities(xs: [Capability]) -> [Capability] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < n;
+    nxt = loop {
+      initial lo = 0;
+      initial .acc: [Capability] = [];
+      while lo < n;
+      mid = min(lo + width, n);
+      hi = min(lo + width * 2, n);
+      run = merge_sorted_capabilities(cur.slice(lo, mid), cur.slice(mid, hi));
+      acc' = acc.concat(run);
+      lo' = hi;
+    }.acc;
+    cur' = nxt;
+    width' = width * 2;
+  }.cur
+};
+
+/// Recomputes `s.digest` deterministically from `(effects, required)` matching Rust bit-for-bit.
+///
+/// ## Params
+/// - [s]: Capability summary.
+///
+/// ## Returns
+/// Re-digested [CapabilitySummary].
+capability_summary_refresh_digest(s: CapabilitySummary) -> CapabilitySummary {
+  h0 = hasher_new(#zir)
+    .write_str(cap_summary_hash_tag())
+    .write_bool(s.effects.reads_external)
+    .write_bool(s.effects.writes_external)
+    .write_u64(s.required.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < s.required.len;
+    c = s.required[i] else #outOfBounds -> #capNamed("");
+    h' = h.write_str(capability_display(c));
+  }.h;
+  s with { digest = h1.finish }
+}
+
+/// Joins `other` into [a] in `$O(n + m)`.
+///
+/// ## Params
+/// - [a]: Base capability summary.
+/// - [b]: Incoming capability summary.
+///
+/// ## Returns
+/// Joined [CapabilitySummary].
+capability_summary_join(a: CapabilitySummary, b: CapabilitySummary) -> CapabilitySummary = a with {
+  effects = effects_join(a.effects, b.effects),
+  required = merge_sorted_capabilities(a.required, b.required),
+};
+
+/// Merges demanded capabilities of [s] into [dst] [FactSummary] for `zed-stage` waves.
+///
+/// ## Params
+/// - [s]: Capability summary.
+/// - [interner]: String interner.
+/// - [dst]: Existing [FactSummary].
+///
+/// ## Returns
+/// `(next_interner, merged_fact_summary)` pair.
+capability_summary_merge_into_fact_summary(
+  s: CapabilitySummary,
+  interner: StringInterner,
+  dst: FactSummary,
+) -> (StringInterner, FactSummary) {
+  run = loop i {
+    initial .inter = interner;
+    initial .syms: [int] = [];
+    while i < s.required.len;
+    c = s.required[i] else #outOfBounds -> #capNamed("");
+    (i2, sym) = interner_intern(inter, capability_display(c));
+    inter' = i2;
+    syms' = syms.push(sym.raw);
+  };
+  delta = fact_summary_empty() with { effects = s.effects, capability_grants = s1_sort_dedup_ints(run.syms) };
+  (run.inter, fact_summary_join(dst, delta))
+}
+
+/// Capability-grant policy governing which ambient capabilities a unit may reach.
+///
+/// ## Fields
+/// - [allowed]: Sorted allowed capabilities when `enforce == true`.
+/// - [enforce]: When `false`, summaries are computed without rejecting ungranted capabilities.
+/// - [unit_path]: Canonical dotted unit path for `grants = "...";` repairs.
+/// - [manifest]: Optional owning [PackageManifest].
+struct CapabilityPolicy {
+  allowed: [Capability],
+  enforce: bool,
+  unit_path: Utf8String,
+  manifest: PackageManifest | #none,
+}
+
+/// Non-enforcing policy computing quiescent summaries only.
+///
+/// ## Returns
+/// Non-enforcing [CapabilityPolicy].
+capability_policy_collect_only() -> CapabilityPolicy = CapabilityPolicy(
+  allowed: [],
+  enforce: false,
+  unit_path: "",
+  manifest: #none,
+);
+
+/// Enforcing policy permitting ONLY the explicitly listed [allowed] capabilities.
+///
+/// ## Params
+/// - [unit_path]: Canonical dotted unit path.
+/// - [allowed]: Allowed capability list.
+///
+/// ## Returns
+/// Enforcing [CapabilityPolicy].
+capability_policy_allow_only(
+  unit_path: Utf8String,
+  allowed: [Capability],
+) -> CapabilityPolicy = CapabilityPolicy(
+  allowed: sort_dedup_capabilities(allowed),
+  enforce: true,
+  unit_path:,
+  manifest: #none,
+);
+
+/// Enforcing policy derived directly from a parsed [PackageManifest] for [unit_path].
+///
+/// ## Params
+/// - [manifest]: Package manifest.
+/// - [unit_path]: Dotted unit path segments.
+///
+/// ## Returns
+/// Enforcing [CapabilityPolicy].
+capability_policy_from_manifest(
+  manifest: PackageManifest,
+  unit_path: [Utf8String],
+) -> CapabilityPolicy = CapabilityPolicy(
+  allowed: sort_dedup_capabilities(manifest_granted_for_unit(manifest, unit_path)),
+  enforce: true,
+  unit_path: s1_join_strs(unit_path, "."),
+  manifest:,
+);
+
+/// Returns `true` iff [cap] is permitted under [policy].
+///
+/// ## Params
+/// - [policy]: Active capability policy.
+/// - [cap]: Demanded capability.
+///
+/// ## Returns
+/// `true` when allowed.
+capability_policy_allows(policy: CapabilityPolicy, cap: Capability) -> bool = if !policy.enforce {
+  true
+} else {
+  loop i {
+    initial .hit = false;
+    while i < policy.allowed.len && !hit;
+    if capability_eq(policy.allowed[i] else #outOfBounds -> #capNamed(""), cap) {
+      hit' = true;
+    };
+  }.hit
+};
+
+/// Formats a canonical `grants = "...";` manifest line adding [cap] under [policy].
+///
+/// ## Params
+/// - [policy]: Active capability policy.
+/// - [cap]: Missing capability.
+///
+/// ## Returns
+/// Canonical `grants = "...";` repair line.
+capability_policy_suggest_grant_line(policy: CapabilityPolicy, cap: Capability) -> Utf8String {
+  target = if policy.unit_path.byte_len == 0 then "app" else policy.unit_path;
+  pm = match policy.manifest { #none -> manifest_default(), m -> m };
+  manifest_format_grant_addition(pm, target, cap)
+}
+
+/// Structured violation emitted when live code reaches an ungranted ambient capability.
+///
+/// ## Fields
+/// - [decl_name]: Enclosing declaration name.
+/// - [capability]: Ungranted capability demanded along a live path.
+/// - [call_chain]: Live call chain reaching the capability.
+/// - [span]: Source span of the capability-demanding construct.
+/// - [suggested_grant_line]: Canonical `grants = "...";` repair line.
+/// - [diag]: Formatted compiler diagnostic.
+struct CapabilityViolation {
+  decl_name: Utf8String,
+  capability: Capability,
+  call_chain: [Utf8String],
+  span: Span,
+  suggested_grant_line: Utf8String,
+  diag: DiagDoc,
+}
+
+/// Kind of forbidden `main` misuse (`design/03-06 §6.4`).
+///
+/// ## Variants
+/// - [#calledAsFunction]: Direct invocation `main(...)`.
+/// - [#usedAsValue]: Bare first-class value reference outside `main::args` / `main::files`.
+type MainMisuseKind = #calledAsFunction | #usedAsValue;
+
+/// Returns `true` when AST type [tid] names a structural port carrier passed as a parameter.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [tid]: AST type handle.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `true` for `MainArgs`, `Files`, `Socket`, `Stream`, `Process`, `Clock`, `Random`, `Store`, `Stdio`, `Env`.
+ast_type_is_port_param(ast: AstArena, tid: TypeId, interner: StringInterner) -> bool {
+  path: [SymId] = match arena_ty(ast, tid) { #name(p) -> p, #apply(a) -> a.path, _ -> [] };
+  if path.len == 0 { false } else {
+    last = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
+    match interner_resolve(interner, last) {
+      "MainArgs" -> true,
+      "Files" -> true,
+      "Socket" -> true,
+      "Stream" -> true,
+      "Process" -> true,
+      "Clock" -> true,
+      "Random" -> true,
+      "Store" -> true,
+      "Stdio" -> true,
+      "Env" -> true,
+      _ -> false,
+    }
+  }
+}
+
+/// Extracts string/atom/name text from expression [eid].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [eid]: Expression handle.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Unquoted text or `#none`.
+expr_arg_text(ast: AstArena, eid: ExprId, interner: StringInterner) -> Utf8String | #none = match arena_expr(
+  ast,
+  eid,
+) {
+  #string(s) -> match interner_resolve(interner, s) {
+    #none -> #none,
+    t -> if t.byte_len >= 2
+      && (t.byte_at(0) else #outOfBounds -> 0) == 34
+      && (t.byte_at(t.byte_len - 1) else #outOfBounds -> 0) == 34 { t.slice(1, t.len - 1) } else { t },
+  },
+  #atom(s) -> interner_resolve(interner, s),
+  #name(s) -> interner_resolve(interner, s),
+  _ -> #none,
+};
+
+/// Extracts text of the first argument in [args], if any.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [args]: Call argument list.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Text or `#none`.
+first_arg_text(ast: AstArena, args: [CallArg], interner: StringInterner) -> Utf8String | #none = if args.len
+  == 0 { #none } else {
+  a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  match a0.value { #none -> #none, v -> expr_arg_text(ast, v, interner) }
+};
+
+/// Extracts explicit capability demands from declaration annotations (`@foreign`, `@store`, `@grants`).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [annots]: Declaration annotations.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Collected `[(Capability, Span)]` list.
+collect_decl_annot_capabilities(ast: AstArena, annots: [Annot], interner: StringInterner) -> [(
+  Capability,
+  Span,
+)] = loop i {
+  initial .out: [(Capability, Span)] = [];
+  while i < annots.len;
+  def_an: Annot = Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+  an = annots[i] else #outOfBounds -> def_an;
+  nm = match interner_resolve(interner, an.name) { #none -> "", s -> s };
+  out' = if nm == "foreign" {
+    lib = match first_arg_text(ast, an.args, interner) { #none -> "c", s -> s };
+    out.push((#capForeign(lib), an.span))
+  } else if nm == "store" {
+    bk = match first_arg_text(ast, an.args, interner) { #none -> "default", s -> s };
+    out.push((#capStore(bk), an.span))
+  } else if nm == "grants" || nm == "capability" || nm == "cap" {
+    loop j {
+      initial .acc = out;
+      while j < an.args.len;
+      ag = an.args[j] else #outOfBounds -> CallArg(label: #none, value: #none, span: an.span);
+      acc' = match ag.value {
+        #none -> acc,
+        v -> match expr_arg_text(ast, v, interner) {
+          #none -> acc,
+          txt -> match capability_parse(txt) { #capOk(c) -> acc.push((c, an.span)), #capErr(_) -> acc },
+        },
+      };
+    }.acc
+  } else { out };
+}.out;

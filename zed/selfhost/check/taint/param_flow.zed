@@ -1,0 +1,284 @@
+//! Parameter-dependent callable/holder return flows, Form-2 block and `Expr::Loop` field collection,
+//! `ExprFlowVal` path projection, sink slot mapping, and collection HOF synthetic argument builders.
+//!
+//! Mirrors: crates/zed-check/src/taint/param_flow.rs
+
+import check.shared_s1.arr.{s1_contains_str, s1_int_to_str};
+
+import check.taint.lattice.{taint_lattice_format_set};
+
+import check.taint.lattice_a.{TaintLattice, TaintSet, taint_set_clean};
+
+import check.taint.param_flow_b.{step_loop_flow_stmt};
+
+import check.taint.param_mask.{ParamMask};
+
+import check.taint.sinks_a.{
+  TaintSinkRule,
+  TaintViolation,
+  e_taint_param_violation,
+  taint_sink_rule_demands_clean_slot,
+};
+
+import check.taint.transfer_a.{TaintVal, taint_val_effective, taint_val_join};
+
+import diag.model.{diag_error, diag_with_note, diag_with_secondary_label};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId};
+
+/// Iteratively collects state-field initializers/primed updates and returns from a `loop` body.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [body]: Loop body expression handle.
+///
+/// ## Returns
+/// `(fields, roots)` tuple.
+collect_loop_flow_fields(ast: AstArena, interner: StringInterner, body: ExprId) -> (
+  [(SymId, ExprId)],
+  [ExprId],
+) {
+  res = loop {
+    initial work: [ExprId] = [body];
+    initial .fields: [(SymId, ExprId)] = [];
+    initial .roots: [ExprId] = [];
+    while work.len > 0;
+    eid = work[work.len - 1] else #outOfBounds -> 0;
+    rest = work.slice(0, work.len - 1);
+    (nf, nr, nw) = match arena_expr(ast, eid) {
+      #block(blk) -> {
+        r0 = match blk.tail { #none -> roots, t -> roots.push(t) };
+        sub = loop i {
+          initial .f = fields;
+          initial .r = r0;
+          initial .w = rest;
+          while i < blk.stmts.len;
+          sid = blk.stmts[i] else #outOfBounds -> 0;
+          (f2, r2, w2) = step_loop_flow_stmt(ast, interner, sid, f, r, w);
+          f' = f2;
+          r' = r2;
+          w' = w2;
+        };
+        (sub.f, sub.r, sub.w)
+      },
+      #if(ix) -> {
+        w1 = rest.push(ix.then_branch);
+        w2 = match ix.else_branch { #none -> w1, el -> w1.push(el) };
+        (fields, roots, w2)
+      },
+      #match(mx) -> {
+        w1 = loop i {
+          initial .acc = rest;
+          while i < mx.arms.len;
+          a = mx.arms[i] else #outOfBounds -> MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+          acc' = acc.push(a.body);
+        }.acc;
+        (fields, roots, w1)
+      },
+      #else(ex) -> {
+        w1 = loop i {
+          initial .acc = rest.push(ex.expr);
+          while i < ex.arms.len;
+          a = ex.arms[i] else #outOfBounds -> ElseArm(pat: #none, body: 0, span: span_synthetic());
+          acc' = acc.push(a.body);
+        }.acc;
+        (fields, roots, w1)
+      },
+      #annotated(a) -> (fields, roots, rest.push(a.expr)),
+      #withFacet(wf) -> (fields, roots, rest.push(wf.base)),
+      #without(wo) -> (fields, roots, rest.push(wo.base)),
+      _ -> (fields, roots, rest),
+    };
+    fields' = nf;
+    roots' = nr;
+    work' = nw;
+  };
+  (res.fields, res.roots)
+}
+
+/// Builds a parameter-to-sink [TaintViolation].
+///
+/// ## Params
+/// - [callee_name]: Callee name.
+/// - [param_idx]: Parameter index.
+/// - [actual]: Actual argument taint.
+/// - [arg_span]: Argument span.
+/// - [param_span]: Parameter declaration span.
+/// - [lattice]: Active taint lattice.
+///
+/// ## Returns
+/// Populated [TaintViolation].
+make_param_sink_violation(
+  callee_name: Utf8String,
+  param_idx: int,
+  actual: TaintSet,
+  arg_span: Span,
+  param_span: Span,
+  lattice: TaintLattice,
+) -> TaintViolation {
+  actual_str = taint_lattice_format_set(lattice, actual);
+  diag = diag_with_note(
+    diag_with_secondary_label(
+      diag_error(
+        e_taint_param_violation(),
+        arg_span,
+        "call to `"
+          ++ callee_name
+          ++ "` parameter "
+          ++ s1_int_to_str(param_idx)
+          ++ " flows into a clean-only sink and expects `taint(#clean)`, but argument carries `taint("
+          ++ actual_str
+          ++ ")`",
+      ),
+      param_span,
+      "parameter reaches a clean-only sink inside this callee",
+    ),
+    "sanitize the argument through a `@sanitizer` function before passing it",
+  );
+  TaintViolation(
+    kind: #paramBound(callee_name, param_idx),
+    actual:,
+    expected_max: taint_set_clean(),
+    span: arg_span,
+    boundary_span: param_span,
+    diag:,
+  )
+}
+
+/// Maps sink-call argument labels to canonical slot indices for undeclared built-in/custom sinks.
+///
+/// ## Params
+/// - [rule]: Sink rule.
+/// - [interner]: String interner.
+/// - [labels]: Call argument label sequence.
+/// - [slot_offset]: Starting positional slot offset.
+///
+/// ## Returns
+/// Mapped slot index per argument.
+map_sink_call_arg_slots(
+  rule: TaintSinkRule,
+  interner: StringInterner,
+  labels: [SymId | #none],
+  slot_offset: int,
+) -> [int] {
+  pre = loop i {
+    initial .claimed: Set(int) = Set();
+    initial .seen_non_clean = false;
+    while i < labels.len;
+    lbl_opt = labels[i] else #outOfBounds -> #none;
+    (cl2, sn2) = match lbl_opt {
+      #none -> (claimed, seen_non_clean),
+      lsym -> {
+        lbl = match interner_resolve(interner, lsym) { #none -> "", s -> s };
+        if s1_contains_str(rule.clean_arg_labels, lbl) {
+          hit = loop j {
+            initial .found = -1;
+            while j < rule.clean_arg_slots.len && found < 0;
+            s = rule.clean_arg_slots[j] else #outOfBounds -> -1;
+            if s >= slot_offset && !claimed.contains(s) {
+              found' = s;
+            };
+          }.found;
+          if hit >= 0 then (claimed.insert(hit), seen_non_clean) else (claimed, true)
+        } else { (claimed, true) }
+      },
+    };
+    claimed' = cl2;
+    seen_non_clean' = sn2;
+  };
+  first_unclaimed = loop j {
+    initial .found = -1;
+    while j < rule.clean_arg_slots.len && found < 0;
+    s = rule.clean_arg_slots[j] else #outOfBounds -> -1;
+    if s >= slot_offset && !pre.claimed.contains(s) {
+      found' = s;
+    };
+  }.found;
+  loop pos {
+    initial next_pos = slot_offset;
+    initial .out: [int] = [];
+    while pos < labels.len;
+    lbl_opt = labels[pos] else #outOfBounds -> #none;
+    match lbl_opt {
+      #none -> {
+        np = loop {
+          initial .p = next_pos;
+          while pre.claimed.contains(p);
+          p' = p + 1;
+        }.p;
+        chosen = if pre.seen_non_clean
+          && first_unclaimed >= 0
+          && !taint_sink_rule_demands_clean_slot(rule, np) { first_unclaimed } else { np };
+        out' = out.push(chosen);
+        next_pos' = np + 1;
+      },
+      _ -> {
+        out' = out.push(pos + slot_offset);
+      },
+    };
+  }.out
+}
+
+/// Returns `true` iff call argument [arg] at [idx] in collection method [mname] is a callback position.
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [mname]: Collection method name.
+/// - [arg]: Call argument.
+/// - [idx]: Positional index.
+/// - [last_idx]: Index of last argument.
+///
+/// ## Returns
+/// `true` when [arg] is a callback slot.
+is_collection_cb_pos(
+  interner: StringInterner,
+  mname: Utf8String,
+  arg: CallArg,
+  idx: int,
+  last_idx: int,
+) -> bool = match arg.label {
+  #none -> if mname == "fold" || mname == "foldl" || mname == "foldr" || mname == "scan" {
+    idx == last_idx && idx > 0
+  } else { true },
+  lsym -> {
+    lbl = match interner_resolve(interner, lsym) { #none -> "", s -> s };
+    lbl != "init" && lbl != "initial" && lbl != "acc" && lbl != "seed" && lbl != "default"
+  },
+};
+
+/// Synthetic argument description recorded for `ParamFnCall` entries.
+///
+/// ## Fields
+/// - [label]: Optional argument label.
+/// - [param_mask]: Parameter dependencies.
+/// - [taint]: Direct taint set.
+struct ParamFnCallArg { label: SymId | #none, param_mask: ParamMask, taint: TaintSet }
+
+/// Builds synthetic [ParamFnCallArg] list for collection HOF [mname].
+///
+/// ## Params
+/// - [mname]: Collection HOF method name.
+/// - [recv_val]: Receiver taint value.
+/// - [extra_val]: Initial/extra argument taint value.
+///
+/// ## Returns
+/// Synthetic callback argument array.
+collection_hof_synth_args(mname: Utf8String, recv_val: TaintVal, extra_val: TaintVal) -> [ParamFnCallArg] {
+  elem = recv_val with { domain = taint_set_clean() };
+  mk = (v: TaintVal) -> ParamFnCallArg(label: #none, param_mask: v.param_mask, taint: taint_val_effective(v));
+  if mname == "fold" || mname == "foldl" || mname == "scan" {
+    [mk(extra_val), mk(elem), mk(elem)]
+  } else if mname == "foldr" {
+    joined = taint_val_join(elem, extra_val);
+    [mk(elem), mk(extra_val), mk(joined)]
+  } else { [mk(elem), mk(elem)] }
+}

@@ -1,0 +1,61 @@
+//! Built-in cast, rounding, math, quantization, UFCS method, infix, and user-callee transfer rules for
+//! `inexact` (`design/04-05 §3.1–§3.2`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/transfer_call.rs
+
+import check.inexact.lattice.{PrecisionTable};
+
+import check.inexact.transfer_a.{CallArgEval, TransferCtx, ValInfo, resolve_named_call_def};
+
+import check.inexact.transfer_call_a.{finalize_unsummarized_call, transfer_builtin_call, transfer_user_call};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Evaluates `lhs ~op~ rhs` infix calls via `typed.selected_calls` or unique function name.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [expr_id]: Infix call expression handle.
+/// - [op]: Infix symbol.
+/// - [lhs_id], [rhs_id]: Operand expression handles.
+/// - [lhs], [rhs]: Operand values.
+///
+/// ## Returns
+/// Pair `(updated_table, result_val)`.
+transfer_infix_call(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  expr_id: ExprId,
+  op: SymId,
+  lhs_id: ExprId,
+  rhs_id: ExprId,
+  lhs: ValInfo,
+  rhs: ValInfo,
+) -> (PrecisionTable, ValInfo) {
+  span = match arena_expr_span(ctx.ast, expr_id) { #none -> span_synthetic(), s -> s };
+  all_args = [
+    CallArgEval(label: #none, expr_id: lhs_id, val: lhs),
+    CallArgEval(label: #none, expr_id: rhs_id, val: rhs),
+  ];
+  user_hit = match resolve_named_call_def(ctx, expr_id, op) {
+    #none -> #none,
+    did -> match table.def_summaries.get(did.raw) { #notFound -> #none, sum -> (did, sum) },
+  };
+  match user_hit {
+    #none -> {
+      name = match interner_resolve(ctx.interner, op) { #none -> "", s -> s };
+      match transfer_builtin_call(ctx, table, name, span, all_args) {
+        #none -> finalize_unsummarized_call(ctx, table, expr_id, span, name, all_args),
+        pair -> pair,
+      }
+    },
+    pair -> transfer_user_call(ctx, table, expr_id, pair[0], span, pair[1], all_args),
+  }
+}

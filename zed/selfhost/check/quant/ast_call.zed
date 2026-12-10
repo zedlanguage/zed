@@ -1,0 +1,267 @@
+//! Operator, call, UFCS method, infix, and `quantize(rounding: #stochastic(seed:))` checking helpers for
+//! `quant` (`design/04-05 §6`).
+//!
+//! Mirrors: crates/zed-check/src/quant/ast_call.rs
+
+import check.quant.ast_call_a.{
+  FnQuantSig,
+  QArgEval,
+  QuantWalkCtx,
+  check_fused_matmul_args,
+  check_q_user_call,
+  check_storage_only_builtin_args,
+  quant_spec_of,
+  resolve_q_call_def,
+  resolve_q_named_def,
+};
+
+import check.quant.guard_a.{QuantCheckReport, check_quant_dequant, check_stochastic_rounding_seed};
+
+import check.quant.parse_expr_spec.{parse_quant_spec_expr};
+
+import check.quant.parse_ty.{QuantCarrierType};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.quant.spec.{QuantSpec};
+
+/// Checks `quantize(to:, rounding:)` call arguments including inline `Quant(...)` and `#stochastic(seed:)`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: AST interner.
+/// - [call_args]: Surface call arguments.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Pair `(updated_report, QuantCarrierType | #none)`.
+local check_quantize_call_args(
+  ast: AstArena,
+  interner: StringInterner,
+  call_args: [CallArg],
+  report: QuantCheckReport,
+) -> (QuantCheckReport, QuantCarrierType | #none) {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  res = loop i {
+    initial .r = report;
+    initial .tgt: QuantSpec | #none = #none;
+    while i < call_args.len;
+    arg = call_args[i] else #outOfBounds -> def_a;
+    lbl = match arg.label { #none -> "", s -> match interner_resolve(interner, s) { #none -> "", t -> t } };
+    (r_nxt, t_nxt) = match arg.value {
+      #none -> (r, tgt),
+      val_eid -> {
+        (r1, t1) = if lbl == "to" {
+          match arena_expr(ast, val_eid) {
+            #name(sym) -> (r, r.quant_aliases.get(sym.raw) else #notFound -> #none),
+            #call(c) -> match arena_expr(ast, c.callee) {
+              #name(csym) -> if match interner_resolve(interner, csym) { #none -> "", s -> s } == "Quant" {
+                match parse_quant_spec_expr(ast, interner, c.args, arg.span) {
+                  #ok(spec) -> (r, spec),
+                  #err(d) -> (r with { diagnostics = r.diagnostics.push(d) }, #none),
+                }
+              } else { (r, tgt) },
+              _ -> (r, tgt),
+            },
+            _ -> (r, tgt),
+          }
+        } else { (r, tgt) };
+        r2 = if lbl == "rounding" || lbl.byte_len == 0 {
+          match arena_expr(ast, val_eid) {
+            #atom(sym) -> if match interner_resolve(interner, sym) { #none -> "", s -> s } == "stochastic" {
+              match check_stochastic_rounding_seed(false, arg.span) {
+                #ok -> r1,
+                #err(d) -> r1 with { diagnostics = r1.diagnostics.push(d) },
+              }
+            } else { r1 },
+            #call(c) -> match arena_expr(ast, c.callee) {
+              #atom(sym) -> if match interner_resolve(interner, sym) { #none -> "", s -> s } == "stochastic" {
+                has_seed = loop j {
+                  initial .ok = false;
+                  while j < c.args.len && !ok;
+                  sa = c.args[j] else #outOfBounds -> def_a;
+                  sl = match sa.label { #none -> #none, ls -> interner_resolve(interner, ls) };
+                  ok' = match sl {
+                    "seed" -> true,
+                    #none -> match sa.value { #none -> false, _ -> true },
+                    _ -> false,
+                  };
+                }.ok;
+                match check_stochastic_rounding_seed(has_seed, arg.span) {
+                  #ok -> r1,
+                  #err(d) -> r1 with { diagnostics = r1.diagnostics.push(d) },
+                }
+              } else { r1 },
+              _ -> r1,
+            },
+            _ -> r1,
+          }
+        } else { r1 };
+        (r2, t1)
+      },
+    };
+    r' = r_nxt;
+    tgt' = t_nxt;
+  };
+  out_c: QuantCarrierType | #none = match res.tgt { #none -> #none, qs -> #quant(qs) };
+  (res.r, out_c)
+}
+
+/// Checks direct function call expressions for `quant`.
+///
+/// ## Params
+/// - [ctx]: Walk context.
+/// - [eid]: Call expression handle.
+/// - [callee]: Callee expression handle.
+/// - [args]: Evaluated arguments.
+/// - [span]: Call span.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Pair `(updated_report, QuantCarrierType | #none)`.
+check_q_call(
+  ctx: QuantWalkCtx,
+  eid: ExprId,
+  callee: ExprId,
+  args: [QArgEval],
+  span: Span,
+  report: QuantCheckReport,
+) -> (QuantCheckReport, QuantCarrierType | #none) {
+  sig_opt: FnQuantSig | #none = match resolve_q_call_def(ctx, eid, callee) {
+    #none -> #none,
+    did -> ctx.fn_sigs.get(did.raw) else #notFound -> #none,
+  };
+  match sig_opt {
+    #none -> match arena_expr(ctx.ast, callee) {
+      #name(s) -> {
+        cname = match interner_resolve(ctx.interner, s) { #none -> "", t -> t };
+        def_a = QArgEval(label: #none, carrier: #none);
+        if cname == "f32" || cname == "f16" || cname == "bf16" || cname == "f64" {
+          a0 = args[0] else #outOfBounds -> def_a;
+          r1 = match quant_spec_of(a0.carrier) {
+            #none -> report,
+            qs -> {
+              ra = report with { checked_quant_sites = report.checked_quant_sites + 1 };
+              match check_quant_dequant(qs, cname, span) {
+                #ok(_) -> ra,
+                #err(d) -> ra with { diagnostics = ra.diagnostics.push(d) },
+              }
+            },
+          };
+          (r1, #none)
+        } else if cname == "matmul" || cname == "dot" {
+          q0 = quant_spec_of((args[0] else #outOfBounds -> def_a).carrier);
+          q1 = quant_spec_of((args[1] else #outOfBounds -> def_a).carrier);
+          (check_fused_matmul_args(cname, q0, q1, span, report), #none)
+        } else if cname == "quantize" {
+          r1 = report with { checked_quant_sites = report.checked_quant_sites + 1 };
+          match arena_expr(ctx.ast, eid) {
+            #call(c) -> check_quantize_call_args(ctx.ast, ctx.interner, c.args, r1),
+            _ -> (r1, #none),
+          }
+        } else { (check_storage_only_builtin_args(cname, #none, args, span, report), #none) }
+      },
+      _ -> (report, #none),
+    },
+    sig -> check_q_user_call(sig, args, span, report),
+  }
+}
+
+/// Checks method calls (`matmul`, `dot`, `dequant`, `quantize`, user methods) for `quant`.
+///
+/// ## Params
+/// - [ctx]: Walk context.
+/// - [eid]: Method call handle.
+/// - [method]: Method symbol.
+/// - [recv]: Receiver carrier.
+/// - [args]: Evaluated arguments.
+/// - [span]: Call span.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Pair `(updated_report, QuantCarrierType | #none)`.
+check_q_method(
+  ctx: QuantWalkCtx,
+  eid: ExprId,
+  method: SymId,
+  recv: QuantCarrierType | #none,
+  args: [QArgEval],
+  span: Span,
+  report: QuantCheckReport,
+) -> (QuantCheckReport, QuantCarrierType | #none) {
+  sig_opt: FnQuantSig | #none = match resolve_q_named_def(ctx, eid, method) {
+    #none -> #none,
+    did -> ctx.fn_sigs.get(did.raw) else #notFound -> #none,
+  };
+  match sig_opt {
+    #none -> {
+      mname = match interner_resolve(ctx.interner, method) { #none -> "", s -> s };
+      def_a = QArgEval(label: #none, carrier: #none);
+      if mname == "matmul" || mname == "dot" {
+        q1 = quant_spec_of((args[0] else #outOfBounds -> def_a).carrier);
+        (check_fused_matmul_args(mname, quant_spec_of(recv), q1, span, report), #none)
+      } else if mname == "dequant" || mname == "dequantize" {
+        r1 = match quant_spec_of(recv) {
+          #none -> report,
+          qs -> {
+            _dq = check_quant_dequant(qs, "f32", span);
+            report with { checked_quant_sites = report.checked_quant_sites + 1 }
+          },
+        };
+        (r1, #none)
+      } else if mname == "quantize" {
+        r1 = report with { checked_quant_sites = report.checked_quant_sites + 1 };
+        match arena_expr(ctx.ast, eid) {
+          #methodCall(mc) -> check_quantize_call_args(ctx.ast, ctx.interner, mc.args, r1),
+          #mutMethodCall(mc) -> check_quantize_call_args(ctx.ast, ctx.interner, mc.args, r1),
+          _ -> (r1, #none),
+        }
+      } else { (check_storage_only_builtin_args(mname, recv, args, span, report), #none) }
+    },
+    sig -> check_q_user_call(sig, [QArgEval(label: #none, carrier: recv)].concat(args), span, report),
+  }
+}
+
+/// Checks infix calls `lhs ~op~ rhs` for `quant`.
+///
+/// ## Params
+/// - [ctx]: Walk context.
+/// - [eid]: Infix call handle.
+/// - [op]: Operator symbol.
+/// - [lhs], [rhs]: Evaluated operands.
+/// - [span]: Call span.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Pair `(updated_report, QuantCarrierType | #none)`.
+check_q_infix(
+  ctx: QuantWalkCtx,
+  eid: ExprId,
+  op: SymId,
+  lhs: QuantCarrierType | #none,
+  rhs: QuantCarrierType | #none,
+  span: Span,
+  report: QuantCheckReport,
+) -> (QuantCheckReport, QuantCarrierType | #none) {
+  sig_opt: FnQuantSig | #none = match resolve_q_named_def(ctx, eid, op) {
+    #none -> #none,
+    did -> ctx.fn_sigs.get(did.raw) else #notFound -> #none,
+  };
+  match sig_opt {
+    #none -> (report, #none),
+    sig -> check_q_user_call(
+      sig,
+      [QArgEval(label: #none, carrier: lhs), QArgEval(label: #none, carrier: rhs)],
+      span,
+      report,
+    ),
+  }
+}

@@ -1,0 +1,120 @@
+//! Dependent tensor shape checking (`[T; d1, ..., dk]`), affine size unification, per-level
+//! compile-time-finite unit maps, and linear-algebra operator shape/unit rules (`R6-02a/tensor-shape`,
+//! `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/tensor.rs
+
+import check.tensor.ast_bridge as tab;
+
+import check.tensor.lower_a as tlow_a;
+
+import check.tensor.ops as tops;
+
+import check.tensor.ops_a as tops_a;
+
+import check.tensor.units_a as tunits_a;
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc};
+
+import domains.shapes.unify.{ShapeUnifier};
+
+import domains.units.ext_intern.{StringInterner};
+
+import span.types.{Span};
+
+/// Re-exported size-variable scope (`tlow_a.SizeVarScope`).
+type SizeVarScope = tlow_a.SizeVarScope;
+
+/// Re-exported lowered tensor type (`tlow_a.LoweredTensorType`).
+type LoweredTensorType = tlow_a.LoweredTensorType;
+
+/// Re-exported tensor scalar carrier (`tunits_a.TensorCarrier`).
+type TensorCarrier = tunits_a.TensorCarrier;
+
+/// Re-exported per-level finite unit map (`tunits_a.LevelUnitMap`).
+type LevelUnitMap = tunits_a.LevelUnitMap;
+
+/// Re-exported unit-bearing tensor type (`tunits_a.TensorType`).
+type TensorType = tunits_a.TensorType;
+
+/// Re-exported entrywise op (`tops_a.EntrywiseOp`).
+type EntrywiseOp = tops_a.EntrywiseOp;
+
+/// Re-exported scalar scale op (`tops_a.ScalarScaleOp`).
+type ScalarScaleOp = tops_a.ScalarScaleOp;
+
+/// Re-exported AST tensor check report (`tab.AstTensorCheckReport`).
+type AstTensorCheckReport = tab.AstTensorCheckReport;
+
+/// Facade entry checking tensor contraction `matmul(lhs, rhs)` (`§8.4`).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left tensor type.
+/// - [rhs]: Right tensor type.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, TensorType))` or `#err(DiagDoc)`.
+tensor_check_matmul(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, TensorType)) | #err(DiagDoc) = tops_a.check_tensor_matmul(
+  unifier,
+  env,
+  lhs,
+  rhs,
+  interner,
+  span,
+);
+
+/// Facade entry checking `inv(a)` on a $2m$-level square operator (`§8.4`).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [a]: Square operator tensor type.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, TensorType))` or `#err(DiagDoc)`.
+tensor_check_inv(unifier: ShapeUnifier, env: UnitCheckEnv, a: TensorType, span: Span) -> #ok(
+  (ShapeUnifier, TensorType),
+)
+  | #err(DiagDoc) = tops.check_tensor_inv(unifier, env, a, span);
+
+/// Facade entry checking `cross(lhs, rhs)` in Hurwitz dimensions 3 and 7 (`§8.4`).
+///
+/// ## Params
+/// - [unifier]: Shape unifier.
+/// - [env]: Unit checking environment.
+/// - [lhs]: Left vector tensor type.
+/// - [rhs]: Right vector tensor type.
+/// - [interner]: Domains interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ShapeUnifier, TensorType))` or `#err(DiagDoc)`.
+tensor_check_cross(
+  unifier: ShapeUnifier,
+  env: UnitCheckEnv,
+  lhs: TensorType,
+  rhs: TensorType,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((ShapeUnifier, TensorType)) | #err(DiagDoc) = tops.check_tensor_cross(
+  unifier,
+  env,
+  lhs,
+  rhs,
+  interner,
+  span,
+);

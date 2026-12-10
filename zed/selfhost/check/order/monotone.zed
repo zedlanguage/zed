@@ -1,0 +1,162 @@
+//! Iterative monotonicity classification over `domains.injective` algebraic [KeyExpr] and
+//! [InjectivityWitness] values (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/order/monotone.rs
+
+import check.order.mono_alg.{Monotonicity, monotonicity_compose, monotonicity_is_monotone};
+
+import check.order.monotone_a.{
+  MonoStep,
+  classify_int_linear_terms,
+  classify_int_pow_monotonicity,
+  classify_int_slope,
+  classify_piecewise_monotonicity,
+  classify_rat_linear_terms,
+  classify_rat_slope,
+};
+
+import domains.injective.types.{InjectivityWitness, KeyDomain, KeyExpr};
+
+/// Iteratively classifies monotonicity of [root] over [domain].
+///
+/// ## Params
+/// - [root]: Algebraic key expression.
+/// - [domain]: Coordinate domain.
+///
+/// ## Returns
+/// [Monotonicity].
+local classify_key_expr_iter(root: KeyExpr, domain: KeyDomain) -> Monotonicity {
+  is_int_dom = match domain { #intDom(_) -> true, _ -> false };
+  is_num_dom = match domain { #intDom(_) -> true, #ratDom(_) -> true, _ -> false };
+  run = loop {
+    initial work: [MonoStep] = [#eval(root)];
+    initial .vals: [Monotonicity] = [];
+    while work.len > 0;
+    step = work[work.len - 1] else #outOfBounds -> #composeOuter(#nonMonotone);
+    rest = work.slice(0, work.len - 1);
+    match step {
+      #composeOuter(outer) -> {
+        empty_ms: [Monotonicity] = [];
+        inner = if vals.len > 0 then (vals[vals.len - 1] else #outOfBounds -> #nonMonotone) else #nonMonotone;
+        vp = if vals.len > 0 then vals.slice(0, vals.len - 1) else empty_ms;
+        vals' = vp.push(monotonicity_compose(outer, inner));
+        work' = rest;
+      },
+      #eval(expr) -> match expr {
+        #coord(c) -> {
+          vals' = vals.push(if c == 0 then #strictIncreasing else #nonMonotone);
+          work' = rest;
+        },
+        #constInt(_) -> {
+          vals' = vals.push(#constant);
+          work' = rest;
+        },
+        #constRat(_) -> {
+          vals' = vals.push(#constant);
+          work' = rest;
+        },
+        #constTag(_) -> {
+          vals' = vals.push(#constant);
+          work' = rest;
+        },
+        #intLinear(terms, _) -> {
+          vals' = vals.push(if is_int_dom then classify_int_linear_terms(terms) else #nonMonotone);
+          work' = rest;
+        },
+        #ratLinear(terms, _) -> {
+          vals' = vals.push(if is_num_dom then classify_rat_linear_terms(terms) else #nonMonotone);
+          work' = rest;
+        },
+        #intPow(coord, exp) -> {
+          vals' = vals.push(if coord == 0 then classify_int_pow_monotonicity(exp, domain) else #nonMonotone);
+          work' = rest;
+        },
+        #tag(_, inner) -> {
+          work' = rest.push(#eval(inner));
+        },
+        #divExpr(inner, divisor) -> if divisor > 0 && is_int_dom {
+          work' = rest.push(#composeOuter(#weakIncreasing)).push(#eval(inner));
+        } else {
+          vals' = vals.push(#nonMonotone);
+          work' = rest;
+        },
+        #piecewise(coord, branches) -> {
+          vals' = vals.push(
+            if coord == 0 then classify_piecewise_monotonicity(branches, domain) else #nonMonotone,
+          );
+          work' = rest;
+        },
+        _ -> {
+          vals' = vals.push(#nonMonotone);
+          work' = rest;
+        },
+      },
+    };
+  };
+  if run.vals.len > 0 then (run.vals[run.vals.len - 1] else #outOfBounds -> #nonMonotone) else #nonMonotone
+}
+
+/// Classifies global monotonicity directly from a verified [InjectivityWitness].
+///
+/// ## Params
+/// - [witness]: Proven injectivity witness.
+/// - [domain]: Coordinate domain.
+///
+/// ## Returns
+/// [Monotonicity].
+classify_witness_monotonicity(witness: InjectivityWitness, domain: KeyDomain) -> Monotonicity {
+  is_int_dom = match domain { #intDom(_) -> true, _ -> false };
+  is_num_dom = match domain { #intDom(_) -> true, #ratDom(_) -> true, _ -> false };
+  loop {
+    initial cur = witness;
+    initial .res: Monotonicity = #nonMonotone;
+    initial done = false;
+    while !done;
+    match cur.detail {
+      #dIdentity -> {
+        res' = #strictIncreasing;
+        done' = true;
+      },
+      #dMonotoneIntAffine(slope, _) -> {
+        res' = if is_int_dom then classify_int_slope(slope) else #nonMonotone;
+        done' = true;
+      },
+      #dMonotoneRatAffine(slope, _) -> {
+        res' = if is_num_dom then classify_rat_slope(slope) else #nonMonotone;
+        done' = true;
+      },
+      #dMonotonePower(exp) -> {
+        res' = classify_int_pow_monotonicity(exp, domain);
+        done' = true;
+      },
+      #dTagged(_) -> if cur.sub_witnesses.len > 0 {
+        cur' = cur.sub_witnesses[0] else #outOfBounds -> cur;
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.res
+}
+
+/// Classifies global monotonicity of [expr] over [domain], cross-checked against optional [witness].
+///
+/// ## Params
+/// - [expr]: Algebraic key expression.
+/// - [domain]: Coordinate domain.
+/// - [witness]: Optional verified injectivity witness.
+///
+/// ## Returns
+/// [Monotonicity].
+classify_key_expr_monotonicity(
+  expr: KeyExpr,
+  domain: KeyDomain,
+  witness: InjectivityWitness | #none,
+) -> Monotonicity {
+  direct = classify_key_expr_iter(expr, domain);
+  if monotonicity_is_monotone(direct) { direct } else {
+    match witness { #none -> #nonMonotone, w -> classify_witness_monotonicity(w, domain) }
+  }
+}

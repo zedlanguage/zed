@@ -1,0 +1,463 @@
+//! Built-in cast, rounding, math, quantization, UFCS method, infix, and user-callee transfer rules for
+//! `inexact` (`design/04-05 §3.1–§3.2`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/transfer_call.rs
+
+import check.inexact.ast_parse.{expr_float_kind, expr_int_interval};
+
+import domains.units.parse_num_utf8.{str_ends_with, str_starts_with};
+
+import check.inexact.ast_parse_a.{expr_exact_const_rat};
+
+import check.inexact.diag.{diag_precision_leak, diag_precision_non_removable};
+
+import check.inexact.lattice.{
+  PrecisionSummary,
+  PrecisionTable,
+  is_int_cast_proved_exact,
+  is_rat_cast_proved_exact,
+  is_rounding_fn_name,
+  is_unary_or_minmax_exact,
+  is_widening_float_cast,
+  parse_decimal_rat_exact,
+};
+
+import check.inexact.lattice_a.{
+  PrecisionOriginKind,
+  origin_arena_push_site,
+  precision_is_inexact,
+  precision_le,
+};
+
+import check.inexact.transfer_a.{
+  CallArgEval,
+  TransferCtx,
+  ValInfo,
+  check_map_key_warning,
+  join_all_call_args,
+  map_args_to_param_slots,
+  raise_to_ieee,
+  resolve_call_def,
+  resolve_named_call_def,
+  val_info_exact,
+  val_info_join,
+};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.float_domain.{FloatKind};
+
+/// Marks [val] as `#quantized` with origin category [kind].
+///
+/// ## Params
+/// - [val]: Current value info.
+/// - [table]: Precision table.
+/// - [kind]: `#quantizedOp` or `#dequantize`.
+/// - [span]: Site span.
+/// - [detail]: Function/method name.
+///
+/// ## Returns
+/// Pair `(updated_table, updated_val)`.
+local mark_quantized(
+  val: ValInfo,
+  table: PrecisionTable,
+  kind: PrecisionOriginKind,
+  span: Span,
+  detail: Utf8String,
+) -> (PrecisionTable, ValInfo) {
+  (origs, oid) = origin_arena_push_site(table.origins, kind, span, #quantized, detail, val.origin);
+  (
+    table with { origins = origs },
+    val with { level = #quantized, origin = oid, rounded_from_inexact = false },
+  )
+}
+
+/// Returns `true` iff [name] is a rounding elementary/transcendental math function.
+///
+/// ## Params
+/// - [name]: Function name.
+///
+/// ## Returns
+/// `true` when rounding math primitive.
+local is_rounding_math_fn(name: Utf8String) -> bool = match name {
+  "sqrt" -> true,
+  "fma" -> true,
+  "exp" -> true,
+  "exp2" -> true,
+  "log" -> true,
+  "log2" -> true,
+  "log10" -> true,
+  "sin" -> true,
+  "cos" -> true,
+  "tan" -> true,
+  "asin" -> true,
+  "acos" -> true,
+  "atan" -> true,
+  "atan2" -> true,
+  "sinh" -> true,
+  "cosh" -> true,
+  "tanh" -> true,
+  "log1p" -> true,
+  "expm1" -> true,
+  "hypot" -> true,
+  "rsqrt" -> true,
+  "pow" -> true,
+  _ -> false,
+};
+
+/// Returns `true` when float cast `src_eid -> dst` is statically proved exact (`§3.1.2`).
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [dst]: Target float kind.
+/// - [src_eid]: Source expression handle.
+///
+/// ## Returns
+/// `true` iff exact.
+local is_float_cast_proved_exact(ctx: TransferCtx, dst: FloatKind, src_eid: ExprId) -> bool {
+  match expr_float_kind(ctx.ast, ctx.typed, src_eid, ctx.interner) {
+    #none -> match expr_int_interval(ctx.ast, ctx.typed, src_eid, ctx.interner) {
+      #none -> match expr_exact_const_rat(ctx.ast, src_eid, ctx.interner) {
+        #none -> match arena_expr(ctx.ast, src_eid) {
+          #string(sym) -> {
+            raw = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+            stripped = if raw.byte_len >= 2 && str_starts_with(raw, "\"") && str_ends_with(raw, "\"") {
+              raw.slice(1, raw.byte_len - 1)
+            } else { raw };
+            match parse_decimal_rat_exact(stripped) { #none -> false, r -> is_rat_cast_proved_exact(r, dst) }
+          },
+          _ -> false,
+        },
+        r -> is_rat_cast_proved_exact(r, dst),
+      },
+      iv -> is_int_cast_proved_exact(iv, dst),
+    },
+    src_k -> is_widening_float_cast(src_k, dst),
+  }
+}
+
+/// Evaluates float cast `f64(x)` / `f32(x)` / `f16(x)` / `bf16(x)`.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [dst]: Target float kind.
+/// - [cast_name]: Cast name.
+/// - [span]: Call span.
+/// - [args]: Evaluated call arguments.
+///
+/// ## Returns
+/// Pair `(updated_table, result_val)`.
+local transfer_float_cast(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  dst: FloatKind,
+  cast_name: Utf8String,
+  span: Span,
+  args: [CallArgEval],
+) -> (PrecisionTable, ValInfo) {
+  def_a = CallArgEval(label: #none, expr_id: #none, val: val_info_exact(true));
+  a0 = args[0] else #outOfBounds -> def_a;
+  out0 = a0.val with { is_float = true, rounded_from_inexact = false };
+  if match out0.level { #quantized -> true, _ -> false } {
+    (origs, oid) = origin_arena_push_site(
+      table.origins,
+      #dequantize,
+      span,
+      #quantized,
+      cast_name,
+      out0.origin,
+    );
+    (table with { origins = origs }, out0 with { origin = oid })
+  } else {
+    match a0.expr_id {
+      #none -> (table, out0),
+      src_eid -> if is_float_cast_proved_exact(ctx, dst, src_eid) { (table, out0) } else {
+        kind: PrecisionOriginKind = match arena_expr(ctx.ast, src_eid) {
+          #string(_) -> #floatStringParse,
+          _ -> #narrowingCast,
+        };
+        raise_to_ieee(out0, table, kind, span, cast_name)
+      },
+    }
+  }
+}
+
+/// Evaluates a recognized built-in function call (`rat`, `int`, `f64`..`bf16`, rounding, math, quant).
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [name]: Callee name.
+/// - [span]: Call span.
+/// - [args]: Evaluated call arguments.
+///
+/// ## Returns
+/// `(PrecisionTable, ValInfo) | #none`.
+transfer_builtin_call(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  name: Utf8String,
+  span: Span,
+  args: [CallArgEval],
+) -> (PrecisionTable, ValInfo) | #none = if name == "Utf8String" || name == "show" {
+  (table, val_info_exact(false))
+} else if name == "without_inexact" || name == "without_precision" {
+  t1 = if ctx.emit_diags {
+    facet = if name == "without_inexact" then "inexact" else "precision";
+    table with {
+      error_count = table.error_count + 1,
+      diagnostics = table.diagnostics.push(diag_precision_non_removable(span, facet)),
+    }
+  } else { table };
+  join_all_call_args(args, t1)
+} else if name == "rat" || name == "int" {
+  (t1, j) = join_all_call_args(args, table);
+  (t1, j with { is_float = false, rounded_from_inexact = false })
+} else if name == "f64" || name == "f32" || name == "f16" || name == "bf16" {
+  dst: FloatKind = if name == "f64" { #f64 } else if name == "f32" { #f32 } else if name == "f16" {
+    #f16
+  } else { #bf16 };
+  transfer_float_cast(ctx, table, dst, name, span, args)
+} else if name == "dequant" || name == "dequantize" || name == "quantize" {
+  (t1, j) = join_all_call_args(args, table);
+  is_deq = name != "quantize";
+  (t2, q) = mark_quantized(j, t1, if is_deq then #dequantize else #quantizedOp, span, name);
+  (t2, if is_deq then q with { is_float = true } else q)
+} else if name == "Map" || name == "Set" {
+  def_a = CallArgEval(label: #none, expr_id: #none, val: val_info_exact(false));
+  t1 = loop i {
+    initial .t = table;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    t' = check_map_key_warning(ctx, t, a.val, span);
+  }.t;
+  (t1, val_info_exact(false))
+} else if is_unary_or_minmax_exact(name) { join_all_call_args(args, table) } else if is_rounding_fn_name(
+  name,
+) {
+  (t1, j) = join_all_call_args(args, table);
+  (t1, j with { rounded_from_inexact = precision_is_inexact(j.level), is_float = false })
+} else if is_rounding_math_fn(name) {
+  (t1, j) = join_all_call_args(args, table);
+  raise_to_ieee(j with { is_float = true, rounded_from_inexact = false }, t1, #roundingOp, span, name)
+} else { #none };
+
+/// Finalizes an unsummarized call by joining args and raising float returns to `#ieee`.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [expr_id]: Call expression handle.
+/// - [span]: Call span.
+/// - [detail]: Callee detail text.
+/// - [args]: Evaluated arguments.
+///
+/// ## Returns
+/// Pair `(updated_table, result_val)`.
+finalize_unsummarized_call(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  expr_id: ExprId,
+  span: Span,
+  detail: Utf8String,
+  args: [CallArgEval],
+) -> (PrecisionTable, ValInfo) {
+  (t1, j) = join_all_call_args(args, table);
+  match expr_float_kind(ctx.ast, ctx.typed, expr_id, ctx.interner) {
+    #none -> (t1, j),
+    _ -> raise_to_ieee(
+      j with { is_float = true, rounded_from_inexact = false },
+      t1,
+      #callReturn,
+      span,
+      detail,
+    ),
+  }
+}
+
+/// Checks parameter upper-bound constraints and applies summary propagation for a user call.
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [expr_id]: Call expression handle.
+/// - [def_id]: Callee `DefId`.
+/// - [span]: Call span.
+/// - [sum]: Callee `PrecisionSummary`.
+/// - [args]: Evaluated arguments.
+///
+/// ## Returns
+/// Pair `(updated_table, result_val)`.
+transfer_user_call(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  expr_id: ExprId,
+  def_id: DefId,
+  span: Span,
+  sum: PrecisionSummary,
+  args: [CallArgEval],
+) -> (PrecisionTable, ValInfo) {
+  def_a = CallArgEval(label: #none, expr_id: #none, val: val_info_exact(false));
+  labels = loop i {
+    initial .ls: [SymId | #none] = [];
+    while i < args.len;
+    ls' = ls.push((args[i] else #outOfBounds -> def_a).label);
+  }.ls;
+  slots = map_args_to_param_slots(sum.param_names, labels);
+  callee_nm = match ctx.resolved.def_names.get(def_id.raw) {
+    #notFound -> "callee",
+    sym -> match interner_resolve(ctx.interner, sym) { #none -> "callee", s -> s },
+  };
+  t1 = if ctx.emit_diags {
+    loop i {
+      initial .t = table;
+      while i < args.len;
+      a = args[i] else #outOfBounds -> def_a;
+      s_opt = slots[i] else #outOfBounds -> #none;
+      t' = match s_opt {
+        #none -> t,
+        slot -> match sum.param_constraints[slot] else #outOfBounds -> #none {
+          #none -> t,
+          req -> if !precision_le(a.val.level, req) {
+            pdesc = match sum.param_names[slot] else #outOfBounds -> #none {
+              #none -> "parameter " ++ s1_int_to_str(slot) ++ " of `" ++ callee_nm ++ "`",
+              ps -> match interner_resolve(ctx.interner, ps) {
+                #none -> "parameter " ++ s1_int_to_str(slot) ++ " of `" ++ callee_nm ++ "`",
+                pn -> "parameter `" ++ pn ++ "` of `" ++ callee_nm ++ "`",
+              },
+            };
+            doc = diag_precision_leak(span, pdesc, a.val.level, req, t.origins, a.val.origin);
+            t with { error_count = t.error_count + 1, diagnostics = t.diagnostics.push(doc) }
+          } else { t },
+        },
+      };
+    }.t
+  } else { table };
+  ret_is_f = sum.returns_float
+    || match expr_float_kind(ctx.ast, ctx.typed, expr_id, ctx.interner) { #none -> false, _ -> true };
+  out0 = ValInfo(
+    level: sum.return_level,
+    origin: sum.return_origin,
+    rounded_from_inexact: false,
+    is_float: ret_is_f,
+    param_mask: 0,
+  );
+  res = loop i {
+    initial .t = t1;
+    initial .acc = out0;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    s_opt = slots[i] else #outOfBounds -> #none;
+    prop = match s_opt { #none -> false, slot -> sum.propagates_param[slot] else #outOfBounds -> false };
+    if prop {
+      (t2, v2) = val_info_join(acc, a.val, t);
+      t' = t2;
+      acc' = v2;
+    };
+  };
+  (res.t, res.acc)
+}
+
+/// Evaluates direct function calls (user callees including overloads, plus built-ins).
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [expr_id]: Call expression handle.
+/// - [callee_id]: Callee expression handle.
+/// - [args]: Evaluated call arguments.
+///
+/// ## Returns
+/// Pair `(updated_table, result_val)`.
+transfer_call(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  expr_id: ExprId,
+  callee_id: ExprId,
+  args: [CallArgEval],
+) -> (PrecisionTable, ValInfo) {
+  span = match arena_expr_span(ctx.ast, expr_id) { #none -> span_synthetic(), s -> s };
+  user_hit = match resolve_call_def(ctx, expr_id, callee_id) {
+    #none -> #none,
+    did -> match table.def_summaries.get(did.raw) { #notFound -> #none, sum -> (did, sum) },
+  };
+  match user_hit {
+    #none -> {
+      cname = match arena_expr(ctx.ast, callee_id) {
+        #name(s) -> match interner_resolve(ctx.interner, s) { #none -> "", t -> t },
+        _ -> "",
+      };
+      if cname.byte_len > 0 {
+        match transfer_builtin_call(ctx, table, cname, span, args) {
+          #none -> finalize_unsummarized_call(ctx, table, expr_id, span, cname, args),
+          pair -> pair,
+        }
+      } else { finalize_unsummarized_call(ctx, table, expr_id, span, "call", args) }
+    },
+    pair -> transfer_user_call(ctx, table, expr_id, pair[0], span, pair[1], args),
+  }
+}
+
+/// Evaluates UFCS / `Decl::Method` / mutating method calls (`quantize`, `dequant`, `insert`, user methods).
+///
+/// ## Params
+/// - [ctx]: Transfer context.
+/// - [table]: Precision table.
+/// - [expr_id]: Call expression handle.
+/// - [method]: Method symbol.
+/// - [recv_id]: Receiver expression handle.
+/// - [recv]: Receiver evaluated value.
+/// - [args]: Method arguments.
+///
+/// ## Returns
+/// Pair `(updated_table, result_val)`.
+transfer_method_call(
+  ctx: TransferCtx,
+  table: PrecisionTable,
+  expr_id: ExprId,
+  method: SymId,
+  recv_id: ExprId,
+  recv: ValInfo,
+  args: [CallArgEval],
+) -> (PrecisionTable, ValInfo) {
+  span = match arena_expr_span(ctx.ast, expr_id) { #none -> span_synthetic(), s -> s };
+  mname = match interner_resolve(ctx.interner, method) { #none -> "", s -> s };
+  t0 = if (mname == "insert" || mname == "get" || mname == "contains" || mname == "remove") && args.len > 0 {
+    def_a = CallArgEval(label: #none, expr_id: #none, val: val_info_exact(false));
+    k = args[0] else #outOfBounds -> def_a;
+    check_map_key_warning(ctx, table, k.val, span)
+  } else { table };
+  all_args = [CallArgEval(label: #none, expr_id: recv_id, val: recv)].concat(args);
+  user_hit = match resolve_named_call_def(ctx, expr_id, method) {
+    #none -> #none,
+    did -> match t0.def_summaries.get(did.raw) { #notFound -> #none, sum -> (did, sum) },
+  };
+  match user_hit {
+    #none -> if mname == "quantize" || mname == "qmatmul" {
+      (t1, j) = join_all_call_args(all_args, t0);
+      mark_quantized(j, t1, #quantizedOp, span, mname)
+    } else if mname == "dequant" || mname == "dequantize" {
+      (t1, q) = mark_quantized(recv, t0, #dequantize, span, mname);
+      (t1, q with { is_float = true })
+    } else if mname == "insert" || mname == "get" || mname == "contains" || mname == "remove" {
+      join_all_call_args(all_args, t0)
+    } else {
+      match transfer_builtin_call(ctx, t0, mname, span, all_args) {
+        #none -> finalize_unsummarized_call(ctx, t0, expr_id, span, mname, all_args),
+        pair -> pair,
+      }
+    },
+    pair -> transfer_user_call(ctx, t0, expr_id, pair[0], span, pair[1], all_args),
+  }
+}

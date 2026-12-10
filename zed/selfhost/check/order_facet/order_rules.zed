@@ -1,0 +1,163 @@
+//! Ordering-preservation level facet (`order(...)`) typing, join-conflict rejection, `without order(...)`
+//! validation, and equality-invariance rules (`design/04-04 §2.1, §2.3.5, §5`).
+//!
+//! Mirrors: crates/zed-check/src/order_facet/order_rules.rs
+
+import check.order_facet.order_rules_a.{OrderLevelFacet, e_order_facet_arg_invalid, parse_order_facet_args};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_count,
+  arena_expr,
+  arena_expr_count,
+  arena_expr_span,
+  arena_ty,
+  arena_type_count,
+};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{TypeId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+/// Audits every `with order(...)` type/value facet and `@order(...)` annotation in [ast].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [interner]: String interner.
+/// - [diags]: Accumulated diagnostics.
+///
+/// ## Returns
+/// Extended diagnostics list.
+validate_order_facet_args(ast: AstArena, interner: StringInterner, diags: [DiagDoc]) -> [DiagDoc] {
+  msg = "invalid `order(...)` facet argument: expected `#asc`, `#desc`, `#strictAsc`, `#strictDesc`,"
+    ++ " `#keypath`, `#wave`, `#arrival`, `#unordered`, `#insertion`, `#declared`, or a named order string"
+    ++ " (`design/04-04 §5`)";
+  def_tf: TypeFacet = TypeFacet(facet: SymId(raw: 0), args: [], span: span_synthetic());
+  def_an: Annot = Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+  empty_tfs: [TypeFacet] = [];
+  d1 = loop raw {
+    initial .ds = diags;
+    while raw < arena_type_count(ast);
+    facets = match arena_type_facets(ast, raw) { #none -> empty_tfs, fs -> fs };
+    ds' = loop j {
+      initial .acc = ds;
+      while j < facets.len;
+      f = facets[j] else #outOfBounds -> def_tf;
+      nm = match interner_resolve(interner, f.facet) { #none -> "", s -> s };
+      if nm == "order" && f.args.len > 0 {
+        acc' = match parse_order_facet_args(ast, f.args, interner) {
+          #none -> acc.push(diag_error(e_order_facet_arg_invalid(), f.span, msg)),
+          _ -> acc,
+        };
+      };
+    }.acc;
+  }.ds;
+  d2 = loop raw {
+    initial .ds = d1;
+    while raw < arena_expr_count(ast);
+    ds' = match arena_expr(ast, raw) {
+      #withFacet(wf) -> {
+        nm = match interner_resolve(interner, wf.facet) { #none -> "", s -> s };
+        if nm == "order" && wf.args.len > 0 {
+          esp = match arena_expr_span(ast, raw) { #none -> span_synthetic(), s -> s };
+          match parse_order_facet_args(ast, wf.args, interner) {
+            #none -> ds.push(diag_error(e_order_facet_arg_invalid(), esp, msg)),
+            _ -> ds,
+          }
+        } else { ds }
+      },
+      _ -> ds,
+    };
+  }.ds;
+  loop raw {
+    initial .ds = d2;
+    while raw < arena_decl_count(ast);
+    ds' = match arena_decl(ast, raw) {
+      #annotated(a) -> loop j {
+        initial .acc = ds;
+        while j < a.annots.len;
+        an = a.annots[j] else #outOfBounds -> def_an;
+        nm = match interner_resolve(interner, an.name) { #none -> "", s -> s };
+        if nm == "order" && an.args.len > 0 {
+          acc' = match parse_order_facet_args(ast, an.args, interner) {
+            #none -> acc.push(diag_error(e_order_facet_arg_invalid(), an.span, msg)),
+            _ -> acc,
+          };
+        };
+      }.acc,
+      _ -> ds,
+    };
+  }.ds
+}
+
+/// Iteratively extracts an explicit `with order(...)` facet from AST type [root].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [root]: Type handle.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Extracted [OrderLevelFacet] (`#unordered` when absent).
+extract_ast_type_order(ast: AstArena, root: TypeId, interner: StringInterner) -> OrderLevelFacet {
+  res = loop {
+    initial stack: [TypeId] = [root];
+    initial .found: OrderLevelFacet | #none = #none;
+    while stack.len > 0 && match found { #none -> true, _ -> false };
+    tid = stack[stack.len - 1] else #outOfBounds -> 0;
+    rest = stack.slice(0, stack.len - 1);
+    facets = arena_type_facets(ast, tid);
+    hit = loop i {
+      initial .h: OrderLevelFacet | #none = #none;
+      while i < facets.len && match h { #none -> true, _ -> false };
+      f = facets[i] else #outOfBounds -> TypeFacet(facet: SymId(raw: 0), args: [], span: span_synthetic());
+      nm = match interner_resolve(interner, f.facet) { #none -> "", s -> s };
+      if nm == "order" {
+        h' = parse_order_facet_args(ast, f.args, interner);
+      };
+    }.h;
+    match hit {
+      #none -> {
+        stack' = match arena_ty(ast, tid) {
+          #array(inner) -> rest.push(inner),
+          #range(r) -> rest.push(r.base),
+          _ -> rest,
+        };
+      },
+      ord -> {
+        found' = ord;
+        stack' = rest;
+      },
+    };
+  }.found;
+  match res { #none -> #unordered, o -> o }
+}
+
+/// Returns `true` for collection-join built-in names enforcing order compatibility (`design/04-04 §5`).
+///
+/// ## Params
+/// - [name]: Callee or method name.
+///
+/// ## Returns
+/// `true` for `join`, `join3`, `joinN`, `zip`, `zipN`, `merge`, `intervalJoin`.
+is_order_join_op(name: Utf8String) -> bool = match name {
+  "join" -> true,
+  "join3" -> true,
+  "joinN" -> true,
+  "zip" -> true,
+  "zipN" -> true,
+  "merge" -> true,
+  "intervalJoin" -> true,
+  _ -> false,
+};

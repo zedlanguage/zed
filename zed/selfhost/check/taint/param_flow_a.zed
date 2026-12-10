@@ -1,0 +1,409 @@
+//! Parameter-dependent callable/holder return flows, Form-2 block and `Expr::Loop` field collection,
+//! `ExprFlowVal` path projection, sink slot mapping, and collection HOF synthetic argument builders.
+//!
+//! Mirrors: crates/zed-check/src/taint/param_flow.rs
+
+import check.taint.param_mask.{ParamMask};
+
+import check.taint.path_map.{path_int_map_merge};
+
+import check.taint.path_map_a.{
+  PathIntMap,
+  PathStrMap,
+  excluded_paths_eq,
+  intersect_excluded_paths,
+  merge_ints,
+  merge_strings,
+  path_int_map_empty,
+  path_str_map_empty,
+  path_str_map_merge,
+  project_excluded_paths,
+  sym_path_eq,
+  sym_path_key,
+  sym_path_starts_with,
+  sym_path_tail,
+};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.ids.{ExprId};
+
+/// Reference to parameter `param_idx` (or nested `src_path`) owned by `owner_nid`, carrying any relative
+/// subpaths overwritten by `Expr::With`.
+///
+/// ## Fields
+/// - [owner_nid]: Owning callable node index.
+/// - [param_idx]: Parameter index.
+/// - [src_path]: Projected field path.
+/// - [excluded_paths]: Overwritten relative subpaths.
+struct ParamFlowRef { owner_nid: int, param_idx: int, src_path: [SymId], excluded_paths: [[SymId]] }
+
+/// Call-site-polymorphic summary edge describing how `param_idx` (at `src_path`) flows into return
+/// (`dst_path`).
+///
+/// ## Fields
+/// - [dst_path]: Return field path (empty for direct return).
+/// - [param_idx]: Callee parameter index.
+/// - [src_path]: Parameter source field path.
+/// - [excluded_paths]: Overwritten relative subpaths.
+struct FnParamRetFlow { dst_path: [SymId], param_idx: int, src_path: [SymId], excluded_paths: [[SymId]] }
+
+/// Local alias derived from an enclosing parameter field path, tracking overwritten relative subpaths.
+///
+/// ## Fields
+/// - [pmask]: Enclosing parameter mask.
+/// - [prefix]: Accumulated field path prefix.
+/// - [overwritten]: Relative subpaths overwritten via `with`.
+struct ParamPathBind { pmask: ParamMask, prefix: [SymId], overwritten: [[SymId]] }
+
+/// Pattern or comprehension binder seeded from a source expression at [path].
+///
+/// ## Fields
+/// - [def_id]: Bound definition handle.
+/// - [src]: Source expression handle.
+/// - [path]: Projected field path.
+/// - [owner_nid]: Enclosing callable node id.
+struct PatFlowBind { def_id: DefId, src: ExprId, path: [SymId], owner_nid: int | #none }
+
+/// Entry in [PathParamMap].
+///
+/// ## Fields
+/// - [path]: Field path.
+/// - [refs]: Deduplicated [ParamFlowRef] items.
+struct PathParamEntry { path: [SymId], refs: [ParamFlowRef] }
+
+/// Deterministic insertion-ordered map `[SymId] -> [ParamFlowRef]` with `$O(1)` key & first-symbol lookup.
+///
+/// ## Fields
+/// - [entries]: Insertion-ordered entries.
+/// - [index]: Map from `sym_path_key(path)` to slot index.
+/// - [by_first]: Map from `path[0].raw` to slot indices.
+struct PathParamMap { entries: [PathParamEntry], index: Map(Utf8String, int), by_first: Map(int, [int]) }
+
+/// Complete sink/callable value-flow summary computed bottom-up for an expression.
+///
+/// ## Fields
+/// - [sinks]: Direct sink names.
+/// - [fns]: Direct callable node IDs.
+/// - [field_sinks]: Path-keyed sink names.
+/// - [field_fns]: Path-keyed callable node IDs.
+/// - [param_refs]: Direct parameter flow references.
+/// - [field_param_refs]: Path-keyed parameter flow references.
+struct ExprFlowVal {
+  sinks: [Utf8String],
+  fns: [int],
+  field_sinks: PathStrMap,
+  field_fns: PathIntMap,
+  param_refs: [ParamFlowRef],
+  field_param_refs: PathParamMap,
+}
+
+/// Empty [PathParamMap].
+///
+/// ## Returns
+/// Empty `PathParamMap`.
+path_param_map_empty() -> PathParamMap = PathParamMap(entries: [], index: Map(), by_first: Map());
+
+/// Empty [ExprFlowVal].
+///
+/// ## Returns
+/// Empty `ExprFlowVal`.
+expr_flow_val_empty() -> ExprFlowVal = ExprFlowVal(
+  sinks: [],
+  fns: [],
+  field_sinks: path_str_map_empty(),
+  field_fns: path_int_map_empty(),
+  param_refs: [],
+  field_param_refs: path_param_map_empty(),
+);
+
+/// Returns `true` iff [v] carries zero sinks, fns, fields, or parameter references.
+///
+/// ## Params
+/// - [v]: Flow summary.
+///
+/// ## Returns
+/// `true` when completely empty.
+expr_flow_val_is_empty(v: ExprFlowVal) -> bool = v.sinks.len == 0
+  && v.fns.len == 0
+  && v.field_sinks.entries.len == 0
+  && v.field_fns.entries.len == 0
+  && v.param_refs.len == 0
+  && v.field_param_refs.entries.len == 0;
+
+/// Merges [src] [ParamFlowRef] items into [dst] with excluded-path intersection, returning `(next, changed)`.
+///
+/// ## Params
+/// - [dst]: Existing parameter references.
+/// - [src]: Incoming parameter references.
+///
+/// ## Returns
+/// `(next_dst, changed)` pair.
+merge_param_refs(dst: [ParamFlowRef], src: [ParamFlowRef]) -> ([ParamFlowRef], bool) {
+  res = loop i {
+    initial .out = dst;
+    initial .chg = false;
+    while i < src.len;
+    item = src[i]
+      else #outOfBounds -> ParamFlowRef(owner_nid: -1, param_idx: 0, src_path: [], excluded_paths: []);
+    hit = loop j {
+      initial .idx = -1;
+      while j < out.len && idx < 0;
+      cur = out[j]
+        else #outOfBounds -> ParamFlowRef(owner_nid: -1, param_idx: 0, src_path: [], excluded_paths: []);
+      if cur.owner_nid == item.owner_nid
+        && cur.param_idx == item.param_idx
+        && sym_path_eq(cur.src_path, item.src_path) {
+        idx' = j;
+      };
+    }.idx;
+    if hit < 0 {
+      out' = out.push(item);
+      chg' = true;
+    } else {
+      cur = out[hit] else #outOfBounds -> item;
+      inter = intersect_excluded_paths(cur.excluded_paths, item.excluded_paths);
+      if !excluded_paths_eq(inter, cur.excluded_paths) {
+        out' = if hit < out.len {
+          out.set(hit, cur with { excluded_paths = inter }) else #outOfBounds -> []
+        } else { out };
+        chg' = true;
+      };
+    };
+  };
+  (res.out, res.chg)
+}
+
+/// Merges [src] [FnParamRetFlow] edges into [dst], returning `(next, changed)`.
+///
+/// ## Params
+/// - [dst]: Existing return-flow edges.
+/// - [src]: Incoming return-flow edges.
+///
+/// ## Returns
+/// `(next_dst, changed)` pair.
+merge_fn_param_ret_flows(dst: [FnParamRetFlow], src: [FnParamRetFlow]) -> ([FnParamRetFlow], bool) {
+  res = loop i {
+    initial .out = dst;
+    initial .chg = false;
+    while i < src.len;
+    item = src[i]
+      else #outOfBounds -> FnParamRetFlow(dst_path: [], param_idx: 0, src_path: [], excluded_paths: []);
+    hit = loop j {
+      initial .idx = -1;
+      while j < out.len && idx < 0;
+      cur = out[j]
+        else #outOfBounds -> FnParamRetFlow(dst_path: [], param_idx: -1, src_path: [], excluded_paths: []);
+      if cur.param_idx == item.param_idx
+        && sym_path_eq(cur.dst_path, item.dst_path)
+        && sym_path_eq(cur.src_path, item.src_path) {
+        idx' = j;
+      };
+    }.idx;
+    if hit < 0 {
+      out' = out.push(item);
+      chg' = true;
+    } else {
+      cur = out[hit] else #outOfBounds -> item;
+      inter = intersect_excluded_paths(cur.excluded_paths, item.excluded_paths);
+      if !excluded_paths_eq(inter, cur.excluded_paths) {
+        out' = if hit < out.len {
+          out.set(hit, cur with { excluded_paths = inter }) else #outOfBounds -> []
+        } else { out };
+        chg' = true;
+      };
+    };
+  };
+  (res.out, res.chg)
+}
+
+/// Merges `(path, refs)` into [m], returning `(next_m, changed)`.
+///
+/// ## Params
+/// - [m]: Parameter path map.
+/// - [path]: Field path.
+/// - [refs]: Incoming parameter refs.
+///
+/// ## Returns
+/// `(next_m, changed)` pair.
+path_param_map_merge_one(m: PathParamMap, path: [SymId], refs: [ParamFlowRef]) -> (
+  PathParamMap,
+  bool,
+) = if refs.len == 0 { (m, false) } else {
+  k = sym_path_key(path);
+  match m.index.get(k) {
+    #notFound -> {
+      (dedup, _) = merge_param_refs([], refs);
+      slot = m.entries.len;
+      bf = if path.len > 0 {
+        f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
+        prev: [int] = m.by_first.get(f0) else #notFound -> [];
+        m.by_first.set(f0, prev.push(slot))
+      } else { m.by_first };
+      (
+        PathParamMap(
+          entries: m.entries.push(PathParamEntry(path:, refs: dedup)),
+          index: m.index.set(k, slot),
+          by_first: bf,
+        ),
+        true,
+      )
+    },
+    slot -> {
+      ent = m.entries[slot] else #outOfBounds -> PathParamEntry(path:, refs: []);
+      (merged, chg) = merge_param_refs(ent.refs, refs);
+      if !chg { (m, false) } else {
+        ents = if slot >= 0 && slot < m.entries.len {
+          m.entries.set(slot, ent with { refs = merged }) else #outOfBounds -> []
+        } else { m.entries };
+        (m with { entries = ents }, true)
+      }
+    },
+  }
+};
+
+/// Merges all entries from [src] into [dst], returning `(next_dst, changed)`.
+///
+/// ## Params
+/// - [dst]: Destination map.
+/// - [src]: Source map.
+///
+/// ## Returns
+/// `(next_dst, changed)` pair.
+path_param_map_merge(dst: PathParamMap, src: PathParamMap) -> (PathParamMap, bool) {
+  res = loop i {
+    initial .cur = dst;
+    initial .chg = false;
+    while i < src.entries.len;
+    e = src.entries[i] else #outOfBounds -> PathParamEntry(path: [], refs: []);
+    (n, c) = path_param_map_merge_one(cur, e.path, e.refs);
+    cur' = n;
+    chg' = chg || c;
+  };
+  (res.cur, res.chg)
+}
+
+/// Attaches [child_direct] and [child_fields] under [prefix] in [dst].
+///
+/// ## Params
+/// - [dst]: Destination parameter path map.
+/// - [prefix]: Prefix symbol path.
+/// - [child_direct]: Direct child parameter refs.
+/// - [child_fields]: Nested child parameter path map.
+///
+/// ## Returns
+/// Updated [PathParamMap].
+attach_param_refs_under_path(
+  dst: PathParamMap,
+  prefix: [SymId],
+  child_direct: [ParamFlowRef],
+  child_fields: PathParamMap,
+) -> PathParamMap = if prefix.len == 0 { dst } else {
+  (d1, _) = path_param_map_merge_one(dst, prefix, child_direct);
+  def_pe: PathParamEntry = PathParamEntry(path: [], refs: []);
+  loop i {
+    initial .cur = d1;
+    while i < child_fields.entries.len;
+    e = child_fields.entries[i] else #outOfBounds -> def_pe;
+    (n, _) = path_param_map_merge_one(cur, prefix.concat(e.path), e.refs);
+    cur' = n;
+  }.cur
+};
+
+/// Projects [src_direct] and [src_fields] along [path] into `(direct_out, fields_out)`.
+///
+/// ## Params
+/// - [src_direct]: Direct parameter refs.
+/// - [src_fields]: Field parameter map.
+/// - [path]: Projection path.
+/// - [direct_out]: Accumulated direct refs.
+/// - [fields_out]: Accumulated sub-field map.
+///
+/// ## Returns
+/// `(next_direct, next_fields)` pair.
+project_param_refs_path(
+  src_direct: [ParamFlowRef],
+  src_fields: PathParamMap,
+  path: [SymId],
+  direct_out: [ParamFlowRef],
+  fields_out: PathParamMap,
+) -> ([ParamFlowRef], PathParamMap) {
+  def_pe: PathParamEntry = PathParamEntry(path: [], refs: []);
+  def_r: ParamFlowRef = ParamFlowRef(owner_nid: -1, param_idx: 0, src_path: [], excluded_paths: []);
+  step1 = if path.len > 0 {
+    f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
+    slots: [int] = src_fields.by_first.get(f0) else #notFound -> [];
+    loop i {
+      initial .dir = direct_out;
+      initial .sub = fields_out;
+      while i < slots.len;
+      slot = slots[i] else #outOfBounds -> 0;
+      e = src_fields.entries[slot] else #outOfBounds -> def_pe;
+      if sym_path_eq(e.path, path) {
+        (d2, _) = merge_param_refs(dir, e.refs);
+        dir' = d2;
+      } else if sym_path_starts_with(e.path, path) {
+        (s2, _) = path_param_map_merge_one(sub, sym_path_tail(e.path, path.len), e.refs);
+        sub' = s2;
+      };
+    }
+  } else { { dir: direct_out, sub: fields_out } };
+  d_final = loop j {
+    initial .dir = step1.dir;
+    while j < src_direct.len;
+    r = src_direct[j] else #outOfBounds -> def_r;
+    dir' = match project_excluded_paths(r.excluded_paths, path) {
+      #none -> dir,
+      rem -> {
+        nxt = r with { src_path = r.src_path.concat(path), excluded_paths = rem };
+        merge_param_refs(dir, [nxt])[0]
+      },
+    };
+  }.dir;
+  (d_final, step1.sub)
+}
+
+/// Projects [src_direct] and [src_fields] along a single [field].
+///
+/// ## Params
+/// - [src_direct]: Direct parameter refs.
+/// - [src_fields]: Field parameter map.
+/// - [field]: Field symbol.
+/// - [direct_out]: Accumulated direct refs.
+/// - [fields_out]: Accumulated sub-field map.
+///
+/// ## Returns
+/// `(next_direct, next_fields)` pair.
+project_param_refs_field(
+  src_direct: [ParamFlowRef],
+  src_fields: PathParamMap,
+  field: SymId,
+  direct_out: [ParamFlowRef],
+  fields_out: PathParamMap,
+) -> ([ParamFlowRef], PathParamMap) = project_param_refs_path(
+  src_direct,
+  src_fields,
+  [field],
+  direct_out,
+  fields_out,
+);
+
+/// Merges [other] into [dst] [ExprFlowVal].
+///
+/// ## Params
+/// - [dst]: Base flow summary.
+/// - [other]: Incoming flow summary.
+///
+/// ## Returns
+/// Joined [ExprFlowVal].
+expr_flow_val_merge(dst: ExprFlowVal, other: ExprFlowVal) -> ExprFlowVal {
+  (sinks, _) = merge_strings(dst.sinks, other.sinks);
+  (fns, _) = merge_ints(dst.fns, other.fns);
+  (fs, _) = path_str_map_merge(dst.field_sinks, other.field_sinks);
+  (ff, _) = path_int_map_merge(dst.field_fns, other.field_fns);
+  (pr, _) = merge_param_refs(dst.param_refs, other.param_refs);
+  (fpr, _) = path_param_map_merge(dst.field_param_refs, other.field_param_refs);
+  ExprFlowVal(sinks:, fns:, field_sinks: fs, field_fns: ff, param_refs: pr, field_param_refs: fpr)
+}

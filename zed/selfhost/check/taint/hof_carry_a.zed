@@ -1,0 +1,460 @@
+//! Higher-order collection operand carry rules, exact parameter-call argument gathering, and multi-owner
+//! closure-capture helpers (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/hof_carry.rs
+
+import check.taint.env_arena_a.{
+  ClosureEnvArena,
+  MappedArgSlot,
+  ResolvedCallArg,
+  SlotSetId,
+  arena_alloc_slots,
+  mapped_arg_slot_plain,
+};
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join, taint_set_top};
+
+import check.taint.param_flow.{ParamFnCallArg};
+
+import check.taint.param_mask.{
+  OuterCaptures,
+  ParamMask,
+  outer_captures_empty,
+  outer_captures_eq,
+  outer_captures_join,
+  param_mask_bits,
+  param_mask_contains,
+  param_mask_empty,
+  param_mask_union,
+};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_flow_a.{TaintSummary};
+
+import check.taint.sinks_a.{TaintViolation, e_taint_invalid_facet};
+
+import check.taint.transfer.{is_domain_taint_method};
+
+import check.taint.transfer_a.{
+  TaintVal,
+  taint_val_clean,
+  taint_val_effective,
+  taint_val_from_set,
+  taint_val_join,
+};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Maps callable parameter index [idx] to its legacy 64-bit public summary bit.
+///
+/// ## Params
+/// - [idx]: Parameter index.
+///
+/// ## Returns
+/// Bit value (`1 << min(idx, 63)`).
+param_bit(idx: int) -> int = shl(1, if idx < 0 then 0 else if idx < 63 then idx else 63);
+
+/// Returns the operand taint that a collection HOF passes through directly to its result independent of the
+/// callback return value (`find`/`sort`/`reduce` pass receiver; `fold`/`scan` pass initial acc).
+///
+/// ## Params
+/// - [m]: Collection method name.
+/// - [recv]: Receiver taint value.
+/// - [extra]: Extra/initial argument taint value.
+///
+/// ## Returns
+/// Carried [TaintVal].
+carried_operand(m: Utf8String, recv: TaintVal, extra: TaintVal) -> TaintVal = if m == "find"
+  || m == "sortBy"
+  || m == "sort"
+  || m == "reduce" { recv } else if m == "fold" || m == "foldl" || m == "foldr" || m == "scan" {
+  TaintVal(
+    val: taint_val_effective(extra),
+    domain: extra.domain,
+    secret: extra.secret,
+    param_mask: extra.param_mask,
+    outer: extra.outer,
+  )
+} else { taint_val_clean() };
+
+/// Returns the operand taint remaining unsanitized when a `@sanitizer` is passed to HOF [mname].
+///
+/// ## Params
+/// - [mname]: Collection method name.
+/// - [arg_pos]: Callback positional index.
+/// - [arg_label]: Optional callback label.
+/// - [interner]: String interner.
+/// - [recv]: Receiver taint value.
+/// - [extra]: Extra/initial argument taint value.
+///
+/// ## Returns
+/// Carried [TaintVal].
+carried_for_sanitizer_hof(
+  mname: Utf8String,
+  arg_pos: int,
+  arg_label: SymId | #none,
+  interner: StringInterner,
+  recv: TaintVal,
+  extra: TaintVal,
+) -> TaintVal = if is_domain_taint_method(mname) {
+  is_rekey_val_cb = (mname == "rekey" || mname == "reindex")
+    && match arg_label {
+      #none -> arg_pos > 0,
+      lsym -> {
+        lbl = match interner_resolve(interner, lsym) { #none -> "", s -> s };
+        if lbl == "val" || lbl == "value" || lbl == "valFn" { true } else if lbl == "key" || lbl == "keyFn" {
+          false
+        } else { arg_pos > 0 }
+      },
+    };
+  if is_rekey_val_cb then taint_val_clean() else recv
+} else { carried_operand(mname, recv, extra) };
+
+/// Appends key expressions and boundary expressions of an `IndexedDef` onto [out].
+///
+/// ## Params
+/// - [keys]: Primary index keys.
+/// - [boundaries]: Optional boundary clauses.
+/// - [out]: Existing expression list.
+///
+/// ## Returns
+/// Extended expression list.
+push_indexed_extra_exprs(keys: [IndexKey], boundaries: [BoundaryItem], out: [ExprId]) -> [ExprId] {
+  o1 = loop i {
+    initial .acc = out;
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> #expr(IndexKeyExpr(expr: 0, span: span_synthetic()));
+    acc' = match k { #bound(b) -> acc.push(b.iter), #expr(e) -> acc.push(e.expr) };
+  }.acc;
+  loop j {
+    initial .acc = o1;
+    while j < boundaries.len;
+    def_b: BoundaryItem = BoundaryItem(name: SymId(raw: 0), keys: [], value: 0, span: span_synthetic());
+    b = boundaries[j] else #outOfBounds -> def_b;
+    a1 = loop k {
+      initial .sub = acc;
+      while k < b.keys.len;
+      ik = b.keys[k] else #outOfBounds -> #expr(IndexKeyExpr(expr: 0, span: span_synthetic()));
+      sub' = match ik { #bound(bx) -> sub.push(bx.iter), #expr(ex) -> sub.push(ex.expr) };
+    }.sub;
+    acc' = a1.push(b.value);
+  }.acc
+}
+
+/// Builds a fail-closed `#invalidFacet` [TaintViolation] when lattice capacity overflows.
+///
+/// ## Params
+/// - [span]: Diagnostic source span.
+///
+/// ## Returns
+/// Populated [TaintViolation].
+make_invalid_facet_violation(span: Span) -> TaintViolation = TaintViolation(
+  kind: #invalidFacet,
+  actual: taint_set_top(),
+  expected_max: taint_set_clean(),
+  span:,
+  boundary_span: #none,
+  diag: diag_error(
+    e_taint_invalid_facet(),
+    span,
+    "taint lattice capacity exceeded or invalid taint facet label; failed closed to top taint",
+  ),
+);
+
+/// Builds callback argument taint vector for collection HOF [mname].
+///
+/// ## Params
+/// - [mname]: Collection method name.
+/// - [recv]: Receiver value taint.
+/// - [extra]: Extra/initial argument effective taint.
+///
+/// ## Returns
+/// Callback argument taint array.
+hof_callback_arg_taints(mname: Utf8String, recv: TaintSet, extra: TaintSet) -> [TaintSet] = if mname == "fold"
+  || mname == "foldl"
+  || mname == "scan" { [extra, recv, recv] } else if mname == "foldr" {
+  [recv, extra, taint_set_join(recv, extra)]
+} else { [recv, recv] };
+
+/// Projects callback return parameter mask [ret_mask] back onto receiver and extra parameter masks.
+///
+/// ## Params
+/// - [mname]: Collection method name.
+/// - [ret_mask]: Callback return parameter mask.
+/// - [recv_val]: Receiver taint value.
+/// - [extra_val]: Extra argument taint value.
+///
+/// ## Returns
+/// Projected [ParamMask].
+hof_callback_pmask(
+  mname: Utf8String,
+  ret_mask: ParamMask,
+  recv_val: TaintVal,
+  extra_val: TaintVal,
+) -> ParamMask = if mname == "fold" || mname == "foldl" || mname == "scan" {
+  p0 = if param_mask_contains(ret_mask, 0) then extra_val.param_mask else param_mask_empty();
+  if param_mask_contains(ret_mask, 1) || param_mask_contains(ret_mask, 2) {
+    param_mask_union(p0, recv_val.param_mask)
+  } else { p0 }
+} else if mname == "foldr" {
+  p0 = if param_mask_contains(ret_mask, 0) || param_mask_contains(ret_mask, 2) { recv_val.param_mask } else {
+    param_mask_empty()
+  };
+  if param_mask_contains(ret_mask, 1) || param_mask_contains(ret_mask, 2) {
+    param_mask_union(p0, extra_val.param_mask)
+  } else { p0 }
+} else if param_mask_contains(ret_mask, 0) || param_mask_contains(ret_mask, 1) { recv_val.param_mask } else {
+  param_mask_empty()
+};
+
+/// Resolves a recorded [ParamFnCallArg] against mapped caller [slots].
+///
+/// ## Params
+/// - [arg]: Recorded parameter call argument.
+/// - [slots]: Mapped caller slots.
+/// - [default_span]: Fallback span.
+///
+/// ## Returns
+/// Populated [ResolvedCallArg].
+gather_call_arg(arg: ParamFnCallArg, slots: [MappedArgSlot], default_span: Span) -> ResolvedCallArg {
+  bits = param_mask_bits(arg.param_mask);
+  scan = loop i {
+    initial .tv = taint_val_from_set(arg.taint, taint_set_clean());
+    initial .first_idx = -1;
+    initial .cnt = 0;
+    while i < bits.len;
+    p = bits[i] else #outOfBounds -> -1;
+    if p >= 0 && p < slots.len {
+      s = slots[p] else #outOfBounds -> mapped_arg_slot_plain(#none, #none, taint_val_clean(), default_span);
+      tv' = taint_val_join(tv, s.val);
+      if first_idx < 0 {
+        first_idx' = p;
+      };
+      cnt' = cnt + 1;
+    };
+  };
+  slot = if scan.first_idx >= 0 {
+    src = slots[scan.first_idx]
+      else #outOfBounds -> mapped_arg_slot_plain(#none, #none, scan.tv, default_span);
+    MappedArgSlot(
+      expr: src.expr,
+      pun_def: src.pun_def,
+      src_path: if scan.cnt == 1 then src.src_path else [],
+      val: scan.tv,
+      span: src.span,
+      carried_env: if scan.cnt == 1 then src.carried_env else #none,
+    )
+  } else { mapped_arg_slot_plain(#none, #none, scan.tv, default_span) };
+  ResolvedCallArg(label: arg.label, slot:)
+}
+
+/// Returns `true` for leaf AST expressions that can never produce sink or callable values.
+///
+/// ## Params
+/// - [expr_opt]: Optional AST expression node.
+///
+/// ## Returns
+/// `true` for non-flow leaves.
+is_non_flow_leaf(expr_opt: Expr | #none) -> bool = match expr_opt {
+  #none -> true,
+  #int(_) -> true,
+  #rat(_) -> true,
+  #float(_) -> true,
+  #string(_) -> true,
+  #bool(_) -> true,
+  #atom(_) -> true,
+  #unary(_) -> true,
+  #binary(_) -> true,
+  #range(_) -> true,
+  #stringInterp(_) -> true,
+  #is(_) -> true,
+  #parBool(_) -> true,
+  #display(d) -> match d { #empty -> true, _ -> false },
+  #error -> true,
+  _ -> false,
+};
+
+/// Allocates synthetic [SlotSetId] callback argument slots for collection HOF [mname].
+///
+/// ## Params
+/// - [arena]: Closure environment arena.
+/// - [mname]: Collection method name.
+/// - [recv_val]: Receiver taint value.
+/// - [extra_val]: Extra/initial argument taint value.
+/// - [span]: Call span.
+///
+/// ## Returns
+/// `(next_arena, SlotSetId)` pair.
+synth_hof_slots(
+  arena: ClosureEnvArena,
+  mname: Utf8String,
+  recv_val: TaintVal,
+  extra_val: TaintVal,
+  span: Span,
+) -> (ClosureEnvArena, SlotSetId) {
+  elem = recv_val with { domain = taint_set_clean() };
+  mk = (v: TaintVal) -> mapped_arg_slot_plain(#none, #none, v, span);
+  sl = if mname == "fold" || mname == "foldl" || mname == "scan" {
+    [mk(extra_val), mk(elem), mk(elem)]
+  } else if mname == "foldr" {
+    joined = taint_val_join(elem, extra_val);
+    [mk(elem), mk(extra_val), mk(joined)]
+  } else { [mk(elem), mk(elem)] };
+  arena_alloc_slots(arena, sl)
+}
+
+/// Combines callback output and carried receiver/init taint for element-transforming HOF [mname].
+///
+/// ## Params
+/// - [mname]: Collection method name.
+/// - [recv_val]: Receiver taint value.
+/// - [extra_val]: Extra argument taint value.
+/// - [cb]: Callback summary.
+/// - [cb_out_taint]: Instantiated callback return taint.
+/// - [carried_secret]: Carried secret subset.
+/// - [cb_pmask]: Projected callback parameter mask.
+/// - [outer]: Joined outer captures.
+///
+/// ## Returns
+/// Combined [TaintVal].
+combine_hof_value(
+  mname: Utf8String,
+  recv_val: TaintVal,
+  extra_val: TaintVal,
+  cb: TaintSummary,
+  cb_out_taint: TaintSet,
+  carried_secret: TaintSet,
+  cb_pmask: ParamMask,
+  outer: OuterCaptures,
+) -> TaintVal {
+  carry = carried_operand(mname, recv_val, extra_val);
+  TaintVal(
+    val: taint_set_join(cb_out_taint, carry.val),
+    domain: taint_set_join(
+      taint_set_join(taint_set_join(recv_val.domain, cb.domain_taint), extra_val.domain),
+      carry.domain,
+    ),
+    secret: taint_set_join(taint_set_join(carried_secret, cb.secret_taint), carry.secret),
+    param_mask: param_mask_union(cb_pmask, carry.param_mask),
+    outer: outer_captures_join(outer, carry.outer),
+  )
+}
+
+/// Joins callback output into domain or value slot for domain-taint HOF [mname].
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [mname]: Domain-taint method name.
+/// - [arg_pos]: Callback positional index.
+/// - [arg_label]: Optional callback label.
+/// - [recv_val]: Receiver taint value.
+/// - [cb]: Callback summary.
+/// - [cb_out_taint]: Instantiated callback output taint.
+/// - [carried_secret]: Carried secret taint.
+/// - [cb_pmask]: Callback parameter mask.
+/// - [outer]: Joined outer captures.
+///
+/// ## Returns
+/// Combined [TaintVal].
+finish_domain_hof_val(
+  interner: StringInterner,
+  mname: Utf8String,
+  arg_pos: int,
+  arg_label: SymId | #none,
+  recv_val: TaintVal,
+  cb: TaintSummary,
+  cb_out_taint: TaintSet,
+  carried_secret: TaintSet,
+  cb_pmask: ParamMask,
+  outer: OuterCaptures,
+) -> TaintVal {
+  is_rekey_val_cb = (mname == "rekey" || mname == "reindex")
+    && match arg_label {
+      #none -> arg_pos > 0,
+      lsym -> {
+        lbl = match interner_resolve(interner, lsym) { #none -> "", s -> s };
+        if lbl == "val" || lbl == "value" || lbl == "valFn" { true } else if lbl == "key" || lbl == "keyFn" {
+          false
+        } else { arg_pos > 0 }
+      },
+    };
+  val = if is_rekey_val_cb then taint_set_join(recv_val.val, cb_out_taint) else recv_val.val;
+  dom = if is_rekey_val_cb { taint_set_join(recv_val.domain, cb.domain_taint) } else {
+    taint_set_join(taint_set_join(recv_val.domain, cb_out_taint), cb.domain_taint)
+  };
+  TaintVal(
+    val:,
+    domain: dom,
+    secret: taint_set_join(carried_secret, cb.secret_taint),
+    param_mask: param_mask_union(recv_val.param_mask, cb_pmask),
+    outer:,
+  )
+}
+
+/// Records captured outer parameter dependencies on [def_id], waking readers when changed.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [def_id]: Definition handle.
+/// - [cap]: Incoming outer captures.
+///
+/// ## Returns
+/// Updated [TaintBuilder].
+record_def_outer_capture(
+  b: TaintBuilder,
+  def_id: DefId,
+  cap: OuterCaptures,
+) -> TaintBuilder = if cap.entries.len == 0 { b } else {
+  prev = b.def_outer_pmask.get(def_id.raw) else #notFound -> outer_captures_empty();
+  joined = outer_captures_join(prev, cap);
+  if outer_captures_eq(joined, prev) { b } else {
+    readers: [int] = b.def_readers.get(def_id.raw) else #notFound -> [];
+    b with {
+      def_outer_pmask = b.def_outer_pmask.set(def_id.raw, joined),
+      dirty_nodes = b.dirty_nodes.concat(readers),
+    }
+  }
+};
+
+/// Returns `true` iff [anc] is a strict lexical ancestor of [node] in `b.node_parent`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [anc]: Candidate ancestor node index.
+/// - [node]: Descendant node index.
+///
+/// ## Returns
+/// `true` when [anc] encloses [node].
+is_ancestor_of(b: TaintBuilder, anc: int, node: int) -> bool = loop {
+  initial cur = node;
+  initial steps = 0;
+  initial .found = false;
+  initial done = false;
+  while !done && steps < b.node_parent.len;
+  p_opt: int | #none = b.node_parent[cur] else #outOfBounds -> #none;
+  match p_opt {
+    #none -> {
+      done' = true;
+    },
+    p -> if p == anc {
+      found' = true;
+      done' = true;
+    } else {
+      cur' = p;
+      steps' = steps + 1;
+    },
+  };
+}.found;

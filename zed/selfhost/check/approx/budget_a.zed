@@ -1,0 +1,400 @@
+//! Indexed symbolic Taylor budget bridge to `verify.fptaylor` with strictly iterative expression lowering for
+//! declaration-level and expression-level `@approx(...)` sites (`design/04-05 §4.3`).
+//!
+//! Mirrors: crates/zed-check/src/approx/budget.rs
+
+import check.approx.oracle.{oracle_value_from_f64_bits};
+
+import check.approx.spec_a.{ApproxAnnotSpec, BudgetVerdict, w_approx_budget_unverified};
+
+import check.shared_s1.effects.{is_builtin_or_unresolved_callee};
+
+import check.shared_s1.error_bounds_a.{
+  ErrorBoundRefusal,
+  e_approx_budget_exceeded,
+  e_approx_singularity,
+  e_approx_unbounded_input,
+  e_fixed_overflow,
+  refusal_to_diag,
+};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_expr_lookup, typed_def_ty};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{diag_warning};
+
+import domains.float_interval.{fiv_bounds};
+
+import domains.float_interval.carrier.{cf_is_infinite, cf_to_f64_bits};
+
+import domains.interval.{iv_hi, iv_lo};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.int.{int_from_zed};
+
+import num.rat.{Rat, rat_from_int, rat_zero};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node as ty_node;
+
+import types.arena_node.{arena_get};
+
+import verify.fptaylor.{ErrorBudget, FpFormat, FpOp, FpTaylorDag, fp_node_new, fp_taylor_dag_push};
+
+import verify.fptaylor.interval_base.{RatInterval, rat_iv_new};
+
+import verify.fptaylor.model.{BothBudget, FpBinOp, FpFmaOp, FpInputOp};
+
+/// Local alias for semantic `TypeId`.
+local type SemTypeId = ty_node.TypeId;
+
+/// Converts an [ErrorBoundRefusal] into `(BudgetVerdict, next_diags)`.
+///
+/// ## Params
+/// - [refusal]: Refusal payload.
+/// - [diags]: Current diagnostic bag.
+///
+/// ## Returns
+/// `(BudgetVerdict, next_diags)` pair.
+classify_refusal(refusal: ErrorBoundRefusal, diags: DiagBag) -> (BudgetVerdict, DiagBag) = match refusal {
+  #invalidBudget(_, _) -> (#notChecked, diags),
+  #unsupportedExpr(sp, detail) -> (
+    #notChecked,
+    diag_bag_push(
+      diags,
+      diag_warning(w_approx_budget_unverified(), sp, "`@approx` budget not statically verified: " ++ detail),
+    ),
+  ),
+  #unboundedInput(_, _) -> (
+    #refused(e_approx_unbounded_input()),
+    diag_bag_push(diags, refusal_to_diag(refusal)),
+  ),
+  #singularity(_, _) -> (#refused(e_approx_singularity()), diag_bag_push(diags, refusal_to_diag(refusal))),
+  #budgetExceeded(_, _) -> (
+    #refused(e_approx_budget_exceeded()),
+    diag_bag_push(diags, refusal_to_diag(refusal)),
+  ),
+  #fixedOverflow(_, _) -> (#refused(e_fixed_overflow()), diag_bag_push(diags, refusal_to_diag(refusal))),
+};
+
+/// Builds the `verify.fptaylor` [ErrorBudget] from [spec], or `#none` if both tolerances are absent.
+///
+/// ## Params
+/// - [spec]: Validated `@approx` contract.
+///
+/// ## Returns
+/// [ErrorBudget] or `#none`.
+spec_to_error_budget(spec: ApproxAnnotSpec) -> ErrorBudget | #none = match spec.abs_err {
+  #none -> match spec.rel_err { #none -> #none, r -> #budgetRel(r) },
+  a -> match spec.rel_err { #none -> #budgetAbs(a), r -> #budgetBoth(BothBudget(abs_err: a, rel_err: r)) },
+};
+
+/// Iterative lowering stack step for `lower_expr_dag`.
+///
+/// ## Variants
+/// - [#eval(ExprId)]: Descend into expression.
+/// - [#un(UnaryOp)]: Apply unary operator.
+/// - [#bin(BinOp)]: Apply binary operator.
+/// - [#call(Utf8String, int)]: Apply built-in math call `(name, arity)`.
+type LowerStep = #eval(ExprId) | #un(UnaryOp) | #bin(BinOp) | #call(Utf8String, int);
+
+/// Classifies a recognized symbolic-Taylor math builtin name.
+///
+/// ## Params
+/// - [name]: Callee identifier.
+///
+/// ## Returns
+/// Canonical builtin name or `#none`.
+local supported_builtin(name: Utf8String) -> Utf8String | #none = match name {
+  "abs" -> "abs",
+  "sqrt" -> "sqrt",
+  "exp" -> "exp",
+  "log" -> "log",
+  "sin" -> "sin",
+  "cos" -> "cos",
+  "fma" -> "fma",
+  _ -> #none,
+};
+
+/// Converts a finite IEEE `f64` bit pattern into its exact `Rat` (or `#none` if non-finite).
+///
+/// ## Params
+/// - [bits]: Unsigned 64-bit IEEE bit pattern.
+///
+/// ## Returns
+/// Exact `Rat` or `#none`.
+local f64_bits_to_rat(bits: int) -> Rat | #none = match oracle_value_from_f64_bits(bits) {
+  #finite(r) -> r,
+  #zero(_) -> rat_zero(),
+  _ -> #none,
+};
+
+/// Extracts a finite closed [RatInterval] from semantic type [tid], or returns `#unboundedInput`.
+///
+/// ## Params
+/// - [typed]: Typed unit context.
+/// - [tid]: Semantic type handle.
+/// - [name]: Parameter display name.
+/// - [span]: Parameter source span.
+///
+/// ## Returns
+/// `#ok(RatInterval)` or `#err(ErrorBoundRefusal)`.
+param_bound_iv(typed: TypedUnitCtx, tid: SemTypeId, name: Utf8String, span: Span) -> #ok(RatInterval)
+  | #err(ErrorBoundRefusal) = match arena_get(typed.arena, tid) {
+  #int(id) -> match iv_lo(id.interval) {
+    #finite(lo) -> match iv_hi(id.interval) {
+      #finite(hi) -> match rat_iv_new(rat_from_int(int_from_zed(lo)), rat_from_int(int_from_zed(hi))) {
+        #none -> #err(#unboundedInput(span, name)),
+        #some(riv) -> #ok(riv),
+      },
+      _ -> #err(#unboundedInput(span, name)),
+    },
+    _ -> #err(#unboundedInput(span, name)),
+  },
+  #float(fd) -> if fd.iv.may_nan { #err(#unboundedInput(span, name)) } else {
+    match fiv_bounds(fd.iv) {
+      #none -> #err(#unboundedInput(span, name)),
+      pair -> if cf_is_infinite(pair[0]) || cf_is_infinite(pair[1]) {
+        #err(#unboundedInput(span, name))
+      } else {
+        match (f64_bits_to_rat(cf_to_f64_bits(pair[0])), f64_bits_to_rat(cf_to_f64_bits(pair[1]))) {
+          (#none, _) -> #err(#unboundedInput(span, name)),
+          (_, #none) -> #err(#unboundedInput(span, name)),
+          (lo_r, hi_r) -> match rat_iv_new(lo_r, hi_r) {
+            #none -> #err(#unboundedInput(span, name)),
+            #some(riv) -> #ok(riv),
+          },
+        }
+      },
+    }
+  },
+  _ -> #err(#unboundedInput(span, name)),
+};
+
+/// State threaded through iterative DAG lowering in `lower_expr_dag`.
+///
+/// ## Fields
+/// - [dag]: Accumulated `FpTaylorDag`.
+/// - [stack]: Pending lowering steps.
+/// - [vals]: Operand node-id value stack.
+/// - [env]: Cached parameter symbol -> node-id map.
+/// - [this_node]: Cached receiver node-id.
+/// - [next_idx]: Next fresh input slot index.
+/// - [err]: First refusal encountered, or `#none`.
+struct LowerState {
+  dag: FpTaylorDag,
+  stack: [LowerStep],
+  vals: [int],
+  env: Map(int, int),
+  this_node: int | #none,
+  next_idx: int,
+  err: ErrorBoundRefusal | #none,
+}
+
+/// Lowers one unary, binary, or built-in math `#call` step onto [st].
+///
+/// ## Params
+/// - [st]: Current lowering state.
+/// - [step]: Non-eval lowering step.
+/// - [rest]: Remaining stack.
+/// - [fmt]: Target rounding format.
+/// - [span]: Site span.
+///
+/// ## Returns
+/// Updated [LowerState].
+step_lower_op(
+  st: LowerState,
+  step: LowerStep,
+  rest: [LowerStep],
+  fmt: FpFormat,
+  span: Span,
+) -> LowerState = match step {
+  #un(op) -> match op {
+    #neg -> {
+      empty_vs: [int] = [];
+      a = if st.vals.len > 0 then (st.vals[st.vals.len - 1] else #outOfBounds -> 0) else 0;
+      vp = if st.vals.len > 0 then st.vals.slice(0, st.vals.len - 1) else empty_vs;
+      res = fp_taylor_dag_push(st.dag, fp_node_new(#opNeg(a), fmt));
+      st with { dag = res.dag, vals = vp.push(res.id), stack = rest }
+    },
+    _ -> st with { err = #unsupportedExpr(span, "boolean negation") },
+  },
+  #bin(op) -> {
+    empty_vs: [int] = [];
+    b_id = if st.vals.len > 0 then (st.vals[st.vals.len - 1] else #outOfBounds -> 0) else 0;
+    a_id = if st.vals.len > 1 then (st.vals[st.vals.len - 2] else #outOfBounds -> 0) else 0;
+    vp = if st.vals.len >= 2 then st.vals.slice(0, st.vals.len - 2) else empty_vs;
+    lop_opt: FpOp | #none = match op {
+      #add -> #opAdd(FpBinOp(a: a_id, b: b_id)),
+      #sub -> #opSub(FpBinOp(a: a_id, b: b_id)),
+      #mul -> #opMul(FpBinOp(a: a_id, b: b_id)),
+      #div -> #opDiv(FpBinOp(a: a_id, b: b_id)),
+      _ -> #none,
+    };
+    match lop_opt {
+      #none -> st with { err = #unsupportedExpr(span, "unsupported binary op") },
+      lop -> {
+        res = fp_taylor_dag_push(st.dag, fp_node_new(lop, fmt));
+        st with { dag = res.dag, vals = vp.push(res.id), stack = rest }
+      },
+    }
+  },
+  #call(cname, arity) -> if cname == "fma" {
+    if arity != 3 || st.vals.len < 3 {
+      st with { err = #unsupportedExpr(span, "fma requires 3 arguments") }
+    } else {
+      n = st.vals.len;
+      c_id = st.vals[n - 1] else #outOfBounds -> 0;
+      b_id = st.vals[n - 2] else #outOfBounds -> 0;
+      a_id = st.vals[n - 3] else #outOfBounds -> 0;
+      res = fp_taylor_dag_push(st.dag, fp_node_new(#opFma(FpFmaOp(a: a_id, b: b_id, c: c_id)), fmt));
+      st with { dag = res.dag, vals = st.vals.slice(0, n - 3).push(res.id), stack = rest }
+    }
+  } else if arity != 1 || st.vals.len < 1 {
+    st with { err = #unsupportedExpr(span, "unary math call arity mismatch") }
+  } else {
+    a_id = st.vals[st.vals.len - 1] else #outOfBounds -> 0;
+    vp = st.vals.slice(0, st.vals.len - 1);
+    lop: FpOp = match cname {
+      "abs" -> #opAbs(a_id),
+      "sqrt" -> #opSqrt(a_id),
+      "exp" -> #opExp(a_id),
+      "log" -> #opLog(a_id),
+      "sin" -> #opSin(a_id),
+      _ -> #opCos(a_id),
+    };
+    res = fp_taylor_dag_push(st.dag, fp_node_new(lop, fmt));
+    st with { dag = res.dag, vals = vp.push(res.id), stack = rest }
+  },
+  #eval(_) -> st with { stack = rest },
+};
+
+/// Lowers one `Expr::Name(sym)` input variable into [st].
+///
+/// ## Params
+/// - [st]: Current lowering state.
+/// - [eid]: Name expression handle.
+/// - [sym]: Identifier symbol.
+/// - [sp]: Expression span.
+/// - [rest]: Remaining stack.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: String interner.
+/// - [pmap]: Parameter slot lookup map.
+/// - [fmt]: Target rounding format.
+///
+/// ## Returns
+/// Updated [LowerState].
+step_lower_name(
+  st: LowerState,
+  eid: ExprId,
+  sym: SymId,
+  sp: Span,
+  rest: [LowerStep],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  pmap: Map(int, (int, SemTypeId, Span)),
+  fmt: FpFormat,
+) -> LowerState = match st.env.get(sym.raw) {
+  #notFound -> {
+    info: #ok((int, SemTypeId, Utf8String, Span, int)) | #err(ErrorBoundRefusal) = match pmap.get(sym.raw) {
+      #notFound -> match resolved_expr_lookup(resolved, eid) {
+        #resSingle(d) -> match typed_def_ty(typed, d) {
+          #none -> #err(#unsupportedExpr(sp, "non-parameter reference")),
+          tid -> {
+            nm = match interner_resolve(interner, sym) { #none -> "var", s -> s };
+            #ok((st.next_idx, tid, nm, sp, st.next_idx + 1))
+          },
+        },
+        _ -> #err(#unsupportedExpr(sp, "non-parameter reference")),
+      },
+      pp -> {
+        nm = match interner_resolve(interner, sym) { #none -> "param", s -> s };
+        #ok((pp[0], pp[1], nm, pp[2], st.next_idx))
+      },
+    };
+    match info {
+      #err(e) -> st with { err = e },
+      #ok(inp) -> match param_bound_iv(typed, inp[1], inp[2], inp[3]) {
+        #err(e) -> st with { err = e },
+        #ok(dom) -> {
+          res = fp_taylor_dag_push(st.dag, fp_node_new(#opInput(FpInputOp(index: inp[0], domain: dom)), fmt));
+          st with {
+            dag = res.dag,
+            env = st.env.set(sym.raw, res.id),
+            next_idx = inp[4],
+            vals = st.vals.push(res.id),
+            stack = rest,
+          }
+        },
+      },
+    }
+  },
+  cached -> st with { vals = st.vals.push(cached), stack = rest },
+};
+
+/// Lowers one `Expr::Call` builtin invocation onto [st].
+///
+/// ## Params
+/// - [st]: Current lowering state.
+/// - [callee]: Callee expression handle.
+/// - [args]: Call AST arguments.
+/// - [sp]: Call span.
+/// - [rest]: Remaining stack.
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Updated [LowerState].
+step_lower_call(
+  st: LowerState,
+  callee: ExprId,
+  args: [CallArg],
+  sp: Span,
+  rest: [LowerStep],
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  interner: StringInterner,
+) -> LowerState = match arena_expr(ast, callee) {
+  #name(s) -> if !is_builtin_or_unresolved_callee(
+    resolved_expr_lookup(resolved, callee),
+    resolved.def_kinds,
+  ) { st with { err = #unsupportedExpr(sp, "user function call") } } else {
+    cname_opt: Utf8String | #none = match interner_resolve(interner, s) {
+      #none -> #none,
+      nm -> supported_builtin(nm),
+    };
+    match cname_opt {
+      #none -> st with { err = #unsupportedExpr(sp, "unsupported builtin call") },
+      cname -> {
+        arg_step = loop j {
+          initial .stk = rest.push(#call(cname, args.len));
+          initial .aerr: ErrorBoundRefusal | #none = #none;
+          while j < args.len && match aerr { #none -> true, _ -> false };
+          ag = args[args.len - 1 - j] else #outOfBounds -> CallArg(label: #none, value: #none, span: sp);
+          match ag.value {
+            #none -> {
+              aerr' = #unsupportedExpr(ag.span, "punned call argument");
+            },
+            v -> {
+              stk' = stk.push(#eval(v));
+            },
+          };
+        };
+        match arg_step.aerr { #none -> st with { stack = arg_step.stk }, e -> st with { err = e } }
+      },
+    }
+  },
+  _ -> st with { err = #unsupportedExpr(sp, "indirect call") },
+};

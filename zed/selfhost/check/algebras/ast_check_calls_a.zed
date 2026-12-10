@@ -1,0 +1,450 @@
+//! Call and facet-attachment handlers backing `algebras.ast_check_expr`.
+//!
+//! Mirrors: crates/zed-check/src/algebras/ast_check_calls.rs
+
+import check.algebras.ast_check_walk_a.{
+  AstBindingType,
+  ExprEvalCtx,
+  binding_interval,
+  ctx_push_resolved,
+  ctx_record_alg_result,
+};
+
+import check.algebras.elem_ops.{check_elementary_call};
+
+import check.algebras.elem_ops_a.{ElementaryFn, elem_fn_from_name};
+
+import check.algebras.int_ops.{ExactIntOp, check_exact_int_domain_call, exact_int_op_from_name};
+
+import check.algebras.laws.{embed_same_carrier};
+
+import check.algebras.model.{
+  AlgebraType,
+  AlgebraUnaryOp,
+  DivisionAlgebraKind,
+  ScalarCarrier,
+  alg_type_real,
+  div_alg_dimension,
+  div_alg_display,
+  div_alg_imag_dim,
+  e_alg_invalid_op,
+};
+
+import check.algebras.ops.{check_algebra_unary};
+
+import check.algebras.ops_a.{check_component_units};
+
+import check.shared_s1.arr.{s1_int_to_str};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.bound.{Bound};
+
+import domains.interval.{Interval, iv_closed, iv_empty, iv_hi, iv_lo, iv_top};
+
+import domains.units.parse_num_utf8.{str_ends_with};
+
+import domains.units.types.{Unit};
+
+import intern.interner as ast_it_m;
+
+import intern.interner.{interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Returns `true` when [name] is a recognized division-algebra, elementary, or exact-integer function.
+///
+/// ## Params
+/// - [name]: Callee identifier text.
+///
+/// ## Returns
+/// `true` if handled by `algebras.ast_check_calls`.
+is_recognized_algebra_fn(name: Utf8String) -> bool {
+  core = match name {
+    "complex" -> true,
+    "quat" -> true,
+    "quat4" -> true,
+    "oct" -> true,
+    "oct8" -> true,
+    "conj" -> true,
+    "normSq" -> true,
+    "abs" -> true,
+    "alg_abs" -> true,
+    "inv" -> true,
+    "re" -> true,
+    "im" -> true,
+    "foldl" -> true,
+    "foldr" -> true,
+    "reassociate_add" -> true,
+    "reassociate_mul" -> true,
+    _ -> false,
+  };
+  if core { true } else {
+    has_int = match exact_int_op_from_name(name) { #none -> false, _ -> true };
+    has_el = match elem_fn_from_name(name) { #none -> false, _ -> true };
+    has_int || has_el
+  }
+}
+
+/// Classifies a float literal suffix into its [ScalarCarrier].
+///
+/// ## Params
+/// - [raw]: Float literal lexeme.
+///
+/// ## Returns
+/// Matching float [ScalarCarrier].
+classify_float_literal(raw: Utf8String) -> ScalarCarrier = if str_ends_with(raw, "f32") {
+  #f32
+} else if str_ends_with(raw, "bf16") { #bf16 } else if str_ends_with(raw, "f16") { #f16 } else { #f64 };
+
+/// Returns `true` if any argument in [args] is the atom literal `#reals`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [args]: Facet call arguments.
+/// - [ast_it]: AST interner.
+///
+/// ## Returns
+/// `true` when `#reals` appears among [args].
+has_reals_atom_arg(ast: AstArena, args: [CallArg], ast_it: AstInterner) -> bool {
+  def_a = CallArg(label: #none, value: #none, span: span_synthetic());
+  loop i {
+    initial .hit = false;
+    while i < args.len && !hit;
+    a = args[i] else #outOfBounds -> def_a;
+    hit' = match a.value {
+      #none -> false,
+      eid -> match arena_expr(ast, eid) {
+        #atom(sym) -> match interner_resolve(ast_it, sym) { #none -> false, s -> s == "reals" },
+        _ -> false,
+      },
+    };
+  }.hit
+}
+
+/// Negates an integer `Interval` (`-[lo, hi] = [-hi, -lo]`).
+///
+/// ## Params
+/// - [iv]: Input interval.
+///
+/// ## Returns
+/// Negated interval.
+negate_interval(iv: Interval) -> Interval = match iv_lo(iv) {
+  #none -> iv_empty(),
+  lo_b -> match iv_hi(iv) {
+    #none -> iv_empty(),
+    hi_b -> {
+      nlo: Bound = match hi_b { #finite(v) -> #finite(0 - v), #posInf -> #negInf, #negInf -> #posInf };
+      nhi: Bound = match lo_b { #finite(v) -> #finite(0 - v), #negInf -> #posInf, #posInf -> #negInf };
+      iv_closed(nlo, nhi)
+    },
+  },
+};
+
+///
+/// ## Params
+/// - [name]: Constructor name.
+/// - [default_carrier]: Default scalar carrier.
+/// - [args]: Constructor call argument binding types.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ScalarCarrier, [Unit | #none]))` or `#err(DiagDoc)`.
+local collect_ctor_scalar_im(
+  name: Utf8String,
+  default_carrier: ScalarCarrier,
+  args: [AstBindingType | #none],
+  span: Span,
+) -> #ok((ScalarCarrier, [Unit | #none])) | #err(DiagDoc) = loop i {
+  initial .acc: #ok((ScalarCarrier, [Unit | #none])) | #err(DiagDoc) = #ok((default_carrier, []));
+  while i + 1 < args.len && match acc { #ok(_) -> true, #err(_) -> false };
+  idx = i + 1;
+  a_opt = args[idx] else #outOfBounds -> #none;
+  acc' = match acc {
+    #err(d) -> #err(d),
+    #ok(pair) -> match a_opt {
+      #algebra(ty, _) -> if ty.kind != #real {
+        #err(
+          diag_error(
+            e_alg_invalid_op(),
+            span,
+            "`"
+              ++ name
+              ++ "` component #"
+              ++ s1_int_to_str(idx)
+              ++ " must be scalar `Real`, found `"
+              ++ div_alg_display(ty.kind)
+              ++ "`",
+          ),
+        )
+      } else {
+        nc = if ty.carrier != default_carrier then ty.carrier else pair[0];
+        #ok((nc, pair[1].push(ty.unit)))
+      },
+      _ -> #err(
+        diag_error(
+          e_alg_invalid_op(),
+          span,
+          "`" ++ name ++ "` component #" ++ s1_int_to_str(idx) ++ " must be a scalar `Real`",
+        ),
+      ),
+    },
+  };
+}.acc;
+
+/// Collects imaginary scalar carrier and component units for `complex`/`quat`/`oct` constructors.
+///
+/// ## Params
+/// - [name]: Constructor name.
+/// - [kind]: Division algebra kind.
+/// - [default_carrier]: Real component carrier.
+/// - [args]: Popped call argument binding types.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok((ScalarCarrier, [Unit | #none]))` or `#err(DiagDoc)`. Collects scalar imaginary components
+/// `args[1..]` for `complex`/`quat`/`oct` constructors.
+local collect_ctor_im_parts(
+  name: Utf8String,
+  kind: DivisionAlgebraKind,
+  default_carrier: ScalarCarrier,
+  args: [AstBindingType | #none],
+  span: Span,
+) -> #ok((ScalarCarrier, [Unit | #none])) | #err(DiagDoc) {
+  allow_array = name == "quat" || name == "oct";
+  expected_scalars = div_alg_dimension(kind);
+  a1: AstBindingType | #none = args[1] else #outOfBounds -> #none;
+  match a1 {
+    #array(elem, len_opt) where allow_array && args.len == 2 -> if elem.kind != #real {
+      #err(
+        diag_error(
+          e_alg_invalid_op(),
+          span,
+          "`"
+            ++ name
+            ++ "` imaginary array must hold scalar `Real` elements, found `"
+            ++ div_alg_display(elem.kind)
+            ++ "`",
+        ),
+      )
+    } else {
+      cnt = match len_opt { #none -> div_alg_imag_dim(kind), n -> n };
+      us = loop _i {
+        initial .out: [Unit | #none] = [];
+        while _i < cnt;
+        out' = out.push(elem.unit);
+      }.out;
+      #ok((elem.carrier, us))
+    },
+    _ -> if args.len != expected_scalars {
+      hint = if allow_array then " or `(re, imVec)`" else "";
+      #err(
+        diag_error(
+          e_alg_invalid_op(),
+          span,
+          "`"
+            ++ name
+            ++ "` expects "
+            ++ s1_int_to_str(expected_scalars)
+            ++ " scalar component(s)"
+            ++ hint
+            ++ ", found "
+            ++ s1_int_to_str(args.len),
+        ),
+      )
+    } else { collect_ctor_scalar_im(name, default_carrier, args, span) },
+  }
+}
+
+/// Finishes `complex`/`quat`/`oct` constructor call checking.
+///
+/// ## Params
+/// - [ctx]: Evaluator context (with args already popped).
+/// - [eid]: Call expression handle.
+/// - [name]: Constructor name.
+/// - [args]: Popped arguments.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+finish_ctor_call(
+  ctx: ExprEvalCtx,
+  eid: ExprId,
+  name: Utf8String,
+  args: [AstBindingType | #none],
+  span: Span,
+) -> ExprEvalCtx {
+  kind: DivisionAlgebraKind = if name == "complex" { #complex } else if name == "quat" || name == "quat4" {
+    #quat
+  } else { #oct };
+  a0 = args[0] else #outOfBounds -> #none;
+  match a0 {
+    #algebra(re_ty, _) -> if re_ty.kind != #real {
+      d = diag_error(
+        e_alg_invalid_op(),
+        span,
+        "`"
+          ++ name
+          ++ "` real component must be a scalar `Real`, found `"
+          ++ div_alg_display(re_ty.kind)
+          ++ "`",
+      );
+      ctx with {
+        report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+        vals = ctx.vals.push(#none),
+      }
+    } else {
+      match collect_ctor_im_parts(name, kind, re_ty.carrier, args, span) {
+        #err(d) -> ctx with {
+          report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+          vals = ctx.vals.push(#none),
+        },
+        #ok(parts) -> match embed_same_carrier(re_ty, alg_type_real(parts[0]), span) {
+          #err(d) -> ctx with {
+            report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+            vals = ctx.vals.push(#none),
+          },
+          #ok(_) -> ctx_record_alg_result(
+            ctx,
+            eid,
+            check_component_units(kind, re_ty.carrier, re_ty.unit, parts[1], ctx.env, ctx.unit_it, span),
+          ),
+        },
+      }
+    },
+    _ -> ctx with { vals = ctx.vals.push(#none) },
+  }
+}
+
+/// Finishes `conj`/`normSq`/`abs`/`inv`/`re`/`im` unary calls.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Call handle.
+/// - [name]: Function name.
+/// - [args]: Popped arguments.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+finish_unary_call(
+  ctx: ExprEvalCtx,
+  eid: ExprId,
+  name: Utf8String,
+  args: [AstBindingType | #none],
+  span: Span,
+) -> ExprEvalCtx {
+  a0 = args[0] else #outOfBounds -> #none;
+  match a0 {
+    #algebra(ty, _) -> {
+      op: AlgebraUnaryOp = match name {
+        "conj" -> #conj,
+        "normSq" -> #normSq,
+        "abs" -> #abs,
+        "alg_abs" -> #abs,
+        "inv" -> #inv,
+        "re" -> #re,
+        _ -> #im,
+      };
+      res = check_algebra_unary(op, ty, ctx.env, ctx.unit_it, span);
+      if op == #im && (ty.kind == #quat || ty.kind == #oct) {
+        match res {
+          #ok(elem) -> ctx_push_resolved(ctx, eid, #array(elem, div_alg_imag_dim(ty.kind))),
+          #err(d) -> ctx with {
+            report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+            vals = ctx.vals.push(#none),
+          },
+        }
+      } else { ctx_record_alg_result(ctx, eid, res) }
+    },
+    _ -> ctx with { vals = ctx.vals.push(#none) },
+  }
+}
+
+/// Finishes `isqrt`/`iroot`/`ilog2`/`ilog` exact integer domain calls.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Call handle.
+/// - [op]: Exact integer op.
+/// - [args]: Popped arguments.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+finish_exact_int_call(
+  ctx: ExprEvalCtx,
+  eid: ExprId,
+  op: ExactIntOp,
+  args: [AstBindingType | #none],
+  span: Span,
+) -> ExprEvalCtx {
+  ivs = loop i {
+    initial .out: [Interval] = [];
+    while i < args.len;
+    a_opt = args[i] else #outOfBounds -> #none;
+    iv = match a_opt { #none -> iv_top(), b -> match binding_interval(b) { #none -> iv_top(), x -> x } };
+    out' = out.push(iv);
+  }.out;
+  match check_exact_int_domain_call(op, ivs, span) {
+    #ok(out_iv) -> ctx_push_resolved(ctx, eid, #algebra(alg_type_real(#int), out_iv)),
+    #err(d) -> ctx with {
+      report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+      vals = ctx.vals.push(#none),
+    },
+  }
+}
+
+/// Finishes real or C99 complex elementary calls.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Call handle.
+/// - [efn]: Elementary function.
+/// - [args]: Popped arguments.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// Updated `ExprEvalCtx`.
+finish_elem_call(
+  ctx: ExprEvalCtx,
+  eid: ExprId,
+  efn: ElementaryFn,
+  args: [AstBindingType | #none],
+  span: Span,
+) -> ExprEvalCtx {
+  parsed = loop i {
+    initial .tys: [AlgebraType] = [];
+    initial .ivs: [Interval | #none] = [];
+    initial .ok = true;
+    while i < args.len && ok;
+    a_opt = args[i] else #outOfBounds -> #none;
+    match a_opt {
+      #algebra(ty, iv) -> {
+        tys' = tys.push(ty);
+        ivs' = ivs.push(iv);
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  if !parsed.ok { ctx with { vals = ctx.vals.push(#none) } } else {
+    match check_elementary_call(efn, parsed.tys, parsed.ivs, ctx.env, ctx.unit_it, span) {
+      #ok(res) -> ctx_push_resolved(ctx, eid, #algebra(res.ty, #none)),
+      #err(d) -> ctx with {
+        report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+        vals = ctx.vals.push(#none),
+      },
+    }
+  }
+}

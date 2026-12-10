@@ -1,0 +1,428 @@
+//! Canonical interner-independent [KeyExpr] formatting, iterative field-projected algebraic folding
+//! (`e.ts div 60`, `-e.score`), field/tuple path type resolution, and length/key-type helpers.
+//!
+//! Mirrors: crates/zed-check/src/order/field_alg.rs
+
+import check.order.ast_walk_a.{OrderCheckInputs};
+
+import check.order.monotone_a.{extract_univariate_linear};
+
+import check.shared_s1.arr.{s1_int_to_str, s1_join_strs};
+
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
+import domains.injective.types.{IntTerm, KeyExpr, PieceBranch, RatTerm};
+
+import domains.shapes.ext_dom as edom;
+
+import domains.shapes.ext_dom.{iv_hi, iv_lo};
+
+import domains.units.ext_rat.{Rat};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+/// Local alias for `domains.shapes.ext_dom.Interval`.
+local type ExtInterval = edom.Interval;
+
+/// Parameter identity reference (`sym`, optional `DefId`).
+///
+/// ## Fields
+/// - [sym]: Parameter symbol id.
+/// - [def]: Optional resolved `DefId`.
+struct ParamRef { sym: SymId, def: DefId | #none }
+
+/// Unwraps trivial empty-statement tail-only blocks around [id].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [id]: Starting expression handle.
+///
+/// ## Returns
+/// Unwrapped `ExprId`.
+unwrap_trivial_blocks(ast: AstArena, id: ExprId) -> ExprId = loop {
+  initial .cur = id;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #block(blk) -> match blk.tail {
+      #none -> {
+        done' = true;
+      },
+      t -> if blk.stmts.len == 0 {
+        cur' = t;
+      } else {
+        done' = true;
+      },
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Returns `true` iff [eid] refers to parameter [param].
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [eid]: Expression handle.
+/// - [param]: Target parameter reference.
+///
+/// ## Returns
+/// `true` when [eid] names [param].
+matches_param(inputs: OrderCheckInputs, eid: ExprId, param: ParamRef) -> bool = match arena_expr(
+  inputs.ast,
+  eid,
+) {
+  #name(sym) -> match (param.def, resolved_expr_lookup(inputs.resolved, eid)) {
+    (pdef, #resSingle(edef)) -> pdef.raw == edef.raw,
+    _ -> sym.raw == param.sym.raw,
+  },
+  _ -> false,
+};
+
+/// Peels a dotted field projection chain `param.a.b` off [root].
+///
+/// ## Params
+/// - [inputs]: Order check inputs.
+/// - [root]: Starting expression handle.
+/// - [param]: Root parameter reference.
+///
+/// ## Returns
+/// Forward field segment names or `#none`.
+peel_field_path(inputs: OrderCheckInputs, root: ExprId, param: ParamRef) -> [Utf8String] | #none {
+  walk = loop {
+    initial .cur = unwrap_trivial_blocks(inputs.ast, root);
+    initial .rev: [Utf8String] = [];
+    initial .bad = false;
+    initial done = false;
+    while !done && !bad;
+    match arena_expr(inputs.ast, cur) {
+      #field(f) -> match interner_resolve(inputs.interner, f.field) {
+        #none -> {
+          bad' = true;
+        },
+        nm -> {
+          rev' = rev.push(nm);
+          cur' = unwrap_trivial_blocks(inputs.ast, f.receiver);
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if walk.bad || walk.rev.len == 0 || !matches_param(inputs, walk.cur, param) { #none } else {
+    loop i {
+      initial .fwd: [Utf8String] = [];
+      while i < walk.rev.len;
+      fwd' = fwd.push(walk.rev[walk.rev.len - 1 - i] else #outOfBounds -> "");
+    }.fwd
+  }
+}
+
+/// Formats `domains.units.ext_rat.Rat` into canonical `num/den` or `num` text.
+///
+/// ## Params
+/// - [r]: Exact rational.
+///
+/// ## Returns
+/// Canonical string representation.
+local format_ext_rat(r: Rat) -> Utf8String = if r.den == 1 { s1_int_to_str(r.num) } else {
+  s1_int_to_str(r.num) ++ "/" ++ s1_int_to_str(r.den)
+};
+
+/// Formats an [ExtInterval] into canonical `[lo, hi]` text.
+///
+/// ## Params
+/// - [iv]: Interval.
+///
+/// ## Returns
+/// Canonical interval string.
+local format_ext_iv(iv: ExtInterval) -> Utf8String {
+  fmt_b = (b: edom.Bound) -> match b { #negInf -> "-inf", #posInf -> "+inf", #finite(v) -> s1_int_to_str(v) };
+  match iv_lo(iv) {
+    #none -> "empty",
+    lo -> match iv_hi(iv) { #none -> "empty", hi -> "[" ++ fmt_b(lo) ++ ".." ++ fmt_b(hi) ++ "]" },
+  }
+}
+
+/// Iterative work step for [canonicalize_key_expr].
+///
+/// ## Variants
+/// - [#visit(KeyExpr)]: Inspect key expression.
+/// - [#wrapPrefix(Utf8String)]: Prepend prefix to top string.
+/// - [#wrapSuffix(Utf8String)]: Append suffix to top string.
+/// - [#joinTuple(int)]: Join top `n` strings into `tuple:(...)`.
+local type CanonStep = #visit(KeyExpr) | #wrapPrefix(Utf8String) | #wrapSuffix(Utf8String) | #joinTuple(int);
+
+/// Formats a piecewise branch array into canonical text.
+///
+/// ## Params
+/// - [branches], [coord_label].
+///
+/// ## Returns
+/// Canonical piecewise string.
+local canon_piecewise_str(branches: [PieceBranch], coord_label: Utf8String) -> Utf8String {
+  items = loop i {
+    initial .out: [Utf8String] = [];
+    while i < branches.len;
+    br = branches[i] else #outOfBounds -> PieceBranch(domain: #empty, expr: #constInt(n: 0));
+    lin = match extract_univariate_linear(br.expr) {
+      #none -> "?",
+      ab -> s1_int_to_str(ab[0]) ++ "*" ++ coord_label ++ "+" ++ s1_int_to_str(ab[1]),
+    };
+    out' = out.push(format_ext_iv(br.domain) ++ "=>" ++ lin);
+  }.out;
+  "piecewise(" ++ s1_join_strs(items, ";") ++ ")"
+}
+
+/// Formats a [KeyExpr] into a deterministic, interner-independent canonical string over [coord_label]. Steps
+/// one `#visit(expr)` item in [canonicalize_key_expr].
+///
+/// ## Params
+/// - [expr]: Algebraic key expression.
+/// - [coord_label]: Canonical coordinate-0 label.
+/// - [interner]: String interner.
+/// - [rest]: Remaining worklist stack.
+/// - [parts]: Rendered parts stack.
+///
+/// ## Returns
+/// Triple `(bad, next_work, next_parts)`.
+local canon_visit_key_expr(
+  expr: KeyExpr,
+  coord_label: Utf8String,
+  interner: StringInterner,
+  rest: [CanonStep],
+  parts: [Utf8String],
+) -> (bool, [CanonStep], [Utf8String]) = match expr {
+  #coord(c) -> (false, rest, parts.push(if c == 0 then coord_label else "k" ++ s1_int_to_str(c))),
+  #constInt(n) -> (false, rest, parts.push("int:" ++ s1_int_to_str(n))),
+  #constRat(r) -> (false, rest, parts.push("rat:" ++ format_ext_rat(r))),
+  #constTag(t) -> {
+    s = match interner_resolve(interner, SymId(raw: t)) { #none -> "tag", nm -> nm };
+    (false, rest, parts.push("atom:#" ++ s))
+  },
+  #intLinear(terms, offset) -> {
+    ts = loop i {
+      initial .out: [Utf8String] = [];
+      while i < terms.len;
+      t = terms[i] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
+      cn = if t.coord == 0 then coord_label else "k" ++ s1_int_to_str(t.coord);
+      out' = out.push(s1_int_to_str(t.coeff) ++ "*" ++ cn);
+    }.out;
+    (false, rest, parts.push("int_lin(" ++ s1_join_strs(ts, "+") ++ "+" ++ s1_int_to_str(offset) ++ ")"))
+  },
+  #ratLinear(terms, offset) -> {
+    ts = loop i {
+      initial .out: [Utf8String] = [];
+      while i < terms.len;
+      t = terms[i] else #outOfBounds -> RatTerm(coord: 0, coeff: Rat(num: 0, den: 1));
+      cn = if t.coord == 0 then coord_label else "k" ++ s1_int_to_str(t.coord);
+      out' = out.push(format_ext_rat(t.coeff) ++ "*" ++ cn);
+    }.out;
+    (false, rest, parts.push("rat_lin(" ++ s1_join_strs(ts, "+") ++ "+" ++ format_ext_rat(offset) ++ ")"))
+  },
+  #intPow(coord, exp) -> {
+    cn = if coord == 0 then coord_label else "k" ++ s1_int_to_str(coord);
+    (false, rest, parts.push("pow(" ++ cn ++ "," ++ s1_int_to_str(exp) ++ ")"))
+  },
+  #divExpr(inner, divisor) -> (
+    false,
+    rest
+      .push(#wrapSuffix("," ++ s1_int_to_str(divisor) ++ ")"))
+      .push(#wrapPrefix("div("))
+      .push(#visit(inner)),
+    parts,
+  ),
+  #modExpr(inner, modulus) -> (
+    false,
+    rest
+      .push(#wrapSuffix("," ++ s1_int_to_str(modulus) ++ ")"))
+      .push(#wrapPrefix("mod("))
+      .push(#visit(inner)),
+    parts,
+  ),
+  #tag(tag_id, inner) -> {
+    s = match interner_resolve(interner, SymId(raw: tag_id)) { #none -> "tag", nm -> nm };
+    (false, rest.push(#wrapSuffix(")")).push(#wrapPrefix("tag:#" ++ s ++ "(")).push(#visit(inner)), parts)
+  },
+  #tuple(elems) -> {
+    w1 = loop i {
+      initial .st = rest.push(#joinTuple(elems.len));
+      while i < elems.len;
+      st' = st.push(#visit(elems[elems.len - 1 - i] else #outOfBounds -> #constInt(n: 0)));
+    }.st;
+    (false, w1, parts)
+  },
+  #piecewise(_, branches) -> (false, rest, parts.push(canon_piecewise_str(branches, coord_label))),
+  _ -> (true, rest, parts),
+};
+
+/// Canonicalizes a [KeyExpr] iteratively into a deterministic string representation.
+///
+/// ## Params
+/// - [root]: Algebraic key expression.
+/// - [coord_label]: Canonical label for coordinate `0` (e.g. `"id"` or `"field:ts"`).
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Canonical description string or `#none` when opaque.
+canonicalize_key_expr(root: KeyExpr, coord_label: Utf8String, interner: StringInterner) -> Utf8String
+  | #none {
+  run = loop {
+    initial work: [CanonStep] = [#visit(root)];
+    initial .parts: [Utf8String] = [];
+    initial .bad = false;
+    while work.len > 0 && !bad;
+    step = work[work.len - 1] else #outOfBounds -> #wrapSuffix("");
+    rest = work.slice(0, work.len - 1);
+    match step {
+      #wrapPrefix(pref) -> if parts.len == 0 {
+        bad' = true;
+      } else {
+        top = parts[parts.len - 1] else #outOfBounds -> "";
+        parts' = parts.slice(0, parts.len - 1).push(pref ++ top);
+        work' = rest;
+      },
+      #wrapSuffix(suf) -> if parts.len == 0 {
+        bad' = true;
+      } else {
+        top = parts[parts.len - 1] else #outOfBounds -> "";
+        parts' = parts.slice(0, parts.len - 1).push(top ++ suf);
+        work' = rest;
+      },
+      #joinTuple(n) -> if parts.len < n {
+        bad' = true;
+      } else {
+        start = parts.len - n;
+        elems = parts.slice(start, parts.len);
+        parts' = parts.slice(0, start).push("tuple:(" ++ s1_join_strs(elems, ",") ++ ")");
+        work' = rest;
+      },
+      #visit(expr) -> {
+        (b1, w1, p1) = canon_visit_key_expr(expr, coord_label, interner, rest, parts);
+        bad' = b1;
+        work' = w1;
+        parts' = p1;
+      },
+    };
+  };
+  if run.bad || run.parts.len == 0 { #none } else { run.parts[run.parts.len - 1] else #outOfBounds -> #none }
+}
+
+/// Negates a simple univariate linear/constant [KeyExpr].
+///
+/// ## Params
+/// - [expr]: Key expression.
+///
+/// ## Returns
+/// Negated [KeyExpr] or `#none`.
+negate_simple(expr: KeyExpr) -> KeyExpr | #none = match expr {
+  #constInt(n) -> #constInt(n: 0 - n),
+  #coord(c) -> #intLinear(terms: [IntTerm(coord: c, coeff: -1)], offset: 0),
+  #intLinear(terms, offset) -> {
+    nt = loop i {
+      initial .out: [IntTerm] = [];
+      while i < terms.len;
+      t = terms[i] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
+      out' = out.push(IntTerm(coord: t.coord, coeff: 0 - t.coeff));
+    }.out;
+    #intLinear(terms: nt, offset: 0 - offset)
+  },
+  _ -> #none,
+};
+
+/// Constructs a normalized univariate integer linear [KeyExpr].
+///
+/// ## Params
+/// - [slope]: Integer slope.
+/// - [offset]: Integer offset.
+///
+/// ## Returns
+/// Normalized [KeyExpr].
+local make_univariate_lin(slope: int, offset: int) -> KeyExpr = if slope == 0 {
+  #constInt(n: offset)
+} else if slope == 1 && offset == 0 { #coord(c: 0) } else {
+  #intLinear(terms: [IntTerm(coord: 0, coeff: slope)], offset:)
+};
+
+/// Combines two simple univariate [KeyExpr]s under binary operator [op].
+///
+/// ## Params
+/// - [op]: Surface binary operator.
+/// - [lhs]: Left key expression.
+/// - [rhs]: Right key expression.
+///
+/// ## Returns
+/// Combined [KeyExpr] or `#none`.
+combine_simple(op: BinOp, lhs: KeyExpr, rhs: KeyExpr) -> KeyExpr | #none = match op {
+  #add -> match (extract_univariate_linear(lhs), extract_univariate_linear(rhs)) {
+    (#none, _) -> #none,
+    (_, #none) -> #none,
+    (l, r) -> make_univariate_lin(l[0] + r[0], l[1] + r[1]),
+  },
+  #sub -> match negate_simple(rhs) {
+    #none -> #none,
+    nr -> match (extract_univariate_linear(lhs), extract_univariate_linear(nr)) {
+      (#none, _) -> #none,
+      (_, #none) -> #none,
+      (l, r) -> make_univariate_lin(l[0] + r[0], l[1] + r[1]),
+    },
+  },
+  #mul -> match lhs {
+    #constInt(k) -> match extract_univariate_linear(rhs) {
+      #none -> #none,
+      r -> make_univariate_lin(r[0] * k, r[1] * k),
+    },
+    _ -> match rhs {
+      #constInt(k) -> match extract_univariate_linear(lhs) {
+        #none -> #none,
+        l -> make_univariate_lin(l[0] * k, l[1] * k),
+      },
+      _ -> #none,
+    },
+  },
+  #intDiv -> match rhs {
+    #constInt(d) -> if d > 0 then #divExpr(inner: lhs, divisor: d) else #none,
+    _ -> #none,
+  },
+  #pow -> match (lhs, rhs) {
+    (#coord(c), #constInt(e)) -> if e >= 0 then #intPow(coord: c, exp: e) else #none,
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Iterative work step for `fold_field_algebra`.
+///
+/// ## Variants
+/// - [#eval(ExprId)]: Evaluate expression.
+/// - [#neg]: Apply unary negation.
+/// - [#bin(BinOp)]: Apply binary operator.
+type FoldStep = #eval(ExprId) | #neg | #bin(BinOp);
+
+/// Checks structural equality of two string arrays.
+///
+/// ## Params
+/// - [a]: Left array.
+/// - [b]: Right array.
+///
+/// ## Returns
+/// `true` iff identical.
+str_arr_eq(a: [Utf8String], b: [Utf8String]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> "") != (b[i] else #outOfBounds -> "") {
+      ok' = false;
+    };
+  }.ok
+};

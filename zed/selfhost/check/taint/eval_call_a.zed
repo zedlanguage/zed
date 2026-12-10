@@ -1,0 +1,447 @@
+//! Call, UFCS method, infix call, `@sanitizer` accounting, and resolved callee taint evaluation
+//! (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/eval_call.rs
+
+import check.taint.call_chains.{CallChainMap};
+
+import check.taint.closure_env_map.{ClosureEnvMap};
+
+import check.taint.closure_env_ret.{finish_non_sanitizer_callee};
+
+import check.taint.closure_env_ret_a.{record_returned_closure_env};
+
+import check.taint.defaults.{apply_sanitizer_callee, collect_arg_vals};
+
+import check.taint.dispatch_work.{apply_callee_outer_param_calls};
+
+import check.taint.dispatch_work_a.{DispatchCtx};
+
+import check.taint.field_flow.{resolve_method_nodes};
+
+import check.taint.field_flow_a.{live_expr_val};
+
+import check.taint.hof.{eval_unresolved_method_taint};
+
+import check.taint.hof_dispatch_a.{check_method_sink_if_needed};
+
+import check.taint.hof_dispatch_b.{apply_callee_param_fn_calls, apply_callee_sink_demands};
+
+import check.taint.lattice_a.{TaintSet, taint_set_clean, taint_set_join};
+
+import check.taint.param_flow_a.{ParamPathBind};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_flow_a.{TaintSummary, taint_summary_clean};
+
+import check.taint.sink_unresolved_b.{build_mapped_slots};
+
+import check.taint.sink_val.{is_param_ufcs_call, record_param_ufcs_call};
+
+import check.taint.sinks_a.{TaintViolation};
+
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Evaluates any outer-parameter callback calls recorded on callee [nid].
+///
+/// ## Params
+/// - [c2], [nid], [call_eid], [call_span], [callee_expr], [receiver_expr], [args], [arg_vals],
+///   [param_offset], [positional], [recv_span], [ctx], [v2].
+///
+/// ## Returns
+/// `(next_b, outer_ret, next_violations)` triple.
+local apply_outer_calls_if_any(
+  c2: TaintBuilder,
+  nid: int,
+  call_eid: ExprId,
+  call_span: Span,
+  callee_expr: ExprId | #none,
+  receiver_expr: ExprId | #none,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  ctx: DispatchCtx,
+  v2: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, [TaintViolation] | #none) {
+  ocalls = c2.node_outer_param_fn_calls[nid] else #outOfBounds -> [];
+  if ocalls.len == 0 { (c2, taint_val_clean(), v2) } else {
+    (cx, slots, _) = build_mapped_slots(
+      c2,
+      nid,
+      call_eid,
+      receiver_expr,
+      args,
+      arg_vals,
+      param_offset,
+      positional,
+      recv_span,
+      ctx.summaries,
+      ctx.closure_envs,
+    );
+    apply_callee_outer_param_calls(cx, nid, callee_expr, #none, slots, call_span, ctx, v2)
+  }
+}
+
+/// Finalizes one resolved callee target after sink/param-call checks, recording closure envs and return
+/// taint.
+///
+/// ## Params
+/// - [c2], [nid], [sum], [call_eid], [call_span], [callee_expr], [callee_val], [receiver_expr], [args],
+///   [arg_vals], [param_offset], [positional], [recv_span], [in_t], [in_s], [ctx], [cb_ret], [v2].
+///
+/// ## Returns
+/// `(next_b, single_tv, next_ce, next_violations)` tuple.
+local finalize_one_resolved_callee(
+  c2: TaintBuilder,
+  nid: int,
+  sum: TaintSummary,
+  call_eid: ExprId,
+  call_span: Span,
+  callee_expr: ExprId | #none,
+  callee_val: TaintVal,
+  receiver_expr: ExprId | #none,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  in_t: TaintSet,
+  in_s: TaintSet,
+  ctx: DispatchCtx,
+  cb_ret: TaintVal,
+  v2: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, ClosureEnvMap, [TaintViolation] | #none) {
+  (c3, outer_ret, v3) = apply_outer_calls_if_any(
+    c2,
+    nid,
+    call_eid,
+    call_span,
+    callee_expr,
+    receiver_expr,
+    args,
+    arg_vals,
+    param_offset,
+    positional,
+    recv_span,
+    ctx,
+    v2,
+  );
+  (c4, ce4) = record_returned_closure_env(
+    c3,
+    call_eid,
+    nid,
+    callee_expr,
+    receiver_expr,
+    args,
+    arg_vals,
+    param_offset,
+    positional,
+    recv_span,
+    ctx.summaries,
+    ctx.closure_envs,
+  );
+  (c5, single, v5) = if sum.is_sanitizer {
+    rec_use = match v3 { #none -> false, _ -> true };
+    sec = taint_set_join(taint_set_join(in_s, cb_ret.secret), outer_ret.secret);
+    (cx, sv) = apply_sanitizer_callee(c4, nid, sum, in_t, sec, ctx.in_cs, rec_use);
+    (cx, sv, v3)
+  } else {
+    finish_non_sanitizer_callee(
+      c4,
+      nid,
+      sum,
+      callee_expr,
+      callee_val,
+      args,
+      arg_vals,
+      param_offset,
+      positional,
+      recv_span,
+      call_span,
+      in_s,
+      ctx.summaries,
+      ce4,
+      v3,
+      cb_ret,
+      outer_ret,
+    )
+  };
+  (c5, single, ce4, v5)
+}
+
+/// Evaluates one resolved callee target `nid` for `apply_resolved_callees`.
+///
+/// ## Params
+/// - [cur], [nid], [call_eid], [call_span], [callee_expr], [callee_val], [receiver_expr], [args], [arg_vals],
+///   [param_offset], [positional], [recv_span], [in_t], [in_s], [in_cs], [summaries], [param_paths],
+///   [call_chains], [expr_vals], [ce], [vs].
+///
+/// ## Returns
+/// `(next_b, single_tv, next_ce, next_violations)` tuple.
+local apply_one_resolved_callee(
+  cur: TaintBuilder,
+  nid: int,
+  call_eid: ExprId,
+  call_span: Span,
+  callee_expr: ExprId | #none,
+  callee_val: TaintVal,
+  receiver_expr: ExprId | #none,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  in_t: TaintSet,
+  in_s: TaintSet,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  param_paths: Map(int, ParamPathBind),
+  call_chains: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+  ce: ClosureEnvMap,
+  vs: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, ClosureEnvMap, [TaintViolation] | #none) {
+  sum = summaries[nid] else #outOfBounds -> taint_summary_clean();
+  (c1, v1) = apply_callee_sink_demands(
+    cur,
+    nid,
+    args,
+    arg_vals,
+    param_offset,
+    positional,
+    recv_span,
+    call_span,
+    summaries,
+    vs,
+  );
+  ctx = DispatchCtx(in_cs:, summaries:, param_paths:, call_chains:, expr_vals:, closure_envs: ce);
+  (c2, cb_ret, v2) = apply_callee_param_fn_calls(
+    c1,
+    call_eid,
+    nid,
+    receiver_expr,
+    args,
+    arg_vals,
+    param_offset,
+    positional,
+    recv_span,
+    ctx,
+    v1,
+  );
+  finalize_one_resolved_callee(
+    c2,
+    nid,
+    sum,
+    call_eid,
+    call_span,
+    callee_expr,
+    callee_val,
+    receiver_expr,
+    args,
+    arg_vals,
+    param_offset,
+    positional,
+    recv_span,
+    in_t,
+    in_s,
+    ctx,
+    cb_ret,
+    v2,
+  )
+}
+
+/// Applies every resolved target in [targets] and joins their return taint values.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [callee_expr]: Optional callee expression.
+/// - [callee_val]: Callee taint value.
+/// - [targets]: Resolved target node indices.
+/// - [receiver_expr]: Optional receiver expression.
+/// - [args]: Call AST arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: Indirect by-index flag.
+/// - [recv_span]: Receiver span.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged callable summaries.
+/// - [param_paths]: Local parameter-path map.
+/// - [call_chains]: Active call-chain map.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [closure_envs]: Active closure environment map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, result_tv, next_closure_envs, next_violations)` tuple.
+apply_resolved_callees(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  callee_expr: ExprId | #none,
+  callee_val: TaintVal,
+  targets: [int],
+  receiver_expr: ExprId | #none,
+  args: [CallArg],
+  arg_vals: [TaintVal],
+  param_offset: int,
+  positional: bool,
+  recv_span: Span,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  param_paths: Map(int, ParamPathBind),
+  call_chains: CallChainMap,
+  expr_vals: Map(int, TaintVal),
+  closure_envs: ClosureEnvMap,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, ClosureEnvMap, [TaintViolation] | #none) {
+  call_span = match arena_expr_span(b.ast, call_eid) { #none -> span_synthetic(), s -> s };
+  in_agg = loop i {
+    initial .t = taint_set_clean();
+    initial .s = taint_set_clean();
+    while i < arg_vals.len;
+    v = arg_vals[i] else #outOfBounds -> taint_val_clean();
+    t' = taint_set_join(t, taint_val_effective(v));
+    s' = taint_set_join(s, v.secret);
+  };
+  run = loop i {
+    initial .cur = b;
+    initial .out = taint_val_clean();
+    initial .ce = closure_envs;
+    initial .vs = violations;
+    while i < targets.len;
+    (c5, single, ce4, v5) = apply_one_resolved_callee(
+      cur,
+      targets[i] else #outOfBounds -> 0,
+      call_eid,
+      call_span,
+      callee_expr,
+      callee_val,
+      receiver_expr,
+      args,
+      arg_vals,
+      param_offset,
+      positional,
+      recv_span,
+      in_agg.t,
+      in_agg.s,
+      in_cs,
+      summaries,
+      param_paths,
+      call_chains,
+      expr_vals,
+      ce,
+      vs,
+    );
+    cur' = c5;
+    out' = taint_val_join(out, single);
+    ce' = ce4;
+    vs' = v5;
+  };
+  (run.cur, run.out, run.ce, run.vs)
+}
+
+/// Evaluates taint for a method/mutMethod call expression `receiver.method(args...)`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Method call expression handle.
+/// - [receiver]: Receiver expression handle.
+/// - [method]: Method name symbol.
+/// - [args]: Method call arguments.
+/// - [in_cs]: Enclosing `@cryptosafe` flag.
+/// - [summaries]: Converged callable summaries.
+/// - [locals]: Local taint map.
+/// - [param_paths]: Local parameter-path map.
+/// - [expr_vals]: Evaluated expression taint map.
+/// - [closure_envs]: Active closure environment map.
+/// - [call_chains]: Active call-chain map.
+/// - [violations]: Optional violations accumulator.
+///
+/// ## Returns
+/// `(next_b, result_tv, next_closure_envs, next_violations)` tuple.
+eval_method_taint(
+  b: TaintBuilder,
+  call_eid: ExprId,
+  receiver: ExprId,
+  method: SymId,
+  args: [CallArg],
+  in_cs: bool,
+  summaries: [TaintSummary],
+  locals: Map(int, TaintVal),
+  param_paths: Map(int, ParamPathBind),
+  expr_vals: Map(int, TaintVal),
+  closure_envs: ClosureEnvMap,
+  call_chains: CallChainMap,
+  violations: [TaintViolation] | #none,
+) -> (TaintBuilder, TaintVal, ClosureEnvMap, [TaintViolation] | #none) {
+  recv_val = live_expr_val(b, receiver, expr_vals);
+  (b0, arg_vals) = collect_arg_vals(b, call_eid, args, locals, expr_vals);
+  mname = match interner_resolve(b0.interner, method) { #none -> "", s -> s };
+  (b1, targets) = if is_param_ufcs_call(b0, call_eid, method) {
+    (record_param_ufcs_call(b0, method, recv_val, args, arg_vals), [])
+  } else { (b0, resolve_method_nodes(b0, call_eid, method, [])) };
+  (b2, v1) = check_method_sink_if_needed(
+    b1,
+    call_eid,
+    mname,
+    targets,
+    receiver,
+    recv_val,
+    args,
+    arg_vals,
+    summaries,
+    expr_vals,
+    violations,
+  );
+  if targets.len > 0 {
+    full_args = [recv_val].concat(arg_vals);
+    recv_sp = match arena_expr_span(b2.ast, receiver) { #none -> span_synthetic(), s -> s };
+    apply_resolved_callees(
+      b2,
+      call_eid,
+      #none,
+      taint_val_clean(),
+      targets,
+      receiver,
+      args,
+      full_args,
+      1,
+      false,
+      recv_sp,
+      in_cs,
+      summaries,
+      param_paths,
+      call_chains,
+      expr_vals,
+      closure_envs,
+      v1,
+    )
+  } else {
+    ctx = DispatchCtx(in_cs:, summaries:, param_paths:, call_chains:, expr_vals:, closure_envs:);
+    (b3, res, v2) = eval_unresolved_method_taint(
+      b2,
+      call_eid,
+      mname,
+      receiver,
+      recv_val,
+      args,
+      arg_vals,
+      ctx,
+      v1,
+    );
+    (b3, res, closure_envs, v2)
+  }
+}

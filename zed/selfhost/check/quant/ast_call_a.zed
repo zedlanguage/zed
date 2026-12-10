@@ -1,0 +1,371 @@
+//! Operator, call, UFCS method, infix, and `quantize(rounding: #stochastic(seed:))` checking helpers for
+//! `quant` (`design/04-05 §6`).
+//!
+//! Mirrors: crates/zed-check/src/quant/ast_call.rs
+
+import check.inexact.transfer_a.{map_args_to_param_slots};
+
+import check.quant.guard.{diag_quant_storage_only_call};
+
+import check.quant.guard_a.{
+  QuantArithOp,
+  QuantCheckReport,
+  check_quant_assign_or_call_compat,
+  check_quant_fused_matmul,
+  check_quant_scalar_op,
+  check_quant_unary_op,
+};
+
+import check.quant.parse_ty.{QuantCarrierType};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx, resolved_expr_lookup};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, Param};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+import types.quant.fixed.{FixedSpec};
+
+import types.quant.spec.{QuantSpec, quant_spec_is_storage_only};
+
+/// Quant/Fixed signature metadata for one callable declaration.
+///
+/// ## Fields
+/// - [param_names]: Formal parameter names in slot order (`#none` for method receiver).
+/// - [params]: Per-slot optional `QuantCarrierType`.
+/// - [ret]: Optional return `QuantCarrierType`.
+struct FnQuantSig {
+  param_names: [SymId | #none],
+  params: [QuantCarrierType | #none],
+  ret: QuantCarrierType | #none,
+}
+
+/// Evaluated call argument preserving optional label for slot mapping.
+///
+/// ## Fields
+/// - [label]: Optional argument label.
+/// - [carrier]: Optional evaluated `QuantCarrierType`.
+struct QArgEval { label: SymId | #none, carrier: QuantCarrierType | #none }
+
+/// Shared read-only context passed throughout the iterative `quant` AST walk.
+///
+/// ## Fields
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+/// - [fn_sigs]: Map `DefId.raw -> FnQuantSig`.
+/// - [fn_by_name]: Map `SymId.raw -> [DefId]`.
+/// - [global_by_def]: Map `DefId.raw -> QuantCarrierType`.
+/// - [fn_params]: Active callable parameters.
+/// - [fn_param_tys]: Active callable lowered semantic parameter types.
+/// - [this_carrier]: Optional receiver `QuantCarrierType`.
+struct QuantWalkCtx {
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  fn_sigs: Map(int, FnQuantSig),
+  fn_by_name: Map(int, [DefId]),
+  global_by_def: Map(int, QuantCarrierType),
+  fn_params: [Param],
+  fn_param_tys: [TypeId],
+  this_carrier: QuantCarrierType | #none,
+}
+
+/// Returns `this_carrier`'s `FixedSpec` when present.
+///
+/// ## Params
+/// - [ctx]: Walk context.
+///
+/// ## Returns
+/// `FixedSpec | #none`.
+quant_ctx_this_fixed(ctx: QuantWalkCtx) -> FixedSpec | #none = match ctx.this_carrier {
+  #fixed(fs) -> fs,
+  _ -> #none,
+};
+
+/// Extracts `QuantSpec` from scalar or tensor `QuantCarrierType`.
+///
+/// ## Params
+/// - [ct]: Optional carrier type.
+///
+/// ## Returns
+/// `QuantSpec | #none`.
+quant_spec_of(ct: QuantCarrierType | #none) -> QuantSpec | #none = match ct {
+  #quant(q) -> q,
+  #quantTensor(q) -> q,
+  _ -> #none,
+};
+
+/// Resolves a direct call callee `DefId`.
+///
+/// ## Params
+/// - [ctx]: Walk context.
+/// - [eid]: Call expression handle.
+/// - [callee]: Callee expression handle.
+///
+/// ## Returns
+/// `DefId | #none`.
+resolve_q_call_def(ctx: QuantWalkCtx, eid: ExprId, callee: ExprId) -> DefId
+  | #none = match ctx.typed.selected_calls.get(eid) {
+  #notFound -> match resolved_expr_lookup(ctx.resolved, callee) {
+    #resSingle(did) -> did,
+    _ -> match arena_expr(ctx.ast, callee) {
+      #name(sym) -> match ctx.fn_by_name.get(sym.raw) {
+        #notFound -> #none,
+        cs -> if cs.len == 1 { cs[0] else #outOfBounds -> #none } else { #none },
+      },
+      _ -> #none,
+    },
+  },
+  did -> did,
+};
+
+/// Resolves a method/infix call callee `DefId`.
+///
+/// ## Params
+/// - [ctx]: Walk context.
+/// - [eid]: Call expression handle.
+/// - [name]: Method/operator symbol.
+///
+/// ## Returns
+/// `DefId | #none`.
+resolve_q_named_def(ctx: QuantWalkCtx, eid: ExprId, name: SymId) -> DefId
+  | #none = match ctx.typed.selected_calls.get(eid) {
+  #notFound -> match ctx.fn_by_name.get(name.raw) {
+    #notFound -> #none,
+    cs -> if cs.len == 1 { cs[0] else #outOfBounds -> #none } else { #none },
+  },
+  did -> did,
+};
+
+/// Checks binary arithmetic on quantized carriers (`§6.2`).
+///
+/// ## Params
+/// - [op]: Binary operator.
+/// - [lhs]: Left carrier.
+/// - [rhs]: Right carrier.
+/// - [span]: Expression span.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Pair `(updated_report, QuantCarrierType | #none)`.
+check_q_binary(
+  op: BinOp,
+  lhs: QuantCarrierType | #none,
+  rhs: QuantCarrierType | #none,
+  span: Span,
+  report: QuantCheckReport,
+) -> (QuantCheckReport, QuantCarrierType | #none) {
+  qop_opt: QuantArithOp | #none = match op {
+    #add -> #add,
+    #sub -> #sub,
+    #mul -> #mul,
+    #div -> #div,
+    #intDiv -> #intDiv,
+    #mod -> #modOp,
+    #pow -> #pow,
+    _ -> #none,
+  };
+  match qop_opt {
+    #none -> (report, #none),
+    qop -> {
+      lq = quant_spec_of(lhs);
+      rq = quant_spec_of(rhs);
+      match lq {
+        #none -> match rq {
+          #none -> (report, #none),
+          rs -> {
+            r1 = report with { checked_quant_sites = report.checked_quant_sites + 1 };
+            r2 = match check_quant_unary_op(qop, rs, span) {
+              #ok(_) -> r1,
+              #err(d) -> r1 with { diagnostics = r1.diagnostics.push(d) },
+            };
+            (r2, rhs)
+          },
+        },
+        ls -> {
+          r1 = report with { checked_quant_sites = report.checked_quant_sites + 1 };
+          r2 = match check_quant_scalar_op(qop, ls, rq, span) {
+            #ok(_) -> r1,
+            #err(d) -> r1 with { diagnostics = r1.diagnostics.push(d) },
+          };
+          (r2, lhs)
+        },
+      }
+    },
+  }
+}
+
+/// Checks user-defined callable argument format compatibility against [sig].
+///
+/// ## Params
+/// - [sig]: Callee `FnQuantSig`.
+/// - [args]: Evaluated arguments.
+/// - [span]: Call span.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Pair `(updated_report, sig.ret)`.
+check_q_user_call(sig: FnQuantSig, args: [QArgEval], span: Span, report: QuantCheckReport) -> (
+  QuantCheckReport,
+  QuantCarrierType | #none,
+) {
+  def_a = QArgEval(label: #none, carrier: #none);
+  labels = loop i {
+    initial .out: [SymId | #none] = [];
+    while i < args.len;
+    out' = out.push((args[i] else #outOfBounds -> def_a).label);
+  }.out;
+  slots = map_args_to_param_slots(sig.param_names, labels);
+  rep1 = loop i {
+    initial .r = report;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    s_opt = slots[i] else #outOfBounds -> #none;
+    r' = match s_opt {
+      #none -> r,
+      slot -> {
+        exp_c = sig.params[slot] else #outOfBounds -> #none;
+        match quant_spec_of(a.carrier) {
+          #none -> r,
+          act -> match quant_spec_of(exp_c) {
+            #none -> r,
+            exp -> {
+              r1 = r with { checked_quant_sites = r.checked_quant_sites + 1 };
+              match check_quant_assign_or_call_compat(act, exp, span) {
+                #ok -> r1,
+                #err(d) -> r1 with { diagnostics = r1.diagnostics.push(d) },
+              }
+            },
+          },
+        }
+      },
+    };
+  }.r;
+  (rep1, sig.ret)
+}
+
+/// Returns `true` for non-arithmetic built-ins allowed on `storageOnly` quantized carriers.
+///
+/// ## Params
+/// - [name]: Built-in name.
+///
+/// ## Returns
+/// `true` when non-arithmetic.
+local is_non_arith_quant_builtin(name: Utf8String) -> bool = match name {
+  "len" -> true,
+  "shape" -> true,
+  "show" -> true,
+  "Utf8String" -> true,
+  "print" -> true,
+  "println" -> true,
+  "eprint" -> true,
+  "eprintln" -> true,
+  "typeof" -> true,
+  "sizeof" -> true,
+  "get" -> true,
+  "slice" -> true,
+  "take" -> true,
+  "drop" -> true,
+  _ -> false,
+};
+
+/// Checks fused quantized `matmul`/`dot` arguments.
+///
+/// ## Params
+/// - [name]: `"matmul"` or `"dot"`.
+/// - [lhs]: Left optional `QuantSpec`.
+/// - [rhs]: Right optional `QuantSpec`.
+/// - [span]: Call span.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Updated `QuantCheckReport`.
+check_fused_matmul_args(
+  name: Utf8String,
+  lhs: QuantSpec | #none,
+  rhs: QuantSpec | #none,
+  span: Span,
+  report: QuantCheckReport,
+) -> QuantCheckReport = match lhs {
+  #none -> match rhs {
+    #none -> report,
+    q -> if q.elem == #e8m0 {
+      report with {
+        checked_quant_sites = report.checked_quant_sites + 1,
+        diagnostics = report.diagnostics.push(diag_quant_storage_only_call(name, q, span)),
+      }
+    } else { report },
+  },
+  a -> match rhs {
+    #none -> if a.elem == #e8m0 {
+      report with {
+        checked_quant_sites = report.checked_quant_sites + 1,
+        diagnostics = report.diagnostics.push(diag_quant_storage_only_call(name, a, span)),
+      }
+    } else { report },
+    b -> {
+      r1 = report with { checked_quant_sites = report.checked_quant_sites + 1 };
+      match check_quant_fused_matmul(a, b, span) {
+        #ok(_) -> r1,
+        #err(d) -> r1 with { diagnostics = r1.diagnostics.push(d) },
+      }
+    },
+  },
+};
+
+/// Rejects direct built-in scalar calls on `storageOnly` quantized arguments.
+///
+/// ## Params
+/// - [name]: Callee name.
+/// - [recv]: Optional receiver carrier.
+/// - [args]: Call arguments.
+/// - [span]: Call span.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Updated `QuantCheckReport`.
+check_storage_only_builtin_args(
+  name: Utf8String,
+  recv: QuantCarrierType | #none,
+  args: [QArgEval],
+  span: Span,
+  report: QuantCheckReport,
+) -> QuantCheckReport = if is_non_arith_quant_builtin(name) { report } else {
+  def_a = QArgEval(label: #none, carrier: #none);
+  all_c = loop i {
+    initial .out: [QuantCarrierType | #none] = [recv];
+    while i < args.len;
+    out' = out.push((args[i] else #outOfBounds -> def_a).carrier);
+  }.out;
+  loop i {
+    initial .r = report;
+    initial done = false;
+    while i < all_c.len && !done;
+    c = all_c[i] else #outOfBounds -> #none;
+    match c {
+      #quant(qs) -> if quant_spec_is_storage_only(qs) {
+        r' = r with {
+          checked_quant_sites = r.checked_quant_sites + 1,
+          diagnostics = r.diagnostics.push(diag_quant_storage_only_call(name, qs, span)),
+        };
+        done' = true;
+      },
+      _ -> {
+        done' = false;
+      },
+    };
+  }.r
+};

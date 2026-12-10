@@ -1,0 +1,140 @@
+//! Strictly iterative $O(|\text{AST}| + V + E)$ precision-contamination flow orchestration with dead-branch
+//! exclusion and Tarjan-SCC worklist-quiescent inter-procedural propagation (`R6-01b/inexact-lat`,
+//! `design/04-05 §3`, `design/04-04 §2.5`).
+//!
+//! Mirrors: crates/zed-check/src/inexact/flow.rs
+
+import check.inexact.ast_parse_a.{collect_quant_type_aliases};
+
+import check.inexact.eval.{eval_decl_body};
+
+import check.inexact.flow_a.{collect_all_decls, seed_decl_indexes, sentinel_decl_item, solve_cyclic_scc};
+
+import check.inexact.flow_edges.{add_live_call_edges};
+
+import check.inexact.flow_edges_a.{EdgeCtx};
+
+import check.inexact.lattice.{PrecisionTable};
+
+import check.inexact.transfer_a.{TransferCtx};
+
+import check.shared_s1.effects.{DeadBranchTable};
+
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
+
+import ds.graph.{digraph_builder_build, digraph_builder_with_nodes, digraph_successors};
+
+import ds.id.{NodeId, node_id};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+/// Runs $O(|\text{AST}| + V + E)$ precision-contamination flow analysis with explicit [dead] oracle.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+/// - [dead]: Dead branch table.
+///
+/// ## Returns
+/// Complete [PrecisionTable]. Seeds initial precision summaries and lookup maps from collected `items`.
+analyze_unit_precision_with_dead(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+  dead: DeadBranchTable,
+) -> PrecisionTable {
+  quant_aliases = collect_quant_type_aliases(ast, top_decls, interner);
+  items = collect_all_decls(ast, top_decls, resolved, interner);
+  def_item = sentinel_decl_item();
+  idx_st = seed_decl_indexes(ast, typed, interner, items);
+  ectx = EdgeCtx(
+    ast:,
+    resolved:,
+    typed:,
+    def_to_idx: idx_st[1],
+    fn_by_name: idx_st[2],
+    def_by_name: idx_st[3],
+  );
+  graph = digraph_builder_build(
+    loop i {
+      initial .b = digraph_builder_with_nodes(items.len);
+      while i < items.len;
+      it = items[i] else #outOfBounds -> def_item;
+      b' = add_live_call_edges(ectx, dead, it.body, node_id(i), b);
+    }.b,
+  );
+  ctx_quiet = TransferCtx(
+    ast:,
+    resolved:,
+    typed:,
+    interner:,
+    quant_aliases:,
+    fn_by_name: idx_st[2],
+    def_by_name: idx_st[3],
+    emit_diags: false,
+  );
+  ctx_diag = ctx_quiet with { emit_diags = true };
+  sccs = tarjan_scc(graph);
+  loop c {
+    initial .t = idx_st[0];
+    while c < sccs.components.len;
+    comp: [NodeId] = sccs.components[c] else #outOfBounds -> [];
+    is_cyclic = comp.len > 1
+      || comp.len == 1
+        && {
+          u = comp[0] else #outOfBounds -> node_id(0);
+          succs = digraph_successors(graph, u);
+          loop k {
+            initial .hit = false;
+            while k < succs.len && !hit;
+            hit' = (succs[k] else #outOfBounds -> node_id(-1)).raw == u.raw;
+          }.hit
+        };
+    t_mid = if is_cyclic then solve_cyclic_scc(ctx_quiet, dead, graph, comp, items, t) else t;
+    t' = loop k {
+      initial .tc = t_mid;
+      while k < comp.len;
+      nd = comp[k] else #outOfBounds -> node_id(0);
+      it = items[nd.raw] else #outOfBounds -> def_item;
+      (tc1, _, _) = eval_decl_body(ctx_diag, dead, it, tc, 0, false);
+      tc' = tc1;
+    }.tc;
+  }.t
+}
+
+/// Runs $O(|\text{AST}| + V + E)$ precision-contamination flow analysis using `typed.effects.dead_branches`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [typed]: Typed unit context.
+/// - [interner]: AST interner.
+///
+/// ## Returns
+/// Complete [PrecisionTable].
+analyze_unit_precision(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  typed: TypedUnitCtx,
+  interner: StringInterner,
+) -> PrecisionTable = analyze_unit_precision_with_dead(
+  ast,
+  top_decls,
+  resolved,
+  typed,
+  interner,
+  typed.effects.dead_branches,
+);

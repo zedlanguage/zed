@@ -1,0 +1,433 @@
+//! `#hint layout(...)` semantic checking, `TensorShape` integration, `domains.injective` Entry 10 GF(2)
+//! cross-certification, zero-copy remap transpose validation, and semantic-invariance / `is_affine` guards
+//! (`R6-02a/layout-facet`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-check/src/layout/facet_check.rs
+
+import check.layout.ast_parse.{
+  e_layout_hint_violation,
+  e_layout_invalid_axis,
+  e_layout_invalid_spec,
+  e_layout_invalid_swizzle,
+  e_layout_non_injective,
+  layout_error_to_diag,
+};
+
+import check.shared_s1.arr.{s1_int_to_str, s1_set_bool};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.injective.{check_injective};
+
+import domains.injective.bit_swizzle.{verify_gf2_inverse};
+
+import domains.injective.bit_swizzle_eval.{opt_outer_none};
+
+import domains.injective.types.{KeyDomain, KeyExpr};
+
+import domains.injective.types_ops.{witness_is_affine};
+
+import domains.shapes.ext_dom.{iv_closed};
+
+import domains.shapes.ext_dom_int.{IntDomain, OptFiniteSet, cong_top};
+
+import domains.shapes.expr.{AffineTerm, SizeVarId};
+
+import domains.shapes.shape_type.{ShapeAxis, TensorShape, opt_sym_none, shape_rank};
+
+import domains.shapes.size_expr.{SizeExpr, size_display, size_from_int};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import types.facet.registry.{FacetRegistry, facet_registry_get_by_name};
+
+import types.facet.types.{FacetId, FacetKind, facet_kind_as_str, facet_kind_enters_value_equality};
+
+import zir.layout.core.{ZirLayout, zir_layout_is_affine, zir_layout_with_swizzle};
+
+import zir.layout.core_ops.{zir_layout_from_axis_order};
+
+import zir.layout.dim.{
+  LayoutDim,
+  layout_dim_eq,
+  layout_dim_monomial,
+  layout_dim_one,
+  layout_dim_show,
+  layout_dim_static_nonneg,
+  layout_dim_var,
+};
+
+import zir.layout.dim_arith.{layout_dim_mul};
+
+import zir.layout.eval.{zir_layout_total_size};
+
+import zir.layout.mode.{OptSymId};
+
+import zir.layout.swizzle.{LayoutSwizzle, layout_swizzle_is_affine};
+
+import zir.layout.witness.{LayoutTransformKind, certify_layout};
+
+import zir.remap.{ZirInjectivityCert, zir_cert_is_affine};
+
+/// Certified `#hint layout(...)` attachment metadata produced by the layout checker.
+///
+/// ## Fields
+/// - [layout]: Canonical ZIR hierarchical `(Shape, Stride)` + optional GF(2) swizzle layout.
+/// - [cert]: Witness Catalog injectivity certificate (Entries 1, 2, 7, 8, or 10).
+/// - [is_affine]: Strictly `false` whenever a non-diagonal XOR swizzle is present.
+/// - [facet_kind]: Facet classification — normatively always `#hint`.
+/// - [enters_value_equality]: Normatively `false`.
+struct LayoutHintInfo {
+  layout: ZirLayout,
+  cert: ZirInjectivityCert,
+  is_affine: bool,
+  facet_kind: FacetKind,
+  enters_value_equality: bool,
+}
+
+/// Verifies that `"layout"` is registered in [reg] strictly as a non-removable `#hint` facet (`§8.4`).
+///
+/// ## Params
+/// - [reg]: Active `FacetRegistry`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(FacetId)` or `#err(DiagDoc)`.
+check_layout_hint_registered(reg: FacetRegistry, span: Span) -> #ok(FacetId)
+  | #err(DiagDoc) = match facet_registry_get_by_name(reg, "layout") {
+  #none -> #err(
+    diag_error(
+      e_layout_hint_violation(),
+      span,
+      "prelude `#hint layout` facet is not registered in `FacetRegistry`",
+    ),
+  ),
+  def -> {
+    is_hint = match def.kind { #hint -> true, _ -> false };
+    if !is_hint || facet_kind_enters_value_equality(def.kind, false) || def.removable {
+      #err(
+        diag_error(
+          e_layout_hint_violation(),
+          span,
+          "`layout` facet must be non-removable `#hint`, found `" ++ facet_kind_as_str(def.kind) ++ "`",
+        ),
+      )
+    } else { #ok(def.id) }
+  },
+};
+
+/// Converts one `SizeExpr` into a `LayoutDim` (`§8.4`).
+///
+/// ## Params
+/// - [axis]: Zero-based axis index.
+/// - [expr]: Dependent size expression.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LayoutDim)` or `#err(DiagDoc)`.
+local size_expr_to_layout_dim(axis: int, expr: SizeExpr, span: Span) -> #ok(LayoutDim)
+  | #err(DiagDoc) = match expr {
+  #wildcard(var) -> #ok(layout_dim_var(var.raw)),
+  #affine(aff) -> if aff.terms.len == 0 {
+    match layout_dim_static_nonneg(aff.constant) {
+      #err(e) -> #err(layout_error_to_diag(e, span)),
+      d -> #ok(d),
+    }
+  } else {
+    def_t = AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    t0 = aff.terms[0] else #outOfBounds -> def_t;
+    if aff.constant == 0 && aff.terms.len == 1 && t0.coeff >= 0 {
+      match layout_dim_monomial(t0.coeff, [t0.var.raw]) {
+        #err(e) -> #err(layout_error_to_diag(e, span)),
+        d -> #ok(d),
+      }
+    } else { #ok(layout_dim_var(bitOr(2147483648, bitAnd(axis, 2147483647)))) }
+  },
+  #nonLinear(_) -> #err(
+    diag_error(
+      e_layout_invalid_spec(),
+      span,
+      "axis "
+        ++ s1_int_to_str(axis)
+        ++ " has nonlinear extent `"
+        ++ size_display(expr)
+        ++ "` outside static/dynamic layout algebra",
+    ),
+  ),
+};
+
+/// Converts a validated `TensorShape` into `([LayoutDim], [OptSymId])` pairs for `ZirLayout` builders.
+///
+/// ## Params
+/// - [shape]: Validated tensor shape.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(([LayoutDim], [OptSymId]))` or `#err(DiagDoc)`.
+tensor_shape_to_layout_dims(shape: TensorShape, span: Span) -> #ok(([LayoutDim], [OptSymId]))
+  | #err(DiagDoc) = if shape_rank(shape) == 0 {
+  #err(diag_error(e_layout_invalid_spec(), span, "scalar rank-0 tensor cannot attach an axis layout"))
+} else {
+  def_ax = ShapeAxis(name: opt_sym_none(), extent: size_from_int(0));
+  loop idx {
+    initial .acc: #ok(([LayoutDim], [OptSymId])) | #err(DiagDoc) = #ok(([], []));
+    while idx < shape.axes.len && match acc { #ok(_) -> true, #err(_) -> false };
+    ax = shape.axes[idx] else #outOfBounds -> def_ax;
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(pair) -> match size_expr_to_layout_dim(idx, ax.extent, span) {
+        #err(d) -> #err(d),
+        #ok(dim) -> {
+          nm: OptSymId = if ax.name.has then #some(ax.name.sym) else #none;
+          #ok((pair[0].push(dim), pair[1].push(nm)))
+        },
+      },
+    };
+  }.acc
+};
+
+/// Resolves surface axis names [axis_order_names] against shape axis names [names] into axis indices.
+///
+/// ## Params
+/// - [names]: Optional names on shape axes.
+/// - [axis_order_names]: Permutation axis symbols written in `layout(...)`.
+/// - [interner]: AST string interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok([int])` permutation or `#err(DiagDoc)`.
+local resolve_axis_order(
+  names: [OptSymId],
+  axis_order_names: [SymId],
+  interner: StringInterner,
+  span: Span,
+) -> #ok([int]) | #err(DiagDoc) {
+  rank = names.len;
+  map_res = loop idx {
+    initial .acc: #ok(Map(int, int)) | #err(DiagDoc) = #ok(Map());
+    while idx < rank && match acc { #ok(_) -> true, #err(_) -> false };
+    nm = names[idx] else #outOfBounds -> #none;
+    acc' = match acc {
+      #err(d) -> #err(d),
+      #ok(m) -> match nm {
+        #none -> #err(
+          diag_error(
+            e_layout_invalid_axis(),
+            span,
+            "axis "
+              ++ s1_int_to_str(idx)
+              ++ " of tensor shape is unnamed; named axes are required for `layout(...)` axis permutation",
+          ),
+        ),
+        #some(sym) -> if m.contains(sym.raw) {
+          s = match interner_resolve(interner, sym) { #none -> "?", t -> t };
+          #err(diag_error(e_layout_invalid_axis(), span, "duplicate axis name `" ++ s ++ "` in tensor shape"))
+        } else { #ok(m.set(sym.raw, idx)) },
+      },
+    };
+  }.acc;
+  match map_res {
+    #err(d) -> #err(d),
+    #ok(name_to_axis) -> {
+      seen0 = loop _i {
+        initial .bs: [bool] = [];
+        while _i < rank;
+        bs' = bs.push(false);
+      }.bs;
+      ord_res = loop i {
+        initial .acc: #ok(([int], [bool])) | #err(DiagDoc) = #ok(([], seen0));
+        while i < axis_order_names.len && match acc { #ok(_) -> true, #err(_) -> false };
+        sym = axis_order_names[i] else #outOfBounds -> SymId(raw: 0);
+        acc' = match acc {
+          #err(d) -> #err(d),
+          #ok(st) -> match name_to_axis.get(sym.raw) {
+            #notFound -> {
+              s = match interner_resolve(interner, sym) { #none -> "?", t -> t };
+              #err(diag_error(e_layout_invalid_axis(), span, "unknown axis `" ++ s ++ "` in `layout(...)`"))
+            },
+            idx -> if st[1][idx] else #outOfBounds -> false {
+              s = match interner_resolve(interner, sym) { #none -> "?", t -> t };
+              #err(diag_error(e_layout_invalid_axis(), span, "duplicate axis `" ++ s ++ "` in `layout(...)`"))
+            } else { #ok((st[0].push(idx), s1_set_bool(st[1], idx, true))) },
+          },
+        };
+      }.acc;
+      match ord_res {
+        #err(d) -> #err(d),
+        #ok(st) -> if st[0].len != rank {
+          #err(
+            diag_error(
+              e_layout_invalid_axis(),
+              span,
+              "`layout(...)` specifies `"
+                ++ s1_int_to_str(st[0].len)
+                ++ "` axes, expected all `"
+                ++ s1_int_to_str(rank)
+                ++ "` shape axes",
+            ),
+          )
+        } else { #ok(st[0]) },
+      }
+    },
+  }
+}
+
+/// Cross-validates a `LayoutSwizzle` directly against `domains.injective` Witness Catalog Entry 10.
+///
+/// ## Params
+/// - [sw]: Candidate GF(2) layout swizzle.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+local cross_check_swizzle_in_domains(sw: LayoutSwizzle, span: Span) -> #ok
+  | #err(DiagDoc) = if !verify_gf2_inverse(sw.width_bits, sw.basis_masks, sw.inverse_masks) {
+  #err(
+    diag_error(
+      e_layout_non_injective(),
+      span,
+      "GF(2) swizzle failed `domains.injective.verify_gf2_inverse` replay check",
+    ),
+  )
+} else {
+  wb = sw.width_bits;
+  hi = if wb >= 60 then shl(1, 60) - 1 else if wb >= 0 then shl(1, wb) - 1 else 0;
+  idom = IntDomain(
+    interval: iv_closed(#finite(0), #finite(hi)),
+    congruence: cong_top(),
+    finite: OptFiniteSet(has: false, elems: []),
+  );
+  dom: KeyDomain = #intDom(id: idom);
+  expr: KeyExpr = #bitSwizzle(
+    coord: 0,
+    width_bits: sw.width_bits,
+    basis_masks: sw.basis_masks,
+    outer_affine: opt_outer_none(),
+  );
+  match check_injective(expr, [dom]) {
+    #proven(witness) -> if witness_is_affine(witness) == layout_swizzle_is_affine(sw) { #ok } else {
+      #err(
+        diag_error(
+          e_layout_invalid_swizzle(),
+          span,
+          "GF(2) swizzle `is_affine` classification diverged from `domains.injective` Entry 10 witness",
+        ),
+      )
+    },
+    _ -> #err(
+      diag_error(
+        e_layout_non_injective(),
+        span,
+        "GF(2) swizzle rejected by `domains.injective` Entry 10 witness checker",
+      ),
+    ),
+  }
+};
+
+/// Certifies [layout] under [kind] and cross-verifies any attached GF(2) swizzle.
+///
+/// ## Params
+/// - [layout]: ZIR layout descriptor.
+/// - [kind]: Layout transformation kind.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LayoutHintInfo)` or `#err(DiagDoc)`.
+certify_checked_layout(layout: ZirLayout, kind: LayoutTransformKind, span: Span) -> #ok(LayoutHintInfo)
+  | #err(DiagDoc) {
+  sw_ok: #ok | #err(DiagDoc) = match layout.swizzle {
+    #none -> #ok,
+    #some(sw) -> cross_check_swizzle_in_domains(sw, span),
+  };
+  match sw_ok {
+    #err(d) -> #err(d),
+    #ok -> match certify_layout(layout, kind) {
+      #err(e) -> #err(layout_error_to_diag(e, span)),
+      cert -> {
+        is_affine = zir_layout_is_affine(layout) && zir_cert_is_affine(cert);
+        #ok(LayoutHintInfo(layout:, cert:, is_affine:, facet_kind: #hint, enters_value_equality: false))
+      },
+    },
+  }
+}
+
+/// Validates a flat axis permutation `layout(a1, ..., ak)` against [shape] (`§8.4`).
+///
+/// ## Params
+/// - [shape]: Dependent tensor shape.
+/// - [axis_order_names]: Written axis order symbols.
+/// - [swizzle]: Optional GF(2) swizzle.
+/// - [interner]: AST string interner.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LayoutHintInfo)` or `#err(DiagDoc)`.
+check_flat_axis_layout(
+  shape: TensorShape,
+  axis_order_names: [SymId],
+  swizzle: LayoutSwizzle | #none,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(LayoutHintInfo) | #err(DiagDoc) = match tensor_shape_to_layout_dims(shape, span) {
+  #err(d) -> #err(d),
+  #ok(pair) -> match resolve_axis_order(pair[1], axis_order_names, interner, span) {
+    #err(d) -> #err(d),
+    #ok(order_indices) -> match zir_layout_from_axis_order(pair[0], pair[1], order_indices) {
+      #err(e) -> #err(layout_error_to_diag(e, span)),
+      base -> {
+        lay = match swizzle { #none -> base, sw -> zir_layout_with_swizzle(base, sw) };
+        certify_checked_layout(lay, #storageLayout, span)
+      },
+    },
+  },
+};
+
+/// Validates an arbitrary hierarchical `(Shape, Stride)` layout against [shape] (`§8.4`).
+///
+/// ## Params
+/// - [shape]: Dependent tensor shape.
+/// - [layout]: Candidate hierarchical `ZirLayout`.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LayoutHintInfo)` or `#err(DiagDoc)`.
+check_hierarchical_layout(shape: TensorShape, layout: ZirLayout, span: Span) -> #ok(LayoutHintInfo)
+  | #err(DiagDoc) = match tensor_shape_to_layout_dims(shape, span) {
+  #err(d) -> #err(d),
+  #ok(pair) -> {
+    dims = pair[0];
+    shape_prod = loop i {
+      initial .acc = layout_dim_one();
+      while i < dims.len;
+      d = dims[i] else #outOfBounds -> layout_dim_one();
+      acc' = layout_dim_mul(acc, d);
+    }.acc;
+    layout_prod = zir_layout_total_size(layout);
+    if !layout_dim_eq(shape_prod, layout_prod) {
+      #err(
+        diag_error(
+          e_layout_invalid_spec(),
+          span,
+          "hierarchical layout total size `"
+            ++ layout_dim_show(layout_prod)
+            ++ "` does not match tensor shape size `"
+            ++ layout_dim_show(shape_prod)
+            ++ "`",
+        ),
+      )
+    } else { certify_checked_layout(layout, #hierarchicalCombinator, span) }
+  },
+};
+
+/// Validates a standalone hierarchical or swizzled layout without a shape-size check.
+///
+/// ## Params
+/// - [layout]: ZIR layout descriptor.
+/// - [span]: Diagnostic span.
+///
+/// ## Returns
+/// `#ok(LayoutHintInfo)` or `#err(DiagDoc)`.
+check_standalone_layout(layout: ZirLayout, span: Span) -> #ok(LayoutHintInfo)
+  | #err(DiagDoc) = certify_checked_layout(layout, #storageLayout, span);
