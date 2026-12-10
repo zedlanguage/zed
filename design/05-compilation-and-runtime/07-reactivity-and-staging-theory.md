@@ -244,4 +244,4 @@ Every entry in this table obeys the exact same 5-tier `ChangeStratum` partition,
 - DBSP Incremental Waves and `@memoized` Dirty-Cone Cutoff: [3.5 Streams, Waves, and DBSP](../03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md)
 - Optimization Strategy and `CostCert`: [5.3 Optimization and Certificates](./03-optimization-and-certs.md)
 - `@cryptosafe` Constant-Time Isolation: [4.4 Facets, Units, and Security](../04-type-system-and-verification/04-facets-units-and-security.md)
-- Capability Ports and Linear Resource Handles: [3.6 Ports, Capabilities, and FFI](../03-core-calculus-and-semantics/06-ports-capabilities-and-ffi.md)
+- Capability Ports and Linear Resource Handles: [3.6 Ports, Capabilities, and Units](../03-core-calculus-and-semantics/06-ports-capabilities-and-units.md)

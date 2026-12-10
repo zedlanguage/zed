@@ -1,0 +1,499 @@
+//! Automated verification of `design/ZED_AUTHORING_PROMPT.md` code snippets and
+//! cross-specification Markdown link, anchor, and public-hygiene invariants
+//! (`R9-04c/spec-impl-reconcile`).
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use zed_diag::Severity;
+use zed_driver::{CompileConfig, CompiledUnit, compile_source_with_mode};
+use zed_intern::Interner;
+use zed_span::FileId;
+use zed_syntax::{SyntaxMode, format_module_with_mode, parse_module_with_mode};
+
+type TestRes = Result<(), String>;
+
+fn repo_root() -> Result<PathBuf, String> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "unable to locate workspace root".to_owned())
+}
+
+fn compile_dot(name: &str, src: &str) -> Result<CompiledUnit, String> {
+    let cfg = CompileConfig {
+        use_prelude: false,
+        ..CompileConfig::default()
+    };
+    compile_source_with_mode(name, src, cfg, SyntaxMode::DotAssign)
+        .map_err(|e| format!("{name}: {e}"))
+}
+
+fn diags(u: &CompiledUnit) -> Vec<String> {
+    u.diagnostics
+        .as_slice()
+        .iter()
+        .map(|d| format!("{:?}:{}:{}", d.severity, d.code.as_str(), d.headline))
+        .collect()
+}
+
+fn extract_zed_fences(md: &str) -> Vec<(usize, String, bool)> {
+    let (mut out, mut active, mut buf) = (Vec::new(), None, String::new());
+    for (i, line) in md.lines().enumerate() {
+        let t = line.trim();
+        if let Some((start, is_zed)) = active {
+            if t.starts_with("```") {
+                if is_zed {
+                    let neg = buf.contains('✗');
+                    out.push((start, std::mem::take(&mut buf), neg));
+                }
+                active = None;
+                buf.clear();
+            } else if is_zed {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        } else if let Some(rest) = t.strip_prefix("```") {
+            active = Some((i + 1, rest.trim() == "zed"));
+            buf.clear();
+        }
+    }
+    out
+}
+
+fn diag_code_token(s: &str) -> Option<String> {
+    s.split_whitespace()
+        .next()
+        .filter(|t| t.starts_with("E_") || t.starts_with("W_"))
+        .map(str::to_owned)
+}
+
+fn extract_neg_cases(
+    start_line: usize,
+    body: &str,
+) -> Result<Vec<(usize, String, String)>, String> {
+    let (mut cases, mut pending) = (Vec::new(), None);
+    for (off, raw) in body.lines().enumerate() {
+        let line = start_line + 1 + off;
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("//") {
+            if let Some((_, tail)) = rest.split_once('✗')
+                && let Some(c) = diag_code_token(tail)
+            {
+                pending = Some(c);
+            }
+            continue;
+        }
+        if let Some((code, cmt)) = raw.split_once("//")
+            && let Some((_, tail)) = cmt.split_once('✗')
+        {
+            let exp = diag_code_token(tail)
+                .ok_or_else(|| format!("L{line}: missing E_*/W_* after `// ✗`"))?;
+            cases.push((line, exp, code.trim().to_owned()));
+            pending = None;
+            continue;
+        }
+        let exp = pending
+            .take()
+            .ok_or_else(|| format!("L{line}: missing `// ✗ E_*/W_*` for `{t}`"))?;
+        cases.push((line, exp, t.to_owned()));
+    }
+    Ok(cases)
+}
+
+fn check_positive(label: &str, src: &str) -> TestRes {
+    let unit = compile_dot(label, src)?;
+    if unit.has_errors() {
+        return Err(format!("{label}: errors {:?}", diags(&unit)));
+    }
+    for d in unit.diagnostics.as_slice() {
+        let c = d.code.as_str();
+        if d.severity == Severity::Warning
+            && matches!(c, "W_UNUSED_VALUE" | "W_REDUNDANT_SELF_NEXT_ASSIGN")
+        {
+            return Err(format!("{label}: unexpected `{c}`: {}", d.headline));
+        }
+    }
+    let mut interner = Interner::new();
+    let p1 = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
+    if !p1.errors.is_empty() {
+        return Err(format!("{label}: parse errors"));
+    }
+    let f1 = format_module_with_mode(&p1.arena, &interner, &p1.top_decls, SyntaxMode::DotAssign);
+    let p2 = parse_module_with_mode(FileId(0), &f1, &mut interner, SyntaxMode::DotAssign);
+    let f2 = format_module_with_mode(&p2.arena, &interner, &p2.top_decls, SyntaxMode::DotAssign);
+    if f1 != f2 {
+        return Err(format!("{label}: CanonFmt(DotAssign) not idempotent"));
+    }
+    Ok(())
+}
+
+fn check_negative(line: usize, exp: &str, src: &str) -> TestRes {
+    let unit = compile_dot(&format!("prompt_neg_L{line}.zed"), src)?;
+    let is_warn = exp.starts_with("W_");
+    let sev = if is_warn {
+        Severity::Warning
+    } else {
+        Severity::Error
+    };
+    let hit = unit
+        .diagnostics
+        .as_slice()
+        .iter()
+        .any(|d| d.code.as_str() == exp && d.severity == sev);
+    if unit.has_errors() == is_warn || !hit {
+        return Err(format!(
+            "L{line}: expected `{exp}`, got {:?} on `{src}`",
+            diags(&unit)
+        ));
+    }
+    Ok(())
+}
+
+fn collect_md(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let (mut out, mut stack) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(cur) = stack.pop() {
+        for e in fs::read_dir(&cur).map_err(|e| format!("read_dir {}: {e}", cur.display()))? {
+            let p = e.map_err(|e| format!("entry: {e}"))?.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|x| x.to_str()) == Some("md") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn norm_path(path: &Path) -> PathBuf {
+    path.components().fold(PathBuf::new(), |mut acc, c| {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                acc.pop();
+            }
+            other => acc.push(other.as_os_str()),
+        }
+        acc
+    })
+}
+
+fn gfm_slug(heading: &str) -> String {
+    let (b, mut plain, mut i) = (heading.as_bytes(), String::with_capacity(heading.len()), 0);
+    while i < b.len() {
+        if b[i] == b'['
+            && let Some(cb) = heading[i + 1..].find(']')
+            && b.get(i + 2 + cb) == Some(&b'(')
+            && let Some(cp) = heading[i + 3 + cb..].find(')')
+        {
+            plain.push_str(&heading[i + 1..i + 1 + cb]);
+            i += 4 + cb + cp;
+            continue;
+        }
+        let ch = heading[i..].chars().next().unwrap_or('\0');
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+    plain
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '`' | '*' | '~'))
+        .flat_map(char::to_lowercase)
+        .filter_map(|lo| {
+            (lo == ' ')
+                .then_some('-')
+                .or_else(|| (lo.is_alphanumeric() || lo == '-' || lo == '_').then_some(lo))
+        })
+        .collect()
+}
+
+fn step_fence(fence: &mut Option<u8>, t: &str) -> bool {
+    if let Some(fc) = *fence {
+        if t.len() >= 3 && t.bytes().take(3).all(|b| b == fc) {
+            *fence = None;
+        }
+        return true;
+    }
+    *fence = t
+        .starts_with("```")
+        .then_some(b'`')
+        .or_else(|| t.starts_with("~~~").then_some(b'~'));
+    fence.is_some()
+}
+
+fn heading_slugs(md: &str) -> BTreeSet<String> {
+    let (mut slugs, mut counts, mut fence) =
+        (BTreeSet::new(), BTreeMap::<String, usize>::new(), None);
+    for line in md.lines() {
+        if step_fence(&mut fence, line.trim()) {
+            continue;
+        }
+        let h = line.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&h) && line.as_bytes().get(h) == Some(&b' ') {
+            let base = gfm_slug(line[h + 1..].trim_end_matches('#').trim());
+            let n = counts.entry(base.clone()).or_insert(0);
+            slugs.insert(if *n == 0 {
+                base
+            } else {
+                format!("{base}-{}", *n)
+            });
+            *n += 1;
+        }
+    }
+    slugs
+}
+
+fn skip_code(b: &[u8], start: usize) -> usize {
+    let ticks = b[start..].iter().take_while(|&&c| c == b'`').count();
+    let mut i = start + ticks;
+    while i < b.len() {
+        if b[i] == b'`' {
+            let run = b[i..].iter().take_while(|&&c| c == b'`').count();
+            if run == ticks {
+                return i + run;
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
+fn scan_balanced(b: &[u8], start: usize, open: u8, close: u8, skip_ticks: bool) -> Option<usize> {
+    let (mut j, mut d) = (start, 1usize);
+    while j < b.len() && d > 0 {
+        if skip_ticks && b[j] == b'`' {
+            j = skip_code(b, j);
+        } else if b[j] == b'\\' {
+            j = (j + 2).min(b.len());
+        } else {
+            if b[j] == open {
+                d += 1;
+            } else if b[j] == close {
+                d -= 1;
+            }
+            j += 1;
+        }
+    }
+    (d == 0).then_some(j)
+}
+
+fn extract_links(line: &str) -> Vec<String> {
+    let (b, mut out, mut i) = (line.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        match b[i] {
+            b'`' => i = skip_code(b, i),
+            b'\\' => i = (i + 2).min(b.len()),
+            b'[' => {
+                if let Some(j) = scan_balanced(b, i + 1, b'[', b']', true)
+                    && b.get(j) == Some(&b'(')
+                    && let Some(k) = scan_balanced(b, j + 1, b'(', b')', false)
+                {
+                    if let Some(tok) = line[j + 1..k - 1].split_whitespace().next() {
+                        out.push(tok.to_owned());
+                    }
+                    i = k;
+                    continue;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+fn has_word(hay: &str, needle: &str, underscore_is_word: bool) -> bool {
+    let (b, n, mut pos) = (hay.as_bytes(), needle.len(), 0);
+    let w = |c: u8| c.is_ascii_alphanumeric() || (underscore_is_word && c == b'_');
+    while let Some(off) = hay[pos..].find(needle) {
+        let (s, e) = (pos + off, pos + off + n);
+        if (s == 0 || !w(b[s - 1])) && (e == b.len() || !w(b[e])) {
+            return true;
+        }
+        pos = s + 1;
+    }
+    false
+}
+
+#[test]
+fn t01_authoring_prompt_positive_and_negative_snippets_verify() -> TestRes {
+    let p = repo_root()?.join("design/ZED_AUTHORING_PROMPT.md");
+    let md = fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+    let fences = extract_zed_fences(&md);
+    if fences.len() < 16 {
+        return Err(format!("expected >=16 `zed` fences, got {}", fences.len()));
+    }
+    let (mut pos_n, mut neg_n, mut errs) = (0usize, 0usize, Vec::new());
+    for (idx, (start, body, is_neg)) in fences.iter().enumerate() {
+        if *is_neg {
+            for (ln, exp, src) in extract_neg_cases(*start, body)? {
+                neg_n += 1;
+                if let Err(e) = check_negative(ln, &exp, &src) {
+                    errs.push(e);
+                }
+            }
+        } else {
+            pos_n += 1;
+            let lbl = format!("prompt_pos_{:02}_L{start}.zed", idx + 1);
+            if let Err(e) = check_positive(&lbl, body) {
+                errs.push(e);
+            }
+            if has_word(body, "positional", true) {
+                errs.push(format!("{lbl}: retired keyword `positional`"));
+            }
+        }
+    }
+    if pos_n < 12 || neg_n < 24 {
+        return Err(format!(
+            "expected >=12 pos / >=24 neg, got {pos_n} / {neg_n}"
+        ));
+    }
+    if !errs.is_empty() {
+        return Err(format!("{} failures:\n{}", errs.len(), errs.join("\n")));
+    }
+    if check_positive("neg_ctrl.zed", "main() -> int { local x = 1; x }").is_ok() {
+        return Err("negative control: legacy block `local` passed positive check".to_owned());
+    }
+    if check_negative(0, "E_RETIRED_LOCAL_BINDING", "main() -> int { x = 1; x }").is_ok() {
+        return Err("negative control: clean DotAssign passed negative check".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn t02_all_design_markdown_links_and_anchors_resolve() -> TestRes {
+    let dir = repo_root()?.join("design");
+    let files = collect_md(&dir)?;
+    if files.len() < 40 {
+        return Err(format!(
+            "expected >=40 design .md files, got {}",
+            files.len()
+        ));
+    }
+    let (mut cache, mut broken, mut checked) = (
+        BTreeMap::<PathBuf, BTreeSet<String>>::new(),
+        Vec::new(),
+        0usize,
+    );
+    for file in &files {
+        let txt = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+        cache
+            .entry(norm_path(file))
+            .or_insert_with(|| heading_slugs(&txt));
+        let mut fence = None;
+        for (i, line) in txt.lines().enumerate() {
+            if step_fence(&mut fence, line.trim()) {
+                continue;
+            }
+            for target in extract_links(line) {
+                if ["http://", "https://", "mailto:", "file://"]
+                    .iter()
+                    .any(|s| target.starts_with(s))
+                {
+                    continue;
+                }
+                checked += 1;
+                let (pp, anc) = target.split_once('#').unwrap_or((target.as_str(), ""));
+                let res = norm_path(&if pp.is_empty() {
+                    file.clone()
+                } else {
+                    file.parent().unwrap_or(&dir).join(pp)
+                });
+                if !res.exists() {
+                    broken.push(format!("{}:{}: missing `{target}`", file.display(), i + 1));
+                } else if !anc.is_empty() && res.extension().and_then(|e| e.to_str()) == Some("md")
+                {
+                    if !cache.contains_key(&res) {
+                        let t = fs::read_to_string(&res)
+                            .map_err(|e| format!("read {}: {e}", res.display()))?;
+                        cache.insert(res.clone(), heading_slugs(&t));
+                    }
+                    if !cache.get(&res).is_some_and(|s| s.contains(anc)) {
+                        broken.push(format!(
+                            "{}:{}: missing `#{anc}` in `{}`",
+                            file.display(),
+                            i + 1,
+                            res.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if checked < 200 {
+        return Err(format!("expected >=200 links, checked {checked}"));
+    }
+    if !broken.is_empty() {
+        return Err(format!(
+            "{} broken link(s):\n{}",
+            broken.len(),
+            broken.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn t03_design_public_hygiene_and_retired_syntax_checks() -> TestRes {
+    const VENDORS: &[&str] = &[
+        concat!("clau", "de"),
+        concat!("anthr", "opic"),
+        concat!("open", "ai"),
+        concat!("chat", "gpt"),
+        concat!("gem", "ini"),
+        concat!("co", "dex"),
+        concat!("fab", "le"),
+        concat!("car", "bon"),
+        concat!("ast", "ra"),
+        concat!("op", "us"),
+    ];
+    let mut bad = Vec::new();
+    for file in collect_md(&repo_root()?.join("design"))? {
+        let txt = fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+        for (i, line) in txt.lines().enumerate() {
+            let (n, lo) = (i + 1, line.to_ascii_lowercase());
+            for p in [concat!("/ho", "me/"), concat!("/Us", "ers/")] {
+                if line.contains(p) {
+                    bad.push(format!("{}:{n}: forbidden `{p}`", file.display()));
+                }
+            }
+            for m in [concat!("TO", "DO"), concat!("FIX", "ME")] {
+                if has_word(line, m, true) {
+                    bad.push(format!("{}:{n}: forbidden `{m}`", file.display()));
+                }
+            }
+            for &v in VENDORS {
+                if has_word(&lo, v, false) {
+                    bad.push(format!("{}:{n}: forbidden `{v}`", file.display()));
+                }
+            }
+            if lo.contains(concat!("gp", "t-")) {
+                bad.push(format!("{}:{n}: forbidden prefix", file.display()));
+            }
+        }
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "{} hygiene violation(s):\n{}",
+            bad.len(),
+            bad.join("\n")
+        ));
+    }
+    let (neg_m, neg_v) = (concat!("TO", "DO"), concat!("clau", "de"));
+    if !has_word(&format!("// {neg_m}: x"), neg_m, true)
+        || !has_word(&format!("by {neg_v}"), neg_v, false)
+    {
+        return Err("negative control: hygiene detector missed known violation".to_owned());
+    }
+    Ok(())
+}

@@ -15,7 +15,7 @@ Zed's grammar is specified as a Parsing Expression Grammar (PEG) over the token 
 - `e % s` denotes a non-empty list separated by `s` (`e (s e)*`).
 - Left-recursive rules (`E = E op T | ~T`) grow iteratively from the base case to express left-associative ladders.
 - `~R` denotes a transparent pass-through alternative that emits the node of `R` directly without creating an extra wrapper node.
-- Literal strings `'...'` match exact keyword, operator, or positional-identifier tokens (`'where'`, `'sep'`, `'tree'`, `'compensated'`, `'carryForward'`). `IDENT`, `INT`, `FLOAT`, `RAT`, `STRING`, `ATOM`, `ANNOT`, `INFIX`, `WILD`, and `END` match tokens of the corresponding kind.
+- Literal strings `'...'` match exact keyword, operator, or positional-identifier tokens (`'where'`, `'then'`, `'sep'`, `'tree'`, `'compensated'`, `'carryForward'`). `IDENT`, `INT`, `FLOAT`, `RAT`, `STRING`, `ATOM`, `ANNOT`, `INFIX`, `WILD`, and `END` match tokens of the corresponding kind.
 
 ### 1.1 The `HEAD` Flag (`head(e)` and `nest(e)`)
 
@@ -23,7 +23,7 @@ Two parser state wrappers enforce Zed's brace-in-head rule cleanly:
 
 - `head(e)` parses `e` with the `HEAD` flag **set** (used for the condition of `if`, scrutinee of `match`, and iterable/guard of `for`).
 - `nest(e)` parses `e` with `HEAD` **cleared** (entered automatically inside every `(...)`, `[...]`, `{...}`, type argument list, refinement, and output pattern).
-- `HEAD` succeeds on empty input if and only if the flag is set. Guarding block primaries (`!HEAD &('{' Item) ~Block`) and `else`-tail blocks (`!HEAD Block`) ensures that the first `{` following a complete head opens the construct's body rather than continuing the head expression.
+- `HEAD` succeeds on empty input if and only if the flag is set. Guarding block primaries (`!HEAD &('{' (Item | SingleBind)) ~Block`) and `else`-tail blocks (`!HEAD Block`) ensures that the first `{` following a complete head opens the construct's body rather than continuing the head expression.
 - Displays, brace-led record types, and `with { ... }` updates require no parentheses inside heads because no infix or postfix rule continues a complete operand with `{`:
   - `if k in { 1, 2 } { ... }`
   - `if p is { x: int } { ... }`
@@ -56,7 +56,7 @@ UnitAnnot     = Annot ';'
 
 ### 2.3 Statement Terminators (`;`) vs. Separators (`,`)
 
-- **`;` terminates statements:** Every binding (`x = e;`), push (`p <- e;`), signature (`f: T;`), `return`, `emit`, `while`, `until`, `break;`, `initial`, `import`, `type`, `IfStmt`, `ExprStmt`, and equation-form function/method (`f(x) = e;`) **MUST** end with `;`, with one block-shorthand exception: a block containing only a **single** bare (non-assignment) expression (`{ 5 }`) or a **single** value binding (`{ a = 1 }`, `{ local a = 1 }`) requires no trailing `;` before `}`. When a block contains two or more statements, every statement before an optional single final bare (non-assignment) expression **MUST** end with `;`. **At most one bare (non-assignment) expression is allowed per block** (enforced post-parse with `E_MULTIPLE_BARE_EXPRESSIONS`, showing both bare expressions' source lines).
+- **`;` terminates statements:** Every binding (`x = e;`, `.x = e;`), push (`p <- e;`), signature (`f: T;`), `return`, `emit`, `while`, `until`, `break;`, `initial`, `import`, `type`, `IfStmt`, `ExprStmt`, and equation-form function/method (`f(x) = e;`) **MUST** end with `;`, with one block-shorthand exception: a block containing only a **single** bare (non-assignment) expression (`{ 5 }`) or a **single** dot-exposed value binding (`{ .a = 1 }` → `{ a: 1 }`; bare `{ a = 1 }` is a dead effectless Form 0 block rejected with `E_DEAD_EFFECTLESS_BLOCK`, and `{ local a = 1 }` is rejected with `E_RETIRED_LOCAL_BINDING`) requires no trailing `;` before `}`. When a block contains two or more statements, every statement before an optional single final bare (non-assignment) expression **MUST** end with `;`. **At most one bare (non-assignment) expression is allowed per block** (enforced post-parse with `E_MULTIPLE_BARE_EXPRESSIONS`, showing both bare expressions' source lines).
 - **Braced declarations and trailers take no `;`:** `struct Name { ... }`, `struct Name grammar { ... }`, `interface Name { ... }`, braced functions/methods `f(x) { ... }`, and declarations ending in a `test { ... }` or `proof { ... }` trailer end at their closing `}` and take no `;`. An equation whose RHS expression merely happens to end in `}` (`s = loop { ... };`, `f(x) = match e { ... };`) is a binding/equation statement and **MUST** end with `;`.
 - **`,` separates items inside a form:** Display entries, match arms, struct fields, tuple components, parameter/argument lists, destructuring targets, `with` items, `for` generators, and sort keys use `,`. Trailing commas are permitted before closing brackets/braces everywhere except on a single output-level sort key (`into (desc score,)` is rejected).
 - **One-tuples:** `(e,)` is the one-tuple value, `(p,)` the one-tuple pattern, and `(T,)` the one-tuple type; `(e)` is grouping.
@@ -105,9 +105,9 @@ Zed permits **no user-defined operators** and **no custom precedence** (`P13(1)`
 **Brace Classification (Normative):**
 1. **Body position** — directly after a function/method signature, `if` condition, `if`'s `else`, `else #atom ->` / `else _ ->`, `loop`, `for`, a `match` arm's `->`, or a lambda's `->`: braces **ALWAYS** parse as `Block`. Writing a display `{ 1, 2 }` or a bare lambda `{ k -> v }` in body position parses via the diagnostic recovery arm of `Block` and is **rejected post-parse** with verified repairs (`({ 1, 2 })` for display, `{ (k -> v) }` for a block returning a lambda).
 2. **Expression position** — elsewhere:
-   - `&('{' Item)` or a single binding `&('{' ('local')? Target ... '=' !'=')` (when not in `HEAD`) parses a `Block` (starts with a declaration, a `;`-terminated statement, or a single value binding `{ a = 1 }`). Because records use `:`, maps use `->`, and set displays use expressions (where equality is `==`, never `=`), `{ a = 1 }` unambiguously parses as a single-binding `Block`.
+   - `&('{' (Item | SingleBind))` (when not in `HEAD`) parses a `Block` (starts with a declaration, a `;`-terminated statement, or a single value binding such as `{ .a = 1 }`). Because records use `:`, maps use `->`, and set displays use expressions (where equality is `==`, never `=`), `{ .a = 1 }` unambiguously parses as a single-binding `Block`.
    - Otherwise `Display` is tried in ordered choice: record display `{ name: e, name:, ... }` first, then empty morphism `{}`, then map display `{ k -> v, ... }` or set display `{ k, ... }`. Mixing `k -> v` entries and bare set members `{ "a" -> 1, b }` is a static error.
-   - Consequently `{ x }` in expression position is always the singleton set, `{}` is the empty morphism, `{ a = 1 }` and `{ a = 1; b = 2; }` are exposed-bindings blocks evaluating to records, and `{ local x = 1; x }` is a masked-helper block evaluating to `1`.
+   - Consequently `{ x }` in expression position is always the singleton set, `{}` is the empty morphism, `{ .a = 1 }` and `{ .a = 1; .b = 2; }` are dot-exposed Form 2 blocks evaluating to records (`{ a: 1 }` and `{ a: 1, b: 2 }`), and `{ x = 1; x }` is a default-local Form 3 helper block evaluating to `1` ([III.5b](../03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md)).
 
 ### 3.2 Expression Annotations (`AnnotExpr`)
 
@@ -120,12 +120,12 @@ An expression annotation (`@timeout(d) fetch(u)`, `@approx(relErr: 1e-4) f(x)`, 
 
 ## 4. Type-Expression Precedence Ladder
 
-Type expressions follow their own precedence ladder (`syntax.peg:284-359`), tightest first:
+Type expressions follow their own precedence ladder (`syntax.peg:334-411`), tightest first:
 
 | Tier | PEG Rule | Forms | Assoc / Rules |
 |---:|---|---|---|
 | **1** | `TypePrimary` | `Path`, `Path(args)`, `#a`, `#a(args)`, `#a(..)`, `#_`, `[T]`, `[T; dims]`, `()`, `(T, U)`, `(..)`, `{ f: T }`, `{..}`, `(x: T)`, `(T)`, literal/product types (`2^32`, `-1`), `_`, `?` | `TypeApply` uses parentheses (`Set(T)`, `Stream(T)`), never angle brackets. `SetType` (`{1, 2}`) is retired; write `1 \| 2` or `Set(T)`. |
-| **2** | `TypePostfix` | `T[lo..<hi]`, `T[lo..=hi]`, `T[lo..]`, `T[r1, r2]`, `T matching grammar { ... }` | Left. Bounds may be `_` (open) or `Additive` expressions. |
+| **2** | `TypePostfix` | `T[lo..<hi]`, `T[lo..=hi]`, `T[lo..]`, `T[r1, r2, ...]`, `T matching grammar { ... }` | Left. Bounds may be `_` (open) or `Additive` expressions; multi-interval sets such as `int[0..<32, 92, 127, 128..=159]` work in both type position and `is` / `is not` tests. |
 | **3** | `TypeNot` | `!T` | Right (prefix complement). |
 | **4** | `TypeAnd` | `T & U` | Left (intersection). |
 | **5** | `TypeOr` / `TypeDiff` | `T \| U`, `T \ U` | Left. Difference `\` takes only `TypeNot`-level operands and **MUST NOT** mix unparenthesized with `\|` or `&` (write `(A \| B) \ C`). |
@@ -217,7 +217,7 @@ Certain intentionally invalid forms are accepted by `syntax.peg` solely so the t
 
 | Parsed Recovery Form | Post-Parse Rejection & Verified Repair |
 |---|---|
-| `e else d` (bare `else`, `syntax.peg:119`) | Rejected; repair menu lists every loose failure atom of `e`'s type (`e else #notFound -> d`, `e else (#a \| #b) -> d`). |
+| `e else d` (bare `else`, rejected at parse) | Rejected fail-closed at parse (`E_SYN_BARE_ELSE`; `syntax.peg` has no bare-`else` arm); closed repairs offer explicit `e else #atom -> d` and `e else _ -> d`. |
 | `f(x: 1, 2)` | Positional argument after named; rejected (`E_POSITIONAL_AFTER_NAMED`) with reordered call repair. |
 | `-1.abs` | Prefix `-` on numeric-literal postfix chain; rejected with repairs `(-1).abs` and `-(1.abs)`. |
 | `p ~scale~ k * 2` / `-p ~plus~ v` | Unparenthesized arithmetic next to `~f~`; rejected with both parenthesized groupings. |
@@ -268,6 +268,6 @@ Unknown `@name` annotations are always compile errors (`@name is not an annotati
 | **R5** | `@log`, `@memoized`, `@after` | `commutes`, `timeout`, `failure`, `order`, `finite`, `concurrency`, `period`, `priority`, `coalesce`, `cancel`, `kill`, `limits`, `restrict`, `handles`, `names`, `store`, `retry`, `hedge`, `breaker`, `rate`, `peers` | `Stream`, `window`, `merge`, `latest`, `Instant`, `Duration`, `now`, `clock`, `randomBytes`, `spawn`, `run`, `Process`, `connect`, `listen`, `Signal`, `IoReason`, `::bytes`, `Codec`, `CanonicalCodec`, `utf8Text`, `lines`, `delimited`, `lengthPrefixed`, `fixedSize`, `#badEncoding`, `#unavailable` |
 | **R6** | `@checked`, `@approx`, `@invariant`, `@ensure`, `@exhaustive`, `@exact`, `@associative`, `@commutative`, `@idempotent`, `@injective`, `@assume`, `@measure`, `@total`, `@cost`, `@equivalent`, `@cryptosafe` | `units`, `countedIn`, `taint`, `layout`, `unique`, `nan`, `overflow`, `divByZero`, `underflow`, `lossOfPrecision`, `inexact`, `Fixed`, `Quant` | `interface`, `law`, `proof`, `Proof`, tactics, `::units`, `UnitDef`, `to(...)`, sanitizers, `complex`, `quat`, `oct`, `matmul`, `dot`, `norm`, `cross`, `solve`, `jvp`, `vjp`, `gradient`, `hvp`, `ctDivRem`, `::zir`, `::shape`, `::fields`, `::constraints`/`::min`/`::max`/`::range`/`::residue`, `::grade`, `::cost`, `::depth` |
 | **R7** | `@foreign`, `@export`, `@borrowed`, `@stateless`, `@packed`, `@thread`, `@fused`, `@memoizationArena`, `@noalloc`, `@preallocated`, `@stack`, `@decides`, `@require` | `bits`, `endian`, `at`, `length`, `terminated`, `tagged`, `arg`, `release`, `keeps`, `consumes`, `transfer`, `held`, `notPassed`, `anyThread`, `handedBack`, `dropsHeld`, `bitorder`, `target`, `recovery` | `mix`, `compile`, `::residual`, `struct ... grammar`, `matching grammar`, `Json`, `Csv`, `Ptr`, `#lost`, `Semigroup`/`Monoid`/`Ring`/`CommRing`, `derivative`, `integral`, `BoolRing`, `#cpu`, `#contractMismatch`, `verify`, `explain`, `obligations` |
-| **R8–R9** | — | Hardware port facets | Self-hosted `zedc`, `#wasm`, `#gpu`, `#cluster`, `#mcu`, `Picture`, device ports (`Pointer`, `Keys`, `Midi`, `Camera`, `Audio`, `Sensors`), `#late` |
+| **R8–R9** | `@intrinsic`, `@fuel`, `@idempotentWrite`, `@exactEmulate`, `@onAbort` | `mustConsume`, `idempotentWrite`, hardware port facets | Self-hosted `zedc`, `DotAssign` default-local/dot-exposed blocks, `if..then..else`, `IntervalSet`, 7 bounded `Utf8String` primitives (`from_codepoint`, `char_at`, `slice`, `byte_at`, `len`/`count`/`byte_len`, `bytes`, `str_from_bytes`), `target::has_intrinsic`/`target::intrinsics`, `Pmu` port (`pmu_open`..`heap_live_objects`), `ResourceSpec`, `#wasm`, `#gpu`, `#cluster`, `#mcu`, `Picture`, device ports (`Pointer`, `Keys`, `Midi`, `Camera`, `Audio`, `Sensors`), `#late` |
 
 > **Note (informative):** In [`../../zed/grammar/syntax.peg`](../../zed/grammar/syntax.peg), right-hand column tags encode incremental parser-ring verification stages. The authoritative language and milestone enablement schedule is `R0`–`R9` above and in [`../../docs/plan_dag.md`](../../docs/plan_dag.md).

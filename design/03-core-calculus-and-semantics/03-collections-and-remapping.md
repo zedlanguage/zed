@@ -357,6 +357,23 @@ runs as an `O(n)` zero-allocation cursor directly over UTF-8 bytes. Random
 indexing `s::codepoints[k]` builds a compact block-offset index lazily on first
 random lookup (`O(n)` once) and serves subsequent lookups in `O(1)`/`O(log n)`.
 
+### Seven Bounded `Utf8String` Primitives
+
+**Normative.** Alongside the `::` view layers above, the prelude and runtime
+provide **seven bounded, zero-ladder `Utf8String` primitives** (`crates/zed-check/src/coll_str.rs`,
+`zed/prelude/text.zed`) so character/byte manipulation never requires unbounded
+`int` catch-alls or hand-written character-match ladders:
+
+| Primitive | Signature & Static Refinement | Semantics |
+|---|---|---|
+| `from_codepoint(cp)` | `(cp: int[0..=0xD7FF, 0xE000..=0x10FFFF]) -> Utf8String` | Statically **total** 1-codepoint `Utf8String` constructor (UTF-16 surrogates and out-of-range ints are rejected at compile time). |
+| `s.char_at(i)` | `(s: Utf8String, i: int) -> Utf8String \| #outOfBounds` | Returns the `i`-th Unicode scalar as a 1-character `Utf8String` (`#outOfBounds` if `i < 0 \|\| i >= s.len`). On a constant string literal with `i` statically proved inside `0..<s.len`, narrows to statically total `Utf8String`. |
+| `s.slice(start, end)` | `(s: Utf8String, start: int, end: int) -> Utf8String` | Clamped Unicode scalar slice `[clamp(start, 0, s.len)..<clamp(end, start, s.len)]` (always valid UTF-8, `""` if `end <= start`). |
+| `s.byte_at(i)` | `(s: Utf8String, i: int) -> int[0..=255] \| #outOfBounds` | Returns the `i`-th UTF-8 byte (`#outOfBounds` if `i < 0 \|\| i >= s.byte_len`). On a constant string literal with `i` statically proved inside `0..<s.byte_len`, narrows to statically total `int[0..=255]`. |
+| `s.len` / `s.count` / `s.byte_len` | `-> int[0..]` | `s.len` and `s.count` return the Unicode scalar count; `s.byte_len` returns the UTF-8 byte length (all callable via zero-arg UFCS). |
+| `s.bytes` | `(s: Utf8String) -> Bytes` | Returns the underlying UTF-8 `Bytes` sequence of `s`. |
+| `str_from_bytes(bs)` | `(bs: Bytes) -> Utf8String \| #badEncoding` | Validates UTF-8 and returns `Utf8String`, or `#badEncoding` on ill-formed byte sequences. |
+
 ### Sorted Views and Order Reversal (`rev(o)`)
 
 - **Hash-consed sorted views:** Multiple consumers requesting the same sorted

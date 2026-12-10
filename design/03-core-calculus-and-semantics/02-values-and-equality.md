@@ -353,9 +353,12 @@ rate = total / count else #divByZero -> 0r;
 cfg = main::files["app.json"] else (#notFound | #ioError | #badEncoding) -> "{}";
 ```
 
-- Writing bare `e else d` without naming the handled atom(s) is a **compile-time
-  error**. Listing the failure atoms explicitly guarantees that adding a new
-  failure mode upstream never disappears silently into an unrelated fallback.
+- Writing bare `e else d` without a pattern + `->` is a fail-closed parse
+  error (`E_SYN_BARE_ELSE`). Explicit wildcard `e else _ -> d` is accepted as
+  an explicit catch-all, while listing the exact failure atom(s) (`else #atom -> d`
+  or `else (#a | #b) -> d`) is strongly preferred (and mandatory in self-hosted
+  `zed/selfhost/` code) so adding a new failure mode upstream never disappears
+  silently into an unrelated fallback.
 - An `else` clause listing an atom statically proved absent from `e`'s type
   emits an **unreachable `else` diagnostic** (with repair removing the dead
   atom).

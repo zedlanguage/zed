@@ -38,8 +38,8 @@ Every conforming Zed canonical AST formatter (`format_module`, `format_expr`, `f
 |---|---:|---|---|
 | `PREC_LAMBDA` | `0` | `Expr::Lambda` | Body: `PREC_LAMBDA` |
 | `PREC_ELSE` | `1` | `Expr::Else` | Base: `PREC_OR` (wrapped if `ends_with_open_if`); each arm body: `PREC_OR` |
-| `PREC_OR` | `2` | `BinOp::Or` (`\|\|`) | `(PREC_OR, PREC_OR + 1)` |
-| `PREC_AND` | `4` | `BinOp::And` (`&&`) | `(PREC_AND, PREC_AND + 1)` |
+| `PREC_OR` | `2` | `BinOp::Or` (`\|\|`), `ParBoolOp::Or` (`\|\|\|`), `Expr::Annotated`, `IfStyle::ThenElse` | `Or`: `(PREC_OR, PREC_OR + 1)`; `ParOr` operands: `PREC_OR + 1` (mixed `\|\|`/`\|\|\|` parenthesized) |
+| `PREC_AND` | `4` | `BinOp::And` (`&&`), `ParBoolOp::And` (`&&&`) | `And`: `(PREC_AND, PREC_AND + 1)`; `ParAnd` operands: `PREC_AND + 1` (mixed `&&`/`&&&` parenthesized) |
 | `PREC_EQ` | `6` | `BinOp::Eq`, `BinOp::Ne` | `(PREC_EQ, PREC_EQ + 1)` |
 | `PREC_REL` | `8` | `Lt`, `Le`, `Gt`, `Ge`, `In`, `NotIn`, `Expr::Is` | Binary: `(PREC_REL, PREC_REL + 1)`; `Is`: expr at `PREC_REL + 1`, type at `TPREC_UNION` |
 | `PREC_REDUCE` | `10` | `BinOp::Reduce` (`><`), `Expr::With` | `Reduce`: `(PREC_REDUCE, PREC_REDUCE + 1)`; `With`: base at `PREC_REDUCE`, update values at `PREC_LAMBDA` |
@@ -106,7 +106,8 @@ Every canonical printer (formatter, type printer, diagnostic renderer) obeys the
 |---|---|---|
 | **Indentation** | 2 ASCII spaces (`"  "`) per block level | Zero tabs in formatted output. |
 | **Top-level separation** | One blank line (`\n\n`) between top-level declarations; trailing `\n` at EOF | Unit annotations print `@name;`; declaration annotations print one per line directly above the declaration. |
-| **Colons (`:`)** | Flush to name, one space after: `x: int = 1;`, `Point(x: 1, y: 2)`, `Point(x:, y:)` | Never `x : int` in source text (`:` spaced on both sides is prose typing-judgment notation only). |
+| **Colons (`:`) & Punning** | Flush to name, one space after: `x: int = 1;`, `Point(x: 1, y: 2)`, `Point(x:, y:)` | Never `x : int` in source text (`:` spaced on both sides is prose typing-judgment notation only). Under `DotAssign`, matching `name: name` canonically puns to `name:` in calls, struct constructors, record displays, and record/struct patterns. |
+| **Dot-Exposed Bindings** | Tight leading dot on exposed targets: `.x = e;`, `.a, b = e;`, `.{ a, b } = e;`, `initial .acc = 0;` | Bare `x = e;` is private block-local; no space between `.` and target identifier/destructuring head. |
 | **Binary operators** | Single space on each side: `a + b`, `a == b`, `a ~f~ b`, `a -> b`, `p <- v` | **Power exception:** `^` is canonically printed tight without spaces (`2^48`, `x^2`, `(x + 1r)^2`) in source, types, and diagnostics (`2 ^ 48` parses identically). |
 | **Unary operators** | Tight to operand: `-x`, `!ok`, `!T` | |
 | **Ranges** | Tight endpoints: `0..<n`, `1..=10`, `0..`, `int[0..=255]` | Open type-range bounds print `_` (`int[_..<0]`). |

@@ -34,7 +34,7 @@ main(m: MainArgs) {
 
 ## 2. Bindings, Values, and Single Assignment
 
-Bindings are immutable single assignments. A block evaluates its statements in data-dependency order and exports its trailing expression (without `;`) or a single `return` statement.
+Bindings are immutable single assignments. Inside blocks (`DotAssign`), bare `x = e;` is private (block-local) by default and leading `.x = e;` explicitly exposes a field on a Form 2 record block (`{ .a = 1; .b = 2; }`); a Form 3 block evaluates its local statements in data-dependency order and yields its single trailing bare expression (without `;`) or `return e;` ([III.5b](../03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md)).
 
 ```zed
 x = 42;  // inferred singleton domain int[42..=42]
@@ -111,7 +111,7 @@ safe = ratio(a, b) else #divByZero -> 0;  // int
 
 ## 4. Strings as Morphisms
 
-Core built-in string types are `Utf8String` (the sole string-literal type, aliased as `String`, modeled as `int[0..<len] -> char32`), `Bytes`, and `char32`; standard-library codec layers extend the same morphism and `::` view model to `U8String`, `Utf16String`, `Utf32String`, `char8`, and `char16` ([III.3](../03-core-calculus-and-semantics/03-collections-and-remapping.md)). Interpolation `"total: ${a + b}"` desugars directly to `"total: " ++ Utf8String(a + b)`, preserving every facet (including taint and units) across interpolation boundaries.
+Core built-in string types are `Utf8String` (the sole string-literal type, aliased as `String`, modeled as `int[0..<len] -> char32`), `Bytes`, and `char32`; standard-library codec layers extend the same morphism and `::` view model to `U8String`, `Utf16String`, `Utf32String`, `char8`, and `char16` ([III.3](../03-core-calculus-and-semantics/03-collections-and-remapping.md)). Interpolation `"total: ${a + b}"` desugars directly to `"total: " ++ Utf8String(a + b)`, preserving every facet (including taint and units) across interpolation boundaries. Seven bounded `Utf8String` primitives provide direct, zero-ladder character and byte access: `from_codepoint(cp)` (total on `int[0..=0xD7FF, 0xE000..=0x10FFFF]`), `s.char_at(i)`, `s.slice(start, end)`, `s.byte_at(i)`, `s.len`/`s.count`/`s.byte_len`, `s.bytes`, and `str_from_bytes(bs)`.
 
 ```zed
 s = "Hello" ++ ", " ++ "world";
@@ -139,9 +139,7 @@ Every function parameter may be passed positionally, by parameter name in any or
 ```zed
 double(x) = x * 2;
 
-clamp(v, lo, hi) -> int {
-  if v < lo { lo } else if v > hi { hi } else { v }
-}
+clamp(v, lo, hi) -> int = if v < lo then lo else if v > hi then hi else v;
 
 greet(name: Utf8String, punct = "!") = "Hi, ${name}${punct}";
 

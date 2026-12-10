@@ -277,6 +277,8 @@ type Shape = #scalar(name: Utf8String, constraints: Constraints(_))
 
 struct Field { key: _, name: Utf8String, valueType: Type, default: Zir | #none, facets: [Zir] }
 
+// Note: `#positional` in `Param.kind` is an introspection atom distinguishing unnamed arrow
+// parameter slots from named slots (distinct from the retired `positional` declaration keyword).
 struct Param { name: Utf8String | #none, kind: #positional | #named, valueType: Type, default: Zir | #none }
 ```
 

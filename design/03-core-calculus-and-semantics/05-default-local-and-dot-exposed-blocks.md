@@ -35,14 +35,15 @@ control-flow semantics (`R9-04`):
 7. **End-to-end compiler, formatter, migration, and verification blueprint**
    for `R9-04/dot-assign-compiler` and `R9-04/dot-assign-migrate-tree`.
 
-> **Normative Status:** Upon ratification and activation in `R9-04`, this
+> **Normative Status:** Ratified and implemented in `R9-04/dot-assign-compiler`
+> across `zed/grammar/syntax.peg`, `zed-syntax` (`SyntaxMode::DotAssign`),
+> `zed-check`, and `zed-driver` (pass `--dot-assign` on the bootstrap CLI while
+> legacy tree migration completes under `R9-04/dot-assign-migrate-tree`). This
 > chapter amends the block-binding surface syntax and diagnostic contracts of
 > [Part II.2 — Surface Grammar & Desugaring](../02-lexical-and-syntax/02-grammar-and-surface.md),
 > [Part II.3 — Canonical Formatting](../02-lexical-and-syntax/03-canonical-formatting.md),
 > [Part III.2 §2.1 — Blocks, Exposed Bindings, and `return`](./02-values-and-equality.md#blocks-exposed-bindings-local-masking-and-return),
 > and [Part III.4 §4.1–§4.4 — Generations and Loops](./04-generations-and-recursion.md).
-> The live grammar file `zed/grammar/syntax.peg` remains untouched until
-> `R9-04/dot-assign-compiler` flips the Rust and self-hosted parsers together.
 
 ---
 

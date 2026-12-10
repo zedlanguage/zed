@@ -15,7 +15,7 @@ Any built-in or user-defined resource type `R` participates in Perceus resource 
 ```zed
 interface ResourceSpec(R, Cfg, E) {
   init:    (cfg: Cfg) -> R | E,
-  onError: (r: &R, err: FailureAtom) -> (),  // optional; default: no-op (does NOT close!)
+  onError: (r: R, err: FailureAtom) -> (),  // optional (`@borrowed` r); default: no-op (does NOT close!)
   close:   (r: R) -> (),                     // idempotentWrite: true by default!
 }
 ```

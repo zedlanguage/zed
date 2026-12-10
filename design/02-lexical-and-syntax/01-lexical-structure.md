@@ -33,7 +33,7 @@ Tokens are recognized in a single `O(n)` left-to-right pass matching `lexical.pe
 ```peg
 Source        = (Space | Comment | Token)* !ANY
 Space         = [ \t\r\n]+
-Comment       = '//' (!'\n' TextChar)* | BlockComment
+Comment       = '//' (![\r\n] TextChar)* | BlockComment
 BlockComment  = '/*' (BlockComment | !'*/' TextChar)* '*/'
 TextChar      = !BidiControl ANY
 BidiControl   = [\u{61C}\u{200E}\u{200F}\u{202A}-\u{202E}\u{2066}-\u{2069}]
@@ -95,13 +95,13 @@ Six words have specialized syntactic roles only in specific grammatical position
 ## 4. Numeric Literals
 
 ```peg
-Number        = (Rational | Float | Integer) !NameChar
+Number        = (Rational | Float | Integer) !NameChar !('.' '_'+ [0-9])
 Rational      = (Real | Whole) 'r'
 Float         = Real FloatSuffix?
 Real          = Whole '.' Decimal Exponent? | Whole Exponent
 FloatSuffix   = 'f16' | 'f32' | 'f64' | 'bf16'
 Exponent      = [eE] [+\-]? Decimal
-Integer       = '0x' Hex ('_'? Hex)* | '0o' [0-7] ('_'? [0-7])* | '0b' [01] ('_'? [01])* | Whole
+Integer       = '0' [xX] Hex ('_'? Hex)* | '0' [oO] [0-7] ('_'? [0-7])* | '0' [bB] [01] ('_'? [01])* | Whole
 Hex           = [0-9a-fA-F]
 Whole         = '0' | [1-9] ('_'? [0-9])*
 Decimal       = [0-9] ('_'? [0-9])*
@@ -122,7 +122,7 @@ Normative rules:
 ```peg
 AtomLit       = '#' Name
 AnnotLit      = '@' Name
-InfixName     = '~' Name '~'
+InfixName     = '~' !Keyword Name '~'
 ```
 
 - **Atoms (`#name` and `#_`):** `#` followed immediately by a valid `Name` produces `TokenKind::Atom`. `#_` (not followed by `NameChar`) produces `TokenKind::WildAtom`, denoting the type of all atoms. Bare `#` or `#123` is an `InvalidAtom` error.
@@ -134,8 +134,8 @@ InfixName     = '~' Name '~'
 ## 6. String Literals, Escapes, and Interpolation
 
 ```peg
-String        = '"""' (!'"""' Char)* '"""' | '"' (!'"' !'\n' Char1)* '"'
-String1       = '"""' (!'"""' !'\n' Char1)* '"""' | '"' (!'"' !'\n' Char1)* '"'
+String        = '"""' (!'"""' Char)* '"""' | '"' (!'"' ![\r\n] Char1)* '"'
+String1       = '"""' (!'"""' ![\r\n] Char1)* '"""' | '"' (!'"' ![\r\n] Char1)* '"'
 Char          = Escape | Hole | !('\\' | '${') TextChar
 Char1         = Escape | &('${' HoleText1 '}') Hole | !('\\' | '${') TextChar
 Escape        = '\\' ([ntr0\\"$] | 'u{' Hex+ '}')
@@ -145,7 +145,7 @@ Hole          = '${' HoleText '}'
 ### 6.1 Single-Line Strings (`"..."`)
 
 - Single-line strings **MUST NOT** contain an unescaped line break anywhere, including inside `${...}` interpolation holes or nested comments within holes. An unescaped `\n` before the closing `"` produces `UnterminatedString`.
-- Every string literal has type `Utf8String`. There are no character literals; single characters are written with type constructors such as `char32("é")` or `char32(0xE9)`, leaving `'` unambiguous for generation primes.
+- Every string literal has type `Utf8String`. There are no character literals; single characters are constructed with `from_codepoint(cp)` (total `Utf8String` for Unicode scalar `cp: int[0..=0xD7FF, 0xE000..=0x10FFFF]`) or `char32("é")` / `char32(0xE9)`, leaving `'` unambiguous for generation primes.
 
 ### 6.2 Multi-Line Triple-Quoted Strings (`"""..."""`)
 
@@ -192,7 +192,7 @@ Because interpolation expands to ordinary `Utf8String(...)` conversion and `++`,
 
 1. **Line Comments (`// ...`):** Run from `//` to (but not including) `\n` or EOF. `Bidi_Control` characters inside comments are still lexical errors.
 2. **Nested Block Comments (`/* ... */`):** Block comments **MUST** nest (`/* outer /* inner */ still comment */`). Reaching EOF with nesting depth `> 0` emits `UnterminatedBlockComment`. Comment delimiters inside string literals are ordinary characters.
-3. **Documentation Comments (`/// ...`):** A line comment beginning with exactly three slashes (`///`, not `////`) is a doc comment. The lexer/grammar discards doc comments like ordinary comments so documentation never alters parse trees. Post-parse tooling strips one optional leading space per line, attaches contiguous doc blocks to the immediately following declaration, reports dangling doc blocks, and validates `[name]` cross-references against names in scope.
+3. **Documentation Comments (`/// ...` and `//! ...`):** A line comment beginning with `///` (not `////`) is a declaration doc comment, and `//!` at module top is a module-level doc comment. The lexer/grammar discards doc comments like ordinary comments so documentation never alters parse trees. Post-parse tooling strips one optional leading space per line, attaches `//!` blocks to the compilation unit and contiguous `///` blocks to the immediately following declaration, reports dangling doc blocks, and validates `[name]` cross-references against names in scope (`--strict-links`).
 
 ---
 

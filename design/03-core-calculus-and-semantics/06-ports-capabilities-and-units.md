@@ -134,6 +134,20 @@ ownership rule as foreign `with release(f)` handles):
 | `spawn(argv)` / `run(argv)` | `Process` / `{ stdout, stderr, status }` | Stops & reaps child | `port(Process)` |
 | `connect(address)` | `{ input: Stream(u8), output: Stream(u8) }` | Closes socket | `port(Socket)` |
 | `listen(address)` | `Stream({ input, output })` | Closes listener | `port(Socket)` |
+| `pmu_open()` | `int[1..] \| #pmuUnavailable` | Closes PMU FD on `RtContext` drop | `port(Pmu)` |
+| `pmu_start(h)` | `() \| #pmuUnavailable` | None (`O(1)`, zero-alloc) | `port(Pmu)` |
+| `pmu_stop_read(h)` | `int[0..] \| #pmuUnavailable \| #pmuMultiplexed` | None (fails closed on multiplexing) | `port(Pmu)` |
+| `pmu_close(h)` | `() \| #pmuUnavailable` | Idempotent handle close | `port(Pmu)` |
+| `heap_alloc_bytes()` | `int[0..] \| #pmuUnavailable` | None (cumulative `RtHeap` bytes) | `port(Pmu)` |
+| `heap_live_objects()` | `int[0..] \| #pmuUnavailable` | None (current live RC objects) | `port(Pmu)` |
+
+### Capability-Gated Hardware PMU / Bench Port (`port(Pmu)`)
+
+**Normative.** Pure-Zed scaling benchmarks (`zedc bench` and `zedc test --bench [--require-pmu]`) measure hardware retired-instruction counts and exact `RtHeap` allocation counts through the six capability-gated `port(Pmu)` primitives above (`crates/zed-rt/src/pmu_port.rs`, `crates/zed-check/src/prelude_seed.rs`):
+
+1. **Strict purity and `@cryptosafe` isolation:** Every `port(Pmu)` call carries `readsExternal`/`writesExternal` (with `pmu_close` carrying `idempotentWrite: true`) and is **statically rejected** inside `@pure`, `@cryptosafe`, or pure SCCs (`crates/zed-check/src/order_facet/scc_policy.rs`), ensuring user application code never observes ambient microarchitectural counters without an explicit `port(Pmu)` grant.
+2. **Linux `perf_event_open` & fail-closed multiplexing guard:** `pmu_open()` opens a hardware retired-instructions counter (`PERF_TYPE_HARDWARE` / `PERF_COUNT_HW_INSTRUCTIONS`, `exclude_kernel = 1`, `exclude_hv = 1`, `PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING`) behind a generational handle slot owned by `RtContext::pmu` (bounded at `MAX_OPEN_PMU_HANDLES = 64`; all open FDs close automatically on `RtContext` drop). `pmu_stop_read(h)` fails closed with `#pmuMultiplexed` whenever `time_running == 0 || time_running != time_enabled`, and any missing capability, invalid handle, or unsupported host returns `#pmuUnavailable`.
+3. **Deterministic replay & testing:** `ScriptedPmuPlan` provides a deterministic test double feeding exact scripted readings, `#pmuUnavailable`, or `#pmuMultiplexed` outcomes for `zed-kernel`, JIT, and replay verification without requiring kernel PMU permissions.
 
 ### Canonical `IoReason` Atom Family
 

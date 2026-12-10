@@ -36,7 +36,7 @@ Every tension below is resolved in the specification itself rather than deferred
 
 7. **Total single assignment vs. ergonomic iteration.**
    - *Tension:* Strict single assignment with explicit time indices can become verbose in iterative algorithms.
-   - *Normative resolution:* The prime convention (`x' = ...`), `initial x = e with carryForward;`, and loop-as-value expressions keep iteration concise while keeping every read unambiguous (previous committed generation on the right, next generation on the left; [Generations and Recursion](../03-core-calculus-and-semantics/04-generations-and-recursion.md)).
+   - *Normative resolution:* The prime convention (`x' = ...`), automatic loop state carry-forward (`0` or `1` writes per reachable branch, with `W_REDUNDANT_SELF_NEXT_ASSIGN` warning on redundant `x' = x;`), default-local bare bindings vs. dot-exposed `.x = e;`, and loop-as-value expressions keep iteration concise while keeping every read unambiguous (previous committed generation on the right, next generation on the left; [Generations and Recursion](../03-core-calculus-and-semantics/04-generations-and-recursion.md), [Default-Local & Dot-Exposed Blocks](../03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md)).
 
 8. **Grouping ergonomics vs. predictable types.**
    - *Tension:* Implicitly auto-grouping colliding keys makes types drift silently; demanding manual injectivity proofs on every flat rekey is unergonomic.

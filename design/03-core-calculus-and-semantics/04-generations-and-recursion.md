@@ -43,11 +43,15 @@ sim = loop {
   `x' <- e`, or a mutating method call `x*.m(...)` (or `p.field*.m(...)`
   updating root variable `p`). Every other top-level binding in the body is a
   **step-local** at keypath `(loop, t, name)`.
-- **Frame fields and `local`:** For every executed step `t`
+- **Frame fields and dot-exposure (`DotAssign`):** For every executed step `t`
   (`0 <= t < sim::len`), `sim::frames[t]` is a record containing every
-  non-`local` generation variable (its committed value after step `t`) and
-  every non-`local` top-level step-local binding. Writing `local x' = ...` or
-  `local tmp = ...` hides the field from the frame and loop result. Bindings in
+  dot-exposed generation variable (`initial .x = ...;`, its committed value
+  after step `t`) and every dot-exposed top-level step binding (`.y = ...;`).
+  Bare `initial h = ...;` and bare `tmp = ...;` are block-local by default and
+  are hidden from both the frame and the loop result (`local` inside loop/block
+  bodies is rejected with `E_RETIRED_LOCAL_BINDING`, and leading `.` on a next-state
+  update `.x' = ...;` is rejected with `E_DOT_ON_STATE_UPDATE`; see
+  [Chapter III.5b](./05-default-local-and-dot-exposed-blocks.md)). Bindings in
   nested blocks are never frame fields.
 
 ### `initial` Statements and `with carryForward`
@@ -143,8 +147,8 @@ boundary entry.
 - **Implicit distance-1 sentinel reads:** Three constructs implicitly require
   the frame `-1` sentinel `initial x = e;`: (1) a `while` guard, (2) a `while`
   loop that may execute zero steps (whose exported final value is the
-  sentinel), and (3) a `with carryForward` variable left un-updated on some
-  step path.
+  sentinel), and (3) any loop state variable left un-updated on some
+  step path (automatic carry-forward).
 - **Complexity:** In 1D, `R` self-reads against `B` boundary declarations (each
   range entry counting as one) are checked in `O((R + B) log B)` by sorting and
   merging covered runs. In multiple dimensions, each self-read emits one
@@ -265,9 +269,9 @@ source statement order.
 
 **Normative.** `loop` and `for` bodies obey the uniform four-form block value and effect rule of [Values and Equality — Blocks, Exposed Bindings, `local` Masking, and `return`](./02-values-and-equality.md#blocks-exposed-bindings-local-masking-and-return):
 
-- In Form 0 (functionally empty effect-only body: no bare expression and zero non-`local` exposed bindings), the loop/conditional cannot be assigned (`E_EMPTY_BLOCK_VALUE`) and MUST carry an observable effect (`writesExternal`, `break;`, `emit`, or a generation update `x' =`/`x*.m()`) or it is statically rejected (`E_DEAD_EFFECTLESS_BLOCK`).
-- In Form 2 (exposed-bindings body with no bare (non-assignment) expression: `initial` variables, non-`local` step bindings, and any `local`-masked helper bindings freely coexisting), `sim.pos` reads the final committed value of generation variable `pos` (frame `sim::len - 1`, or sentinel `-1` if `sim::len == 0`), and `sim.y` for any non-`local` top-level step binding `y` has type `T` (or `T | #outOfBounds` if `sim::len` may be 0, and `| #skippedByBreak` if a `break;` can skip `y`). Bindings marked `local` are masked from both `sim` and `sim::frames[i]`.
-- In Form 1 or Form 3 (at most one bare (non-assignment) expression, with every assignment in the body explicitly marked `local`), each step evaluates to that single bare expression value. Mixing one or more non-`local` bindings with a bare (non-assignment) expression inside a `loop` or `for` body is rejected (`E_UNMASKED_BLOCK_BINDING`, showing the bare expression's line), and having multiple bare (non-assignment) expressions in one body is rejected (`E_MULTIPLE_BARE_EXPRESSIONS`, showing both lines).
+- In Form 0 (functionally empty effect-only body: no bare expression and zero dot-exposed `.x` bindings), the loop/conditional cannot be assigned (`E_EMPTY_BLOCK_VALUE`) and MUST carry an observable effect (`writesExternal`, `break;`, `emit`, or a generation update `x' =`/`x*.m()`) or it is statically rejected (`E_DEAD_EFFECTLESS_BLOCK`).
+- In Form 2 (dot-exposed bindings body with no bare (non-assignment) expression: dot-exposed `initial .pos = ...;` variables, dot-exposed `.y = ...;` step bindings, and bare private helper bindings freely coexisting), `sim.pos` reads the final committed value of generation variable `pos` (frame `sim::len - 1`, or sentinel `-1` if `sim::len == 0`), and `sim.y` for any dot-exposed top-level step binding `.y` has type `T` (or `T | #outOfBounds` if `sim::len` may be 0, and `| #skippedByBreak` if a `break;` can skip `y`). Bare `initial` and step bindings remain private and are omitted from both `sim` and `sim::frames[i]`; a Form 2 loop MUST sit in a bindable value-consuming context (`E_DOT_EXPOSED_UNBOUND_BLOCK`).
+- In Form 1 or Form 3 (at most one bare (non-assignment) expression, with zero dot-exposed `.x` bindings — bare locals and outer/loop `x' = ...` updates are private by default), each step evaluates to that single bare expression value. Mixing one or more dot-exposed `.x` bindings with a bare (non-assignment) expression inside a `loop` or `for` body is rejected (`E_BLOCK_BARE_WITH_EXPOSED`, showing both spans), writing `local` inside a loop/block body is rejected (`E_RETIRED_LOCAL_BINDING`), and having multiple bare (non-assignment) expressions in one body is rejected (`E_MULTIPLE_BARE_EXPRESSIONS`, showing both lines).
 - `sim::frames` has type `int[max(0, n - l)..<n] -> Frame` (`n = sim::len`,
   `l` retained frame count). Outside the loop body, `sim::frames` has no
   negative keys. Lookups obey Zed's uniform integer-interval rule: keys proved
@@ -319,8 +323,9 @@ keys sequentially without speculation.
 
 All primed updates in a loop step commit atomically at the generation boundary.
 Abort-and-retry needs no separate construct: writing
-`x' = if ok { attempt } else { x }` commits the prior snapshot unchanged and
-retries on the next step.
+`if ok { x' = attempt; };` commits `attempt` when `ok` holds and carries the
+prior snapshot `x` forward automatically otherwise (writing an explicit
+`x' = x;` fallback emits `W_REDUNDANT_SELF_NEXT_ASSIGN`).
 
 ---
 

@@ -22,9 +22,8 @@ t ::= b                             // base: int, rat, f16, bf16, f32, f64, bool
     | t with f(...)                 // type carrying facet `f`
     | #atom                         // bare singleton atom
     | #atom(t)                      // payload-carrying atom (struct or tuple payload)
-    | #atom(..) | #atom()           // atom with any payload; atom with empty-tuple payload
-    | 3 | "a" | true                // literal singleton type
-    | { l1, ..., ln }               // finite literal-set type (when elements are literals)
+    | #atom(..)                     // atom with any payload (bare `#atom` carries no payload; `#atom()` is rejected)
+    | 3 | "a" | true                // literal singleton type (finite sets of literals use unions `1 | 2`, not `{ 1, 2 }`)
     | { f1: t1, ..., fn: tn }       // open structural record (width-subtyped)
     | K -> V                        // exact morphism (`L = U = K`)
     | K ->? V                       // partial-map morphism (`L = empty, U = K`)

@@ -6,7 +6,7 @@ Every document in this specification is synchronized with the executable artifac
 
 - **LLM & Quick-Reference Authoring Prompt (Post-`R9-04` Idiomatic Zed):** [`ZED_AUTHORING_PROMPT.md`](ZED_AUTHORING_PROMPT.md)
 - **Normative PEG Grammars:** [`../zed/grammar/lexical.peg`](../zed/grammar/lexical.peg), [`../zed/grammar/syntax.peg`](../zed/grammar/syntax.peg), and [`../zed/grammar/notation.peg`](../zed/grammar/notation.peg)
-- **Standard Prelude (in Zed):** [`../zed/prelude/core.zed`](../zed/prelude/core.zed) and [`../zed/prelude/math.zed`](../zed/prelude/math.zed)
+- **Standard Prelude (in Zed):** [`../zed/prelude/`](../zed/prelude/) (`core.zed`, `math.zed`, `text.zed`, `interval_set.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`)
 - **Reference Corpus (31 End-to-End Programs):** [`../zed/corpus/`](../zed/corpus/)
 - **Implementation Plan DAG (`R0`–`R9`):** [`../docs/plan_dag.md`](../docs/plan_dag.md)
 - **Workspace Engineering Standards:** [`../RUST_STANDARDS.md`](../RUST_STANDARDS.md)
@@ -25,7 +25,7 @@ Throughout `design/`, normative requirements and informative explanations are ex
 
 ---
 
-## Specification Map (7 Parts, 32 Chapters)
+## Specification Map (7 Parts, 34 Chapters)
 
 ### [Part I — Philosophy and Overview](01-philosophy-and-overview/README.md)
 
@@ -88,6 +88,8 @@ ZIR representation, interleaved checking and partial evaluation, certificate-ver
 | [V.5](05-compilation-and-runtime/05-runtime-and-parallelism.md) | Runtime, Work-Stealing Parallelism & Arenas | 16-byte `Word` ABI, share-analyzed RC, heartbeat work-stealing scheduler, bit-identical parallel folds, `@memoized` arenas |
 | [V.6](05-compilation-and-runtime/06-ffi-and-interoperability.md) | Foreign Function Interface & Interoperability | `@foreign`, `@export("c")`, symmetric `O(n)` DAG-preserving arena marshaling, handle safety (`#lost`), isolation boundaries |
 | [V.7](05-compilation-and-runtime/07-reactivity-and-staging-theory.md) | Unified Theory of Reactivity, Hoisting & Multi-Axis PE | Five-tier `ChangeStratum` lattice, hot-path transitive closure, soft-reactive hoisting, four-axis `ReactivityProfile`, closed-form memo/LUT admission, live playground workbench |
+| [V.8](05-compilation-and-runtime/08-inverse-futamura-and-live-evolution.md) | Inverse-Futamura Compiler & Live Evolution | Compiler-as-interpreter projections, W^X `LiveCodeTable` dynamic splicing, reactive single-function early-cutoff swapping, leak-free Perceus state reconciliation, 4-tier `LivePatchEngine` |
+| [V.9](05-compilation-and-runtime/09-perceus-resources-and-idempotency.md) | Perceus Resources & `idempotentWrite` | Universal `ResourceSpec` (`init`/`onError`/`close` owned by Perceus `rc == 0` with `close_once`), `idempotentWrite` effect trait ($0 \not\equiv 1$ vs. $1 \equiv 2$) certifying `retry`/`hedge`/rewind/coalescing |
 
 ### [Part VI — Tooling, Self-Hosting and System Architecture](06-tooling-and-architecture/README.md)
 

@@ -49,6 +49,16 @@ Unboxed scalar ZIR edges (`ValueRepr::UnboxedScalar`) stay directly in native 64
 | `13` | `REPLAY_MISMATCH` | `#replayMismatch` | Replay execution diverged from recorded log |
 | `14` | `INVALID_LIMIT` | `#invalidLimit` | Negative or malformed resource limit |
 | `15` | `OK` | `#ok` | Canonical success status |
+| `16` | `FULL` | `#full` | Bounded port buffer full under `#full` overflow policy |
+| `17` | `BREAKER_OPEN` | `#breakerOpen` | Circuit breaker open (fast-failed port call) |
+| `18` | `CONTRACT_MISMATCH` | `#contractMismatch` | Port resilience policy, store catalog, or RPC ABI mismatch |
+| `19` | `COLLISION` | `#collision` | Transactional store write or rekey uniqueness collision |
+| `20`–`35` | `IO_NOT_A_FILE` .. `IO_OTHER` | `#notAFile`, `#notADirectory`, `#denied`, `#exists`, `#busy`, `#noSpace`, `#limit`, `#tooLarge`, `#badName`, `#notExecutable`, `#refused`, `#unreachable`, `#lost`, `#deviceError`, `#unsupported`, `#other` | Canonical `IoReason` OS error atoms (`IO_NOT_FOUND` aliases ID `4`) |
+| `36` | `NOT_FINITE` | `#notFinite` | Non-finite IEEE float (`NaN`/`±Inf`) passed to `int(x)` |
+| `37` | `EMPTY` | `#empty` | Empty stream or queue |
+| `38` | `RATE_LIMITED` | `#rateLimited` | Token-bucket rate limiter rejected call |
+| `39` | `PMU_UNAVAILABLE` | `#pmuUnavailable` | Hardware PMU counter unavailable, ungranted, or invalid handle |
+| `40` | `PMU_MULTIPLEXED` | `#pmuMultiplexed` | Hardware PMU counter was kernel-multiplexed (`time_running != time_enabled`) |
 
 ### 1.3 Core Runtime Heap Objects, Limits, and Deterministic Replay
 
@@ -58,7 +68,7 @@ Unboxed scalar ZIR edges (`ValueRepr::UnboxedScalar`) stay directly in native 64
   - For shared/atomic heap objects (`Shareable`), teardown decisions MUST observe the return value of the `AcqRel` atomic decrement (`fetch_sub(1, AcqRel) == 1`) — runtime code MUST NEVER pre-read `rc == 1` non-atomically before decrementing.
   - Recursive/cyclic layouts (`layoutOnCycle == true`) drain in `O(1)` stack via a **zero-allocation intrusive `DropQueue`** that reuses the dead `rc == 0` header word directly as the intrusive next-object pointer (100% OOM-safe, including Step 2 stop-release walks); acyclic layouts bypass the queue completely with zero overhead.
 - **Resource accounting (`MainLimits`, `LimitTracker`, `StackGuard`):** Enforces declared memory, CPU/step, and stack limits cleanly, returning typed failure atoms or entering the stop-release protocol ([06-ffi-and-interoperability.md](./06-ffi-and-interoperability.md)).
-- **Capability ports and lossless replay (`RtPortHost`, `ReplayLog`):** `StdPortHost` binds live OS capabilities (`stdio`, `fs`, `clock`, `net`, `process`); `MemoryPortHost` provides deterministic in-memory test doubles; `RecordingHost` and `ReplayHost` capture and replay every external port event losslessly in binary form.
+- **Capability ports, hardware PMU registry, and lossless replay (`RtPortHost`, `PmuRegistry`, `ReplayLog`):** `StdPortHost` binds live OS capabilities (`stdio`, `fs`, `clock`, `net`, `process`); `PmuRegistry` (bounded at `MAX_OPEN_PMU_HANDLES = 64`, with deterministic `ScriptedPmuPlan` test double) manages capability-gated Linux `perf_event_open` retired-instruction handles and `RtHeap` allocation counters (`pmu_open`..`heap_live_objects`), closing all open FDs on `RtContext` drop; `MemoryPortHost` provides deterministic in-memory test doubles; `RecordingHost` and `ReplayHost` capture and replay every external port event losslessly in binary form.
 
 ---
 
