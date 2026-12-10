@@ -101,6 +101,7 @@ main() -> int = Pair(x: 7).x + swap_pair({ first: 1, second: 2 }).first;
         bad.has_errors(),
         "user `type Pair = int` must prevent prelude struct ctor lookup"
     );
+    assert!(run_jit(&bad, &RunConfig::default(), None).is_err());
     Ok(())
 }
 
@@ -374,5 +375,72 @@ main() -> (bool, int) = (is_even, pow_int(2, 10));
         None,
     )?;
     assert_eq!(out2.surface, "11");
+    Ok(())
+}
+
+#[test]
+fn bug7_field_access_never_injects_multi_arg_or_safe_field_prelude() -> TestRes {
+    // 1. Struct field `s.complex` shares a name with 2-arg prelude `complex(r, i) -> ComplexInt`;
+    //    bare field projection cannot UFCS-call a 2-arg function, so the algebra prelude must NOT
+    //    be injected and plain integer division `a / b else #divByZero -> 0` must compile cleanly.
+    let src_legacy = "\
+struct S { complex: bool }
+g(s: S) -> bool = s.complex;
+f(a: int, b: int) -> int = a / b else #divByZero -> 0;
+main() -> int = if g(S(complex: true)) { f(4, 2) } else { 0 };
+";
+    let prep = zed_driver::prepare_source_with_prelude(src_legacy, true);
+    assert!(
+        !prep.prelude_used,
+        "s.complex must not inject 2-arg prelude `complex` (included_decls={})",
+        prep.included_decls
+    );
+    let rep = verify_differential("bug7_field_complex", src_legacy, &OracleConfig::default())?;
+    assert_eq!(rep.aot_canonical, "int:2");
+
+    // Same program under SyntaxMode::DotAssign.
+    let src_dot = "\
+struct S { complex: bool }
+g(s: S) -> bool = s.complex;
+f(a: int, b: int) -> int = a / b else #divByZero -> 0;
+main() -> int = if g(S(complex: true)) { f(4, 2) } else { 0 };
+";
+    let unit = zed_driver::compile_source_with_mode(
+        "bug7_field_complex_dot.zed",
+        src_dot,
+        CompileConfig::default(),
+        zed_syntax::SyntaxMode::DotAssign,
+    )?;
+    assert!(
+        !unit.has_errors(),
+        "dot-assign s.complex + int div failed:\n{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    assert_eq!(run_jit(&unit, &RunConfig::default(), None)?.surface, "2");
+
+    // 2. Safe field access `s?.is_even` never invokes UFCS and must not inject prelude `is_even`.
+    let src_safe = "\
+struct Flag { is_even: bool }
+read_flag(x: Flag | #none) -> bool | #none = x?.is_even;
+main() -> bool = read_flag(Flag(is_even: true)) else #none -> false;
+";
+    let prep_safe = zed_driver::prepare_source_with_prelude(src_safe, true);
+    assert!(
+        !prep_safe.prelude_used,
+        "safe field access `?.is_even` must not inject prelude `is_even`"
+    );
+    assert_eq!(run_single_surface("bug7_safe_field.zed", src_safe)?, "true");
+
+    // 3. Genuine method-call UFCS `3.complex(4)` still injects 2-arg prelude `complex(r, i)`.
+    let src_method = "main() -> int = 3.complex(4).c_re + 3.complex(4).c_im;\n";
+    let prep_method = zed_driver::prepare_source_with_prelude(src_method, true);
+    assert!(
+        prep_method.prelude_used,
+        "method-call UFCS `3.complex(4)` must still inject prelude `complex`"
+    );
+    assert_eq!(
+        run_single_surface("bug7_method_complex.zed", src_method)?,
+        "7"
+    );
     Ok(())
 }

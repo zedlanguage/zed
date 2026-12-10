@@ -138,6 +138,13 @@ pub(crate) fn prepare_source_with_mode(
     }
 }
 
+fn unwrap_annotated_decl(arena: &AstArena, mut id: DeclId) -> DeclId {
+    while let Some(Decl::Annotated { decl, .. }) = arena.decl(id) {
+        id = *decl;
+    }
+    id
+}
+
 fn collect_user_top_names(
     arena: &AstArena,
     top_decls: &[DeclId],
@@ -146,10 +153,7 @@ fn collect_user_top_names(
     let mut vals = BTreeSet::new();
     let mut tys = BTreeSet::new();
     for &raw in top_decls {
-        let mut id = raw;
-        while let Some(Decl::Annotated { decl, .. }) = arena.decl(id) {
-            id = *decl;
-        }
+        let id = unwrap_annotated_decl(arena, raw);
         match arena.decl(id) {
             Some(
                 Decl::Function { name, .. }
@@ -188,14 +192,19 @@ fn collect_referenced_prelude_names(
         types: BTreeSet::new(),
     };
 
-    for (_, res) in resolved.expr_resolutions() {
-        record_resolution_prelude_refs(res, resolved, loaded, interner, &mut needed);
+    for (expr_id, res) in resolved.expr_resolutions() {
+        let field_ufcs = match (arena.expr(expr_id), res) {
+            (Some(Expr::SafeField { .. }), Resolution::Ufcs { .. }) => continue,
+            (Some(Expr::Field { .. }), Resolution::Ufcs { .. }) => true,
+            _ => false,
+        };
+        record_resolution_prelude_refs(res, resolved, loaded, interner, field_ufcs, &mut needed);
     }
     for (_, res) in resolved.type_resolutions() {
-        record_resolution_prelude_refs(res, resolved, loaded, interner, &mut needed);
+        record_resolution_prelude_refs(res, resolved, loaded, interner, false, &mut needed);
     }
     for (_, res) in resolved.pat_resolutions() {
-        record_resolution_prelude_refs(res, resolved, loaded, interner, &mut needed);
+        record_resolution_prelude_refs(res, resolved, loaded, interner, false, &mut needed);
     }
     scan_forced_mangled_refs(
         arena,
@@ -213,11 +222,12 @@ fn record_resolution_prelude_refs(
     resolved: &ResolvedUnit,
     loaded: &LoadedPrelude,
     interner: &Interner,
+    field_ufcs: bool,
     needed: &mut BTreeSet<String>,
 ) {
     match res {
         Resolution::Single(def_id) => {
-            maybe_record_prelude_def(*def_id, resolved, loaded, interner, needed);
+            maybe_record_prelude_def(*def_id, resolved, loaded, interner, false, needed);
         }
         Resolution::Overload(set_id)
         | Resolution::Ufcs {
@@ -225,7 +235,9 @@ fn record_resolution_prelude_refs(
         } => {
             if let Some(set) = resolved.overload_set(*set_id) {
                 for &def_id in &set.candidates {
-                    maybe_record_prelude_def(def_id, resolved, loaded, interner, needed);
+                    maybe_record_prelude_def(
+                        def_id, resolved, loaded, interner, field_ufcs, needed,
+                    );
                 }
             }
         }
@@ -238,6 +250,7 @@ fn maybe_record_prelude_def(
     resolved: &ResolvedUnit,
     loaded: &LoadedPrelude,
     interner: &Interner,
+    field_ufcs: bool,
     needed: &mut BTreeSet<String>,
 ) {
     let Some(info) = resolved.def(def_id) else {
@@ -245,9 +258,29 @@ fn maybe_record_prelude_def(
     };
     if matches!(info.kind, DefKind::Prelude { .. })
         && (loaded.contains_public_value(info.name) || loaded.contains_public_type(info.name))
+        && (!field_ufcs || prelude_has_unary_ufcs(loaded, info.name))
     {
         needed.insert(interner.resolve_or_empty(info.name).to_owned());
     }
+}
+
+fn prelude_has_unary_ufcs(loaded: &LoadedPrelude, sym: SymId) -> bool {
+    loaded.units.iter().any(|u| {
+        u.parsed.top_decls.iter().any(|&raw_id| {
+            let id = unwrap_annotated_decl(&u.parsed.arena, raw_id);
+            matches!(
+                u.parsed.arena.decl(id),
+                Some(Decl::Function {
+                    local: false,
+                    name,
+                    params,
+                    ..
+                }) if *name == sym
+                    && !params.is_empty()
+                    && params.iter().skip(1).all(|p| p.default.is_some())
+            )
+        })
+    })
 }
 
 fn scan_forced_mangled_refs(
@@ -427,10 +460,7 @@ fn prelude_decl_identity(
     raw_id: DeclId,
     interner: &Interner,
 ) -> Option<(String, PreludeDeclKind, bool)> {
-    let mut id = raw_id;
-    while let Some(Decl::Annotated { decl, .. }) = arena.decl(id) {
-        id = *decl;
-    }
+    let id = unwrap_annotated_decl(arena, raw_id);
     match arena.decl(id)? {
         Decl::Function { local, name, .. }
         | Decl::Method { local, name, .. }
