@@ -202,10 +202,9 @@ fn compile_interleave_base(
         parsed,
         resolved,
         Some(&unit.source),
-        Default::default(),
+        (Default::default(), limits, false),
         interner,
-        limits,
-        false,
+        None,
     )?)
 }
 

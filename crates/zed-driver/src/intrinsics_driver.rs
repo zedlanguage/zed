@@ -256,6 +256,7 @@ pub fn compile_source_with_cpu_tiers(
         pre_spec_trace_order_cert,
         trace_order_cert,
         middle_end,
+        proof_discharge: crate::proof_discharge::ProofDischargeReport::default(),
     };
     Ok(MultiTierCompileOutput {
         unit,

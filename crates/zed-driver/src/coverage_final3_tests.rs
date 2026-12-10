@@ -746,6 +746,27 @@ fn oracle_opt_audit_outcomes_and_remarks_edge_paths() {
         crate::remarks::inspect_compiled_unit(&mut no_res_unit, None, &InspectConfig::default()),
         Err(DriverError::MissingEntry)
     ));
+    no_res_unit.staged.elaborated = None;
+    assert!(matches!(
+        crate::run_jit(
+            &no_res_unit,
+            &RunConfig {
+                use_residual: false,
+                ..RunConfig::default()
+            },
+            None,
+        ),
+        Err(DriverError::MissingEntry)
+    ));
+    let fn_unit = compile_source(
+        "fn_ret.zed",
+        "id(x: int) -> int = x;\nmain() -> (int -> int) = id;\n",
+        CompileConfig::default(),
+    )
+    .expect("compile fn_ret");
+    assert!(
+        crate::pipeline::run_jit_opt_kernel(&fn_unit, &RunConfig::default(), None, true).is_err()
+    );
     let mut broken_res_unit = compile_source(
         "broken_res.zed",
         "main() -> int = 1;\n",

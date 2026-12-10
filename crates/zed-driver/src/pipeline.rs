@@ -19,7 +19,9 @@ use zed_intern::Interner;
 use zed_kernel::BuiltinAtoms;
 use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, ReplayLog, RtContext, RtPortHost};
 use zed_span::{FileId, SourceMap};
-use zed_stage::{ResidualZir, ScheduleMetrics, StagedUnit, compile_unit_interleaved_with_mode};
+use zed_stage::{
+    ResidualZir, ScheduleMetrics, StagedUnit, compile_unit_interleaved_with_mode_and_hook,
+};
 use zed_syntax::SyntaxMode;
 use zed_verify::TraceOrderCert;
 use zed_zir::{ModuleRcPlan, ZirModule};
@@ -58,6 +60,8 @@ pub struct CompiledUnit {
     pub trace_order_cert: Option<TraceOrderCert>,
     /// Middle-end optimizer counters (`None` when compilation reported errors).
     pub middle_end: Option<crate::middle_end::MiddleEndReport>,
+    /// Layer-4 Farkas & Omega/Presburger residual obligation discharge report.
+    pub proof_discharge: crate::proof_discharge::ProofDischargeReport,
 }
 
 impl CompiledUnit {
@@ -124,13 +128,17 @@ pub fn compile_source_with_mode(
         allow_intrinsic_decls: false,
         trusted_prelude_start: prepared.trusted_prelude_start,
     };
-    let mut staged = compile_unit_interleaved_with_mode(
+    let mut proof_discharge = crate::proof_discharge::ProofDischargeReport::default();
+    let mut staged = compile_unit_interleaved_with_mode_and_hook(
         file_id,
         effective,
         icfg,
         &mut interner,
         config.stage_limits,
         mode,
+        &mut |p, r, t, s| {
+            proof_discharge = crate::proof_discharge::discharge_residual_obligations(p, r, t, s);
+        },
     )?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
     let middle_end = if diagnostics.has_errors() {
@@ -157,6 +165,7 @@ pub fn compile_source_with_mode(
         pre_spec_trace_order_cert,
         trace_order_cert,
         middle_end,
+        proof_discharge,
     })
 }
 

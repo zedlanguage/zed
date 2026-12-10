@@ -29,6 +29,7 @@ fn declared_laws_round_trip_and_untrusted_goals_refuse() -> Result<()> {
         premises: Vec::new(),
         vars: vec![x],
         bools: Vec::new(),
+        cached_term: None,
     };
     assert!(invalid.witness(&laws).is_err());
     invalid.vars.clear();
@@ -178,4 +179,63 @@ fn target_requirement_requires_one_annotation_and_an_atom() {
         };
         assert_eq!(target_requirement(&ast, &interner, &requirement), None);
     }
+}
+
+#[test]
+fn implies_conjunction_cached_term_and_nonlinear_edges() -> Result<()> {
+    let unit = compile_source(
+        "implies_and",
+        "@ensure((x >= 1).implies(x >= 0 && x + 1 >= 2)) f(x: int) -> int = x; main() -> int = f(2);",
+        CompileConfig::default(),
+    )?;
+    ensure!(!unit.has_errors(), "{:?}", unit.diagnostics);
+    let laws = LawContext::new();
+    let goals = collect(&unit)?;
+    assert!(goals.len() >= 2);
+    for g in goals.values() {
+        assert!(!g.witness(&laws)?.is_empty());
+    }
+
+    // Valid cached_term short-circuit path in Goal::witness using a real Omega ProofTerm.
+    let mut interner = Interner::new();
+    let x = interner.intern("x");
+    let prem = ProofExpr::binary(BinOp::Ge, ProofExpr::var(x), ProofExpr::int_lit(1));
+    let conc = ProofExpr::binary(BinOp::Ge, ProofExpr::var(x), ProofExpr::int_lit(0));
+    let prop = ProofExpr::implies(prem.clone(), conc.clone());
+    let KernelOmegaOutcome::Proved { proof_term, .. } = prove_presburger_with_kernel(
+        &laws,
+        &[x],
+        std::slice::from_ref(&prem),
+        &conc,
+        OmegaWorkBudget::DEFAULT,
+    )?
+    else {
+        bail!("expected kernel omega proof");
+    };
+    let cached_ok = Goal {
+        proposition: prop,
+        conclusion: conc,
+        premises: vec![prem],
+        vars: vec![x],
+        bools: Vec::new(),
+        cached_term: Some(proof_term),
+    };
+    assert!(!cached_ok.witness(&laws)?.is_empty());
+
+    // Non-linear integer goal (`x * x`) must fail closed during translation.
+    let mut ast = AstArena::new();
+    let span = Span::synthetic();
+    let x1 = ast.alloc_expr(Expr::Name(x), span);
+    let x2 = ast.alloc_expr(Expr::Name(x), span);
+    let mul = ast.alloc_expr(
+        Expr::Binary {
+            op: AstOp::Mul,
+            lhs: x1,
+            rhs: x2,
+        },
+        span,
+    );
+    let err = translate(&ast, &interner, mul, &[x]).unwrap_err();
+    assert!(err.to_string().contains("non-linear goal"));
+    Ok(())
 }

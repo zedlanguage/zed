@@ -131,3 +131,97 @@ fn missing_source_is_reported_before_writing_a_proof() {
     ));
     assert!(!proof.exists());
 }
+
+#[test]
+fn linear_cert_replay_rejects_mismatched_and_forged_witnesses() -> Result<()> {
+    use zed_verify::{
+        FarkasCert, FarkasStep, LinearIneq, LinearProblem, LinearWitness, OmegaVerdict,
+        OmegaWorkBudget, ProofTerm, VarDomain, WitnessKind, encode_linear_witness,
+        prove_omega_contradiction,
+    };
+
+    let src = concat!(
+        "@ensure(!(x >= 1 && y >= 1 && 2 * x + 3 * y <= 4))\n",
+        "f(x: int, y: int) -> int = x + y;\n",
+        "@require(2 * (a + b) <= 5) @ensure(a + b <= 2)\n",
+        "cut(a: int, b: int) -> int = a + b;\n",
+        "main() -> int = f(2, 3) + cut(1, 1);\n",
+    );
+    let mut unit = compile_source("farkas_replay", src, CompileConfig::default())?;
+    ensure!(!unit.has_errors(), "{:?}", unit.diagnostics);
+
+    // 1. Uncached fallback path in `goals::collect_with_linear` re-proves & verifies cleanly.
+    unit.proof_discharge.certificates.clear();
+    let subjects = Subjects::collect(&unit)?;
+    let bundle = subjects.issue(&unit)?;
+    subjects.replay(&unit, &bundle)?;
+
+    // 2. Corrupt payload fails decode in `bundle::replay`.
+    let mut bad_decode = bundle.clone();
+    if let Some(w) = bad_decode
+        .witnesses
+        .iter_mut()
+        .find(|w| w.kind == WitnessKind::LinearCert)
+    {
+        w.payload = vec![0xff, 0x00];
+    }
+    assert!(subjects.replay(&unit, &bad_decode).is_err());
+
+    // 3. Different valid contradiction problem triggers `linear problem mismatch`.
+    let dummy_prob = LinearProblem {
+        domains: vec![VarDomain::Int],
+        premises: vec![LinearIneq::from_pairs(&[], -1)],
+        goal: None,
+    };
+    let OmegaVerdict::Proved {
+        cert: dummy_cert, ..
+    } = prove_omega_contradiction(
+        &dummy_prob.premises,
+        &dummy_prob.domains,
+        OmegaWorkBudget::DEFAULT,
+    )
+    else {
+        anyhow::bail!("expected dummy proof");
+    };
+    let mut swapped = bundle.clone();
+    if let Some(w) = swapped
+        .witnesses
+        .iter_mut()
+        .find(|w| w.kind == WitnessKind::LinearCert)
+    {
+        w.payload = encode_linear_witness(&LinearWitness {
+            problem: dummy_prob,
+            cert: dummy_cert,
+        });
+    }
+    let err = subjects.replay(&unit, &swapped).unwrap_err().to_string();
+    assert!(err.contains("linear problem mismatch"), "{err}");
+
+    // 4. Same problem with forged FarkasCert fails `verify_linear_certificate` inside `bundle::replay`.
+    let mut forged = bundle.clone();
+    if let Some(w) = forged
+        .witnesses
+        .iter_mut()
+        .find(|w| w.kind == WitnessKind::LinearCert)
+    {
+        let mut decoded = zed_verify::decode_linear_witness(&w.payload)?;
+        decoded.cert = FarkasCert {
+            steps: vec![FarkasStep::Premise(0)],
+        };
+        w.payload = encode_linear_witness(&decoded);
+    }
+    assert!(subjects.replay(&unit, &forged).is_err());
+
+    // 5. Tampered cached ProofTerm fails `Goal::witness` via `verify_omega_certificate`.
+    let mut bad_cached = compile_source("farkas_cached", src, CompileConfig::default())?;
+    for ob in &mut bad_cached.proof_discharge.certificates {
+        if let zed_driver::DischargedCert::ProofKernel { proof_term, .. } = &mut ob.cert {
+            *proof_term = ProofTerm::Eval {
+                domains: Vec::new(),
+                max_points: 1,
+            };
+        }
+    }
+    assert!(Subjects::collect(&bad_cached)?.issue(&bad_cached).is_err());
+    Ok(())
+}

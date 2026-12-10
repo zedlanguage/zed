@@ -9,7 +9,9 @@ use zed_check::contracts::{
     target_requirement,
 };
 use zed_check::obligations::SurfaceObligationKind;
-use zed_driver::CompiledUnit;
+use zed_driver::{
+    CompiledUnit, DischargedCert, extract_contradiction_problem, verify_linear_certificate,
+};
 use zed_hash::Digest;
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
@@ -17,9 +19,9 @@ use zed_syntax::ast::{
 };
 use zed_verify::{
     BinOp, BinderDomain, DischargeConfig, DischargeRequest, EvalBinding, EvalDomain,
-    KernelOmegaOutcome, LawContext, ObligationBinder, OmegaWorkBudget, ProofExpr, ProofTerm,
-    ProofVal, UnOp, discharge_obligation, encode_proof_term, expr_digest,
-    prove_presburger_with_kernel,
+    KernelOmegaOutcome, LawContext, LinearWitness, ObligationBinder, OmegaVerdict, OmegaWorkBudget,
+    ProofExpr, ProofTerm, ProofVal, UnOp, discharge_obligation, encode_proof_term, expr_digest,
+    linear_witness_digest, prove_omega_contradiction, prove_presburger_with_kernel,
 };
 
 pub(super) struct Goal {
@@ -28,10 +30,17 @@ pub(super) struct Goal {
     conclusion: ProofExpr,
     vars: Vec<SymId>,
     bools: Vec<SymId>,
+    cached_term: Option<ProofTerm>,
 }
 
 impl Goal {
     pub fn witness(&self, laws: &LawContext) -> Result<Vec<u8>> {
+        if let Some(term) = &self.cached_term {
+            if let Err(err) = zed_driver::verify_omega_certificate(laws, &self.proposition, term) {
+                bail!("{err}");
+            }
+            return Ok(encode_proof_term(term));
+        }
         let term = if self.vars.is_empty() {
             let eval = ProofTerm::Eval {
                 domains: self
@@ -166,7 +175,7 @@ fn translate(
 
 type Owner<'a> = (
     Cow<'a, [Param]>,
-    &'a [Annot],
+    Cow<'a, [Annot]>,
     Option<(zed_syntax::ast::TypeId, zed_domains::Interval)>,
 );
 
@@ -176,21 +185,34 @@ fn owners<'a>(ast: &'a AstArena, interner: &Interner) -> BTreeMap<zed_span::Span
         let id = DeclId(idx as u32);
         let empty: &[Annot] = &[];
         match ast.decl(id) {
-            Some(Decl::Annotated { annots, decl }) => {
+            Some(Decl::Annotated { .. }) => {
+                let mut cur = id;
+                let mut all = Vec::new();
+                while let Some(Decl::Annotated { annots, decl }) = ast.decl(cur) {
+                    all.extend(annots.iter().cloned());
+                    cur = *decl;
+                }
                 if let Some(Decl::Function { params, .. } | Decl::Method { params, .. }) =
-                    ast.decl(*decl)
+                    ast.decl(cur)
                 {
-                    for a in annots {
+                    for a in &all {
                         owners.insert(
                             a.span,
-                            (Cow::Borrowed(params.as_slice()), annots.as_slice(), None),
+                            (
+                                Cow::Borrowed(params.as_slice()),
+                                Cow::Owned(all.clone()),
+                                None,
+                            ),
                         );
                     }
                 }
             }
             Some(Decl::Law { params, .. }) => {
                 if let Some(span) = ast.decl_span(id) {
-                    owners.insert(span, (Cow::Borrowed(params.as_slice()), empty, None));
+                    owners.insert(
+                        span,
+                        (Cow::Borrowed(params.as_slice()), Cow::Borrowed(empty), None),
+                    );
                 }
             }
             Some(Decl::Struct { .. }) => {
@@ -199,7 +221,7 @@ fn owners<'a>(ast: &'a AstArena, interner: &Interner) -> BTreeMap<zed_span::Span
                         law.span,
                         (
                             Cow::Owned(law_params(ast, id, &law.params, law.body)),
-                            empty,
+                            Cow::Borrowed(empty),
                             field_bound(ast, interner, id, &law.params, law.body),
                         ),
                     );
@@ -215,7 +237,7 @@ fn owners<'a>(ast: &'a AstArena, interner: &Interner) -> BTreeMap<zed_span::Span
                             *span,
                             (
                                 Cow::Owned(law_params(ast, id, params, *body)),
-                                empty,
+                                Cow::Borrowed(empty),
                                 field_bound(ast, interner, id, params, *body),
                             ),
                         );
@@ -228,11 +250,19 @@ fn owners<'a>(ast: &'a AstArena, interner: &Interner) -> BTreeMap<zed_span::Span
     owners
 }
 
+#[cfg(test)]
 pub(super) fn collect(unit: &CompiledUnit) -> Result<BTreeMap<Digest, Goal>> {
+    collect_with_linear(unit).map(|(goals, _)| goals)
+}
+
+pub(super) fn collect_with_linear(
+    unit: &CompiledUnit,
+) -> Result<(BTreeMap<Digest, Goal>, BTreeMap<Digest, LinearWitness>)> {
     let ast = &unit.staged.parsed.arena;
     let interner = &unit.interner;
     let owners = owners(ast, interner);
     let mut goals = BTreeMap::new();
+    let mut linear = BTreeMap::new();
     for rec in &unit.staged.typed.contracts.obligations {
         ensure!(
             matches!(
@@ -248,16 +278,71 @@ pub(super) fn collect(unit: &CompiledUnit) -> Result<BTreeMap<Digest, Goal>> {
         let (params, annots, member_bound) = owners
             .get(&rec.span)
             .map_or((&[][..], &[][..], None), |(p, a, b)| {
-                (p.as_ref(), *a, b.as_ref())
+                (p.as_ref(), a.as_ref(), b.as_ref())
             });
         let expr = rec.expr_id.context("missing proposition")?;
+        if let Some(problem) =
+            extract_contradiction_problem(ast, interner, params, annots, expr, member_bound)
+        {
+            let witness =
+                match unit
+                    .proof_discharge
+                    .certificates
+                    .iter()
+                    .find_map(|ob| match &ob.cert {
+                        DischargedCert::FarkasContradiction { linear_witness, .. }
+                            if ob.span == rec.span && linear_witness.problem == problem =>
+                        {
+                            Some(linear_witness.clone())
+                        }
+                        _ => None,
+                    }) {
+                    Some(w) => w,
+                    None => {
+                        let OmegaVerdict::Proved { cert, .. } = prove_omega_contradiction(
+                            &problem.premises,
+                            &problem.domains,
+                            OmegaWorkBudget::DEFAULT,
+                        ) else {
+                            bail!("Farkas contradiction obligation has no checked certificate");
+                        };
+                        LinearWitness { problem, cert }
+                    }
+                };
+            if let Err(err) = verify_linear_certificate(&witness, true) {
+                bail!("verifying Farkas contradiction {}: {err}", rec.name);
+            }
+            linear.insert(linear_witness_digest(&witness), witness);
+            continue;
+        }
         for goal in lower_goals(ast, interner, params, annots, expr, member_bound)
             .with_context(|| format!("lowering {}", rec.name))?
         {
             goals.insert(expr_digest(&goal.proposition), goal);
         }
     }
-    Ok(goals)
+    for ob in &unit.proof_discharge.certificates {
+        if let DischargedCert::ProofKernel {
+            subject_digest,
+            proposition,
+            proof_term,
+            ..
+        } = &ob.cert
+        {
+            goals
+                .entry(*subject_digest)
+                .and_modify(|g| g.cached_term = Some(proof_term.clone()))
+                .or_insert_with(|| Goal {
+                    proposition: proposition.clone(),
+                    premises: Vec::new(),
+                    conclusion: proposition.clone(),
+                    vars: Vec::new(),
+                    bools: Vec::new(),
+                    cached_term: Some(proof_term.clone()),
+                });
+        }
+    }
+    Ok((goals, linear))
 }
 
 fn binder_domains(
@@ -304,7 +389,21 @@ fn lower_goals(
 ) -> Result<Vec<Goal>> {
     let (vars, bools, domains) = binder_domains(ast, interner, params, member_bound);
     let names: Vec<_> = vars.iter().chain(&bools).copied().collect();
-    let target = translate(ast, interner, expr, &names)?;
+    let mut extra_prems = Vec::new();
+    let mut target_expr = expr;
+    while let Some(Expr::MethodCall {
+        receiver,
+        method,
+        args,
+    }) = ast.expr(target_expr)
+        && interner.resolve(*method) == Some("implies")
+        && let [arg] = args.as_slice()
+        && let Some(rhs) = arg.value
+    {
+        extra_prems.push(*receiver);
+        target_expr = rhs;
+    }
+    let target = translate(ast, interner, target_expr, &names)?;
     let mut premises: Vec<_> = annots
         .iter()
         .filter(|a| {
@@ -324,6 +423,9 @@ fn lower_goals(
         })
         .collect::<Result<_>>()?;
     premises.extend(domains);
+    for ep in extra_prems {
+        premises.push(translate(ast, interner, ep, &names)?);
+    }
     for &name in &bools {
         let var = ProofExpr::var(name);
         premises.push(ProofExpr::or(
@@ -331,21 +433,29 @@ fn lower_goals(
             ProofExpr::eq(var, ProofExpr::bool_lit(true)),
         ));
     }
-    let conclusions = if let ProofExpr::Binary {
-        op: BinOp::Eq,
-        lhs,
-        rhs,
-    } = &target
-        && !vars.is_empty()
-        && bools.is_empty()
-    {
-        vec![
-            ProofExpr::le((**lhs).clone(), (**rhs).clone()),
-            ProofExpr::le((**rhs).clone(), (**lhs).clone()),
-        ]
-    } else {
-        vec![target]
-    };
+    let mut conclusions = Vec::new();
+    let mut stack = vec![target];
+    while let Some(node) = stack.pop() {
+        match &node {
+            ProofExpr::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } if !vars.is_empty() && bools.is_empty() => {
+                stack.push((**rhs).clone());
+                stack.push((**lhs).clone());
+            }
+            ProofExpr::Binary {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+            } if !vars.is_empty() && bools.is_empty() => {
+                conclusions.push(ProofExpr::le((**lhs).clone(), (**rhs).clone()));
+                conclusions.push(ProofExpr::le((**rhs).clone(), (**lhs).clone()));
+            }
+            _ => conclusions.push(node),
+        }
+    }
     Ok(conclusions
         .into_iter()
         .map(|conclusion| {
@@ -359,6 +469,7 @@ fn lower_goals(
                 premises: premises.clone(),
                 vars: vars.clone(),
                 bools: bools.clone(),
+                cached_term: None,
             }
         })
         .collect())

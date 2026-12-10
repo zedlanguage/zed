@@ -50,6 +50,7 @@ pub mod pipeline;
 pub mod port_replay;
 pub mod prelude;
 mod prelude_scan;
+pub mod proof_discharge;
 pub mod remarks;
 mod replay_host;
 pub mod rpc_split;
@@ -208,6 +209,10 @@ pub use port_replay::{
 pub use prelude::{
     PRELUDE_MANGLE_PREFIX, PreparedPreludeSource, embedded_prelude_exports, embedded_prelude_hash,
     might_reference_embedded_prelude, prepare_source_with_prelude,
+};
+pub use proof_discharge::{
+    DischargedCert, DischargedObligation, ProofDischargeReport, discharge_residual_obligations,
+    extract_contradiction_problem, verify_linear_certificate, verify_omega_certificate,
 };
 pub use remarks::{
     RemarkFilter, collect_unit_opt_remarks, inspect_compiled_file, inspect_compiled_source,

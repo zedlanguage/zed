@@ -279,6 +279,7 @@ fn compile_single_interleaved_unit(
         pre_spec_trace_order_cert,
         trace_order_cert,
         middle_end,
+        proof_discharge: crate::proof_discharge::ProofDischargeReport::default(),
     };
 
     Ok(ParallelCompiledUnit {

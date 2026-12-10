@@ -3,14 +3,14 @@
 
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
-use zed_driver::CompiledUnit;
+use zed_driver::{CompiledUnit, verify_linear_certificate};
 use zed_hash::Digest;
 use zed_verify::{
-    CostCert, ErrorBudget, FpTaylorDag, LawContext, PROOF_KERNEL_VERSION, ProofCacheKey,
-    ProofKernelReplayInput, ReplayContext, TraceOrderReplayInput, WitnessBlock, WitnessKind,
-    ZedProofArtifact, certify_fptaylor, cost_cert_digest, dag_digest, decode_fptaylor_cert,
-    encode_cost_cert, encode_fptaylor_cert, encode_trace_order_cert,
-    verify_proof_artifact_replay_only,
+    CostCert, ErrorBudget, FpTaylorDag, LawContext, LinearWitness, PROOF_KERNEL_VERSION,
+    ProofCacheKey, ProofKernelReplayInput, ReplayContext, TraceOrderReplayInput, WitnessBlock,
+    WitnessKind, ZedProofArtifact, certify_fptaylor, cost_cert_digest, dag_digest,
+    decode_fptaylor_cert, decode_linear_witness, encode_cost_cert, encode_fptaylor_cert,
+    encode_linear_witness, encode_trace_order_cert, verify_proof_artifact_replay_only,
 };
 
 use super::{cost::checked_fn_to_cert, goals, numeric};
@@ -18,6 +18,7 @@ use super::{cost::checked_fn_to_cert, goals, numeric};
 enum Subject {
     Trace,
     Contract(goals::Goal),
+    Linear(LinearWitness),
     Numeric(FpTaylorDag, ErrorBudget),
     Cost(CostCert),
 }
@@ -34,8 +35,12 @@ impl Subjects {
             zed_zir::alpha_hash_module(module, &unit.interner)?,
             Subject::Trace,
         )]);
-        for (digest, goal) in goals::collect(unit)? {
+        let (goals, linear) = goals::collect_with_linear(unit)?;
+        for (digest, goal) in goals {
             subjects.insert(digest, Subject::Contract(goal));
+        }
+        for (digest, witness) in linear {
+            subjects.insert(digest, Subject::Linear(witness));
         }
         let contracts = &unit.staged.typed.contracts;
         for cf in &contracts.costs {
@@ -70,6 +75,7 @@ impl Subjects {
                     ),
                 ),
                 Subject::Contract(g) => (WitnessKind::ProofKernel, g.witness(&laws)?),
+                Subject::Linear(w) => (WitnessKind::LinearCert, encode_linear_witness(w)),
                 Subject::Cost(c) => (WitnessKind::CostCert, encode_cost_cert(c)),
                 Subject::Numeric(d, b) => (
                     WitnessKind::FpTaylorCert,
@@ -124,6 +130,15 @@ impl Subjects {
                         },
                     );
                     WitnessKind::ProofKernel
+                }
+                Subject::Linear(expected) => {
+                    let decoded = decode_linear_witness(&w.payload)?;
+                    ensure!(
+                        decoded.problem == expected.problem,
+                        "linear problem mismatch"
+                    );
+                    verify_linear_certificate(&decoded, expected.problem.goal.is_none())?;
+                    WitnessKind::LinearCert
                 }
                 Subject::Cost(c) => {
                     ctx.cost_cert_inputs.insert(id, cost_cert_digest(c));

@@ -107,7 +107,32 @@ pub use mix::{
     verify_mix_equivalence, verify_source_rewrite_equivalence,
 };
 pub use pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome, ScheduleMetrics};
-pub use pipeline::compile_unit_interleaved;
+pub use pipeline::{PostCheckHook, compile_unit_interleaved};
+
+/// [`compile_unit_interleaved_with_mode`] invoking `post_check_hook`
+/// immediately after frontend contract checks and before ZIR elaboration.
+pub fn compile_unit_interleaved_with_mode_and_hook(
+    file: zed_span::FileId,
+    source: &str,
+    intrinsic_cfg: zed_check::IntrinsicCheckConfig,
+    interner: &mut zed_intern::Interner,
+    limits: StageLimits,
+    mode: zed_syntax::SyntaxMode,
+    post_check_hook: PostCheckHook<'_>,
+) -> Result<StagedUnit, StageError> {
+    let start = intrinsic_cfg.trusted_prelude_start;
+    let parsed = zed_syntax::parse_module_with_prelude(file, source, interner, mode, start);
+    let prelude = zed_check::standard_prelude_with_collections(interner);
+    let resolved = zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    pipeline::compile_parsed_unit_with_intrinsics(
+        parsed,
+        resolved,
+        Some(source),
+        (intrinsic_cfg, limits, true),
+        interner,
+        Some(post_check_hook),
+    )
+}
 pub use rec_effects::{
     CompiledRecEffect, PublishedEndingVerdict, PublishedEulerKind, PublishedEulerOp,
     RecEffectsTable, StagedRecEffects, VerifiedSccEffects, compile_and_publish_rec_effects,

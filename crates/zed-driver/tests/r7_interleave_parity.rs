@@ -596,3 +596,85 @@ fn interleaved_dirty_cone_bridge_early_cutoff_and_zero_leaks() -> TestRes {
     let _ = &mut interner;
     Ok(())
 }
+
+#[test]
+fn interleaved_unit_diagnostics_and_refused_once_cycle() -> TestRes {
+    let runner = HeartbeatConeRunner::new(2)?;
+    let bad_unit = UnitSource {
+        unit_id: 0,
+        file_id: zed_span::FileId(0),
+        name: "bad_diag.zed".to_owned(),
+        source: "main() -> int = \"not_an_int\";".to_owned(),
+    };
+    let report = compile_units_interleaved_parallel(
+        &[bad_unit],
+        &[],
+        InterleaveConfig::default(),
+        CompileConfig::default(),
+        &runner,
+    )?;
+    assert!(report.diagnostics.has_errors());
+    assert!(report.units[0].compiled.middle_end.is_none());
+
+    let cyc_units = vec![
+        UnitSource {
+            unit_id: 0,
+            file_id: zed_span::FileId(0),
+            name: "cyc_a.zed".to_owned(),
+            source: "main() -> int = 1;".to_owned(),
+        },
+        UnitSource {
+            unit_id: 1,
+            file_id: zed_span::FileId(1),
+            name: "cyc_b.zed".to_owned(),
+            source: "main() -> int = 2;".to_owned(),
+        },
+    ];
+    let err = compile_units_interleaved_parallel(
+        &cyc_units,
+        &[(0, 1), (1, 0)],
+        InterleaveConfig::default(),
+        CompileConfig::default(),
+        &runner,
+    )
+    .expect_err("cyclic unit dependencies must fail closed");
+    assert!(err.to_string().contains("refused"), "unexpected err: {err}");
+
+    // Exercise 1-worker inline path AND invalid dependency edge error path.
+    let single_runner = HeartbeatConeRunner::new(1)?;
+    let ok_single = compile_units_interleaved_parallel(
+        &cyc_units,
+        &[],
+        InterleaveConfig::default(),
+        CompileConfig::default(),
+        &single_runner,
+    )?;
+    assert_eq!(ok_single.units.len(), 2);
+    assert!(
+        compile_units_interleaved_parallel(
+            &cyc_units,
+            &[(0, 99)],
+            InterleaveConfig::default(),
+            CompileConfig::default(),
+            &runner,
+        )
+        .is_err()
+    );
+    let wave_unit = UnitSource {
+        unit_id: 0,
+        file_id: zed_span::FileId(0),
+        name: "cyc_const.zed".to_owned(),
+        source: "A = B + 1;\nB = A + 1;\nmain() -> int = A;\n".to_owned(),
+    };
+    assert!(
+        compile_units_interleaved_parallel(
+            &[wave_unit],
+            &[],
+            InterleaveConfig::default(),
+            CompileConfig::default(),
+            &runner,
+        )
+        .is_err()
+    );
+    Ok(())
+}

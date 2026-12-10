@@ -89,10 +89,9 @@ pub fn compile_parsed_unit_interleaved(
         parsed,
         resolved,
         source,
-        IntrinsicCheckConfig::default(),
+        (IntrinsicCheckConfig::default(), limits, true),
         interner,
-        limits,
-        true,
+        None,
     )
 }
 
@@ -127,10 +126,9 @@ pub fn compile_unit_interleaved_with_mode(
         parsed,
         resolved,
         Some(source),
-        intrinsic_cfg,
+        (intrinsic_cfg, limits, true),
         interner,
-        limits,
-        true,
+        None,
     )
 }
 

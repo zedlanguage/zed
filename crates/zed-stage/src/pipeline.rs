@@ -38,16 +38,19 @@ use crate::unit_env::{
 use crate::unit_env_prune::prune_resolved_builtin_method_errors;
 use crate::{StageError, StageLimits};
 
+/// Optional post-check hook invoked after frontend contract checks and before ZIR elaboration.
+pub type PostCheckHook<'a> =
+    &'a mut dyn FnMut(&ParseOutput, &ResolvedUnit, &mut TypedUnit, &Interner);
+
 /// Runs the interleaved `Check <-> PE` compilation DAG and residual ZIR builder
 /// over an already-parsed and already-resolved unit with explicit intrinsic config.
 pub(crate) fn compile_parsed_unit_with_intrinsics(
     parsed: ParseOutput,
     mut resolved: ResolvedUnit,
     source: Option<&str>,
-    intrinsic_cfg: IntrinsicCheckConfig,
+    (intrinsic_cfg, limits, settle_production): (IntrinsicCheckConfig, StageLimits, bool),
     interner: &mut Interner,
-    limits: StageLimits,
-    settle_production: bool,
+    post_check_hook: Option<PostCheckHook<'_>>,
 ) -> Result<StagedUnit, StageError> {
     let mut built = build_unit_compile_dag(&parsed.arena, &parsed.top_decls, &resolved, interner);
     let mut active_pure_fns = PureFnTable {
@@ -82,6 +85,9 @@ pub(crate) fn compile_parsed_unit_with_intrinsics(
         &mut built.dag,
         &mut typed,
     );
+    if let Some(hook) = post_check_hook {
+        hook(&parsed, &resolved, &mut typed, interner);
+    }
     let (folded, spec, spec_dedup) = settle::specialize(
         (&parsed, &resolved, &mut typed),
         &dag_out,
