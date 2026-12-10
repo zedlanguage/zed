@@ -288,6 +288,9 @@ pub enum PrimOp {
     StrTrim,
     /// Apply a signed codec layer instruction to a configured operand.
     CodecApply,
+    /// Bit-identical parallel canonical-tree / compensated / exact reduction
+    /// `(coll, flags_const) -> scalar_or_atom` (`R3-04/par-fold`).
+    ParFold,
 }
 
 impl PrimOp {

@@ -39,6 +39,7 @@ pub mod interleave_rt;
 pub mod intrinsics_driver;
 pub mod live_eval;
 pub mod live_patch;
+pub mod llvm_oracle;
 pub mod middle_end;
 pub mod oracle;
 pub mod oracle_cli;
@@ -160,7 +161,17 @@ pub use live_eval::{
     compile_zir_to_native, interpret_source, interpret_source_named, interpret_zir,
     run_native_handle, run_native_handle_i64_zero_alloc, verify_external_zir, verify_zir_binary,
 };
-pub use middle_end::{MiddleEndLevel, MiddleEndReport};
+pub use llvm_oracle::{
+    LlvmOracleConfig, LlvmOracleError, LlvmOracleReport, SelfProofBundle, audit_self_proof_bundle,
+    build_module_farkas_witness, build_self_proof_bundle, compile_and_run_mlir_module,
+    mlir_surface_to_canonical, verify_farkas_witness, verify_llvm_differential_and_self_proof,
+    verify_tier_parity,
+};
+pub use middle_end::reuse_fuse_pass::{ReuseFuseOutcome, ReuseFuseStats};
+pub use middle_end::{
+    CryptosafeFastPlan, EGraphCertEntry, EGraphPassConfig, EGraphPassOutput, MiddleEndLevel,
+    MiddleEndOutput, MiddleEndReport, ProofUnlockSummary, StrategySchedule,
+};
 pub use oracle::{
     MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport, R3OptOracleConfig,
     R3OptOracleReport, inspect_compiled_function, run_r3_opt_differential_oracle,
@@ -207,8 +218,10 @@ pub use port_replay::{
     verify_mock_four_way_parity, verify_mock_port_zir_parity,
 };
 pub use prelude::{
-    PRELUDE_MANGLE_PREFIX, PreparedPreludeSource, embedded_prelude_exports, embedded_prelude_hash,
-    might_reference_embedded_prelude, prepare_source_with_prelude,
+    PRELUDE_MANGLE_PREFIX, PreparedPreludeSource, compile_source_with_prelude_interface,
+    embedded_prelude_exports, embedded_prelude_hash, might_reference_embedded_prelude,
+    might_reference_prelude_interface, prepare_source_with_custom_interface,
+    prepare_source_with_interface, prepare_source_with_mode, prepare_source_with_prelude,
 };
 pub use proof_discharge::{
     DischargedCert, DischargedObligation, ProofDischargeReport, discharge_residual_obligations,
@@ -248,9 +261,14 @@ pub use zed_diag::{
     DiagnosticFixPlan, E_TARGET_BLOCKED, RepairSafety, RuleExplain, TargetBlocker,
     TargetBlockerStage,
 };
-pub use zed_resolve::{Capability, GrantPolicy, PackageManifest, PinEntry, PinFile, PinKind};
+pub use zed_resolve::{
+    Capability, GrantPolicy, PackageManifest, PinEntry, PinFile, PinKind, PreludeDeclInterface,
+    PreludeDeclKind, PreludeInterface, PreludeInterfaceError, PreludeUnitInterface,
+    build_embedded_prelude_interface,
+};
 pub use zed_rt::{
-    DEFAULT_STACK_LIMIT, OwnedWord, PortCaps, ReleaseError, ReplayLog, StdPortHost, WordRef,
+    DEFAULT_STACK_LIMIT, ExitReclaimError, ExitReclaimPolicy, ExitReclaimReport, OwnedWord,
+    PortCaps, ReleaseError, ReplayLog, StdPortHost, WordRef,
 };
 pub use zed_syntax::SyntaxMode;
 

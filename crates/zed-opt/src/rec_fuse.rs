@@ -48,7 +48,7 @@ use zed_verify::{
     RecFuseCert, RecFuseCheckError, RecFuseKind, RecFuseStep, compute_rec_fuse_cert_digest,
     encode_rec_fuse_cert, verify_rec_fuse_cert,
 };
-use zed_zir::{FuncId, ZirError, ZirModule, alpha_hash_module, validate_module};
+use zed_zir::{FuncId, NodeKind, ZirError, ZirModule, alpha_hash_module, validate_module};
 
 use crate::laws::OptLevel;
 
@@ -183,8 +183,16 @@ pub fn optimize_rec_fuse(
     let mut steps: Vec<RecFuseStep> = Vec::new();
     let mut stats = RecFuseStats::default();
 
+    let has_unclonable_par = module.nodes.iter_enumerated().any(|(_, n)| {
+        matches!(
+            n.kind,
+            NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. }
+        )
+    });
     let any_enabled =
-        config.enable_deforest || config.enable_trmc_stage_fuse || config.enable_container_fuse;
+        (config.enable_deforest || config.enable_trmc_stage_fuse || config.enable_container_fuse)
+            && module.cryptosafe_funcs.is_empty()
+            && !has_unclonable_par;
     let out_module =
         if config.opt_level == OptLevel::Release && config.max_fusions > 0 && any_enabled {
             run_incremental_fusion(

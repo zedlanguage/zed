@@ -1,16 +1,20 @@
-//! Zero-frame self-tail-call analysis and dominator tail-lambda contification
+//! Zero-frame self-tail-call, direct mutual `return_call`, and indirect closure
+//! `return_call_indirect` analysis plus dominator tail-lambda contification
 //! wiring (`R2-04` `tail-codegen`).
 //!
 //! 1. `prepare_module_for_codegen` verifies the incoming [`ModuleRcPlan`] and,
 //!    whenever local `NodeKind::Lambda` nodes are contifiable, runs
 //!    [`zed_zir::contify_module_in_place`], re-plans Perceus RC, applies
 //!    refined alias facts, and re-verifies RC balance before SSA lowering.
-//! 2. [`analyze_func_tail_calls`] iteratively identifies top-level self-recursive
-//!    `Apply` calls in tail position (including inside `Gamma` branches, collapsed
-//!    `br_table` switch chains, and `ElseHandle` handler arms, while strictly
-//!    excluding `ElseHandle.body` and non-drop exit continuations) in strict
-//!    `O(|nodes_in_func|)` time.
+//! 2. [`analyze_func_tail_calls`] iteratively identifies self-recursive loop
+//!    tail calls, cross-function `return_call` targets, and indirect closure
+//!    `return_call_indirect` calls in tail position (including inside `Gamma`
+//!    branches, collapsed `br_table` switch chains, and `ElseHandle` handler
+//!    arms, while strictly excluding `ElseHandle.body` and non-drop exit
+//!    continuations) in strict `O(|nodes_in_func|)` time.
 
+#[path = "tail_borrow.rs"]
+pub(crate) mod tail_borrow;
 #[path = "tree_shake_cg.rs"]
 pub(crate) mod tree_shake_cg;
 #[path = "trmc_validate.rs"]
@@ -18,124 +22,22 @@ mod trmc_validate;
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    ApplyTarget, ContifyDecision, ContifyPlan, ContifyStats, FuncId, ModuleRcPlan, NodeId,
-    NodeKind, OwnershipMode, RcOp, RegionId, RegionRcPlan, ValueId, ZirModule, verify_rc_balance,
+    ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, RcOp, RegionId, RegionRcPlan, ValueId,
+    ZirModule, verify_rc_balance,
 };
 
 use crate::CodegenError;
 use crate::proof_opts::ModuleOptPlan;
+use crate::ssa_lower_fuel::FuelSccPlan;
 
-/// Contified and RC-verified [`ZirModule`] + [`ModuleRcPlan`] ready for codegen.
-pub(crate) enum PreparedModule<'a> {
-    /// Original module and RC plan borrowed without copying (zero contifiable lambdas).
-    Borrowed {
-        zir: &'a ZirModule,
-        rc: &'a ModuleRcPlan,
-        contify_stats: ContifyStats,
-    },
-    /// Freshly tree-shaken and/or contified module with recomputed, verified Perceus RC plan.
-    Owned {
-        owned: Box<(ZirModule, ModuleRcPlan)>,
-        contify_stats: ContifyStats,
-        per_func_contified: Vec<usize>,
-        shake_remap: Option<Vec<Option<FuncId>>>,
-    },
-}
+use self::tail_borrow::{
+    TailBorrowPlan, can_direct_tail_call, can_indirect_tail_call, collect_borrowed_rc_params,
+};
 
-impl PreparedModule<'_> {
-    #[inline]
-    pub(crate) fn zir(&self) -> &ZirModule {
-        match self {
-            Self::Borrowed { zir, .. } => zir,
-            Self::Owned { owned, .. } => &owned.0,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn rc(&self) -> &ModuleRcPlan {
-        match self {
-            Self::Borrowed { rc, .. } => rc,
-            Self::Owned { owned, .. } => &owned.1,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn contify_stats(&self) -> ContifyStats {
-        match self {
-            Self::Borrowed { contify_stats, .. } | Self::Owned { contify_stats, .. } => {
-                *contify_stats
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn shake_remap(&self) -> Option<&[Option<FuncId>]> {
-        match self {
-            Self::Borrowed { .. } => None,
-            Self::Owned { shake_remap, .. } => shake_remap.as_deref(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn contified_for_func(&self, fid: FuncId) -> usize {
-        match self {
-            Self::Borrowed { .. } => 0,
-            Self::Owned {
-                per_func_contified, ..
-            } => per_func_contified.get(fid.0 as usize).copied().unwrap_or(0),
-        }
-    }
-}
-
-pub(crate) fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
-    let mut counts = vec![0usize; zir.funcs.len()];
-    for (fid, fdef) in zir.funcs.iter_enumerated() {
-        let mut stack = vec![fdef.body];
-        let mut count = 0usize;
-        while let Some(rid) = stack.pop() {
-            let Some(reg) = zir.regions.get(rid) else {
-                continue;
-            };
-            for &nid in &reg.nodes {
-                if plan
-                    .decision(nid)
-                    .is_some_and(ContifyDecision::is_contified)
-                {
-                    count += 1;
-                }
-                if let Some(node) = zir.nodes.get(nid) {
-                    match node.kind {
-                        NodeKind::Gamma { branches }
-                        | NodeKind::ParBool { branches, .. }
-                        | NodeKind::ParFork { branches, .. }
-                        | NodeKind::DagSchedule {
-                            chunks: branches, ..
-                        } => {
-                            stack.extend_from_slice(zir.gamma_branches(branches).unwrap_or(&[]));
-                        }
-                        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
-                            stack.push(body);
-                        }
-                        NodeKind::ElseHandle {
-                            body,
-                            arms,
-                            default_arm,
-                        } => {
-                            stack.push(body);
-                            for arm in zir.else_arms(arms).unwrap_or(&[]) {
-                                stack.push(arm.handler);
-                            }
-                            stack.extend(default_arm);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        counts[fid.0 as usize] = count;
-    }
-    counts
-}
+pub(crate) use self::tree_shake_cg::{
+    PreparedModule, prepare_module_with_overrides, region_has_non_tail_calls,
+    region_has_non_tail_calls_unopt,
+};
 
 /// Verifies `rc_plan` against `zir`, defensively prunes unreachable functions
 /// when `allow_shake` is `true`, runs dominator tail-lambda contification when
@@ -147,8 +49,6 @@ pub(crate) fn prepare_module_for_codegen<'a>(
     prepare_module_for_codegen_opts(zir, rc_plan, true)
 }
 
-pub(crate) use self::tree_shake_cg::prepare_module_with_overrides;
-
 pub(crate) fn prepare_module_for_codegen_opts<'a>(
     zir: &'a ZirModule,
     rc_plan: &'a ModuleRcPlan,
@@ -159,20 +59,32 @@ pub(crate) fn prepare_module_for_codegen_opts<'a>(
     tree_shake_cg::run_prepare_module(zir, rc_plan, allow_shake)
 }
 
-/// Per-function plan identifying safe self-recursive tail calls and their
-/// enclosing tail-position control-flow nodes.
+/// Per-function plan identifying safe self-recursive loop tail calls, direct
+/// cross-function `return_call` sites, indirect closure `return_call_indirect`
+/// sites, and their enclosing tail-position control-flow nodes.
 #[derive(Clone, Debug, Default)]
 pub struct FuncTailPlan {
     tail_nodes: FastHashMap<RegionId, NodeId>,
     self_tail_applies: FastHashSet<NodeId>,
+    direct_tail_applies: FastHashSet<NodeId>,
+    indirect_tail_applies: FastHashSet<NodeId>,
     borrowed_rc_params: Vec<(usize, ValueId)>,
 }
 
 impl FuncTailPlan {
-    /// Returns `true` when this function contains no lowered self-tail-calls.
+    /// Returns `true` when this function contains no lowered tail calls of any kind.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.self_tail_applies.is_empty()
+            && self.direct_tail_applies.is_empty()
+            && self.indirect_tail_applies.is_empty()
+    }
+
+    /// Returns `true` when this function contains at least one self-tail-call
+    /// lowered to a zero-frame SSA loop back-edge.
+    #[must_use]
+    pub fn has_self_tail(&self) -> bool {
+        !self.self_tail_applies.is_empty()
     }
 
     /// Returns the number of self-recursive tail `Apply` sites scheduled for loop lowering.
@@ -181,7 +93,19 @@ impl FuncTailPlan {
         self.self_tail_applies.len()
     }
 
-    /// Returns the tail-position node in `rid` (only if it reaches a self-tail-call).
+    /// Returns the number of cross-function direct tail `Apply` sites lowered to `return_call`.
+    #[must_use]
+    pub fn direct_tail_count(&self) -> usize {
+        self.direct_tail_applies.len()
+    }
+
+    /// Returns the number of indirect closure tail `Apply` sites lowered to `return_call_indirect`.
+    #[must_use]
+    pub fn indirect_tail_count(&self) -> usize {
+        self.indirect_tail_applies.len()
+    }
+
+    /// Returns the tail-position node in `rid` (only if it reaches a lowered tail call).
     #[must_use]
     pub fn tail_node_of(&self, rid: RegionId) -> Option<NodeId> {
         self.tail_nodes.get(&rid).copied()
@@ -193,8 +117,29 @@ impl FuncTailPlan {
         self.self_tail_applies.contains(&nid)
     }
 
+    /// Returns `true` if `nid` is a cross-function direct `Apply` lowered to `return_call`.
+    #[must_use]
+    pub fn is_direct_tail_apply(&self, nid: NodeId) -> bool {
+        self.direct_tail_applies.contains(&nid)
+    }
+
+    /// Returns `true` if `nid` is an indirect closure `Apply` lowered to `return_call_indirect`.
+    #[must_use]
+    pub fn is_indirect_tail_apply(&self, nid: NodeId) -> bool {
+        self.indirect_tail_applies.contains(&nid)
+    }
+
+    /// Returns `true` if `nid` is lowered as a self-tail loop, direct `return_call`,
+    /// or indirect `return_call_indirect`.
+    #[must_use]
+    pub fn is_any_tail_apply(&self, nid: NodeId) -> bool {
+        self.is_self_tail_apply(nid)
+            || self.is_direct_tail_apply(nid)
+            || self.is_indirect_tail_apply(nid)
+    }
+
     /// Returns `(param_index, param_vid)` pairs for RC-tracked `Borrowed` formal parameters
-    /// that require loop-carried ownership flags across tail iterations.
+    /// that require loop-carried or mask-transferred ownership flags across tail steps.
     pub(crate) fn borrowed_rc_params(&self) -> &[(usize, ValueId)] {
         &self.borrowed_rc_params
     }
@@ -204,18 +149,23 @@ struct TailAnalyzer<'a> {
     zir: &'a ZirModule,
     rc: &'a ModuleRcPlan,
     opt: Option<&'a ModuleOptPlan>,
-    fid: FuncId,
+    borrow: Option<&'a TailBorrowPlan>,
+    fuel_scc: Option<&'a FuelSccPlan>,
+    caller_fid: Option<FuncId>,
     body_param_len: usize,
-    body_result_len: usize,
+    caller_results: &'a [ValueId],
     borrowed_rc_params: Vec<(usize, ValueId)>,
     candidate_nodes: FastHashMap<RegionId, NodeId>,
     self_tail_applies: FastHashSet<NodeId>,
+    direct_tail_applies: FastHashSet<NodeId>,
+    indirect_tail_applies: FastHashSet<NodeId>,
     tail_edges: Vec<(RegionId, RegionId)>,
     has_tail_region: FastHashSet<RegionId>,
 }
 
 /// Analyzes top-level function `fid` (`body_rid`) iteratively in `O(|nodes_in_func|)`
-/// time to identify safe zero-frame self-recursive tail calls.
+/// time to identify safe self-tail, direct `return_call`, and indirect
+/// `return_call_indirect` sites.
 #[must_use]
 pub fn analyze_func_tail_calls(
     zir: &ZirModule,
@@ -224,50 +174,95 @@ pub fn analyze_func_tail_calls(
     fid: FuncId,
     body_rid: RegionId,
 ) -> FuncTailPlan {
-    analyze_func_tail_calls_inner(zir, rc, Some(opt), fid, body_rid)
+    let borrow = TailBorrowPlan::build(zir, rc);
+    analyze_func_tail_calls_with_plan(zir, rc, opt, &borrow, None, fid, body_rid)
+}
+
+pub(crate) fn analyze_func_tail_calls_with_plan(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    opt: &ModuleOptPlan,
+    borrow: &TailBorrowPlan,
+    fuel_scc: Option<&FuelSccPlan>,
+    fid: FuncId,
+    body_rid: RegionId,
+) -> FuncTailPlan {
+    analyze_tail_calls_inner(
+        zir,
+        rc,
+        Some(opt),
+        Some(borrow),
+        fuel_scc,
+        Some(fid),
+        body_rid,
+    )
 }
 
 pub(crate) fn analyze_func_tail_calls_unopt(
     zir: &ZirModule,
     rc: &ModuleRcPlan,
+    borrow: &TailBorrowPlan,
     fid: FuncId,
     body_rid: RegionId,
 ) -> FuncTailPlan {
-    analyze_func_tail_calls_inner(zir, rc, None, fid, body_rid)
+    analyze_tail_calls_inner(zir, rc, None, Some(borrow), None, Some(fid), body_rid)
 }
 
-fn analyze_func_tail_calls_inner(
+/// Self-tail-only `O(|nodes_in_func|)` analyzer used by backends (e.g. Wasm)
+/// that lower only intra-function loop back-edges without cross-function `return_call`.
+pub(crate) fn analyze_func_self_tail_calls_unopt(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    fid: FuncId,
+    body_rid: RegionId,
+) -> FuncTailPlan {
+    analyze_tail_calls_inner(zir, rc, None, None, None, Some(fid), body_rid)
+}
+
+pub(crate) fn analyze_lambda_tail_calls(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    opt: &ModuleOptPlan,
+    borrow: &TailBorrowPlan,
+    body_rid: RegionId,
+) -> FuncTailPlan {
+    analyze_tail_calls_inner(zir, rc, Some(opt), Some(borrow), None, None, body_rid)
+}
+
+fn analyze_tail_calls_inner(
     zir: &ZirModule,
     rc: &ModuleRcPlan,
     opt: Option<&ModuleOptPlan>,
-    fid: FuncId,
+    borrow: Option<&TailBorrowPlan>,
+    fuel_scc: Option<&FuelSccPlan>,
+    caller_fid: Option<FuncId>,
     body_rid: RegionId,
 ) -> FuncTailPlan {
-    let (Some(body_reg), Some(body_rplan)) = (zir.regions.get(body_rid), rc.region(body_rid))
-    else {
+    let Some(body_reg) = zir.regions.get(body_rid) else {
         return FuncTailPlan::default();
     };
-    let mut borrowed_rc_params = Vec::new();
-    for (idx, (&pvid, &mode)) in body_reg
-        .params
-        .iter()
-        .zip(body_rplan.param_modes.iter())
-        .enumerate()
-    {
-        if mode == OwnershipMode::Borrowed && value_needs_rc(zir, pvid) {
-            borrowed_rc_params.push((idx, pvid));
-        }
+    if rc.region(body_rid).is_none() {
+        return FuncTailPlan::default();
     }
+    let borrowed_rc_params = if caller_fid.is_some() {
+        collect_borrowed_rc_params(zir, rc, body_rid)
+    } else {
+        Vec::new()
+    };
     let mut st = TailAnalyzer {
         zir,
         rc,
         opt,
-        fid,
+        borrow,
+        fuel_scc,
+        caller_fid,
         body_param_len: body_reg.params.len(),
-        body_result_len: body_reg.results.len(),
+        caller_results: &body_reg.results,
         borrowed_rc_params,
         candidate_nodes: FastHashMap::default(),
         self_tail_applies: FastHashSet::default(),
+        direct_tail_applies: FastHashSet::default(),
+        indirect_tail_applies: FastHashSet::default(),
         tail_edges: Vec::new(),
         has_tail_region: FastHashSet::default(),
     };
@@ -282,33 +277,89 @@ impl TailAnalyzer<'_> {
             let Some(nid) = self.valid_tail_node(rid) else {
                 continue;
             };
-            if let Some(node) = self.zir.nodes.get(nid) {
-                let inputs = self.zir.node_inputs(nid).unwrap_or(&[]);
-                let outputs = self.zir.node_outputs(nid).unwrap_or(&[]);
-                match node.kind {
-                    NodeKind::Apply {
-                        target: ApplyTarget::Direct(target_fid),
-                    } if target_fid == self.fid
-                        && inputs.len() == self.body_param_len
-                        && outputs.len() == self.body_result_len =>
-                    {
-                        self.candidate_nodes.insert(rid, nid);
-                        self.self_tail_applies.insert(nid);
-                        self.has_tail_region.insert(rid);
-                    }
-                    NodeKind::Gamma { branches } => {
-                        self.candidate_nodes.insert(rid, nid);
-                        self.push_gamma_branches(rid, nid, branches, &mut work);
-                    }
-                    NodeKind::ElseHandle {
-                        arms, default_arm, ..
-                    } => {
-                        self.candidate_nodes.insert(rid, nid);
-                        self.push_else_handlers(rid, arms, default_arm, &mut work);
-                    }
-                    _ => {}
+            let Some(node) = self.zir.nodes.get(nid) else {
+                continue;
+            };
+            let inputs = self.zir.node_inputs(nid).unwrap_or(&[]);
+            let outputs = self.zir.node_outputs(nid).unwrap_or(&[]);
+            match node.kind {
+                NodeKind::Apply {
+                    target: ApplyTarget::Direct(target_fid),
+                } => self.classify_direct_apply(rid, nid, target_fid, inputs, outputs),
+                NodeKind::Apply {
+                    target: ApplyTarget::Indirect,
+                } => self.classify_indirect_apply(rid, nid, inputs, outputs),
+                NodeKind::Gamma { branches } => {
+                    self.candidate_nodes.insert(rid, nid);
+                    self.push_gamma_branches(rid, nid, branches, &mut work);
                 }
+                NodeKind::ElseHandle {
+                    arms, default_arm, ..
+                } => {
+                    self.candidate_nodes.insert(rid, nid);
+                    self.push_else_handlers(rid, arms, default_arm, &mut work);
+                }
+                _ => {}
             }
+        }
+    }
+
+    fn classify_direct_apply(
+        &mut self,
+        rid: RegionId,
+        nid: NodeId,
+        target_fid: FuncId,
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+    ) {
+        if Some(target_fid) == self.caller_fid
+            && inputs.len() == self.body_param_len
+            && outputs.len() == self.caller_results.len()
+        {
+            self.candidate_nodes.insert(rid, nid);
+            self.self_tail_applies.insert(nid);
+            self.has_tail_region.insert(rid);
+        } else if let Some(borrow) = self.borrow
+            && can_direct_tail_call(
+                self.zir,
+                self.rc,
+                self.opt,
+                borrow,
+                self.fuel_scc,
+                self.caller_fid,
+                self.caller_results,
+                nid,
+                target_fid,
+                inputs,
+                outputs,
+            )
+        {
+            self.candidate_nodes.insert(rid, nid);
+            self.direct_tail_applies.insert(nid);
+            self.has_tail_region.insert(rid);
+        }
+    }
+
+    fn classify_indirect_apply(
+        &mut self,
+        rid: RegionId,
+        nid: NodeId,
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+    ) {
+        if self.borrow.is_some()
+            && can_indirect_tail_call(
+                self.opt,
+                self.fuel_scc,
+                self.caller_fid,
+                self.caller_results,
+                inputs,
+                outputs,
+            )
+        {
+            self.candidate_nodes.insert(rid, nid);
+            self.indirect_tail_applies.insert(nid);
+            self.has_tail_region.insert(rid);
         }
     }
 
@@ -366,7 +417,10 @@ impl TailAnalyzer<'_> {
     }
 
     fn build_pruned_plan(mut self) -> FuncTailPlan {
-        if self.self_tail_applies.is_empty() {
+        if self.self_tail_applies.is_empty()
+            && self.direct_tail_applies.is_empty()
+            && self.indirect_tail_applies.is_empty()
+        {
             return FuncTailPlan::default();
         }
         for &(parent, child) in self.tail_edges.iter().rev() {
@@ -383,6 +437,8 @@ impl TailAnalyzer<'_> {
         FuncTailPlan {
             tail_nodes,
             self_tail_applies: self.self_tail_applies,
+            direct_tail_applies: self.direct_tail_applies,
+            indirect_tail_applies: self.indirect_tail_applies,
             borrowed_rc_params: self.borrowed_rc_params,
         }
     }
@@ -406,81 +462,4 @@ fn ops_are_pure_non_output_drops(ops: &[RcOp], outputs: &[ValueId]) -> bool {
 
 pub(crate) fn value_needs_rc(zir: &ZirModule, vid: ValueId) -> bool {
     zir.edge_fact(vid).is_none_or(|f| f.needs_rc())
-}
-
-/// Returns `true` when `root` can execute at least one call that is NOT a
-/// zero-frame self-tail-call in `tail_plan`.
-pub(crate) fn region_has_non_tail_calls(
-    zir: &ZirModule,
-    opt: &ModuleOptPlan,
-    root: RegionId,
-    tail_plan: &FuncTailPlan,
-) -> bool {
-    region_has_non_tail_calls_inner(zir, Some(opt), root, tail_plan)
-}
-
-pub(crate) fn region_has_non_tail_calls_unopt(
-    zir: &ZirModule,
-    root: RegionId,
-    tail_plan: &FuncTailPlan,
-) -> bool {
-    region_has_non_tail_calls_inner(zir, None, root, tail_plan)
-}
-
-fn region_has_non_tail_calls_inner(
-    zir: &ZirModule,
-    opt: Option<&ModuleOptPlan>,
-    root: RegionId,
-    tail_plan: &FuncTailPlan,
-) -> bool {
-    let mut stack = vec![root];
-    while let Some(rid) = stack.pop() {
-        for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
-            let nopt = opt.map(|o| o.node(nid)).unwrap_or_default();
-            if nopt.is_dead || tail_plan.is_self_tail_apply(nid) {
-                continue;
-            }
-            if let Some(node) = zir.nodes.get(nid) {
-                match node.kind {
-                    NodeKind::Apply { .. } => return true,
-                    NodeKind::Gamma { branches } => {
-                        let Some(brs) = zir.gamma_branches(branches) else {
-                            return true;
-                        };
-                        let chosen = nopt.static_gamma_branch.and_then(|c| brs.get(c));
-                        stack.extend_from_slice(chosen.map_or(brs, std::slice::from_ref));
-                    }
-                    NodeKind::ParBool { branches, .. }
-                    | NodeKind::ParFork { branches, .. }
-                    | NodeKind::DagSchedule {
-                        chunks: branches, ..
-                    } => {
-                        let Some(brs) = zir.gamma_branches(branches) else {
-                            return true;
-                        };
-                        stack.extend_from_slice(brs);
-                    }
-                    NodeKind::Theta { body } => stack.push(body),
-                    NodeKind::ElseHandle {
-                        body,
-                        arms,
-                        default_arm,
-                    } => {
-                        stack.push(body);
-                        let Some(list) = zir.else_arms(arms) else {
-                            return true;
-                        };
-                        for arm in list {
-                            stack.push(arm.handler);
-                        }
-                        if let Some(def) = default_arm {
-                            stack.push(def);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    false
 }

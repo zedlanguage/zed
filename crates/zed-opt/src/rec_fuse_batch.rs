@@ -362,7 +362,11 @@ fn match_trmc_stage_at(
     };
     let s1 = idx.trmcs[s1_fid.index()]?;
     let s2_new_hd = module.node_inputs(s2.trmc.ctor_node).unwrap_or(&[])[0];
+    let self_capture_conflict = s1_fid == s2_fid
+        && !s2.base_extra_params.is_empty()
+        && module.node_inputs(s2.trmc.gamma_node).unwrap_or(&[]).len() == 1;
     let ok = idx.use_counts[mid_val.index()] == 1
+        && !self_capture_conflict
         && pnode.region == caller_region
         && s1.nil_tag == s2.trmc.nil_tag
         && !(s1.effect == OptEffect::MayFailPure && s2.trmc.effect == OptEffect::MayFailPure)

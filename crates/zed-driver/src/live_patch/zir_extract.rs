@@ -8,33 +8,124 @@ use std::collections::BTreeSet;
 use zed_hash::{Digest, Hasher};
 use zed_intern::Interner;
 use zed_rt::PortCaps;
+use zed_stage::extract_staged_bta_seeds;
+use zed_stage::rt_compile::InputTaint;
+use zed_syntax::SyntaxMode;
 use zed_zir::hash::hash_type;
-use zed_zir::{ApplyTarget, NodeKind, PortOp, RegionId, ValueId, ZirModule, validate_module};
+use zed_zir::{
+    ApplyTarget, FuncId, NodeKind, PortOp, RegionId, ValueId, ZirModule, validate_module,
+};
 
+use crate::live_eval::VerifiedZirArtifact;
+use crate::live_eval::verify::build_artifact_from_compiled_unit;
 use crate::live_patch::code_table::FnPatchSpec;
-use crate::live_patch::types::{CodeTier, LivePatchError, compute_sig_hash};
+use crate::live_patch::types::{CodeTier, LivePatchCap, LivePatchError, compute_sig_hash};
+use crate::live_patch::wx_bridge::map_eval_err;
 use crate::live_patch::zir_hash::compute_local_func_alpha_hash;
-use crate::{CompileConfig, DiagFormat, compile_source};
+use crate::prelude::PRELUDE_MANGLE_PREFIX;
+use crate::{CompileConfig, CompiledUnit, DiagFormat, compile_source_with_mode};
 
-/// Compiles real Zed source through `zed-driver`, validates ZIR, and extracts canonical
-/// per-function [`FnPatchSpec`]s using indirect-slot-local α-invariant ZIR hashes,
-/// α-invariant `hash_type` signatures, and real external-effect metadata.
+/// One extracted function entry from a real compiled Zed source unit.
+pub(crate) struct ExtractedFnEntry {
+    pub(crate) spec: FnPatchSpec,
+    pub(crate) callee_names: Vec<String>,
+    pub(crate) func_id: FuncId,
+}
+
+/// Real compiled Zed source unit with extracted per-function reactive specs and
+/// lazy [`VerifiedZirArtifact`] construction (only for functions that actually change).
+pub(crate) struct ExtractedSourceModule {
+    pub(crate) unit: CompiledUnit,
+    pub(crate) entries: Vec<ExtractedFnEntry>,
+}
+
+impl ExtractedSourceModule {
+    /// Compiles `source` under `mode` (`Legacy` or `DotAssign`), validates ZIR and
+    /// `#secret`/`@cryptosafe`/`#untrusted` security boundaries, and extracts per-function specs.
+    pub(crate) fn extract_with_mode(
+        cap: &LivePatchCap,
+        unit_name: &str,
+        source: &str,
+        mode: SyntaxMode,
+    ) -> Result<Self, LivePatchError> {
+        let unit = compile_source_with_mode(unit_name, source, CompileConfig::default(), mode)
+            .map_err(|e| LivePatchError::CompileError(e.to_string()))?;
+        if unit.has_errors() {
+            return Err(LivePatchError::CompileError(
+                unit.render_diagnostics(DiagFormat::Plain),
+            ));
+        }
+        let seeds = extract_staged_bta_seeds(&unit.staged, &unit.interner);
+        let uses_secret = !seeds.cryptosafe_funcs.is_empty()
+            || !seeds.secret_params.is_empty()
+            || !seeds.secret_values.is_empty();
+        let inferred_taint =
+            if !seeds.untrusted_params.is_empty() || !seeds.untrusted_values.is_empty() {
+                InputTaint::Untrusted
+            } else {
+                InputTaint::Clean
+            };
+        let effective_taint = cap.source_taint.max(inferred_taint);
+        if effective_taint == InputTaint::Untrusted && uses_secret {
+            return Err(LivePatchError::CapabilityDenied {
+                reason: "#untrusted live patch forbidden from accessing #secret or @cryptosafe"
+                    .to_owned(),
+            });
+        }
+        if uses_secret && !cap.allow_secret_access {
+            return Err(LivePatchError::CapabilityDenied {
+                reason: "LivePatchCap does not authorize #secret or @cryptosafe functions"
+                    .to_owned(),
+            });
+        }
+        let elab = unit
+            .elaborated()
+            .ok_or_else(|| LivePatchError::CompileError("missing ZIR".to_owned()))?;
+        let pairs = extract_validated_zir_specs(unit_name, &elab.module, &unit.interner)?;
+        let entries = pairs
+            .into_iter()
+            .zip(elab.module.funcs.iter_enumerated())
+            .filter(|((spec, _), _)| !spec.name.starts_with(PRELUDE_MANGLE_PREFIX))
+            .map(|((spec, callee_names), (func_id, _))| ExtractedFnEntry {
+                spec,
+                callee_names,
+                func_id,
+            })
+            .collect();
+        Ok(Self { unit, entries })
+    }
+
+    /// Lazily verifies & materializes a [`VerifiedZirArtifact`] for one changed `func_id`.
+    pub(crate) fn build_verified_artifact(
+        &self,
+        cap: &LivePatchCap,
+        func_id: FuncId,
+        name: &str,
+    ) -> Result<VerifiedZirArtifact, LivePatchError> {
+        let eval_cap = cap.to_eval_patch_cap();
+        build_artifact_from_compiled_unit(eval_cap.eval_cap(), &self.unit, func_id)
+            .map_err(|e| map_eval_err(name, e))
+    }
+}
+
+/// Compiles real Zed source (`SyntaxMode::Legacy`) through `zed-driver`, validates ZIR,
+/// and extracts canonical per-function [`FnPatchSpec`]s.
 pub fn extract_zed_module_fn_specs(
     unit_name: &str,
     source: &str,
 ) -> Result<Vec<FnPatchSpec>, LivePatchError> {
-    extract_zed_module_fn_specs_with_callees(unit_name, source)
-        .map(|pairs| pairs.into_iter().map(|(spec, _)| spec).collect())
+    extract_zed_module_fn_specs_with_mode(unit_name, source, SyntaxMode::Legacy)
 }
 
-pub(crate) fn extract_zed_module_fn_specs_with_callees(
+/// Compiles real Zed source under explicit [`SyntaxMode`] (`Legacy` or `DotAssign`),
+/// validates ZIR, and extracts canonical per-function [`FnPatchSpec`]s.
+pub fn extract_zed_module_fn_specs_with_mode(
     unit_name: &str,
     source: &str,
-) -> Result<Vec<(FnPatchSpec, Vec<String>)>, LivePatchError> {
-    let unit = match compile_source(unit_name, source, CompileConfig::default()) {
-        Ok(u) => u,
-        Err(e) => return Err(LivePatchError::CompileError(e.to_string())),
-    };
+    mode: SyntaxMode,
+) -> Result<Vec<FnPatchSpec>, LivePatchError> {
+    let unit = compile_source_with_mode(unit_name, source, CompileConfig::default(), mode)
+        .map_err(|e| LivePatchError::CompileError(e.to_string()))?;
     if unit.has_errors() {
         return Err(LivePatchError::CompileError(
             unit.render_diagnostics(DiagFormat::Plain),
@@ -43,7 +134,12 @@ pub(crate) fn extract_zed_module_fn_specs_with_callees(
     let Some(elab) = unit.elaborated() else {
         return Err(LivePatchError::CompileError("missing ZIR".to_owned()));
     };
-    extract_validated_zir_specs(unit_name, &elab.module, &unit.interner)
+    let pairs = extract_validated_zir_specs(unit_name, &elab.module, &unit.interner)?;
+    Ok(pairs
+        .into_iter()
+        .map(|(spec, _)| spec)
+        .filter(|spec| !spec.name.starts_with(PRELUDE_MANGLE_PREFIX))
+        .collect())
 }
 
 pub(crate) fn extract_validated_zir_specs(

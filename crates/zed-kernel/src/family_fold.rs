@@ -358,7 +358,9 @@ impl EvalSession<'_, '_> {
             }
             .into());
         }
-        if matches!(policy, FoldPolicy::Compensated) && !is_float_add_closure(self.arena, cl) {
+        if matches!(policy, FoldPolicy::Compensated | FoldPolicy::Exact)
+            && !is_float_add_closure(self.arena, cl)
+        {
             return Err(KernelError::TypeMismatch { prim: Prim::Add }.into());
         }
         if !consumes_atoms {

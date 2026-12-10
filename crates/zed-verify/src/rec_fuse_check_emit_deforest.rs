@@ -1,9 +1,11 @@
 //! Canonical RVSDG `Theta` deforestation emitter for independent TCB replay of
 //! [`super::RecFuseKind::RecDeforest`].
 
+use zed_ds::Id;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, NodeId, ParamSpec, RegionId, RegionKind, ValueId, ZirModule, ZirType,
+    ConstVal, EdgeFact, NodeId, ParamSpec, Region, RegionId, RegionKind, ValueId, ZirModule,
+    ZirType,
 };
 
 use super::emit::{VerifyCloneScratch, VerifyEmitter, clone_node_iterative, topo_nodes};
@@ -237,4 +239,36 @@ fn emit_deforest_rec_br(
     r_res.push(next_acc);
     e.set_region_results(nr, &r_res);
     nr
+}
+
+/// Resolves `(xs_fwd, base_acc_param, rec_acc_param)` for a fold consumer `Gamma`,
+/// supporting both explicitly forwarded branch parameters (`g_fwds.len() == 2`)
+/// and lexically captured surface `Gamma`s (`g_fwds.is_empty()`).
+pub(crate) fn resolve_fold_gamma_params(
+    module: &ZirModule,
+    use_counts: &[u32],
+    reg: &Region,
+    gamma_node: NodeId,
+    base_reg: &Region,
+    rec_reg: &Region,
+    list_slot: usize,
+) -> Option<(ValueId, ValueId, ValueId)> {
+    let acc_slot = 1 - list_slot;
+    let xs_p = reg.params[list_slot];
+    let acc_p = reg.params[acc_slot];
+    let g_fwds = &module.node_inputs(gamma_node).unwrap_or(&[])[1..];
+    if g_fwds.is_empty() {
+        let ok = base_reg.params.is_empty()
+            && rec_reg.params.is_empty()
+            && use_counts[xs_p.index()] == 3;
+        return ok.then_some((xs_p, acc_p, acc_p));
+    }
+    if g_fwds.len() != 2 || use_counts[xs_p.index()] != 2 || use_counts[acc_p.index()] != 1 {
+        return None;
+    }
+    let lp = g_fwds.iter().position(|&v| v == xs_p)?;
+    let ap = g_fwds.iter().position(|&v| v == acc_p)?;
+    let ok =
+        use_counts[base_reg.params[lp].index()] == 0 && use_counts[rec_reg.params[lp].index()] == 2;
+    ok.then_some((rec_reg.params[lp], base_reg.params[ap], rec_reg.params[ap]))
 }

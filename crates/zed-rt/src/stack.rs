@@ -10,6 +10,7 @@ use std::time::Instant;
 use crate::cancel_group::CancelToken;
 use crate::fuel::FuelScopeStack;
 use crate::heap::RtHeap;
+use crate::heartbeat::{HeartbeatConfig, HeartbeatError, HeartbeatScheduler};
 use crate::limits::{LimitTracker, MainLimits};
 use crate::ports::RtPortHost;
 use crate::word::{Word, builtin_atom};
@@ -122,6 +123,8 @@ pub struct RtContext {
     cancel_token: Option<CancelToken>,
     ports: Option<Box<dyn RtPortHost>>,
     started: Instant,
+    par_fold_workers: Option<u32>,
+    pub(crate) par_fold_sched: Option<(usize, HeartbeatScheduler)>,
 }
 
 impl Default for RtContext {
@@ -138,6 +141,7 @@ impl fmt::Debug for RtContext {
             .field("limits", &self.limits)
             .field("has_cancel_token", &self.cancel_token.is_some())
             .field("has_ports", &self.ports.is_some())
+            .field("par_fold_workers", &self.par_fold_workers)
             .finish()
     }
 }
@@ -156,6 +160,8 @@ impl RtContext {
             cancel_token: None,
             ports: None,
             started: Instant::now(),
+            par_fold_workers: None,
+            par_fold_sched: None,
         }
     }
 
@@ -176,6 +182,8 @@ impl RtContext {
             cancel_token: None,
             ports: None,
             started: Instant::now(),
+            par_fold_workers: None,
+            par_fold_sched: None,
         }
     }
 
@@ -197,6 +205,38 @@ impl RtContext {
             cancel_token: None,
             ports: None,
             started: Instant::now(),
+            par_fold_workers: None,
+            par_fold_sched: None,
+        }
+    }
+
+    /// Returns the explicit parallel-fold worker override configured on this context, if any.
+    #[must_use]
+    pub const fn par_fold_workers(&self) -> Option<u32> {
+        self.par_fold_workers
+    }
+
+    /// Configures an explicit parallel-fold worker count on this context (`None` restores
+    /// `ZED_RT_WORKERS` / bounded automatic selection) and returns the previous override.
+    pub fn set_par_fold_workers(&mut self, workers: Option<u32>) -> Option<u32> {
+        std::mem::replace(&mut self.par_fold_workers, workers)
+    }
+
+    /// Returns a reusable [`HeartbeatScheduler`] configured for `workers` threads,
+    /// shutting down any differently-sized cached pool cleanly (zero process globals).
+    pub(crate) fn ensure_par_fold_scheduler(
+        cache: &mut Option<(usize, HeartbeatScheduler)>,
+        workers: usize,
+    ) -> Result<&HeartbeatScheduler, HeartbeatError> {
+        if matches!(cache, Some((w, _)) if *w != workers) {
+            *cache = None;
+        }
+        match cache {
+            Some((_, sched)) => Ok(sched),
+            slot @ None => {
+                let sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1))?;
+                Ok(&slot.insert((workers, sched)).1)
+            }
         }
     }
 

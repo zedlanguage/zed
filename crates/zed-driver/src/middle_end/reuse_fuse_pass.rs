@@ -1,0 +1,281 @@
+//! Certified `R4-02b` middle-end pass wiring recursive fusion (`zed_opt::rec_fuse`),
+//! Value-Hole TRMC (`lower_trmc_module`), and whole-loop/recursive Perceus reuse
+//! (`zed_opt::reuse`) with independent fail-closed `zed-verify` certificate checks.
+//!
+//! Runs strictly in `O((V + E) log F)` iterative time while enforcing:
+//! - `@cryptosafe` isolation (zero transformations on modules carrying `@cryptosafe`),
+//! - `@fuel(n)` step-accounting preservation (no cross-function fusion/inlining when
+//!   fuel bounds are present),
+//! - independent `zed_verify::verify_rec_fuse_cert` (`Grade::Proved`) before accepting
+//!   any fused module,
+//! - independent `zed_verify::verify_reuse_opt_cert` (`Grade::Proved`) before accepting
+//!   any TRMC/reuse-specialized module,
+//! - structural ZIR + `BoundaryRepr` validity (`validate_module`), Perceus RC balance
+//!   (`verify_rc_balance`), and zero multi-use `AliasClass::Unique` conflicts.
+
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+
+use zed_codegen::CodegenError;
+use zed_intern::Interner;
+use zed_opt::rec_fuse::{RecFuseConfig, RecFuseError, RecFuseResult, optimize_rec_fuse};
+use zed_opt::reuse::{ReuseOptConfig, ReuseOptError, ReuseOptResult, optimize_reuse};
+use zed_stage::{PublishedEndingVerdict, StagedUnit};
+use zed_verify::{
+    RecFuseAuditReport, ReuseAuditReport, find_multi_use_unique_values, verify_rec_fuse_cert,
+    verify_reuse_opt_cert,
+};
+use zed_zir::{AliasClass, ModuleRcPlan, NodeKind, ZirModule, validate_module, verify_rc_balance};
+
+use crate::DriverError;
+use crate::middle_end::{MiddleEndReport, unsupported_table};
+use crate::oracle_opt::ensure_proved_grade;
+
+/// Summary counters emitted by [`run_reuse_fuse_pass`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ReuseFuseStats {
+    /// Total Perceus reuse tokens paired across acyclic, `Theta` loop, and recursive scopes.
+    pub reuse_tokens_paired: usize,
+    /// Static `AliasClass::Unique` reuse sites with elided `rc == 1` branch.
+    pub static_unique_reuses: usize,
+    /// Functions lowered via Value-Hole TRMC into `O(1)`-stack `Theta` loops.
+    pub trmc_lowered: usize,
+    /// Recursive/container fusion steps independently verified by `zed-verify::rec_fuse_check`.
+    pub rec_fusions_verified: usize,
+    /// Non-escaping closures specialized to `REFCOUNT_FRAME` stack callables.
+    pub frame_callables: usize,
+    /// `true` when rewriting was skipped for `@cryptosafe` or attached-table isolation.
+    pub skipped_isolated: bool,
+}
+
+/// Output bundle returned by [`run_reuse_fuse_pass`].
+#[derive(Clone, Debug)]
+pub struct ReuseFuseOutcome {
+    /// Counters surfaced onto [`MiddleEndReport`] and `--remarks=opt`.
+    pub stats: ReuseFuseStats,
+    /// Verified optimized `(ZirModule, ModuleRcPlan)` replacing the input residual, if applied.
+    pub replaced: Option<(ZirModule, ModuleRcPlan)>,
+}
+
+/// Recursive-fusion optimizer hook (injectable for fail-closed tamper testing).
+pub type RecFuseFn =
+    fn(&ZirModule, &Interner, &RecFuseConfig) -> Result<RecFuseResult, RecFuseError>;
+
+/// Perceus reuse + Value-Hole TRMC optimizer hook (injectable for fail-closed tamper testing).
+pub type ReuseOptFn =
+    fn(&ZirModule, &Interner, &ReuseOptConfig) -> Result<ReuseOptResult, ReuseOptError>;
+
+/// Records `stats` onto `report` for `--remarks=opt` display and telemetry.
+pub const fn record_report(report: &mut MiddleEndReport, stats: ReuseFuseStats) {
+    report.reuse_tokens_paired = stats.reuse_tokens_paired;
+    report.trmc_lowered = stats.trmc_lowered;
+    report.rec_fusions_verified = stats.rec_fusions_verified;
+}
+
+/// Returns `true` when `staged` declares any `@fuel(n)`-bounded definition whose
+/// per-function fuel accounting forbids cross-function fusion or TRMC reshaping.
+#[must_use]
+pub fn staged_has_fuel_bounds(staged: &StagedUnit) -> bool {
+    staged.rec_effects.defs.iter().any(|(&def_id, eff)| {
+        matches!(eff.ending, PublishedEndingVerdict::FuelBounded { .. })
+            || staged
+                .typed
+                .termination_verdict(def_id)
+                .is_some_and(|v| v.fuel_limit.is_some())
+    })
+}
+
+/// Runs certified recursive fusion (`zed_opt::rec_fuse` -> `zed_verify::verify_rec_fuse_cert`)
+/// followed by whole-loop/recursive Perceus reuse + Value-Hole TRMC (`zed_opt::reuse` ->
+/// `zed_verify::verify_reuse_opt_cert`) over `module`.
+///
+/// # Errors
+/// Fails closed with [`DriverError`] on invalid ZIR, broken `BoundaryRepr` invariants,
+/// rejected or downgraded certificates, or unbalanced Perceus RC plans.
+pub fn run_reuse_fuse_pass(
+    module: &ZirModule,
+    interner: &Interner,
+) -> Result<ReuseFuseOutcome, DriverError> {
+    run_reuse_fuse_pass_opts(module, interner, true)
+}
+
+/// Runs [`run_reuse_fuse_pass`] with an explicit `allow_rec_transform` gate
+/// (`false` when `@fuel(n)` bounds prohibit cross-function fusion or TRMC reshaping).
+///
+/// # Errors
+/// See [`run_reuse_fuse_pass`].
+pub fn run_reuse_fuse_pass_opts(
+    module: &ZirModule,
+    interner: &Interner,
+    allow_rec_transform: bool,
+) -> Result<ReuseFuseOutcome, DriverError> {
+    run_reuse_fuse_pass_with(
+        module,
+        interner,
+        allow_rec_transform,
+        optimize_rec_fuse,
+        optimize_reuse,
+    )
+}
+
+/// [`run_reuse_fuse_pass_opts`] with injectable `rec_fuse_fn` and `reuse_fn` hooks;
+/// every independent `zed-verify` check runs unconditionally so any tampered
+/// optimization output or certificate fails closed.
+///
+/// # Errors
+/// Returns [`DriverError`] on invalid ZIR, optimizer error, certificate mismatch,
+/// verification grade below `Grade::Proved`, or RC balance violation.
+pub fn run_reuse_fuse_pass_with(
+    module: &ZirModule,
+    interner: &Interner,
+    allow_rec_transform: bool,
+    rec_fuse_fn: RecFuseFn,
+    reuse_fn: ReuseOptFn,
+) -> Result<ReuseFuseOutcome, DriverError> {
+    if is_isolated_module(module) {
+        return Ok(ReuseFuseOutcome {
+            stats: ReuseFuseStats {
+                skipped_isolated: true,
+                ..ReuseFuseStats::default()
+            },
+            replaced: None,
+        });
+    }
+    validate_module(module).map_err(zed_opt::OptError::from)?;
+    let can_reshape = allow_rec_transform && !has_unclonable_parallel_nodes(module);
+    let clean_in = sanitize_multi_use_unique(module);
+
+    let (working, rec_fusions_verified) = if can_reshape {
+        run_verified_rec_fuse(clean_in.as_ref(), interner, rec_fuse_fn)?
+    } else {
+        (Cow::Borrowed(clean_in.as_ref()), 0)
+    };
+
+    let reuse_cfg = ReuseOptConfig {
+        enable_trmc: can_reshape,
+        emit_binary_plan: false,
+        verify_after: false,
+        ..ReuseOptConfig::release()
+    };
+    let reused = reuse_fn(working.as_ref(), interner, &reuse_cfg)
+        .map_err(|err| DriverError::Runtime(format!("reuse optimization failed: {err}")))?;
+    let reuse_audit = verify_reuse_opt_result(working.as_ref(), &reused, interner)?;
+
+    let mut final_mod = reused.module;
+    let final_rc = reused.rc_plan;
+    downgrade_conflicting_unique_in_place(&mut final_mod);
+    validate_module(&final_mod).map_err(zed_opt::OptError::from)?;
+    verify_rc_balance(&final_mod, &final_rc).map_err(CodegenError::InvalidRcPlan)?;
+
+    let stats = ReuseFuseStats {
+        reuse_tokens_paired: reuse_audit.reuse_sites_verified,
+        static_unique_reuses: reused.stats.static_unique_reuses,
+        trmc_lowered: reuse_audit.trmc_funcs_verified,
+        rec_fusions_verified,
+        frame_callables: reuse_audit.frame_callables_verified,
+        skipped_isolated: false,
+    };
+    Ok(ReuseFuseOutcome {
+        stats,
+        replaced: Some((final_mod, final_rc)),
+    })
+}
+
+/// Independently verifies `result.cert` against `(before -> result.module)` via
+/// `zed_verify::verify_rec_fuse_cert`, enforcing `Grade::Proved` and exact step counts.
+///
+/// # Errors
+/// Returns [`DriverError`] when verification rejects `result.cert` or counts diverge.
+pub fn verify_rec_fuse_result(
+    before: &ZirModule,
+    result: &RecFuseResult,
+    interner: &Interner,
+) -> Result<RecFuseAuditReport, DriverError> {
+    let audit = verify_rec_fuse_cert(before, &result.module, &result.cert, interner)
+        .map_err(|err| DriverError::Runtime(format!("rec-fuse cert check failed: {err}")))?;
+    ensure_proved_grade(audit.grade)?;
+    if audit.steps_verified != result.stats.steps_applied {
+        return Err(DriverError::Runtime(format!(
+            "rec-fuse cert step count mismatch: verified {} != applied {}",
+            audit.steps_verified, result.stats.steps_applied
+        )));
+    }
+    Ok(audit)
+}
+
+/// Independently verifies `result.cert` against `(before -> result.module)` via
+/// `zed_verify::verify_reuse_opt_cert`, enforcing `Grade::Proved`.
+///
+/// # Errors
+/// Returns [`DriverError`] when verification rejects `result.cert` or grades it below `Proved`.
+pub fn verify_reuse_opt_result(
+    before: &ZirModule,
+    result: &ReuseOptResult,
+    interner: &Interner,
+) -> Result<ReuseAuditReport, DriverError> {
+    let audit = verify_reuse_opt_cert(
+        before,
+        &result.module,
+        &result.rc_plan,
+        &result.plan,
+        &result.cert,
+        interner,
+    )
+    .map_err(|err| DriverError::Runtime(format!("reuse cert check failed: {err}")))?;
+    ensure_proved_grade(audit.grade)?;
+    Ok(audit)
+}
+
+fn run_verified_rec_fuse<'a>(
+    before: &'a ZirModule,
+    interner: &Interner,
+    rec_fuse_fn: RecFuseFn,
+) -> Result<(Cow<'a, ZirModule>, usize), DriverError> {
+    let rec_cfg = RecFuseConfig {
+        verify_after: false,
+        emit_binary_cert: false,
+        ..RecFuseConfig::release()
+    };
+    let fused = rec_fuse_fn(before, interner, &rec_cfg)
+        .map_err(|err| DriverError::Runtime(format!("rec-fuse optimization failed: {err}")))?;
+    let audit = verify_rec_fuse_result(before, &fused, interner)?;
+    if audit.steps_verified == 0 {
+        return Ok((Cow::Borrowed(before), 0));
+    }
+    validate_module(&fused.module).map_err(zed_opt::OptError::from)?;
+    Ok((Cow::Owned(fused.module), audit.steps_verified))
+}
+
+fn is_isolated_module(module: &ZirModule) -> bool {
+    !module.cryptosafe_funcs.is_empty()
+        || module.has_attached_plans()
+        || module.has_par_fork_plans()
+        || unsupported_table(module).is_some()
+}
+
+fn has_unclonable_parallel_nodes(module: &ZirModule) -> bool {
+    module.nodes.iter_enumerated().any(|(_, n)| {
+        matches!(
+            n.kind,
+            NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. }
+        )
+    })
+}
+
+fn sanitize_multi_use_unique(module: &ZirModule) -> Cow<'_, ZirModule> {
+    if find_multi_use_unique_values(module).is_empty() {
+        return Cow::Borrowed(module);
+    }
+    let mut cleaned = module.clone();
+    downgrade_conflicting_unique_in_place(&mut cleaned);
+    Cow::Owned(cleaned)
+}
+
+fn downgrade_conflicting_unique_in_place(module: &mut ZirModule) {
+    for vid in find_multi_use_unique_values(module) {
+        if let Some(ef) = module.edge_facts.get_mut(vid.0 as usize) {
+            ef.alias = AliasClass::Shared;
+        }
+    }
+}

@@ -4,8 +4,8 @@
 
 use super::*;
 use zed_num::Int;
-use zed_opt::egraph::zir_bridge::ZirConvergeResult;
-use zed_zir::{ConstVal, NodeKind, PrimOp, RegionId};
+use zed_opt::egraph::zir_bridge::{ZirConvergeConfig, ZirConvergeResult, converge_zir_func};
+use zed_zir::{ConstVal, FuncId, NodeKind, PrimOp, RegionId};
 
 const HANDLE_TABLE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -367,4 +367,104 @@ fn middle_end_propagates_optimizer_and_invalid_residual_errors() {
     let run_err =
         run_middle_end(&mut unit.staged, &unit.interner, MiddleEndLevel::Release).unwrap_err();
     assert!(matches!(run_err, DriverError::Opt(_)), "{run_err}");
+}
+
+#[test]
+fn newton_cost_and_cryptosafe_modes_in_egraph_pass() {
+    use zed_opt::egraph::{
+        DefaultCostModel, EAcOp, EGraph, ENode, EUnaryOp, MergeReason, RewriteSafety,
+    };
+    use zed_opt::newton_fix::NewtonConfig;
+    use zed_span::Span;
+    use zed_zir::{EdgeFact, ModuleBuilder, ParamSpec, ZirType};
+
+    let mut eg = EGraph::new();
+    let x = eg.add_secret(ENode::Var(0)).unwrap();
+    let w = eg.add(ENode::Unary(EUnaryOp::Wipe, x)).unwrap();
+    let _ = eg.rebuild().unwrap();
+    let (cost, sccs) = egraph_pass::solve_egraph_newton_costs(
+        &mut eg,
+        w,
+        &DefaultCostModel::default(),
+        NewtonConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(cost, 3);
+    assert!(sccs >= 2);
+
+    let zero = eg.add(ENode::ConstInt(Int::zero())).unwrap();
+    let sum = eg.add(ENode::AcMulti(EAcOp::Add, vec![x, zero])).unwrap();
+    let _ = eg
+        .union(
+            sum,
+            x,
+            MergeReason::Explicit {
+                rule_id: 1,
+                safety: RewriteSafety::SecretSafe,
+            },
+        )
+        .unwrap();
+    let _ = eg.rebuild().unwrap();
+    let (c_newton, _) = egraph_pass::solve_egraph_newton_costs(
+        &mut eg,
+        sum,
+        &DefaultCostModel::default(),
+        NewtonConfig::default(),
+    )
+    .unwrap();
+    let (c_knuth, _) = egraph_pass::solve_egraph_newton_costs(
+        &mut eg,
+        sum,
+        &DefaultCostModel::default(),
+        NewtonConfig {
+            max_rounds: 1,
+            max_scc_dim: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(c_newton, c_knuth);
+
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let f_int = EdgeFact::typed(ZirType::Int);
+    let (fid, rid, ps) = b
+        .begin_function(
+            interner.intern("cs_mul_zero"),
+            &[ParamSpec::new(f_int.clone())],
+            true,
+            sp,
+        )
+        .unwrap();
+    b.set_entry(fid);
+    let (_, z) = b
+        .emit_const(rid, ConstVal::Int(Int::zero()), f_int.clone(), sp)
+        .unwrap();
+    let (_, prod) = b
+        .emit_prim(rid, PrimOp::Mul, &[ps[0], z], f_int, sp)
+        .unwrap();
+    b.set_region_results(rid, &[prod]).unwrap();
+    b.record_cryptosafe(fid);
+    let module = b.finish();
+
+    let skip_cfg = EGraphPassConfig {
+        skip_cryptosafe: true,
+        ..EGraphPassConfig::default()
+    };
+    let skipped = egraph_pass_with_config(&module, &interner, &skip_cfg).unwrap();
+    assert_eq!(skipped.cryptosafe_skipped, 1);
+    assert_eq!(skipped.funcs, 0);
+    assert!(skipped.module.is_none());
+
+    let run_cfg = EGraphPassConfig {
+        use_dag_aware_extract: false,
+        run_newton_cost_check: false,
+        ..EGraphPassConfig::default()
+    };
+    let checked = egraph_pass_with_config(&module, &interner, &run_cfg).unwrap();
+    assert_eq!(checked.funcs, 1);
+    assert_eq!(checked.merges, 0);
+    assert_eq!(checked.certs.len(), 1);
+    assert!(checked.certs[0].is_cryptosafe);
+    assert!(checked.certs[0].verify_report.root_is_secret);
 }

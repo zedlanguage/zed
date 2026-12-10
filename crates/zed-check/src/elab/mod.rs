@@ -76,6 +76,8 @@ mod r3_elab_tests;
 mod r3_plan_flags;
 pub mod reach;
 mod reach_walk;
+pub(crate) mod reduce_par_lower;
+pub(crate) mod reduce_plan;
 pub mod verify;
 
 use std::collections::BTreeMap;

@@ -37,6 +37,7 @@ pub use targets::{
     supports_par_fork,
 };
 pub use validate::{
-    StrategyValidationError, ValidatedLoweringPlan, validate_carrier_on_target,
-    validate_lowering_plan, validate_pass_on_target,
+    StrategyValidationError, ValidatedLoweringPlan, analyze_host_strategy_and_niches,
+    validate_carrier_on_target, validate_host_lowering_plan_zero_alloc, validate_lowering_plan,
+    validate_pass_on_target,
 };

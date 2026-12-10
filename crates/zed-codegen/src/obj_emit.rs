@@ -8,6 +8,7 @@ use cranelift_module::{DataDescription, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind};
 use zed_intern::Interner;
+pub use zed_rt::ExitReclaimPolicy;
 use zed_rt::PortCaps;
 use zed_span::SourceMap;
 use zed_zir::{ModuleRcPlan, ShareRoots, ShareStats, ZirModule};
@@ -267,7 +268,16 @@ pub fn emit_module_object(
     names: Option<&Interner>,
     config: &AotConfig,
 ) -> Result<AotObject, CodegenError> {
-    emit_module_object_inner(module, rc_plan, sources, names, config, None, None)
+    emit_module_object_inner(
+        module,
+        rc_plan,
+        sources,
+        names,
+        config,
+        None,
+        None,
+        ExitReclaimPolicy::FullTeardownVerify,
+    )
 }
 
 /// Emits a relocatable ELF `.o` object with explicit [`ShareRoots`].
@@ -287,6 +297,7 @@ pub fn emit_module_object_with_share_roots(
         config,
         Some(share_roots),
         None,
+        ExitReclaimPolicy::FullTeardownVerify,
     )
 }
 
@@ -308,9 +319,59 @@ pub fn emit_module_object_with_fuel(
         config,
         None,
         Some(fuel_limits),
+        ExitReclaimPolicy::FullTeardownVerify,
     )
 }
 
+/// Emits a relocatable ELF `.o` object with an explicit standalone AOT normal-exit
+/// reclamation policy ([`ExitReclaimPolicy::ExitNoFreePure`] or [`ExitReclaimPolicy::FullTeardownVerify`]).
+pub fn emit_module_object_with_exit_reclaim(
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    sources: Option<&SourceMap>,
+    names: Option<&Interner>,
+    config: &AotConfig,
+    exit_reclaim: ExitReclaimPolicy,
+) -> Result<AotObject, CodegenError> {
+    emit_module_object_inner(
+        module,
+        rc_plan,
+        sources,
+        names,
+        config,
+        None,
+        None,
+        exit_reclaim,
+    )
+}
+
+/// Emits a relocatable ELF `.o` object with both `@fuel(n)` budgets and an explicit
+/// standalone AOT [`ExitReclaimPolicy`].
+pub fn emit_module_object_with_fuel_and_exit_reclaim(
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    sources: Option<&SourceMap>,
+    names: Option<&Interner>,
+    config: &AotConfig,
+    fuel_limits: &FuelLimits,
+    exit_reclaim: ExitReclaimPolicy,
+) -> Result<AotObject, CodegenError> {
+    emit_module_object_inner(
+        module,
+        rc_plan,
+        sources,
+        names,
+        config,
+        None,
+        Some(fuel_limits),
+        exit_reclaim,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal AOT object emitter threads ZIR, RC plan, debug sources/names, AotConfig, optional share/fuel overrides, and ExitReclaimPolicy"
+)]
 fn emit_module_object_inner(
     module: &ZirModule,
     rc_plan: &ModuleRcPlan,
@@ -319,6 +380,7 @@ fn emit_module_object_inner(
     config: &AotConfig,
     share_roots: Option<&ShareRoots>,
     fuel_limits: Option<&FuelLimits>,
+    exit_reclaim: ExitReclaimPolicy,
 ) -> Result<AotObject, CodegenError> {
     let fe = config.atoms.fuel_exhausted;
     let prep = prepare_module_with_overrides(module, rc_plan, share_roots, fuel_limits, fe)?;
@@ -366,6 +428,7 @@ fn emit_module_object_inner(
             entry_meta.span,
             cli_spec,
             config,
+            exit_reclaim,
         )? {
             lowered.debug_funcs.push(main_dbg);
         }

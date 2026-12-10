@@ -55,9 +55,21 @@ pub(crate) unsafe fn invoke_closure_borrowed(
     args: &[Word],
 ) -> Word {
     // SAFETY: Caller passes valid live `c`, `clo`, and borrowed `args` in `c.heap`.
+    // Compiled Zed closures store `(desc_addr | 1)` where `desc_addr` points to a
+    // static align-8 `[tail_fn_ptr, c_adapter_fn_ptr]` descriptor; direct C trampolines
+    // store an even `extern "C"` function pointer directly.
     unsafe {
-        let Ok((fn_ptr, _arity, _)) = c.heap.closure_info(clo) else {
+        let Ok((raw_fn_ptr, _arity, _)) = c.heap.closure_info(clo) else {
             return Word::atom(at.type_mismatch);
+        };
+        if raw_fn_ptr == 0 {
+            return Word::atom(at.type_mismatch);
+        }
+        let fn_ptr = if (raw_fn_ptr & 1) != 0 {
+            let desc_ptr = (raw_fn_ptr & !1usize) as *const [usize; 2];
+            (*desc_ptr)[1]
+        } else {
+            raw_fn_ptr
         };
         if fn_ptr == 0 {
             return Word::atom(at.type_mismatch);

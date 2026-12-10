@@ -121,7 +121,14 @@ pub(crate) fn try_define_tier_dispatcher<M: Module>(
     let base_sig = func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body);
     let mut ctx = mctx.clif.make_context();
     ctx.func.signature = if fuel_worker.is_some() {
-        fueled_worker_sig(mctx.zir, mctx.opt, mctx.clif, meta.body)
+        fueled_worker_sig(
+            mctx.zir,
+            mctx.opt,
+            mctx.clif,
+            meta.zir_id,
+            meta.body,
+            &mctx.ext.tail_borrow,
+        )
     } else {
         base_sig.clone()
     };

@@ -239,6 +239,50 @@ fn run_aot_entry_handles_zero_arg_and_cli_protocols() {
         );
         assert_eq!(
             run_aot_entry(
+                stub_leak,
+                64,
+                15,
+                encode_output_mode_and_reclaim(0, ExitReclaimPolicy::ExitNoFreePure),
+                &raw const spec_borrow,
+                1,
+                argv.as_ptr()
+            ),
+            0
+        );
+        assert_eq!(
+            decode_output_mode_and_reclaim(encode_output_mode_and_reclaim(
+                1,
+                ExitReclaimPolicy::ExitNoFreePure
+            )),
+            (1, ExitReclaimPolicy::ExitNoFreePure)
+        );
+        assert_eq!(
+            decode_output_mode_and_reclaim(encode_output_mode_and_reclaim(
+                2,
+                ExitReclaimPolicy::FullTeardownVerify
+            )),
+            (2, ExitReclaimPolicy::FullTeardownVerify)
+        );
+        let mut owned_ctx = RtContext::new(64);
+        let w = owned_ctx.heap.alloc_rope_str_owned("reclaim_me").unwrap();
+        let mut roots = vec![w];
+        let mut log = Vec::<&'static str>::new();
+        let mut res_reg = ResourceFinalizerRegistry::new();
+        let _ = res_reg.register("port_a", &[], |l: &mut Vec<&'static str>| l.push("port_a"));
+        let rep = finish_owned_exit_reclaim(
+            &mut owned_ctx,
+            &mut roots,
+            &mut res_reg,
+            &mut log,
+            ExitReclaimPolicy::FullTeardownVerify,
+        )
+        .unwrap();
+        assert_eq!(rep.finalizers_run, 1);
+        assert_eq!(rep.freed_objects, 1);
+        assert_eq!(log, vec!["port_a"]);
+        assert_eq!(owned_ctx.heap.live_objects(), 0);
+        assert_eq!(
+            run_aot_entry(
                 stub_owned_str,
                 64,
                 15,
@@ -382,6 +426,7 @@ fn build_main_args_oom_rolls_back_with_zero_leaks() {
             zed_span::Span::synthetic(),
             Some(none_names),
             &crate::AotConfig::default(),
+            ExitReclaimPolicy::FullTeardownVerify,
         )
         .is_err()
     );
@@ -401,6 +446,7 @@ fn build_main_args_oom_rolls_back_with_zero_leaks() {
             zed_span::Span::synthetic(),
             None,
             &crate::AotConfig::default(),
+            ExitReclaimPolicy::ExitNoFreePure,
         )
         .is_err()
     );

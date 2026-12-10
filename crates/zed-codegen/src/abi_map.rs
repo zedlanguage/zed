@@ -2,7 +2,10 @@
 //! helpers (`R1-08a` `abi-map`).
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MachMemFlags, Signature, Type, Value, types};
+use cranelift_codegen::ir::{
+    AbiParam, Block, BlockArg, InstBuilder, MachMemFlags, Signature, Type, Value, types,
+};
+use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 use zed_num::CANON_F32_NAN_BITS;
@@ -293,6 +296,24 @@ impl ConstBlobPool {
     }
 }
 
+/// Builds the direct-argument `CallConv::Tail` signature for closure trampolines:
+/// `(ctx: I64, clo_t: I64, clo_p: I64, clo_owned: I8, [arg_t: I64, arg_p: I64] * arity) -> (I64, I64)`.
+#[must_use]
+pub fn closure_tail_sig<M: Module>(_module: &M, arity: usize) -> Signature {
+    let mut sig = Signature::new(CallConv::Tail);
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I8));
+    for _ in 0..arity {
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    sig
+}
+
 /// Builds the uniform C-ABI signature for closure trampolines:
 /// `(ctx: I64, clo_tag: I64, clo_pay: I64, args_ptr: I64, args_len: I64) -> (I64, I64)`.
 #[must_use]
@@ -343,6 +364,49 @@ pub(crate) fn make_sig<M: Module>(module: &M, params: &[Type], rets: &[Type]) ->
         sig.returns.push(AbiParam::new(r));
     }
     sig
+}
+
+pub(crate) fn append_merge_params(
+    builder: &mut FunctionBuilder<'_>,
+    blk: Block,
+    reprs: &[ValRepr],
+) {
+    let mut tys: Vec<Type> = Vec::new();
+    for &r in reprs {
+        r.push_block_types(&mut tys);
+    }
+    for ty in tys {
+        builder.append_block_param(blk, ty);
+    }
+}
+
+pub(crate) fn jump_with_results(
+    builder: &mut FunctionBuilder<'_>,
+    target: Block,
+    vals: &[SsaVal],
+    reprs: &[ValRepr],
+) {
+    let mut raw: Vec<Value> = Vec::new();
+    for (idx, &r) in reprs.iter().enumerate() {
+        let v = vals.get(idx).copied().unwrap_or(SsaVal::Unit);
+        convert_repr(builder, v, r).push_values(&mut raw);
+    }
+    let args: Vec<BlockArg> = raw.into_iter().map(BlockArg::Value).collect();
+    builder.ins().jump(target, &args);
+}
+
+pub(crate) fn unpack_block_results(
+    builder: &FunctionBuilder<'_>,
+    blk: Block,
+    reprs: &[ValRepr],
+) -> Result<Vec<SsaVal>, CodegenError> {
+    let raw = builder.block_params(blk);
+    let mut pos = 0;
+    let mut out = Vec::with_capacity(reprs.len());
+    for &r in reprs {
+        out.push(SsaVal::from_slice(r, raw, &mut pos)?);
+    }
+    Ok(out)
 }
 
 const _: () = {

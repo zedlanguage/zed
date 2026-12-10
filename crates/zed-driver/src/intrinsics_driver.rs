@@ -25,7 +25,6 @@ use zed_stage::{
 use zed_verify::TraceOrderCert;
 use zed_zir::{CpuTierSpec, NodeKind, PrimOp, TargetArch, ZirModule};
 
-use crate::ddg_emit::attach_compiled_ddg_certs;
 use crate::diag_bridge::{DiagFormat, collect_unit_diagnostics};
 use crate::oracle::{
     MAX_STANDALONE_AOT_BYTES, assert_parity, decode_utf8_trimmed, eval_kernel_value,
@@ -143,13 +142,15 @@ pub(crate) fn stage_unit_default_intrinsics(staged: &mut StagedUnit) -> Result<(
     Ok(())
 }
 
-type TierStagePlan = (
-    IntrinsicStageReport,
-    Option<crate::middle_end::MiddleEndReport>,
-    Option<TraceOrderCert>,
-    Option<TraceOrderCert>,
-    Vec<TierVectorPlan>,
-);
+#[derive(Default)]
+struct TierStagePlan {
+    stage_report: IntrinsicStageReport,
+    middle_end: Option<crate::middle_end::MiddleEndReport>,
+    egraph_certs: Vec<crate::middle_end::EGraphCertEntry>,
+    pre_spec_trace_order_cert: Option<TraceOrderCert>,
+    trace_order_cert: Option<TraceOrderCert>,
+    vector_plans: Vec<TierVectorPlan>,
+}
 
 fn stage_and_plan_tiers(
     staged: &mut StagedUnit,
@@ -159,49 +160,41 @@ fn stage_and_plan_tiers(
     interner: &mut Interner,
 ) -> Result<TierStagePlan, DriverError> {
     if diagnostics.has_errors() {
-        return Ok((
-            IntrinsicStageReport::default(),
-            None,
-            None,
-            None,
-            Vec::new(),
-        ));
+        return Ok(TierStagePlan::default());
     }
     let Some(res) = staged.residual.as_mut() else {
-        return Ok((
-            IntrinsicStageReport::default(),
-            None,
-            None,
-            None,
-            Vec::new(),
-        ));
+        return Ok(TierStagePlan::default());
     };
     let orig = std::mem::take(&mut res.residual_module);
-    let (shaken, rc, rep) = if effective_tiers.len() <= 1 {
+    let (shaken, rc, stage_report) = if effective_tiers.len() <= 1 {
         stage_intrinsics_single_target(orig, &effective_tiers[0])
     } else {
         stage_intrinsics_multi_tier(orig, effective_tiers, interner)
     }?;
     res.residual_module = shaken;
     res.residual_rc_plan = rc;
-    res.tree_shake_stats = compose_intrinsic_shake_stats(&res.tree_shake_stats, &rep.tree_shake);
-    let middle_end = Some(crate::middle_end::run_middle_end(
-        staged,
-        interner,
-        middle_end_level,
-    )?);
-    let (pre_cert, post_cert) = attach_compiled_ddg_certs(staged, diagnostics, interner)?;
-    let plans = staged.residual.as_ref().map_or(Ok(Vec::new()), |res| {
+    res.tree_shake_stats =
+        compose_intrinsic_shake_stats(&res.tree_shake_stats, &stage_report.tree_shake);
+    let me =
+        crate::middle_end::run_middle_end_and_ddg(staged, diagnostics, interner, middle_end_level)?;
+    let vector_plans = staged.residual.as_ref().map_or(Ok(Vec::new()), |res| {
         let has_cs = !res.residual_module.cryptosafe_funcs.is_empty();
         plan_multi_tier_vectorization(
             &res.residual_module,
-            post_cert.as_ref(),
+            me.trace_order_cert.as_ref(),
             SimdElemKind::I64,
             has_cs,
         )
         .map_err(rt_err)
     })?;
-    Ok((rep, middle_end, pre_cert, post_cert, plans))
+    Ok(TierStagePlan {
+        stage_report,
+        middle_end: me.middle_end,
+        egraph_certs: me.egraph_certs,
+        pre_spec_trace_order_cert: me.pre_spec_trace_order_cert,
+        trace_order_cert: me.trace_order_cert,
+        vector_plans,
+    })
 }
 
 /// Compiles `source` for explicit `tiers`, running stage-time `TargetHasIntrinsic`
@@ -237,14 +230,13 @@ pub fn compile_source_with_cpu_tiers(
     } else {
         tiers.to_vec()
     };
-    let (stage_report, middle_end, pre_spec_trace_order_cert, trace_order_cert, vector_plans) =
-        stage_and_plan_tiers(
-            &mut staged,
-            &diagnostics,
-            &effective_tiers,
-            config.middle_end,
-            &mut interner,
-        )?;
+    let plan = stage_and_plan_tiers(
+        &mut staged,
+        &diagnostics,
+        &effective_tiers,
+        config.middle_end,
+        &mut interner,
+    )?;
     let unit = CompiledUnit {
         sources,
         file_id,
@@ -253,16 +245,17 @@ pub fn compile_source_with_cpu_tiers(
         staged,
         diagnostics,
         prelude_used: prepared.prelude_used,
-        pre_spec_trace_order_cert,
-        trace_order_cert,
-        middle_end,
+        pre_spec_trace_order_cert: plan.pre_spec_trace_order_cert,
+        trace_order_cert: plan.trace_order_cert,
+        middle_end: plan.middle_end,
         proof_discharge: crate::proof_discharge::ProofDischargeReport::default(),
+        egraph_certs: plan.egraph_certs,
     };
     Ok(MultiTierCompileOutput {
         unit,
         tiers: effective_tiers,
-        stage_report,
-        vector_plans,
+        stage_report: plan.stage_report,
+        vector_plans: plan.vector_plans,
     })
 }
 

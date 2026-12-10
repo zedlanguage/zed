@@ -13,19 +13,20 @@ use zed_intern::Interner;
 use zed_rt::heap::RC_FRAME_IMMORTAL;
 use zed_rt::{ObjTag, RcHeader, Word, tag};
 use zed_zir::{
-    ClosureAllocMode, ConstVal, EdgeFact, FuncId, NodeId, NodeKind, REFCOUNT_FRAME, RegionId,
-    ShareRoots, ValueId, ValueOrigin, ZirModule, analyze_frame_callables,
+    ClosureAllocMode, ConstVal, EdgeFact, FuncId, ModuleRcPlan, NodeId, NodeKind, REFCOUNT_FRAME,
+    RegionId, ShareRoots, ValueId, ValueOrigin, ZirModule, analyze_frame_callables,
 };
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
+use crate::closure_gen::emit_tagged_lambda_desc_addr;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_coll::{emit_atom_wrap, emit_word_seq_alloc};
 use crate::ssa_entry::func_specialized_sig;
 use crate::ssa_lower::{FuncLowerCtx, LoweredModule};
-use crate::ssa_lower_ext::disable_self_tail_arg_lambdas;
-use crate::ssa_lower_fuel::FuelLimits;
+use crate::ssa_lower_fuel::{FuelLimits, FuelSccPlan};
 use crate::ssa_restitute::emit_unconditional_dec_rc;
+use crate::tail_call::tail_borrow::{TailBorrowPlan, disable_tail_arg_lambdas};
 
 const _: () = {
     assert!(std::mem::size_of::<RcHeader>() == 24);
@@ -50,7 +51,13 @@ pub(crate) struct FrameLowerIndex {
 }
 
 impl FrameLowerIndex {
-    pub(crate) fn build(zir: &ZirModule) -> Self {
+    pub(crate) fn build(
+        zir: &ZirModule,
+        rc: &ModuleRcPlan,
+        opt: &ModuleOptPlan,
+        fuel_scc: &FuelSccPlan,
+        borrow: &TailBorrowPlan,
+    ) -> Self {
         let mut is_frame = vec![false; zir.nodes.len()];
         if let Ok((_, sites)) = analyze_frame_callables(zir) {
             for site in sites {
@@ -75,7 +82,7 @@ impl FrameLowerIndex {
                 }
             }
         }
-        disable_self_tail_arg_lambdas(zir, &mut is_frame);
+        disable_tail_arg_lambdas(zir, rc, opt, fuel_scc, borrow, &mut is_frame);
         Self {
             is_frame,
             lowered_count: 0,
@@ -386,11 +393,7 @@ pub(crate) fn emit_frame_callable_alloc<M: Module>(
     fl.builder.ins().stack_store(types::I64, mid_v, slot, 8);
     fl.builder.ins().stack_store(types::I64, hi_v, slot, 16);
 
-    let fref = fl
-        .mctx
-        .clif
-        .declare_func_in_func(meta.clif_id, fl.builder.func);
-    let fn_addr = fl.builder.ins().func_addr(types::I64, fref);
+    let fn_addr = emit_tagged_lambda_desc_addr(fl, meta.desc_id);
     fl.builder.ins().stack_store(types::I64, fn_addr, slot, 24);
 
     for (idx, &cap_vid) in captures.iter().enumerate() {

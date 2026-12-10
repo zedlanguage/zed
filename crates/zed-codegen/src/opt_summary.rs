@@ -11,7 +11,8 @@ use zed_zir::{ModuleRcPlan, NodeKind, RegionId, ZirModule};
 use crate::CodegenError;
 use crate::abi_map::ValRepr;
 use crate::proof_opts::{ModuleOptPlan, OptStats, analyze_module_opts};
-use crate::tail_call::{analyze_func_tail_calls, prepare_module_for_codegen};
+use crate::tail_call::tail_borrow::TailBorrowPlan;
+use crate::tail_call::{analyze_func_tail_calls_with_plan, prepare_module_for_codegen};
 
 /// Per-function optimization summary paired with its declaration span (`A2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,10 +38,19 @@ pub fn summarize_func_opt_stats(
     let mut opt_plan = analyze_module_opts(p_zir, p_rc, enable_proof_opts);
     opt_plan.stats.contified_lambdas = prepared.contify_stats().lambdas_contified;
 
+    let tail_borrow = TailBorrowPlan::build(p_zir, p_rc);
     let mut funcs = Vec::with_capacity(p_zir.funcs.len());
     let mut total_tails = 0usize;
     for (fid, fdef) in p_zir.funcs.iter_enumerated() {
-        let tail_plan = analyze_func_tail_calls(p_zir, p_rc, &opt_plan, fid, fdef.body);
+        let tail_plan = analyze_func_tail_calls_with_plan(
+            p_zir,
+            p_rc,
+            &opt_plan,
+            &tail_borrow,
+            None,
+            fid,
+            fdef.body,
+        );
         let tails = tail_plan.tail_call_count();
         total_tails += tails;
         let mut stats = collect_func_region_stats(p_zir, &opt_plan, fdef.body, tails);

@@ -20,10 +20,11 @@ use zed_syntax::ast::{AstArena, Decl, StructField, Type, TypeId};
 mod artifact;
 mod bundle;
 mod cost;
+mod egraph_cert;
 mod goals;
 mod numeric;
-pub(crate) use artifact::verify_proof_artifact;
-use artifact::{inspect_proof_artifact, update_proof_artifact};
+pub(crate) use egraph_cert::verify_proof_artifact_compat as verify_proof_artifact;
+use egraph_cert::{inspect_proof_with_egraph, update_proof_with_egraph, verify_proof_with_egraph};
 
 use crate::info_and_test::default_proof_path;
 
@@ -92,6 +93,9 @@ pub(crate) enum ProofAction {
         /// Parse using `SyntaxMode::DotAssign`.
         #[arg(long)]
         dot_assign: bool,
+        /// Enforce cold-cache replay-only verification with search disabled.
+        #[arg(long)]
+        replay_only: bool,
     },
     /// Print per-certificate obligation and trace-order summaries.
     Inspect {
@@ -327,16 +331,17 @@ pub(crate) fn cmd_proof(args: ProofArgs) -> Result<String> {
             dot_assign,
         } => {
             let ppath = proof_file.unwrap_or_else(|| default_proof_path(&file));
-            update_proof_artifact(&file, &ppath, dot_assign, json)
+            update_proof_with_egraph(&file, &ppath, dot_assign, json)
         }
         ProofAction::Check {
             file,
             proof_file,
             json,
             dot_assign,
+            replay_only,
         } => {
             let ppath = proof_file.unwrap_or_else(|| default_proof_path(&file));
-            verify_proof_artifact(&file, &ppath, dot_assign, json)
+            verify_proof_with_egraph(&file, &ppath, dot_assign, json, replay_only)
         }
         ProofAction::Inspect {
             file,
@@ -345,7 +350,7 @@ pub(crate) fn cmd_proof(args: ProofArgs) -> Result<String> {
             dot_assign,
         } => {
             let ppath = proof_file.unwrap_or_else(|| default_proof_path(&file));
-            inspect_proof_artifact(&file, &ppath, dot_assign, json)
+            inspect_proof_with_egraph(&file, &ppath, dot_assign, json)
         }
     }
 }

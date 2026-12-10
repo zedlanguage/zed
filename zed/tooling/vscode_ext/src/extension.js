@@ -1,6 +1,37 @@
 "use strict";
 
-const { spawn } = require("child_process");
+const {
+  DEFAULT_MAX_WIDTH,
+  KNOWN_ZED_NOTIFICATIONS,
+  ZedLspClient,
+  ZedMcpClient,
+  formatFileWithZedc,
+  frameMessage,
+  parseFrames,
+  parseJsonLines,
+} = require("./lspClient");
+const {
+  DagMarginManager,
+  buildDagMarginNotification,
+  canDragLine,
+  computeDagMarginLayout,
+  extractLineDependencyGraph,
+  extractWatchProbeExpr,
+  formatWatchProbeInlay,
+  parseWatchProbes,
+  promoteWatchProbeToTest,
+  selectDependencyCone,
+} = require("./dagMargin");
+const {
+  NOTEBOOK_TYPE,
+  RENDERER_MIME_DAG_MARGIN,
+  RENDERER_MIME_SKETCHBOOK,
+  SketchbookNotebookController,
+  ZedKernelClient,
+  ZnbSerializer,
+  syncLiveDocument,
+  topoSortCells,
+} = require("./notebookController");
 
 let vscode = null;
 try {
@@ -9,82 +40,24 @@ try {
   vscode = null;
 }
 
-const DEFAULT_MAX_WIDTH = 110;
 const DEBOUNCE_MS = 60;
 const CHANGE_REASON_UNDO = 1;
 const CHANGE_REASON_REDO = 2;
 const ENTER_INSERT_RE = /^\r?\n[ \t]*(?:\/\/[\/!]?[ \t]*)?$/;
 
-/**
- * Encodes a JSON-RPC object into a UTF-8 byte-counted LSP Content-Length frame.
- * @param {object} obj
- * @returns {Buffer}
- */
-function frameMessage(obj) {
-  const body = JSON.stringify(obj);
-  const byteLen = Buffer.byteLength(body, "utf8");
-  return Buffer.from(`Content-Length: ${byteLen}\r\n\r\n${body}`, "utf8");
-}
-
-/**
- * Parses zero or more complete LSP Content-Length frames from a raw Buffer.
- * Returns parsed JSON objects and any incomplete trailing bytes.
- * @param {Buffer} buffer
- * @returns {{ messages: object[], remainder: Buffer }}
- */
-function parseFrames(buffer) {
-  const messages = [];
-  let offset = 0;
-
-  while (offset < buffer.length) {
-    let sepIdx = buffer.indexOf("\r\n\r\n", offset);
-    let sepLen = 4;
-    if (sepIdx === -1) {
-      sepIdx = buffer.indexOf("\n\n", offset);
-      sepLen = 2;
-    }
-    if (sepIdx === -1) {
-      break;
-    }
-
-    const headerStr = buffer.subarray(offset, sepIdx).toString("ascii");
-    let contentLen = -1;
-    for (const rawLine of headerStr.split(/\r?\n/)) {
-      const colon = rawLine.indexOf(":");
-      if (colon === -1) {
-        continue;
-      }
-      const name = rawLine.slice(0, colon).trim().toLowerCase();
-      if (name === "content-length") {
-        const parsed = Number.parseInt(rawLine.slice(colon + 1).trim(), 10);
-        if (Number.isInteger(parsed) && parsed >= 0) {
-          contentLen = parsed;
-        }
-      }
-    }
-    if (contentLen < 0) {
-      throw new Error("Invalid or missing Content-Length header");
-    }
-
-    const bodyStart = sepIdx + sepLen;
-    const bodyEnd = bodyStart + contentLen;
-    if (bodyEnd > buffer.length) {
-      break;
-    }
-    const bodyText = buffer.subarray(bodyStart, bodyEnd).toString("utf8");
-    messages.push(JSON.parse(bodyText));
-    offset = bodyEnd;
-  }
-
-  return {
-    messages,
-    remainder: offset === 0 ? buffer : Buffer.from(buffer.subarray(offset)),
-  };
-}
+const COMMAND_IDS = Object.freeze([
+  "zed.sketchbook.open",
+  "zed.dagMargin.toggle",
+  "zed.dagMargin.foldCone",
+  "zed.liveDoc.sync",
+  "zed.watchProbe.promoteToTest",
+  "zed.commentReflow.reflowParagraph",
+]);
 
 /**
  * Returns true if `lineText` is a standalone reflowable Zed line comment
- * (`//`, `///`, or `//!`), excluding `////` section banners and code lines.
+ * (`//`, `///`, or `//!`), excluding `////` section banners, `//>` watch probes,
+ * and code lines.
  * @param {string} lineText
  * @returns {boolean}
  */
@@ -96,7 +69,7 @@ function isCommentLineText(lineText) {
   if (!trimmed.startsWith("//")) {
     return false;
   }
-  return !trimmed.startsWith("////");
+  return !trimmed.startsWith("////") && !trimmed.startsWith("//>");
 }
 
 /**
@@ -173,171 +146,17 @@ function applyLspEdit(text, edit) {
   return text.slice(0, startIdx) + edit.newText + text.slice(endIdx);
 }
 
-/**
- * Minimal zero-dependency stdio JSON-RPC 2.0 LSP client for `zedc lsp`.
- */
-class ZedLspClient {
-  constructor(binaryPath, options) {
-    const opts = options || {};
-    this.binaryPath = binaryPath || "zedc";
-    this.maxWidth = opts.maxWidth || DEFAULT_MAX_WIDTH;
-    this.dotAssign = Boolean(opts.dotAssign);
-    this.proc = null;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.rxBuffer = Buffer.alloc(0);
-    this.initialized = false;
-    this.initPromise = null;
-  }
-
-  start() {
-    if (this.proc) {
-      return;
-    }
-    const args = ["lsp", "--max-width", String(this.maxWidth)];
-    if (this.dotAssign) {
-      args.push("--dot-assign");
-    }
-    const child = spawn(this.binaryPath, args, {
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    this.proc = child;
-    child.stdout.on("data", (chunk) => this._onData(chunk));
-    child.on("exit", () => this._rejectAll(new Error("zedc lsp exited")));
-    child.on("error", (err) => this._rejectAll(err));
-  }
-
-  _onData(chunk) {
-    this.rxBuffer = Buffer.concat([this.rxBuffer, chunk]);
-    let parsed;
-    try {
-      parsed = parseFrames(this.rxBuffer);
-    } catch (err) {
-      this._rejectAll(err);
-      return;
-    }
-    this.rxBuffer = parsed.remainder;
-    for (const msg of parsed.messages) {
-      if (Object.prototype.hasOwnProperty.call(msg, "id") && this.pending.has(msg.id)) {
-        const entry = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) {
-          entry.reject(new Error(`LSP error ${msg.error.code}: ${msg.error.message}`));
-        } else {
-          entry.resolve(msg.result);
-        }
-      }
-    }
-  }
-
-  _rejectAll(err) {
-    for (const entry of this.pending.values()) {
-      entry.reject(err);
-    }
-    this.pending.clear();
-    this.proc = null;
-    this.initialized = false;
-    this.initPromise = null;
-  }
-
-  request(method, params) {
-    this.start();
-    const id = this.nextId++;
-    const payload = { jsonrpc: "2.0", id, method, params };
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.proc.stdin.write(frameMessage(payload));
-    });
-  }
-
-  notify(method, params) {
-    this.start();
-    const payload = { jsonrpc: "2.0", method, params };
-    this.proc.stdin.write(frameMessage(payload));
-  }
-
-  initialize() {
-    if (this.initialized) {
-      return Promise.resolve(null);
-    }
-    if (!this.initPromise) {
-      this.initPromise = this.request("initialize", {
-        processId: process.pid,
-        rootUri: null,
-        capabilities: {},
-      }).then(
-        (res) => {
-          this.notify("initialized", {});
-          this.initialized = true;
-          return res;
-        },
-        (err) => {
-          this.initPromise = null;
-          throw err;
-        }
-      );
-    }
-    return this.initPromise;
-  }
-
-  didOpen(uri, text) {
-    this.notify("textDocument/didOpen", {
-      textDocument: { uri, languageId: "zed", version: 1, text },
-    });
-  }
-
-  didChange(uri, version, text) {
-    this.notify("textDocument/didChange", {
-      textDocument: { uri, version },
-      contentChanges: [{ text }],
-    });
-  }
-
-  didClose(uri) {
-    this.notify("textDocument/didClose", { textDocument: { uri } });
-  }
-
-  async reflowComment(uri, line, character, maxWidth, text) {
-    await this.initialize();
-    const params = {
-      textDocument: { uri },
-      position: { line, character },
-      maxWidth: maxWidth || this.maxWidth,
-    };
-    if (typeof text === "string") {
-      params.text = text;
-    }
-    return this.request("zed/reflowComment", params);
-  }
-
-  async shutdownAndExit() {
-    if (!this.proc) {
-      return;
-    }
-    const child = this.proc;
-    const exited = new Promise((resolve) => child.once("exit", resolve));
-    try {
-      await this.request("shutdown", null);
-      this.notify("exit", null);
-      child.stdin.end();
-      await exited;
-    } catch (_) {
-      child.kill();
-    }
-    this.proc = null;
-    this.initialized = false;
-    this.initPromise = null;
-  }
-}
-
 let activeClient = null;
+let activeMcp = null;
+let activeDagMargin = null;
+let activeNotebook = null;
 const timersByUri = new Map();
 
-function readConfig() {
-  if (!vscode) {
+function readConfig(vs) {
+  if (!vs || !vs.workspace || !vs.workspace.getConfiguration) {
     return { enable: true, maxWidth: DEFAULT_MAX_WIDTH, lspPath: "zedc" };
   }
-  const cfg = vscode.workspace.getConfiguration("zed");
+  const cfg = vs.workspace.getConfiguration("zed");
   return {
     enable: cfg.get("commentReflow.enable", true),
     maxWidth: cfg.get("commentReflow.maxWidth", DEFAULT_MAX_WIDTH),
@@ -345,23 +164,39 @@ function readConfig() {
   };
 }
 
-function getClient() {
-  const cfg = readConfig();
+function getClient(vs) {
+  const cfg = readConfig(vs);
   if (!activeClient) {
     activeClient = new ZedLspClient(cfg.lspPath, { maxWidth: cfg.maxWidth });
+    if (activeDagMargin) {
+      activeClient.onNotification("zed/dagMargin", (params) => {
+        activeDagMargin.applyServerNotification(params);
+      });
+      activeClient.onNotification("zed/watchProbe", (params) => {
+        activeDagMargin.applyWatchProbeNotification(params);
+      });
+    }
   }
   return activeClient;
 }
 
-async function runReflowForEditor(editor, state) {
-  if (!vscode || !editor || editor.document.languageId !== "zed") {
+function getMcpClient(vs) {
+  const cfg = readConfig(vs);
+  if (!activeMcp) {
+    activeMcp = new ZedMcpClient(cfg.lspPath);
+  }
+  return activeMcp;
+}
+
+async function runReflowForEditor(vs, editor, state) {
+  if (!vs || !editor || editor.document.languageId !== "zed") {
     return;
   }
   const doc = editor.document;
   const pos = editor.selection.active;
-  const cfg = readConfig();
+  const cfg = readConfig(vs);
   const reqVersion = doc.version;
-  const client = getClient();
+  const client = getClient(vs);
   const result = await client.reflowComment(
     doc.uri.toString(),
     pos.line,
@@ -380,9 +215,9 @@ async function runReflowForEditor(editor, state) {
     const applied = await editor.edit(
       (eb) => {
         for (const edit of result.edits) {
-          const range = new vscode.Range(
-            new vscode.Position(edit.range.start.line, edit.range.start.character),
-            new vscode.Position(edit.range.end.line, edit.range.end.character)
+          const range = new vs.Range(
+            new vs.Position(edit.range.start.line, edit.range.start.character),
+            new vs.Position(edit.range.end.line, edit.range.end.character)
           );
           eb.replace(range, edit.newText);
         }
@@ -390,27 +225,107 @@ async function runReflowForEditor(editor, state) {
       { undoStopBefore: false, undoStopAfter: false }
     );
     if (applied && result.cursor) {
-      const nextPos = new vscode.Position(result.cursor.line, result.cursor.character);
-      editor.selection = new vscode.Selection(nextPos, nextPos);
+      const nextPos = new vs.Position(result.cursor.line, result.cursor.character);
+      editor.selection = new vs.Selection(nextPos, nextPos);
     }
   } finally {
     state.applyingReflow = false;
   }
 }
 
-function activate(context) {
-  if (!vscode) {
-    return;
+async function openSketchbookCommand(vs) {
+  if (vs.workspace && typeof vs.workspace.openNotebookDocument === "function") {
+    const doc = await vs.workspace.openNotebookDocument(NOTEBOOK_TYPE, {
+      cells: [
+        {
+          kind: 2,
+          languageId: "zed",
+          value: "main() -> int = 42;\n",
+          metadata: { cellId: 0, deps: [], stratum: "WaveReactive" },
+        },
+      ],
+    });
+    if (vs.window && typeof vs.window.showNotebookDocument === "function") {
+      await vs.window.showNotebookDocument(doc);
+    }
+    return doc;
   }
+  return null;
+}
+
+async function promoteWatchProbeCommand(vs, editor, dagMargin) {
+  if (!editor || !editor.document) {
+    return null;
+  }
+  const doc = editor.document;
+  const lineIdx = editor.selection && editor.selection.active ? editor.selection.active.line : 0;
+  const uri = doc.uri.toString();
+  const cachedMap = dagMargin.probesByUri.get(uri);
+  const cached = cachedMap ? cachedMap.get(lineIdx) : null;
+  const observed = cached ? cached.result : "0";
+  const promoted = promoteWatchProbeToTest(doc.getText(), lineIdx, observed);
+  if (promoted.ok && typeof editor.edit === "function" && vs.Range && vs.Position) {
+    const fullEnd = new vs.Position(Math.max(0, doc.lineCount), 0);
+    await editor.edit((eb) => {
+      eb.replace(new vs.Range(new vs.Position(0, 0), fullEnd), promoted.updatedSource);
+    });
+  }
+  return promoted;
+}
+
+function activate(context, vscodeOverride) {
+  const vs = vscodeOverride || vscode;
+  if (!vs || !context || !Array.isArray(context.subscriptions)) {
+    return null;
+  }
+  const cfg = readConfig(vs);
   const state = { applyingReflow: false };
+  activeDagMargin = new DagMarginManager(vs);
+  activeNotebook = new SketchbookNotebookController(vs, { binaryPath: cfg.lspPath });
+  const serializer = new ZnbSerializer();
+
+  if (vs.workspace && typeof vs.workspace.registerNotebookSerializer === "function") {
+    context.subscriptions.push(
+      vs.workspace.registerNotebookSerializer(NOTEBOOK_TYPE, serializer)
+    );
+  }
+  context.subscriptions.push(activeDagMargin, activeNotebook);
+
+  if (vs.languages && typeof vs.languages.registerDocumentFormattingEditProvider === "function") {
+    context.subscriptions.push(
+      vs.languages.registerDocumentFormattingEditProvider("zed", {
+        async provideDocumentFormattingEdits(doc) {
+          const client = getClient(vs);
+          const edits = await client.formatDocument(doc.uri.toString(), doc.getText());
+          if (!Array.isArray(edits)) {
+            return [];
+          }
+          return edits.map(
+            (e) =>
+              new vs.TextEdit(
+                new vs.Range(
+                  new vs.Position(e.range.start.line, e.range.start.character),
+                  new vs.Position(e.range.end.line, e.range.end.character)
+                ),
+                e.newText
+              )
+          );
+        },
+      })
+    );
+  }
 
   context.subscriptions.push(
-    vscode.workspace.onDidOpenTextDocument((doc) => {
+    vs.workspace.onDidOpenTextDocument((doc) => {
       if (doc.languageId === "zed") {
-        getClient().didOpen(doc.uri.toString(), doc.getText());
+        getClient(vs).didOpen(doc.uri.toString(), doc.getText());
+        const editor = vs.window.activeTextEditor;
+        if (editor && editor.document === doc) {
+          activeDagMargin.refreshEditor(editor);
+        }
       }
     }),
-    vscode.workspace.onDidCloseTextDocument((doc) => {
+    vs.workspace.onDidCloseTextDocument((doc) => {
       const uri = doc.uri.toString();
       if (timersByUri.has(uri)) {
         clearTimeout(timersByUri.get(uri));
@@ -420,7 +335,7 @@ function activate(context) {
         activeClient.didClose(uri);
       }
     }),
-    vscode.workspace.onDidChangeTextDocument((event) => {
+    vs.workspace.onDidChangeTextDocument((event) => {
       const doc = event.document;
       if (doc.languageId !== "zed") {
         return;
@@ -428,15 +343,16 @@ function activate(context) {
       if (activeClient) {
         activeClient.didChange(doc.uri.toString(), doc.version, doc.getText());
       }
-      const editor = vscode.window.activeTextEditor;
+      const editor = vs.window.activeTextEditor;
       if (!editor || editor.document !== doc) {
         return;
       }
-      const cfg = readConfig();
+      activeDagMargin.refreshEditor(editor);
+      const liveCfg = readConfig(vs);
       const sel = editor.selection;
       const lineIdx = Math.min(sel.active.line, Math.max(0, doc.lineCount - 1));
       const ctx = {
-        enabled: cfg.enable,
+        enabled: liveCfg.enable,
         applyingReflow: state.applyingReflow,
         languageId: doc.languageId,
         reason: event.reason,
@@ -456,18 +372,41 @@ function activate(context) {
         uri,
         setTimeout(() => {
           timersByUri.delete(uri);
-          runReflowForEditor(editor, state).catch(() => {});
+          runReflowForEditor(vs, editor, state).catch(() => {});
         }, DEBOUNCE_MS)
       );
     }),
-    vscode.commands.registerCommand("zed.commentReflow.reflowParagraph", () => {
-      const editor = vscode.window.activeTextEditor;
+    vs.commands.registerCommand("zed.sketchbook.open", () => openSketchbookCommand(vs)),
+    vs.commands.registerCommand("zed.dagMargin.toggle", () =>
+      activeDagMargin.toggle(vs.window.activeTextEditor)
+    ),
+    vs.commands.registerCommand("zed.dagMargin.foldCone", () =>
+      activeDagMargin.foldConeForEditor(vs.window.activeTextEditor)
+    ),
+    vs.commands.registerCommand("zed.liveDoc.sync", () => {
+      const editor = vs.window.activeTextEditor;
+      if (!editor || !editor.document) {
+        return null;
+      }
+      return syncLiveDocument(editor.document.getText());
+    }),
+    vs.commands.registerCommand("zed.watchProbe.promoteToTest", () =>
+      promoteWatchProbeCommand(vs, vs.window.activeTextEditor, activeDagMargin)
+    ),
+    vs.commands.registerCommand("zed.commentReflow.reflowParagraph", () => {
+      const editor = vs.window.activeTextEditor;
       if (editor) {
-        return runReflowForEditor(editor, state);
+        return runReflowForEditor(vs, editor, state);
       }
       return undefined;
     })
   );
+
+  return {
+    dagMargin: activeDagMargin,
+    notebook: activeNotebook,
+    getMcpClient: () => getMcpClient(vs),
+  };
 }
 
 function deactivate() {
@@ -475,22 +414,59 @@ function deactivate() {
     clearTimeout(timer);
   }
   timersByUri.clear();
+  if (activeDagMargin) {
+    activeDagMargin.dispose();
+    activeDagMargin = null;
+  }
+  if (activeNotebook) {
+    activeNotebook.dispose();
+    activeNotebook = null;
+  }
+  if (activeMcp) {
+    activeMcp.close();
+    activeMcp = null;
+  }
   if (activeClient) {
-    return activeClient.shutdownAndExit();
+    const client = activeClient;
+    activeClient = null;
+    return client.shutdownAndExit();
   }
   return undefined;
 }
 
 module.exports = {
+  COMMAND_IDS,
   DEFAULT_MAX_WIDTH,
   DEBOUNCE_MS,
+  DagMarginManager,
+  KNOWN_ZED_NOTIFICATIONS,
+  NOTEBOOK_TYPE,
+  RENDERER_MIME_DAG_MARGIN,
+  RENDERER_MIME_SKETCHBOOK,
+  SketchbookNotebookController,
+  ZedKernelClient,
   ZedLspClient,
+  ZedMcpClient,
+  ZnbSerializer,
   activate,
   applyLspEdit,
+  buildDagMarginNotification,
+  canDragLine,
+  computeDagMarginLayout,
   deactivate,
+  extractLineDependencyGraph,
+  extractWatchProbeExpr,
+  formatFileWithZedc,
+  formatWatchProbeInlay,
   frameMessage,
   isCommentLineText,
   lspPosToIndex,
   parseFrames,
+  parseJsonLines,
+  parseWatchProbes,
+  promoteWatchProbeToTest,
+  selectDependencyCone,
   shouldTriggerReflow,
+  syncLiveDocument,
+  topoSortCells,
 };

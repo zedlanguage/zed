@@ -3,135 +3,48 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use zed_hash::Digest;
-use zed_rt::PortCaps;
+use zed_stage::rt_compile::InputTaint;
 
+use crate::live_eval::{EpochPin, LiveCodeTable as EvalLiveCodeTable, LiveTableConfig};
 use crate::live_patch::diff::ReactiveDiffPlan;
 use crate::live_patch::txn::{PatchUndo, verify_patch_authority};
-use crate::live_patch::types::{
-    CodeTier, Epoch, FnSlotId, HandleId, LivePatchCap, LivePatchError, compute_code_page_digest,
-};
+use crate::live_patch::types::{CodeTier, Epoch, FnSlotId, HandleId, LivePatchCap, LivePatchError};
 
-/// Immutable sealed RX code page descriptor (`WxCodePage`; never mutated in place).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WxCodePage {
-    /// Owning logical function slot.
-    pub slot: FnSlotId,
-    /// Strictly monotonic per-slot version number.
-    pub version: u64,
-    /// Epoch at which this code page was published.
-    pub published_epoch: Epoch,
-    /// BLAKE3 integrity digest of this compiled page.
-    pub code_digest: Digest,
-    /// Compiled code footprint in bytes (for telemetry).
-    pub code_bytes: usize,
-    /// True once W^X sealing transitioned private RW memory to immutable RX.
-    pub sealed_rx: bool,
-}
+pub(crate) use crate::live_patch::wx_page::RetiredPage;
+pub use crate::live_patch::wx_page::{FnPatchSpec, LiveFnSlot, WxCodePage, WxPageBacking};
 
-impl WxCodePage {
-    /// Compiles and seals a fresh immutable RX code page from verified ZIR metadata.
-    #[must_use]
-    pub fn compile_and_seal(
-        slot: FnSlotId,
-        version: u64,
-        epoch: Epoch,
-        alpha_hash: Digest,
-        code_bytes: usize,
-    ) -> Self {
-        Self {
-            slot,
-            version,
-            published_epoch: epoch,
-            code_digest: compute_code_page_digest(slot, version, alpha_hash),
-            code_bytes: code_bytes.max(16),
-            sealed_rx: true,
-        }
-    }
-}
-
-/// Input specification describing one candidate function definition or edit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FnPatchSpec {
-    /// Logical function name.
-    pub name: String,
-    /// Canonical type + layout + effects + capability signature digest.
-    pub sig_hash: Digest,
-    /// α-invariant BLAKE3 ZIR body digest.
-    pub alpha_hash: Digest,
-    /// Verified ZIR artifact digest (must be non-zero unless tampered).
-    pub verified_zir_digest: Digest,
-    /// Requested execution tier (`InterpretedZir` or `NativeCodePage`).
-    pub tier: CodeTier,
-    /// Required port capabilities for this function.
-    pub required_caps: PortCaps,
-    /// Whether this function performs external port reads.
-    pub reads_external: bool,
-    /// Whether this function commits irreversible external writes.
-    pub writes_external: bool,
-    /// Estimated compiled code size in bytes.
-    pub code_bytes: usize,
-    /// Direct callees referenced by this function (by slot ID).
-    pub callees: Vec<FnSlotId>,
-}
-
-/// Atomic versioned entry backing a stable logical [`FnSlotId`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LiveFnSlot {
-    /// Logical slot identifier.
-    pub slot: FnSlotId,
-    /// Function name.
-    pub name: String,
-    /// Strictly monotonic per-slot version.
-    pub version: u64,
-    /// Canonical signature + layout + effect + capability hash.
-    pub sig_hash: Digest,
-    /// α-invariant ZIR body hash.
-    pub alpha_hash: Digest,
-    /// Current execution tier.
-    pub tier: CodeTier,
-    /// Verified ZIR digest.
-    pub zir_digest: Digest,
-    /// Sealed immutable RX code page when promoted to native.
-    pub code_page: Option<WxCodePage>,
-    /// Publication epoch for QSBR reclamation.
-    pub epoch: Epoch,
-    /// True after `live_remove_fn` tombstones this slot.
-    pub tombstoned: bool,
-    /// Required port capabilities enforced on splice and interface-cone recompile.
-    pub required_caps: PortCaps,
-    /// Whether this function reads external ports.
-    pub reads_external: bool,
-    /// Whether this function writes irreversible external ports.
-    pub writes_external: bool,
-    /// Direct callees of this function.
-    pub callees: Vec<FnSlotId>,
-    /// Reverse-dependency set of direct callers (for `O(|dirty_cone|)` propagation).
-    pub callers: BTreeSet<FnSlotId>,
-    /// Dependent `PeSpecialize` / `MixResidual` instance IDs.
-    pub dependent_specializations: BTreeSet<u64>,
-    /// Dependent `RetainedPort` handle IDs.
-    pub dependent_retained_ports: BTreeSet<HandleId>,
-}
-
-/// Retired code page waiting for all epochs `<= retired_at` to drain.
-#[derive(Clone, Debug)]
-pub(crate) struct RetiredPage {
-    retired_at: Epoch,
-    _page: WxCodePage,
-}
-
-/// Indirect slot table managing versioned functions, reverse dependencies, and
-/// zero-leak QSBR W^X code page reclamation.
-#[derive(Debug, Default)]
+/// Indirect slot table managing versioned functions, reverse dependencies, real
+/// executable `live_eval::LiveCodeTable` W^X code pages, and zero-leak QSBR reclamation.
 pub struct LiveCodeTable {
-    next_slot_id: u32,
+    pub(crate) next_slot_id: u32,
     pub(crate) current_epoch: u64,
     pub(crate) slots: BTreeMap<FnSlotId, LiveFnSlot>,
     pub(crate) by_name: BTreeMap<String, FnSlotId>,
-    pinned_epochs: BTreeMap<Epoch, usize>,
+    pub(crate) pinned_epochs: BTreeMap<Epoch, usize>,
     pub(crate) retired_pages: Vec<RetiredPage>,
+    pub(crate) eval_table: EvalLiveCodeTable,
+    pub(crate) patch_epoch_to_eval_epoch: BTreeMap<Epoch, u64>,
+    pub(crate) eval_pins: BTreeMap<Epoch, Vec<EpochPin>>,
+}
+
+impl Default for LiveCodeTable {
+    fn default() -> Self {
+        Self::new_with_config(LiveTableConfig::default())
+    }
+}
+
+impl fmt::Debug for LiveCodeTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveCodeTable")
+            .field("current_epoch", &self.current_epoch)
+            .field("slots", &self.slots.len())
+            .field("retired_pages", &self.retired_pages.len())
+            .field("eval_stats", &self.eval_table.stats())
+            .finish()
+    }
 }
 
 impl LiveCodeTable {
@@ -189,12 +102,17 @@ impl LiveCodeTable {
         self.retired_pages.len()
     }
 
-    /// Pins `epoch` for an in-flight call frame or deferred Tier-3 activation.
+    /// Pins `epoch` for an in-flight call frame or deferred Tier-3 activation,
+    /// synchronizing the underlying `live_eval::LiveCodeTable` QSBR pin in lockstep.
     pub fn pin_epoch(&mut self, epoch: Epoch) {
         *self.pinned_epochs.entry(epoch).or_insert(0) += 1;
+        if let Some((_, &eval_ep)) = self.patch_epoch_to_eval_epoch.range(..=epoch).next_back() {
+            let pin = self.eval_table.pin_epoch_at(eval_ep);
+            self.eval_pins.entry(epoch).or_default().push(pin);
+        }
     }
 
-    /// Unpins `epoch` and immediately reclaims any newly drainable retired code pages.
+    /// Unpins `epoch` and immediately reclaims any newly drainable retired W^X code pages.
     pub fn unpin_epoch(&mut self, epoch: Epoch) -> usize {
         if let Some(cnt) = self.pinned_epochs.get_mut(&epoch) {
             if *cnt <= 1 {
@@ -203,11 +121,19 @@ impl LiveCodeTable {
                 *cnt -= 1;
             }
         }
+        if let Some(pins) = self.eval_pins.get_mut(&epoch) {
+            if let Some(pin) = pins.pop() {
+                let _ = self.eval_table.unpin_epoch(pin);
+            }
+            if pins.is_empty() {
+                self.eval_pins.remove(&epoch);
+            }
+        }
         self.drain_retired_pages()
     }
 
     /// Reclaims every retired `WxCodePage` strictly older than the minimum pinned epoch
-    /// (or all retired pages when no epochs are pinned).
+    /// (or all retired pages when no epochs are pinned) across both metadata and `eval_table`.
     pub fn drain_retired_pages(&mut self) -> usize {
         let min_pinned = self.pinned_epochs.keys().next().copied();
         let before = self.retired_pages.len();
@@ -215,6 +141,7 @@ impl LiveCodeTable {
             None => false,
             Some(min_ep) => r.retired_at >= min_ep,
         });
+        let _ = self.eval_table.drain_epochs();
         before - self.retired_pages.len()
     }
 
@@ -284,6 +211,8 @@ impl LiveCodeTable {
             callers: BTreeSet::new(),
             dependent_specializations: BTreeSet::new(),
             dependent_retained_ports: BTreeSet::new(),
+            eval_slot: None,
+            uses_secret_or_cryptosafe: false,
         };
         self.by_name.insert(spec.name, slot);
         self.slots.insert(slot, entry);
@@ -320,13 +249,29 @@ impl LiveCodeTable {
                 reason: "splice authority required for live_remove_fn".to_owned(),
             });
         }
-        let (name, callees) = {
+        let (name, callees, was_tombstoned, eval_slot, uses_secret) = {
             let entry = self
                 .slots
                 .get(&slot)
                 .ok_or(LivePatchError::UnknownSlot(slot))?;
-            (entry.name.clone(), entry.callees.clone())
+            (
+                entry.name.clone(),
+                entry.callees.clone(),
+                entry.tombstoned,
+                entry.eval_slot,
+                entry.uses_secret_or_cryptosafe,
+            )
         };
+        if uses_secret && (cap.source_taint == InputTaint::Untrusted || !cap.allow_secret_access) {
+            return Err(LivePatchError::CapabilityDenied {
+                reason: format!(
+                    "cannot remove #secret/@cryptosafe slot `{name}` without secret cap"
+                ),
+            });
+        }
+        if !was_tombstoned && let Some(es) = eval_slot {
+            self.live_remove_eval_slot_with_undo(cap, es, undo.as_deref_mut())?;
+        }
         if let Some(u) = undo.as_deref_mut() {
             u.record_slot(self, slot);
             for &callee in &callees {
@@ -459,7 +404,7 @@ fn make_tier_page(
 ) -> Option<WxCodePage> {
     match spec.tier {
         CodeTier::InterpretedZir => None,
-        CodeTier::NativeCodePage => Some(WxCodePage::compile_and_seal(
+        CodeTier::NativeCodePage => Some(WxCodePage::from_abstract_spec(
             slot,
             version,
             epoch,

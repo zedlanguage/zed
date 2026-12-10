@@ -7,13 +7,14 @@ use cranelift_codegen::ir::{InstBuilder, SourceLoc, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, FuncId as ClifFuncId, Linkage, Module};
 use zed_intern::Interner;
+use zed_rt::ExitReclaimPolicy;
 use zed_span::Span;
 use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, ZirModule};
 
 use crate::CodegenError;
 use crate::abi_map::{aot_run_sig, make_sig};
 use crate::obj_emit::{AotConfig, decode_port_caps, encode_port_caps};
-use crate::rt_cli::AotCliSpec;
+use crate::rt_cli::{AotCliSpec, encode_output_mode_and_reclaim};
 use crate::ssa_entry::extract_compiled_debug;
 use crate::ssa_lower::FuncDebugInfo;
 
@@ -90,6 +91,7 @@ pub(crate) fn emit_main_shim<M: Module>(
     entry_span: Span,
     cli_spec: Option<AotCliSpec>,
     config: &AotConfig,
+    exit_reclaim: ExitReclaimPolicy,
 ) -> Result<Option<FuncDebugInfo>, CodegenError> {
     let grants = encode_grant_table(&config.port_caps)?;
     let spec_did = if cli_spec.is_some() || !grants.is_empty() {
@@ -142,6 +144,7 @@ pub(crate) fn emit_main_shim<M: Module>(
         spec_did,
         !span_table.is_empty(),
         config,
+        exit_reclaim,
     );
 
     obj_mod.define_function(main_id, &mut ctx)?;
@@ -154,6 +157,10 @@ pub(crate) fn emit_main_shim<M: Module>(
     Ok(dbg)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "main shim IR builder threads module, context, handles, span flag, AotConfig, and ExitReclaimPolicy"
+)]
 fn build_main_shim_ir<M: Module>(
     obj_mod: &mut M,
     ctx: &mut cranelift_codegen::Context,
@@ -162,6 +169,7 @@ fn build_main_shim_ir<M: Module>(
     spec_did: Option<cranelift_module::DataId>,
     has_span: bool,
     config: &AotConfig,
+    exit_reclaim: ExitReclaimPolicy,
 ) {
     let target_cfg = obj_mod.target_config();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -185,7 +193,8 @@ fn build_main_shim_ir<M: Module>(
     let caps_v = builder
         .ins()
         .iconst(types::I32, i64::from(encode_port_caps(&config.port_caps)));
-    let mode_v = builder.ins().iconst(types::I32, config.output_mode as i64);
+    let mode_bits = encode_output_mode_and_reclaim(config.output_mode as i32, exit_reclaim);
+    let mode_v = builder.ins().iconst(types::I32, i64::from(mode_bits));
     let spec_ptr = match spec_did {
         Some(did) => {
             let gv = obj_mod.declare_data_in_func(did, builder.func);

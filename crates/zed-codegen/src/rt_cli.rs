@@ -8,10 +8,50 @@
 use std::ffi::CStr;
 use std::io::Write as _;
 
-use zed_rt::{PortCaps, RtContext, StdPortHost, Word};
+use zed_rt::{
+    ExitReclaimError, ExitReclaimPolicy, ExitReclaimReport, OwnedWord, PortCaps,
+    ResourceFinalizerRegistry, RtContext, StdPortHost, Word,
+};
 
 use crate::rt_cmp::format_word_canonical;
 use crate::rt_shims::{release_items, user_atom_id_of};
+
+/// Bit flag ORed into `output_mode` passed to `zed_aot_run` / `zed_aot_run_scalar`
+/// to select [`ExitReclaimPolicy::ExitNoFreePure`] (`EXIT-nofree`, `design/05-01 §2.9(3)`).
+pub const AOT_MODE_EXIT_NOFREE_FLAG: i32 = 1 << 8;
+
+/// Splits a packed C-ABI AOT `raw_mode` word into `(output_mode, ExitReclaimPolicy)`.
+#[must_use]
+pub const fn decode_output_mode_and_reclaim(raw_mode: i32) -> (i32, ExitReclaimPolicy) {
+    let policy = if (raw_mode & AOT_MODE_EXIT_NOFREE_FLAG) != 0 {
+        ExitReclaimPolicy::ExitNoFreePure
+    } else {
+        ExitReclaimPolicy::FullTeardownVerify
+    };
+    (raw_mode & !AOT_MODE_EXIT_NOFREE_FLAG, policy)
+}
+
+/// Encodes `(output_mode, policy)` into the packed C-ABI AOT `mode_bits` word.
+#[must_use]
+pub const fn encode_output_mode_and_reclaim(output_mode: i32, policy: ExitReclaimPolicy) -> i32 {
+    match policy {
+        ExitReclaimPolicy::FullTeardownVerify => output_mode & !AOT_MODE_EXIT_NOFREE_FLAG,
+        ExitReclaimPolicy::ExitNoFreePure => output_mode | AOT_MODE_EXIT_NOFREE_FLAG,
+    }
+}
+
+/// Safe linear-handle normal-exit reclamation helper for JIT/test and host
+/// drivers, delegating directly to [`zed_rt::RtHeap::exit_reclaim_owned_roots`].
+pub fn finish_owned_exit_reclaim<C>(
+    ctx: &mut RtContext,
+    pure_roots: &mut Vec<OwnedWord>,
+    resources: &mut ResourceFinalizerRegistry<C>,
+    res_ctx: &mut C,
+    policy: ExitReclaimPolicy,
+) -> Result<ExitReclaimReport, ExitReclaimError> {
+    ctx.heap
+        .exit_reclaim_owned_roots(resources, res_ctx, pure_roots, policy)
+}
 
 /// Compact 32-byte `.rodata` descriptor emitted by `obj_emit_main` when an AOT
 /// entry function takes `main(m: MainArgs)` (`entry_arity == 1`).
@@ -184,14 +224,19 @@ pub unsafe fn build_main_args_record(
     rec.map_err(|_| 2)
 }
 
-#[expect(unsafe_code, reason = "inspecting returned Word for AOT exit protocol")]
+#[expect(
+    unsafe_code,
+    reason = "inspecting returned Word and reclaiming AOT exit roots via zed-rt exit_reclaim_raw"
+)]
 unsafe fn finish_aot_result(
     ctx: &mut RtContext,
+    pure_roots: &[Word],
     ret: Word,
-    output_mode: i32,
+    raw_output_mode: i32,
     cli_entry: bool,
 ) -> i32 {
-    // SAFETY: `ret` is an owned live Word returned by `entry` belonging to `ctx.heap`.
+    let (output_mode, policy) = decode_output_mode_and_reclaim(raw_output_mode);
+    // SAFETY: `ret` and every word in `pure_roots` are owned live Words belonging to `ctx.heap`.
     unsafe {
         let mut exit_code: i32 = 0;
         if cli_entry {
@@ -215,13 +260,20 @@ unsafe fn finish_aot_result(
                 exit_code = 1;
             }
         }
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stderr().flush();
-        let _ = ctx.heap.dec_rc(ret);
-        if ctx.heap.live_objects() != 0 {
-            return 2;
+        let mut resources = ResourceFinalizerRegistry::<()>::new();
+        let _ = resources.register("aot_stdout_flush", &[], |_| {
+            let _ = std::io::stdout().flush();
+        });
+        let _ = resources.register("aot_stderr_flush", &[], |_| {
+            let _ = std::io::stderr().flush();
+        });
+        match ctx
+            .heap
+            .exit_reclaim_raw_roots(&mut resources, &mut (), pure_roots, policy)
+        {
+            Ok(_) => exit_code,
+            Err(_) => 2,
         }
-        exit_code
     }
 }
 
@@ -339,18 +391,20 @@ pub(crate) unsafe fn run_aot_with_caps(
             };
             // SAFETY: `entry` expects 1 boxed `Word` matching `s.param0_owned`.
             let ret = unsafe { entry(&raw mut ctx, &raw const main_args, 1) };
-            if s.param0_owned == 0 {
-                // SAFETY: Callee borrowed `main_args`; driver releases its single ref.
-                let _ = unsafe { ctx.heap.dec_rc(main_args) };
-            }
-            // SAFETY: `ret` belongs to `ctx.heap`.
-            unsafe { finish_aot_result(&mut ctx, ret, output_mode, true) }
+            let roots_buf = [main_args, ret];
+            let pure_roots = if s.param0_owned == 0 {
+                &roots_buf[..]
+            } else {
+                &roots_buf[1..]
+            };
+            // SAFETY: Every word in `pure_roots` is an owned live Word on `ctx.heap`.
+            unsafe { finish_aot_result(&mut ctx, pure_roots, ret, output_mode, true) }
         }
         _ => {
             // SAFETY: 0-arg `main()` wrapper invocation.
             let ret = unsafe { entry(&raw mut ctx, std::ptr::null(), 0) };
-            // SAFETY: `ret` belongs to `ctx.heap`.
-            unsafe { finish_aot_result(&mut ctx, ret, output_mode, false) }
+            // SAFETY: `ret` is an owned live Word on `ctx.heap`.
+            unsafe { finish_aot_result(&mut ctx, &[ret], ret, output_mode, false) }
         }
     }
 }

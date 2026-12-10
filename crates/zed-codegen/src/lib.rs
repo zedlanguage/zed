@@ -2,7 +2,7 @@
 //! Values remain in native Cranelift SSA registers across uses.
 pub mod abi_dual;
 pub mod abi_map;
-/// Vectorized Remez minimax, PWL LUT, Newton-Raphson `@approx` math, and bilinear kernels (`R7-02b/approx-math`).
+/// Vectorized Remez minimax, PWL LUT, Newton-Raphson `@approx` math, and bilinear kernels.
 pub mod approx_math;
 mod atom_table;
 pub mod c_abi;
@@ -44,8 +44,7 @@ pub mod par_fork;
 mod proof_fold;
 pub mod proof_opts;
 mod proof_taint;
-/// Native Cranelift CPU SIMD lowering for `i1` XNOR-popcnt, `t1_58`/`i2`/`i4`
-/// `PSHUFB`/`VPERMB`/`TBL` dynamic shuffle LUTs, `i8` VNNI/SDOT, and `Fixed(m, n)`.
+/// Native Cranelift CPU SIMD lowering for `i1`, `t1_58`/`i2`/`i4`, `i8`, and `Fixed(m, n)`.
 pub mod quant_simd;
 pub mod rt_archive;
 mod rt_archive_src;
@@ -83,6 +82,7 @@ mod rt_join_tests;
 #[cfg(test)]
 mod rt_oom_tests;
 pub mod rt_owned;
+pub mod rt_par_fold;
 #[cfg(test)]
 mod rt_record_tests;
 pub mod rt_remap;
@@ -106,6 +106,7 @@ pub mod ssa_lower;
 mod ssa_lower_ext;
 mod ssa_lower_frame;
 mod ssa_lower_fuel;
+mod ssa_par_fold;
 mod ssa_ports;
 pub mod ssa_prim;
 mod ssa_restitute;
@@ -122,7 +123,6 @@ use std::path::Path;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MachMemFlags, TrapCode, Value, types};
 use cranelift_codegen::isa::OwnedTargetIsa;
-use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
@@ -156,9 +156,10 @@ pub use match_gen::{
 };
 pub use obj_emit::{
     AotConfig, AotObject, AotOutputMode, COMPILER_SYMBOL_DENYLIST, ElfSectionSummary,
-    check_standalone_elf, decode_port_caps, emit_module_object, emit_module_object_with_fuel,
-    emit_module_object_with_share_roots, encode_port_caps, find_disallowed_symbols,
-    inspect_elf_summary, list_elf_symbols,
+    ExitReclaimPolicy, check_standalone_elf, decode_port_caps, emit_module_object,
+    emit_module_object_with_exit_reclaim, emit_module_object_with_fuel,
+    emit_module_object_with_fuel_and_exit_reclaim, emit_module_object_with_share_roots,
+    encode_port_caps, find_disallowed_symbols, inspect_elf_summary, list_elf_symbols,
 };
 pub use opt_summary::{FuncOptSummary, summarize_func_opt_stats};
 pub use par_fork::{
@@ -305,27 +306,11 @@ pub(crate) fn link_err(err: impl std::fmt::Display) -> CodegenError {
 }
 
 pub(crate) fn host_isa(opt: OptLevel) -> Result<OwnedTargetIsa, CodegenError> {
-    host_isa_with_pic(opt, false)
+    intrinsics::build_native_host_isa(opt, false)
 }
 
 pub(crate) fn host_isa_pic(opt: OptLevel) -> Result<OwnedTargetIsa, CodegenError> {
-    host_isa_with_pic(opt, true)
-}
-
-fn host_isa_with_pic(opt: OptLevel, is_pic: bool) -> Result<OwnedTargetIsa, CodegenError> {
-    let mut flag_builder = settings::builder();
-    let level = match opt {
-        OptLevel::Fast => "none",
-        OptLevel::Speed => "speed",
-    };
-    flag_builder.set("opt_level", level).map_err(target_err)?;
-    if is_pic {
-        flag_builder.set("is_pic", "true").map_err(target_err)?;
-    }
-    let isa_builder = cranelift_native::builder().map_err(target_err)?;
-    isa_builder
-        .finish(settings::Flags::new(flag_builder))
-        .map_err(target_err)
+    intrinsics::build_native_host_isa(opt, true)
 }
 
 fn checked_i64_binop(
@@ -474,8 +459,7 @@ impl JitEntry6 for simd::CompiledSimdKernel {
     }
 }
 
-/// Invokes a finalized JIT kernel entrypoint under the uniform
-/// 6-register C-ABI signature `extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64`.
+/// Invokes a finalized JIT kernel entrypoint under the uniform 6-register C-ABI signature.
 pub(crate) fn invoke_simd_jit_6(
     kernel: &impl JitEntry6,
     in0: *const u8,
@@ -487,11 +471,9 @@ pub(crate) fn invoke_simd_jit_6(
 ) -> i64 {
     #[expect(
         unsafe_code,
-        reason = "Cranelift JIT returns a finalized function pointer matching init_simd_sig"
+        reason = "Cranelift JIT returns a finalized function pointer"
     )]
-    // SAFETY: `kernel` owns the live `JITModule` whose entrypoint was lowered via `init_simd_sig` / `init_quant_sig`
-    // (`extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64`); callers in
-    // `simd::exec`, `approx_math::exec`, and `quant_simd::exec` validate op variant, slice lengths, and non-aliasing borrows before invoking.
+    // SAFETY: `kernel` owns the live `JITModule` matching `init_simd_sig`/`init_quant_sig`.
     unsafe {
         let entry: extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64 =
             std::mem::transmute(kernel.entry_ptr());

@@ -1,31 +1,43 @@
-//! Driver middle end: runs zed-opt's certified optimizer over the post-PE
-//! residual ZIR of every compiled unit before code generation.
+//! Driver middle end: strategy-driven `zed_opt::strategy` + `proof_catalog`
+//! scheduling, certified `zed-opt` algebraic laws + Weld fusion, fold-plan
+//! extraction, and per-function e-graph saturation + Newtonian semiring cost
+//! extraction + independent `zed-verify` certificate replay (`R3`, `R7-00`, `R7-02a`).
 //!
-//! Order: `validate_module` → `optimize_module` (algebraic laws, then Weld
-//! fusion, each followed by compaction) → `validate_module` on the result →
-//! strict `verify_combined_cert` replay (`Grade::Proved` required) → refcount
-//! re-planning and balance check → fold-plan extraction → per-function e-graph
-//! saturation and cost extraction with independent certificate replay. Any
-//! failure fails the compile closed; the residual module is replaced only
-//! after every check has passed.
+//! Order: strategy validation (`zed_opt::strategy` + `zed_codegen::strategy`)
+//! -> `validate_module` -> `optimize_module` (algebraic laws, then Weld fusion,
+//! each followed by compaction) -> `validate_module` -> strict
+//! `verify_combined_cert` replay (`Grade::Proved` required) -> refcount
+//! re-planning and balance check -> fold-plan extraction -> per-function
+//! e-graph saturation, DAG-aware & Newtonian cost extraction, and independent
+//! `EGraphCert` replay -> `proof_catalog` niche/DDG unlock accounting.
 
 #![forbid(unsafe_code)]
 
-use zed_intern::Interner;
-use zed_opt::egraph::zir_bridge::{
-    ZirBridgeError, ZirConvergeConfig, converge_zir_func, splice_extracted_funcs_into_module,
+mod egraph_newton;
+pub mod egraph_pass;
+pub mod reuse_fuse_pass;
+pub mod strategy_driver;
+
+pub use egraph_pass::{
+    EGraphCertEntry, EGraphPassConfig, EGraphPassOutput, check_egraph_cert,
+    check_egraph_cert_with_policy, egraph_pass, egraph_pass_with_config,
 };
-use zed_opt::egraph::{EGraphError, ExtractedDag, ExtractedNode};
+pub use strategy_driver::{
+    CryptosafeFastPlan, ProofUnlockSummary, StrategySchedule, compute_module_proof_unlocks,
+    enrich_report_with_ddg_unlocks, host_target_kind, select_and_validate_strategy,
+    select_strategy_mode, validate_cryptosafe_fast_path, validate_strategy_for_mode,
+};
+
+use zed_intern::Interner;
+use zed_opt::strategy::OptStrategyMode;
 use zed_opt::{
-    Determinism, OptError, PipelineOptConfig, PipelineOptResult, extract_fold_plans,
-    optimize_module,
+    Determinism, OptError, PipelineOptConfig, PipelineOptResult, apply_fold_plans, optimize_module,
 };
 use zed_stage::{StageLimits, StagedUnit};
-use zed_verify::egraph_verify::{EGraphCert, VerifyPolicy, verify_egraph_cert};
-use zed_zir::{AliasClass, FuncId, ModuleRcPlan, ZirModule, validate_module};
+use zed_zir::{AliasClass, ModuleRcPlan, ZirModule, validate_module};
 
 use crate::DriverError;
-use crate::oracle_opt::{check_r3_opt_audit, ensure_proved_grade, plan_and_verify_opt_rc};
+use crate::oracle_opt::{check_r3_opt_audit, plan_and_verify_opt_rc};
 
 /// Configuration for [`crate::compile_source`].
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +80,7 @@ pub enum MiddleEndLevel {
     Release,
 }
 
-/// Counters describing one middle-end run over a compiled unit.
+/// Counters and strategy digests describing one middle-end run over a compiled unit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MiddleEndReport {
     /// Level the middle end ran at.
@@ -91,6 +103,26 @@ pub struct MiddleEndReport {
     pub egraph_funcs: usize,
     /// E-graph rule merges across all saturated functions.
     pub egraph_merges: usize,
+    /// Perceus reuse tokens paired across loop, recursive, and acyclic scopes (`R4-02b`).
+    pub reuse_tokens_paired: usize,
+    /// Functions lowered via Value-Hole TRMC into `O(1)`-stack `Theta` loops (`R4-02b`).
+    pub trmc_lowered: usize,
+    /// Recursive/container fusion steps verified by `zed-verify::rec_fuse_check` (`R4-02b`).
+    pub rec_fusions_verified: usize,
+    /// Per-function `EGraphCert` certificates independently verified by `zed-verify`.
+    pub egraph_certs_verified: usize,
+    /// Total Tarjan SCCs solved by `zed_opt::newton_fix` across converged e-graphs.
+    pub egraph_newton_sccs: usize,
+    /// Active validated `zed_opt::strategy` + `zed_codegen::strategy` digest (`[0; 32]` when `Off`).
+    pub strategy_digest: [u8; 32],
+    /// Active validated `zed_codegen::strategy` lowering-plan digest (`[0; 32]` when `Off`).
+    pub codegen_strategy_digest: [u8; 32],
+    /// Unlocked proof count from `proof_catalog`, safe niche unboxing, and DDG ranks.
+    pub proof_unlocks: usize,
+    /// Values classified into 8-byte unboxed/niched registers via `proof_catalog::niche`.
+    pub niche_unboxed: usize,
+    /// Values certified eligible for alias-free affine vectorization via `DdgEdgeRank`.
+    pub ddg_vectorizable: usize,
     /// Node count of the residual module before optimization.
     pub nodes_before: usize,
     /// Node count of the residual module after optimization.
@@ -110,7 +142,9 @@ impl std::fmt::Display for MiddleEndReport {
         write!(
             f,
             "middle-end: level={:?} applied={} law_rewrites={} fusions={} deforested={} \
-             cert_steps={} fold_plans={} egraph_funcs={} egraph_merges={} nodes={}->{}",
+             cert_steps={} fold_plans={} egraph_funcs={} egraph_merges={} \
+             reuse_tokens_paired={} trmc_lowered={} rec_fusions_verified={} \
+             proof_unlocks={} niche_unboxed={} ddg_vec={} strategy=",
             self.level,
             self.applied,
             self.law_rewrites,
@@ -120,9 +154,17 @@ impl std::fmt::Display for MiddleEndReport {
             self.fold_plans,
             self.egraph_funcs,
             self.egraph_merges,
-            self.nodes_before,
-            self.nodes_after,
+            self.reuse_tokens_paired,
+            self.trmc_lowered,
+            self.rec_fusions_verified,
+            self.proof_unlocks,
+            self.niche_unboxed,
+            self.ddg_vectorizable,
         )?;
+        for byte in &self.strategy_digest[..8] {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(f, " nodes={}->{}", self.nodes_before, self.nodes_after)?;
         match self.skipped {
             Some(reason) => write!(f, " skipped={reason}"),
             None => Ok(()),
@@ -160,6 +202,25 @@ pub type OptimizedModule = (ZirModule, ModuleRcPlan);
 pub(crate) type Optimizer =
     fn(&ZirModule, &Interner, &PipelineOptConfig) -> Result<PipelineOptResult, OptError>;
 
+/// Combined output of [`optimize_residual_with_certs`].
+#[derive(Clone, Debug)]
+pub struct MiddleEndOutput {
+    /// Optimized residual module + balanced RC plan, or `None` when skipped.
+    pub optimized: Option<OptimizedModule>,
+    /// Counters, strategy digests, and proof-unlock telemetry.
+    pub report: MiddleEndReport,
+    /// Independently verified per-function `EGraphCert` entries.
+    pub egraph_certs: Vec<EGraphCertEntry>,
+}
+
+/// Combined output of [`run_middle_end_and_ddg`].
+pub(crate) struct MiddleEndDdgOutput {
+    pub(crate) middle_end: Option<MiddleEndReport>,
+    pub(crate) egraph_certs: Vec<EGraphCertEntry>,
+    pub(crate) pre_spec_trace_order_cert: Option<zed_verify::TraceOrderCert>,
+    pub(crate) trace_order_cert: Option<zed_verify::TraceOrderCert>,
+}
+
 /// Runs the middle end at `level` over `staged`'s residual module in place.
 ///
 /// # Errors
@@ -169,19 +230,75 @@ pub fn run_middle_end(
     interner: &Interner,
     level: MiddleEndLevel,
 ) -> Result<MiddleEndReport, DriverError> {
-    let Some(res) = staged.residual.as_mut() else {
-        return Ok(MiddleEndReport {
-            level,
-            skipped: Some("no residual module"),
-            ..MiddleEndReport::default()
-        });
+    run_middle_end_with_certs(staged, interner, level).map(|(rep, _)| rep)
+}
+
+/// Runs the middle end (when `diagnostics` has no errors), attaches compiled
+/// DDG / `TraceOrderCert` tables, and enriches the middle-end report with
+/// module-bound DDG proof unlocks in one call.
+pub(crate) fn run_middle_end_and_ddg(
+    staged: &mut StagedUnit,
+    diagnostics: &zed_diag::DiagBag,
+    interner: &Interner,
+    level: MiddleEndLevel,
+) -> Result<MiddleEndDdgOutput, DriverError> {
+    let (mut middle_end, egraph_certs) = if diagnostics.has_errors() {
+        (None, Vec::new())
+    } else {
+        let (rep, certs) = run_middle_end_with_certs(staged, interner, level)?;
+        (Some(rep), certs)
     };
-    let (optimized, report) = optimize_residual(&res.residual_module, interner, level)?;
-    if let Some((module, rc)) = optimized {
+    let (pre_spec_trace_order_cert, trace_order_cert) =
+        crate::ddg_emit::attach_compiled_ddg_certs(staged, diagnostics, interner)?;
+    if let Some(ref mut rep) = middle_end {
+        enrich_report_with_ddg_unlocks(
+            rep,
+            staged.residual.as_ref(),
+            trace_order_cert.as_ref(),
+            interner,
+        )?;
+    }
+    Ok(MiddleEndDdgOutput {
+        middle_end,
+        egraph_certs,
+        pre_spec_trace_order_cert,
+        trace_order_cert,
+    })
+}
+
+/// Runs the middle end at `level` over `staged`'s residual module in place and
+/// returns both the [`MiddleEndReport`] and verified per-function [`EGraphCertEntry`]s.
+///
+/// # Errors
+/// See [`optimize_residual_with_certs`].
+pub fn run_middle_end_with_certs(
+    staged: &mut StagedUnit,
+    interner: &Interner,
+    level: MiddleEndLevel,
+) -> Result<(MiddleEndReport, Vec<EGraphCertEntry>), DriverError> {
+    let allow_rec_transform = !reuse_fuse_pass::staged_has_fuel_bounds(staged);
+    let Some(res) = staged.residual.as_mut() else {
+        return Ok((
+            MiddleEndReport {
+                level,
+                skipped: Some("no residual module"),
+                ..MiddleEndReport::default()
+            },
+            Vec::new(),
+        ));
+    };
+    let out = optimize_residual_inner(
+        &res.residual_module,
+        interner,
+        level,
+        optimize_module,
+        allow_rec_transform,
+    )?;
+    if let Some((module, rc)) = out.optimized {
         res.residual_module = module;
         res.residual_rc_plan = rc;
     }
-    Ok(report)
+    Ok((out.report, out.egraph_certs))
 }
 
 /// Optimizes `module` at `level` and checks the result; returns the new
@@ -189,58 +306,143 @@ pub fn run_middle_end(
 /// require leaving `module` unchanged.
 ///
 /// # Errors
-/// Returns [`DriverError`] when the module is invalid before or after
-/// optimization, the certificate does not replay to `Grade::Proved`, the
-/// refcount plan does not balance, or an e-graph certificate is rejected.
+/// Returns [`DriverError`] when strategy validation fails, the module is
+/// invalid before or after optimization, the certificate does not replay to
+/// `Grade::Proved`, the refcount plan does not balance, or an e-graph
+/// certificate is rejected.
 pub fn optimize_residual(
     module: &ZirModule,
     interner: &Interner,
     level: MiddleEndLevel,
 ) -> Result<(Option<OptimizedModule>, MiddleEndReport), DriverError> {
+    optimize_residual_with_certs(module, interner, level).map(|out| (out.optimized, out.report))
+}
+
+/// Like [`optimize_residual`], additionally returning every verified
+/// per-function [`EGraphCertEntry`] emitted during e-graph saturation.
+pub fn optimize_residual_with_certs(
+    module: &ZirModule,
+    interner: &Interner,
+    level: MiddleEndLevel,
+) -> Result<MiddleEndOutput, DriverError> {
     optimize_residual_with(module, interner, level, optimize_module)
 }
 
-/// [`optimize_residual`] with an explicit `optimizer`; every check after the
-/// optimizer runs unchanged, so a faulty optimizer fails closed.
+/// [`optimize_residual_with_certs`] with an explicit `optimizer`; every check
+/// after the optimizer runs unchanged, so a faulty optimizer fails closed.
 pub(crate) fn optimize_residual_with(
     module: &ZirModule,
     interner: &Interner,
     level: MiddleEndLevel,
     optimizer: Optimizer,
-) -> Result<(Option<OptimizedModule>, MiddleEndReport), DriverError> {
+) -> Result<MiddleEndOutput, DriverError> {
+    optimize_residual_inner(module, interner, level, optimizer, true)
+}
+
+fn optimize_residual_inner(
+    module: &ZirModule,
+    interner: &Interner,
+    level: MiddleEndLevel,
+    optimizer: Optimizer,
+    allow_rec_transform: bool,
+) -> Result<MiddleEndOutput, DriverError> {
     let mut report = MiddleEndReport {
         level,
         nodes_before: module.nodes.len(),
         nodes_after: module.nodes.len(),
         ..MiddleEndReport::default()
     };
-    let cfg = match level {
+    let mode = match level {
         MiddleEndLevel::Off => {
             report.skipped = Some("disabled");
-            return Ok((None, report));
+            return Ok(MiddleEndOutput {
+                optimized: None,
+                report,
+                egraph_certs: Vec::new(),
+            });
         }
-        MiddleEndLevel::Debug => PipelineOptConfig::debug_fast(),
-        MiddleEndLevel::Release => PipelineOptConfig::release(),
+        MiddleEndLevel::Debug => OptStrategyMode::Debug,
+        MiddleEndLevel::Release => OptStrategyMode::R7EGraphSpeed,
     };
     if let Some(table) = unsupported_table(module) {
+        if table == "cryptosafe_funcs" {
+            let fast = validate_cryptosafe_fast_path(host_target_kind())?;
+            report.strategy_digest = fast.strategy_digest;
+            report.codegen_strategy_digest = fast.codegen_strategy_digest;
+            report.proof_unlocks = fast.catalog_unlocks;
+        } else if level == MiddleEndLevel::Release {
+            let mut opt = module.clone();
+            let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;
+            report.fold_plans = fp.total_plans;
+            if fp.changed {
+                validate_module(&opt).map_err(OptError::from)?;
+                let rc = plan_and_verify_opt_rc(&mut opt)?;
+                report.nodes_after = opt.nodes.len();
+                report.applied = true;
+                report.skipped = Some(table);
+                return Ok(MiddleEndOutput {
+                    optimized: Some((opt, rc)),
+                    report,
+                    egraph_certs: Vec::new(),
+                });
+            }
+        }
         report.skipped = Some(table);
-        return Ok((None, report));
+        return Ok(MiddleEndOutput {
+            optimized: None,
+            report,
+            egraph_certs: Vec::new(),
+        });
     }
+    let schedule = validate_strategy_for_mode(mode, level, host_target_kind())?;
+    let cfg = if schedule.run_fusion {
+        PipelineOptConfig::release()
+    } else {
+        PipelineOptConfig::debug_fast()
+    };
     let (mut opt, mut rc) = optimize_and_check(module, interner, &cfg, optimizer, &mut report)?;
-    if level == MiddleEndLevel::Release {
-        report.fold_plans = extract_fold_plans(&opt, Determinism::BitIdentical)?.len();
-        let eg = egraph_pass(&opt, interner, &ZirConvergeConfig::default())?;
+    let mut egraph_certs = Vec::new();
+    if schedule.run_egraph {
+        let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;
+        report.fold_plans = fp.total_plans;
+        if fp.changed {
+            validate_module(&opt).map_err(OptError::from)?;
+            rc = plan_and_verify_opt_rc(&mut opt)?;
+        }
+        let eg_cfg = EGraphPassConfig {
+            run_newton_cost_check: schedule.run_newton_fix,
+            ..EGraphPassConfig::default()
+        };
+        let eg = egraph_pass_with_config(&opt, interner, &eg_cfg)?;
         report.egraph_funcs = eg.funcs;
         report.egraph_merges = eg.merges;
+        report.egraph_certs_verified = eg.certs.len();
+        report.egraph_newton_sccs = eg.newton_sccs;
+        egraph_certs = eg.certs;
         if let Some(mut spliced) = eg.module {
             validate_module(&spliced).map_err(OptError::from)?;
             rc = plan_and_verify_opt_rc(&mut spliced)?;
             opt = spliced;
         }
+        let rf = reuse_fuse_pass::run_reuse_fuse_pass_opts(&opt, interner, allow_rec_transform)?;
+        reuse_fuse_pass::record_report(&mut report, rf.stats);
+        if let Some((rf_mod, rf_rc)) = rf.replaced {
+            (opt, rc) = (rf_mod, rf_rc);
+        }
     }
+    let unlocks = compute_module_proof_unlocks(&opt, None, &schedule)?;
+    report.strategy_digest = unlocks.strategy_digest;
+    report.codegen_strategy_digest = unlocks.codegen_plan_digest;
+    report.proof_unlocks = unlocks.unlocked_proof_count;
+    report.niche_unboxed = unlocks.niche_unboxed;
+    report.ddg_vectorizable = unlocks.ddg_vectorizable;
     report.nodes_after = opt.nodes.len();
     report.applied = true;
-    Ok((Some((opt, rc)), report))
+    Ok(MiddleEndOutput {
+        optimized: Some((opt, rc)),
+        report,
+        egraph_certs,
+    })
 }
 
 fn optimize_and_check(
@@ -276,125 +478,6 @@ fn untrusted_unique(module: &ZirModule) -> ZirModule {
         }
     }
     out
-}
-
-/// Result of running [`egraph_pass`] across all pure scalar functions in a module.
-#[derive(Clone, Debug)]
-pub struct EGraphPassOutput {
-    /// Number of functions saturated and verified through the e-graph.
-    pub funcs: usize,
-    /// Total rule merges applied across all saturated functions.
-    pub merges: usize,
-    /// Number of functions whose bodies were replaced in the returned module.
-    pub replaced_funcs: usize,
-    /// Spliced and compacted module when at least one function body changed.
-    pub module: Option<ZirModule>,
-}
-
-/// Returns `true` strictly for explicitly non-fatal e-graph skip reasons
-/// (unsupported ZIR ops/types/regions, non-single-result functions, or arena
-/// budget caps). Proof-emission, extraction, reconstruction, and integrity
-/// errors ALWAYS return `false` so callers fail closed.
-const fn is_skippable_egraph_err(err: &ZirBridgeError) -> bool {
-    match err {
-        ZirBridgeError::InvalidFunction { .. } | ZirBridgeError::UnsupportedNode { .. } => true,
-        ZirBridgeError::EGraph(
-            EGraphError::NodeLimitExceeded { .. }
-            | EGraphError::ClassLimitExceeded { .. }
-            | EGraphError::RebuildLimitExceeded { .. }
-            | EGraphError::AcArityLimitExceeded { .. },
-        ) => true,
-        ZirBridgeError::EGraph(
-            EGraphError::InvalidLimits { .. }
-            | EGraphError::InvalidClassId { .. }
-            | EGraphError::InvalidNodeId { .. }
-            | EGraphError::SecretInvariantViolation { .. }
-            | EGraphError::UnionFindCapacity(_),
-        )
-        | ZirBridgeError::Ematch(_)
-        | ZirBridgeError::Saturation(_)
-        | ZirBridgeError::Extract(_)
-        | ZirBridgeError::CertEmit(_)
-        | ZirBridgeError::Reconstruct { .. }
-        | ZirBridgeError::Zir(_) => false,
-    }
-}
-
-/// Saturates every pure scalar function of `module` through the e-graph,
-/// extracts the cheapest acyclic term, replays its proof certificate under
-/// `VerifyPolicy::strict_default()`, and splices verified improvements back
-/// into a compacted [`ZirModule`].
-///
-/// Functions outside the bridge's pure total scalar subset or exceeding the
-/// e-graph arena budget in `cfg` are skipped cleanly. Proof-emission,
-/// extraction, reconstruction, and certificate-integrity failures fail closed.
-///
-/// # Errors
-/// Returns [`DriverError`] on any non-skippable bridge error or when a
-/// converged function's certificate does not replay to `Grade::Proved`.
-pub fn egraph_pass(
-    module: &ZirModule,
-    interner: &Interner,
-    cfg: &ZirConvergeConfig,
-) -> Result<EGraphPassOutput, DriverError> {
-    let (mut funcs, mut merges) = (0usize, 0usize);
-    let mut replacements: Vec<(FuncId, ExtractedDag)> = Vec::new();
-    for idx in 0..module.funcs.len() {
-        let fid = FuncId(u32::try_from(idx).unwrap_or(u32::MAX));
-        let conv = match converge_zir_func(module, fid, cfg, interner) {
-            Ok(c) => c,
-            Err(err) if is_skippable_egraph_err(&err) => continue,
-            Err(err) => return Err(egraph_err(&err)),
-        };
-        check_egraph_cert(&conv.cert)?;
-        funcs += 1;
-        merges += conv.saturation.rule_merges;
-        let orig_nodes = module
-            .funcs
-            .get(fid)
-            .and_then(|f| module.regions.get(f.body))
-            .map_or(0, |r| r.nodes.len());
-        let extracted_ops = conv
-            .extracted
-            .nodes
-            .iter()
-            .filter(|n| !matches!(n, ExtractedNode::Var(_)))
-            .count();
-        if conv.saturation.total_merges > 0 || extracted_ops < orig_nodes {
-            replacements.push((fid, conv.extracted));
-        }
-    }
-    let replaced_funcs = replacements.len();
-    let spliced = if replacements.is_empty() {
-        None
-    } else {
-        let refs: Vec<(FuncId, &ExtractedDag)> =
-            replacements.iter().map(|(fid, dag)| (*fid, dag)).collect();
-        match splice_extracted_funcs_into_module(module, &refs, interner) {
-            Ok(m) => Some(m),
-            Err(e) => return Err(egraph_err(&e)),
-        }
-    };
-    Ok(EGraphPassOutput {
-        funcs,
-        merges,
-        replaced_funcs,
-        module: spliced,
-    })
-}
-
-/// Replays `cert` under the strict default policy and requires `Grade::Proved`.
-///
-/// # Errors
-/// Returns [`DriverError`] when replay rejects `cert` or grades it below `Proved`.
-pub fn check_egraph_cert(cert: &EGraphCert) -> Result<(), DriverError> {
-    let policy = VerifyPolicy::strict_default();
-    let report = verify_egraph_cert(cert, &policy).map_err(|err| egraph_err(&err))?;
-    ensure_proved_grade(report.grade)
-}
-
-fn egraph_err(err: &dyn std::fmt::Display) -> DriverError {
-    DriverError::Runtime(format!("e-graph pass failed: {err}"))
 }
 
 #[cfg(test)]

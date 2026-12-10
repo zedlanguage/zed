@@ -1,32 +1,43 @@
 //! Cranelift SSA loop-header setup, lazy merge blocks, loop-carried borrowed
-//! parameter ownership tracking, and zero-frame self-tail-call back-edge jump
-//! emission (`R2-04` `tail-codegen`).
+//! parameter ownership tracking, and tail-call dispatch (`R2-04` `tail-codegen`).
 
-use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, SourceLoc, Type, Value, types};
+#[cfg(test)]
+pub(crate) use self::tail_return_call::find_drop_pos;
+#[path = "tail_return_call.rs"]
+pub(crate) mod tail_return_call;
+#[path = "tail_return_indirect.rs"]
+pub(crate) mod tail_return_indirect;
+
+use cranelift_codegen::ir::{Block, SourceLoc, Value};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
 use zed_ds::Id;
-use zed_zir::{NodeId, NodeKind, RcOp, RegionId, ValueId};
+use zed_zir::{ApplyTarget, NodeId, NodeKind, RcOp, RegionId, ValueId};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
+use crate::abi_map::{SsaVal, ValRepr, convert_repr};
+pub(crate) use crate::abi_map::{append_merge_params, jump_with_results, unpack_block_results};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_ctrl::{emit_else_handle_outcome, emit_gamma_outcome};
 use crate::ssa_entry::{FuncMeta, emit_rc_ops};
 use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx};
-use crate::ssa_lower_ext::{
-    build_top_func_ir, emit_tail_jump_frame_and_fuel, finish_top_func_define, top_func_signature,
-};
-use crate::ssa_share::{emit_node_promotions, emit_region_exit_promotions};
+use crate::ssa_lower_ext::{build_top_func_ir, finish_top_func_define, top_func_signature};
+use crate::ssa_share::emit_node_promotions;
 use crate::tail_call::{
-    FuncTailPlan, analyze_func_tail_calls, region_has_non_tail_calls, value_needs_rc,
+    FuncTailPlan, analyze_func_tail_calls_with_plan, region_has_non_tail_calls,
 };
+
+use self::tail_return_call::{
+    emit_conditional_drop, emit_direct_tail_call, emit_self_tail_jump,
+    init_borrowed_flags_from_mask,
+};
+use self::tail_return_indirect::{emit_conditional_clo_drop, emit_indirect_tail_call};
 
 /// Control-flow completion state of lowering one RVSDG region.
 pub(crate) enum RegionOutcome {
     /// At least one path completed normally, yielding `Vec<SsaVal>` in the open block.
     Value(Vec<SsaVal>),
-    /// Every path terminated via a zero-frame self-tail-call back-edge jump.
+    /// Every path terminated via a zero-frame tail loop jump, `return_call`, or `return_call_indirect`.
     TailJumped,
 }
 
@@ -40,75 +51,92 @@ impl RegionOutcome {
     }
 }
 
-/// Loop-carried ownership flag for one RC-tracked `Borrowed` formal parameter.
+/// Loop-carried or mask-transferred ownership flag for one RC-tracked `Borrowed` formal parameter.
 #[derive(Clone, Copy)]
 pub(crate) struct BorrowedLoopSlot {
     pub(crate) param_idx: usize,
     pub(crate) param_vid: ValueId,
-    /// `I8` SSA block param on `header_blk`: `0` = external caller owns it,
-    /// `1` = transferred owned from the previous tail iteration (must `dec_rc`).
+    /// `I8` ownership flag: `0` = external caller owns it, `1` = transferred owned (must `dec_rc`).
     pub(crate) owned_flag: Value,
 }
 
-/// Active loop-header state threaded through [`FuncLowerCtx`] while lowering
-/// a top-level function with at least one self-tail-call.
+/// Active closure-receiver ownership tracking for a `CallConv::Tail` lambda body.
+#[derive(Clone, Copy)]
+pub(crate) struct LambdaCloOwned {
+    pub(crate) clo_t: Value,
+    pub(crate) clo_p: Value,
+    pub(crate) clo_owned: Value,
+    pub(crate) use_atomic: bool,
+}
+
+/// Active tail-call state threaded through [`FuncLowerCtx`] while lowering
+/// a top-level function or lambda with tail calls or incoming borrowed ownership.
 pub(crate) struct TailLoopState {
     pub(crate) body_rid: RegionId,
-    pub(crate) header_blk: Block,
+    pub(crate) header_blk: Option<Block>,
     pub(crate) param_reprs: Vec<ValRepr>,
     pub(crate) borrowed_slots: Vec<BorrowedLoopSlot>,
+    pub(crate) needs_stack_guard: bool,
+    pub(crate) lambda_clo: Option<LambdaCloOwned>,
     pub(crate) plan: FuncTailPlan,
     pub(crate) cleanup_stack: Vec<Vec<RcOp>>,
 }
 
-pub(crate) fn append_merge_params(
-    builder: &mut FunctionBuilder<'_>,
-    blk: Block,
-    reprs: &[ValRepr],
-) {
-    let mut tys: Vec<Type> = Vec::new();
-    for &r in reprs {
-        r.push_block_types(&mut tys);
-    }
-    for ty in tys {
-        builder.append_block_param(blk, ty);
+impl TailLoopState {
+    pub(crate) fn for_lambda(
+        body_rid: RegionId,
+        plan: FuncTailPlan,
+        needs_stack_guard: bool,
+        lambda_clo: LambdaCloOwned,
+    ) -> Self {
+        Self {
+            body_rid,
+            header_blk: None,
+            param_reprs: Vec::new(),
+            borrowed_slots: Vec::new(),
+            needs_stack_guard,
+            lambda_clo: Some(lambda_clo),
+            plan,
+            cleanup_stack: Vec::new(),
+        }
     }
 }
 
-pub(crate) fn jump_with_results(
-    builder: &mut FunctionBuilder<'_>,
-    target: Block,
-    vals: &[SsaVal],
-    reprs: &[ValRepr],
-) {
-    let mut raw: Vec<Value> = Vec::new();
-    for (idx, &r) in reprs.iter().enumerate() {
-        let v = vals.get(idx).copied().unwrap_or(SsaVal::Unit);
-        let conv = convert_repr(builder, v, r);
-        conv.push_values(&mut raw);
+fn build_mask_only_tail_state(
+    body_rid: RegionId,
+    active_borrowed: &[(usize, ValueId)],
+    init_flags: Vec<Value>,
+    tail_plan: FuncTailPlan,
+    needs_stack_guard: bool,
+) -> TailLoopState {
+    let borrowed_slots = active_borrowed
+        .iter()
+        .zip(init_flags)
+        .map(|(&(param_idx, param_vid), owned_flag)| BorrowedLoopSlot {
+            param_idx,
+            param_vid,
+            owned_flag,
+        })
+        .collect();
+    TailLoopState {
+        body_rid,
+        header_blk: None,
+        param_reprs: Vec::new(),
+        borrowed_slots,
+        needs_stack_guard,
+        lambda_clo: None,
+        plan: tail_plan,
+        cleanup_stack: Vec::new(),
     }
-    let args: Vec<BlockArg> = raw.into_iter().map(BlockArg::Value).collect();
-    builder.ins().jump(target, &args);
 }
 
-pub(crate) fn unpack_block_results(
-    builder: &FunctionBuilder<'_>,
-    blk: Block,
-    reprs: &[ValRepr],
-) -> Result<Vec<SsaVal>, CodegenError> {
-    let raw = builder.block_params(blk);
-    let mut pos = 0;
-    let mut out = Vec::with_capacity(reprs.len());
-    for &r in reprs {
-        out.push(SsaVal::from_slice(r, raw, &mut pos)?);
-    }
-    Ok(out)
-}
-
-/// Creates a Cranelift SSA loop-header block after the prologue when
-/// `tail_plan` contains self-tail-calls, updating `val_map` to bind formal
-/// parameters to the loop-header block parameters (plus one `I8` ownership flag
-/// per RC-tracked `Borrowed` formal parameter).
+/// Initializes tail-call state after the prologue, creating an SSA loop-header
+/// block when `tail_plan.has_self_tail()` is `true` and extracting initial
+/// borrowed-parameter ownership flags from optional `tail_borrow_mask`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tail header setup coordinates builder, opt plan, params, val_map, tail plan, borrowed meta, borrow mask, and stack guard"
+)]
 pub(crate) fn enter_tail_loop_header(
     builder: &mut FunctionBuilder<'_>,
     opt: &ModuleOptPlan,
@@ -116,21 +144,40 @@ pub(crate) fn enter_tail_loop_header(
     param_vids: &[ValueId],
     val_map: &mut FuncValMap,
     tail_plan: FuncTailPlan,
+    borrowed_meta: &[(usize, ValueId)],
+    tail_borrow_mask: Option<Value>,
+    needs_stack_guard: bool,
 ) -> Result<Option<TailLoopState>, CodegenError> {
-    if tail_plan.is_empty() {
+    if tail_plan.is_empty() && tail_borrow_mask.is_none() {
         return Ok(None);
     }
-    let borrowed_meta = tail_plan.borrowed_rc_params().to_vec();
+    let active_borrowed: Vec<(usize, ValueId)> = if tail_plan.has_self_tail() {
+        tail_plan.borrowed_rc_params().to_vec()
+    } else if tail_borrow_mask.is_some() {
+        borrowed_meta.to_vec()
+    } else {
+        Vec::new()
+    };
+    let init_flags = init_borrowed_flags_from_mask(builder, &active_borrowed, tail_borrow_mask);
+    if !tail_plan.has_self_tail() {
+        return Ok(Some(build_mask_only_tail_state(
+            body_rid,
+            &active_borrowed,
+            init_flags,
+            tail_plan,
+            needs_stack_guard,
+        )));
+    }
+
     let mut header_reprs: Vec<ValRepr> = param_vids.iter().map(|&p| opt.repr(p)).collect();
     let param_reprs = header_reprs.clone();
     let mut init_vals: Vec<SsaVal> = param_vids
         .iter()
         .map(|&p| val_map.get(p).copied().unwrap_or(SsaVal::Unit))
         .collect();
-    for _ in &borrowed_meta {
+    for flag in init_flags {
         header_reprs.push(ValRepr::UnboxedBool);
-        let zero = builder.ins().iconst(types::I8, 0);
-        init_vals.push(SsaVal::Bool(zero));
+        init_vals.push(SsaVal::Bool(flag));
     }
 
     let header_blk = builder.create_block();
@@ -142,8 +189,8 @@ pub(crate) fn enter_tail_loop_header(
     for (&pvid, &val) in param_vids.iter().zip(carried.iter()) {
         val_map.insert(pvid, val);
     }
-    let mut borrowed_slots = Vec::with_capacity(borrowed_meta.len());
-    for (slot_i, &(param_idx, param_vid)) in borrowed_meta.iter().enumerate() {
+    let mut borrowed_slots = Vec::with_capacity(active_borrowed.len());
+    for (slot_i, &(param_idx, param_vid)) in active_borrowed.iter().enumerate() {
         if let SsaVal::Bool(owned_flag) = carried[param_vids.len() + slot_i] {
             borrowed_slots.push(BorrowedLoopSlot {
                 param_idx,
@@ -154,9 +201,11 @@ pub(crate) fn enter_tail_loop_header(
     }
     Ok(Some(TailLoopState {
         body_rid,
-        header_blk,
+        header_blk: Some(header_blk),
         param_reprs,
         borrowed_slots,
+        needs_stack_guard,
+        lambda_clo: None,
         plan: tail_plan,
         cleanup_stack: Vec::new(),
     }))
@@ -183,20 +232,58 @@ pub(crate) fn pop_tail_cleanup<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>) {
     }
 }
 
-/// Emits conditional `dec_rc` cleanup for any loop-owned `Borrowed` parameters
-/// immediately before a top-level function returns normally.
+/// Emits conditional `dec_rc` cleanup for any tail-owned `Borrowed` parameters
+/// and owned closure receivers immediately before normal function/lambda return.
 pub(crate) fn emit_tail_borrowed_exit_drops<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>) {
-    let slots = fl
-        .tail_loop
-        .as_ref()
-        .map_or_else(Vec::new, |tl| tl.borrowed_slots.clone());
+    let (slots, lambda_clo) = fl.tail_loop.as_ref().map_or((Vec::new(), None), |tl| {
+        (tl.borrowed_slots.clone(), tl.lambda_clo)
+    });
     for slot in slots {
         emit_conditional_drop(fl, slot.owned_flag, slot.param_vid);
     }
+    if let Some(lclo) = lambda_clo {
+        emit_conditional_clo_drop(
+            fl.mctx,
+            &mut fl.builder,
+            fl.ctx_val,
+            lclo.clo_t,
+            lclo.clo_p,
+            lclo.clo_owned,
+            lclo.use_atomic,
+        );
+    }
 }
 
-/// Lowers one tail-position node (`Apply` self-tail-call, `Gamma`, or `ElseHandle`)
-/// while threading pending cleanup drops across nested tail control flow.
+enum TailDispatchKind {
+    SelfLoop,
+    DirectReturn(zed_zir::FuncId),
+    IndirectReturn,
+    ControlFlow,
+}
+
+fn classify_tail_dispatch<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    kind: NodeKind,
+) -> TailDispatchKind {
+    fl.tail_loop
+        .as_ref()
+        .map_or(TailDispatchKind::ControlFlow, |tl| match kind {
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(_),
+            } if tl.plan.is_self_tail_apply(nid) => TailDispatchKind::SelfLoop,
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(target_fid),
+            } if tl.plan.is_direct_tail_apply(nid) => TailDispatchKind::DirectReturn(target_fid),
+            NodeKind::Apply {
+                target: ApplyTarget::Indirect,
+            } if tl.plan.is_indirect_tail_apply(nid) => TailDispatchKind::IndirectReturn,
+            _ => TailDispatchKind::ControlFlow,
+        })
+}
+
+/// Lowers one tail-position node (self-tail loop, direct `return_call`,
+/// indirect `return_call_indirect`, `Gamma`, or `ElseHandle`).
 pub(crate) fn lower_tail_node<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
@@ -222,28 +309,31 @@ pub(crate) fn lower_tail_node<M: Module>(
     let opt = fl.mctx.opt.node(nid);
 
     push_tail_cleanup(fl, &nops.post, exit_ops);
-    let is_self_apply = fl
-        .tail_loop
-        .as_ref()
-        .is_some_and(|tl| tl.plan.is_self_tail_apply(nid));
-    let outcome = if is_self_apply {
-        emit_self_tail_jump(fl, rid, nid, &nops.pre, &inputs)?
-    } else {
-        fl.rc_ledger
-            .before_node(fl.mctx.zir, fl.mctx.rc, rid, nid, true);
-        emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
-        emit_node_promotions(fl, nid);
-        if let NodeKind::Gamma { branches } = kind {
-            emit_gamma_outcome(fl, Some(nid), branches, &inputs, &outputs, opt, true)?
-        } else if let NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } = kind
-        {
-            emit_else_handle_outcome(fl, rid, body, arms, default_arm, &inputs, &outputs, true)?
-        } else {
-            RegionOutcome::TailJumped
+    let outcome = match classify_tail_dispatch(fl, nid, kind) {
+        TailDispatchKind::SelfLoop => emit_self_tail_jump(fl, rid, nid, &nops.pre, &inputs)?,
+        TailDispatchKind::DirectReturn(target_fid) => {
+            emit_direct_tail_call(fl, rid, nid, target_fid, &nops.pre, &inputs)?
+        }
+        TailDispatchKind::IndirectReturn => {
+            emit_indirect_tail_call(fl, rid, nid, &nops.pre, &inputs)?
+        }
+        TailDispatchKind::ControlFlow => {
+            fl.rc_ledger
+                .before_node(fl.mctx.zir, fl.mctx.rc, rid, nid, true);
+            emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
+            emit_node_promotions(fl, nid);
+            if let NodeKind::Gamma { branches } = kind {
+                emit_gamma_outcome(fl, Some(nid), branches, &inputs, &outputs, opt, true)?
+            } else if let NodeKind::ElseHandle {
+                body,
+                arms,
+                default_arm,
+            } = kind
+            {
+                emit_else_handle_outcome(fl, rid, body, arms, default_arm, &inputs, &outputs, true)?
+            } else {
+                RegionOutcome::TailJumped
+            }
         }
     };
     pop_tail_cleanup(fl);
@@ -251,7 +341,6 @@ pub(crate) fn lower_tail_node<M: Module>(
         fl.rc_ledger
             .after_node(fl.mctx.zir, fl.mctx.rc, rid, nid, true);
     }
-
     match outcome {
         RegionOutcome::TailJumped => Ok(RegionOutcome::TailJumped),
         RegionOutcome::Value(out_vals) => {
@@ -264,97 +353,6 @@ pub(crate) fn lower_tail_node<M: Module>(
             Ok(RegionOutcome::Value(Vec::new()))
         }
     }
-}
-
-fn emit_self_tail_jump<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    rid: RegionId,
-    nid: NodeId,
-    pre_ops: &[RcOp],
-    inputs: &[ValueId],
-) -> Result<RegionOutcome, CodegenError> {
-    emit_rc_ops(fl, rid, pre_ops, None);
-    emit_node_promotions(fl, nid);
-    emit_region_exit_promotions(fl, rid);
-    let next_args = fl.vals(inputs);
-    let (body_rid, header_blk, mut jump_reprs, borrowed_slots, mut cleanups) = {
-        let tl = crate::need(fl.tail_loop.as_ref(), "missing tail loop state")?;
-        let ops: Vec<RcOp> = tl
-            .cleanup_stack
-            .iter()
-            .rev()
-            .flat_map(|frame| frame.iter().copied())
-            .collect();
-        (
-            tl.body_rid,
-            tl.header_blk,
-            tl.param_reprs.clone(),
-            tl.borrowed_slots.clone(),
-            ops,
-        )
-    };
-
-    let mut jump_vals = next_args;
-    let mut forwarded = vec![false; borrowed_slots.len()];
-    for (slot_i, slot) in borrowed_slots.iter().enumerate() {
-        let arg_vid = inputs[slot.param_idx];
-        let next_owned = if !value_needs_rc(fl.mctx.zir, arg_vid) {
-            fl.builder.ins().iconst(types::I8, 0)
-        } else if arg_vid == slot.param_vid && find_drop_pos(&cleanups, arg_vid).is_none() {
-            forwarded[slot_i] = true;
-            slot.owned_flag
-        } else if let Some(drop_pos) = find_drop_pos(&cleanups, arg_vid) {
-            cleanups.remove(drop_pos);
-            fl.builder.ins().iconst(types::I8, 1)
-        } else {
-            let (wt, wp) = box_to_word(&mut fl.builder, jump_vals[slot.param_idx]);
-            let sym = fl.mctx.share.rc_inc_sym(fl.mctx.zir, &fl.mctx.rt, arg_vid);
-            let inc = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-            fl.builder.ins().call(inc, &[fl.ctx_val, wt, wp]);
-            fl.builder.ins().iconst(types::I8, 1)
-        };
-        jump_vals.push(SsaVal::Bool(next_owned));
-        jump_reprs.push(ValRepr::UnboxedBool);
-    }
-
-    emit_rc_ops(fl, rid, &cleanups, None);
-    for (slot_i, slot) in borrowed_slots.iter().enumerate() {
-        if !forwarded[slot_i] {
-            emit_conditional_drop(fl, slot.owned_flag, slot.param_vid);
-        }
-    }
-    let param_count = jump_reprs.len() - borrowed_slots.len();
-    emit_tail_jump_frame_and_fuel(fl, body_rid, param_count, &jump_vals, &borrowed_slots);
-    jump_with_results(&mut fl.builder, header_blk, &jump_vals, &jump_reprs);
-    Ok(RegionOutcome::TailJumped)
-}
-
-pub(crate) fn find_drop_pos(ops: &[RcOp], target: ValueId) -> Option<usize> {
-    ops.iter().position(
-        |&op| matches!(op, RcOp::Drop(v) | RcOp::DropResidual { agg: v, .. } if v == target),
-    )
-}
-
-fn emit_conditional_drop<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    owned_flag: Value,
-    pvid: ValueId,
-) {
-    let drop_blk = fl.builder.create_block();
-    let cont_blk = fl.builder.create_block();
-    fl.builder
-        .ins()
-        .brif(owned_flag, drop_blk, &[], cont_blk, &[]);
-    fl.builder.switch_to_block(drop_blk);
-    fl.builder.seal_block(drop_blk);
-    let val = fl.val(pvid);
-    let (wt, wp) = box_to_word(&mut fl.builder, val);
-    let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, pvid);
-    let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-    fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
-    fl.builder.ins().jump(cont_blk, &[]);
-    fl.builder.switch_to_block(cont_blk);
-    fl.builder.seal_block(cont_blk);
 }
 
 /// Lazily creates `merge_blk` on first normal branch completion and jumps to it.
@@ -391,13 +389,16 @@ pub(crate) fn finish_lazy_merge(
 
 /// Seals the function's tail-loop header block once all back-edges are emitted.
 pub(crate) fn seal_tail_loop_header<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>) {
-    if let Some(tl) = &fl.tail_loop {
-        fl.builder.seal_block(tl.header_blk);
+    if let Some(tl) = &fl.tail_loop
+        && let Some(blk) = tl.header_blk
+    {
+        fl.builder.seal_block(blk);
     }
 }
 
 /// Defines one top-level ZIR function, placing a zero-frame SSA loop header
-/// after any required stack-guard prologue when self-tail-calls are present.
+/// when self-tail-calls exist and lowering direct/indirect tail calls to
+/// Cranelift `return_call` / `return_call_indirect`.
 pub(crate) fn define_top_function<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
     meta: FuncMeta,
@@ -420,7 +421,15 @@ pub(crate) fn define_top_function<M: Module>(
         .iter()
         .map(|&r| mctx.opt.repr(r))
         .collect();
-    let tail_plan = analyze_func_tail_calls(mctx.zir, mctx.rc, mctx.opt, meta.zir_id, meta.body);
+    let tail_plan = analyze_func_tail_calls_with_plan(
+        mctx.zir,
+        mctx.rc,
+        mctx.opt,
+        &mctx.ext.tail_borrow,
+        Some(&mctx.ext.fuel_scc),
+        meta.zir_id,
+        meta.body,
+    );
     let tail_count = tail_plan.tail_call_count();
     mctx.tail_calls_lowered += tail_count;
     let (sig, fuel_worker) = top_func_signature(mctx, meta);

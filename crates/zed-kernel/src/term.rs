@@ -59,6 +59,8 @@ pub enum FoldPolicy {
     Compensated,
     /// Opt-in reordering; the reference evaluator folds deterministically in key order.
     Unordered,
+    /// Exact 34-limb superaccumulator rounded once to nearest-even (for `f64` addition).
+    Exact,
 }
 
 impl FoldPolicy {
@@ -70,6 +72,7 @@ impl FoldPolicy {
             Self::CanonicalTree => 1,
             Self::Compensated => 2,
             Self::Unordered => 3,
+            Self::Exact => 4,
         }
     }
 }

@@ -279,7 +279,7 @@ fn prim_pure_total_with_table(
         P::Pow | P::Shl | P::Shr | P::BytesMake | P::BytesGet | P::BytesSlice => false,
         P::ArrayGet | P::ArrayPop | P::ArraySet | P::ArraySlice => false,
         P::MapGet | P::MapInverse | P::RangeGet | P::RangeSlice => false,
-        P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary => false,
+        P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary | P::ParFold => false,
         P::PrefixScan | P::JoinDiff | P::JoinNWay => false,
         P::BoxAllocZeroed | P::WriteHoleSlot => false,
         P::StrFromCodepoint

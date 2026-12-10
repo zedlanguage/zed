@@ -240,6 +240,7 @@ pub(super) const fn is_fallible_kind(kind: NodeKind) -> bool {
                 | PrimOp::RangeGet
                 | PrimOp::MapInverse
                 | PrimOp::WriteHoleSlot
+                | PrimOp::ParFold
         ),
         _ => false,
     }

@@ -198,3 +198,57 @@ pub fn exit_reclaim_owned<C>(
     let finalizers_run = resources.release_all(ctx);
     reclaim_owned_after_finalizers(heap, retire_queue, finalizers_run, pure_roots, policy)
 }
+
+impl RtHeap {
+    /// Executes normal-exit reclamation over raw [`Word`] roots using this heap's
+    /// internal [`RetireQueue`] and the caller-supplied explicit-resource registry.
+    ///
+    /// Under [`ExitReclaimPolicy::FullTeardownVerify`], temporarily forces eager
+    /// zero-allocation intrusive teardown (`retire_quantum = 0`), flushes every
+    /// previously deferred node in `self.retire`, and fails closed with
+    /// [`ExitReclaimError::HeapLeak`] if any live object or byte remains.
+    /// Under [`ExitReclaimPolicy::ExitNoFreePure`], executes all registered explicit
+    /// resource finalizers in strict DAG postorder and skips walking pure heap roots
+    /// and `self.retire` in `O(1)` so the OS reclaims the address space.
+    ///
+    /// # Safety
+    /// Under [`ExitReclaimPolicy::FullTeardownVerify`], every heap-pointer [`Word`] in
+    /// `pure_roots` must point to a live [`crate::RcHeader`] allocated by `self` with
+    /// one owned reference count transferred to this call.
+    #[expect(
+        unsafe_code,
+        reason = "public unsafe-contract raw-Word exit reclamation over RtHeap internal RetireQueue"
+    )]
+    pub unsafe fn exit_reclaim_raw_roots<C>(
+        &mut self,
+        resources: &mut ResourceFinalizerRegistry<C>,
+        ctx: &mut C,
+        pure_roots: &[Word],
+        policy: ExitReclaimPolicy,
+    ) -> Result<ExitReclaimReport, ExitReclaimError> {
+        let mut rq = std::mem::take(&mut self.retire);
+        let saved_quantum = std::mem::replace(&mut self.retire_quantum, 0);
+        // SAFETY: Caller upholds the `exit_reclaim_raw` raw-Word ownership contract for `pure_roots`.
+        let res = unsafe { exit_reclaim_raw(self, &mut rq, resources, ctx, pure_roots, policy) };
+        self.retire = rq;
+        self.retire_quantum = saved_quantum;
+        res
+    }
+
+    /// Safe linear-handle counterpart to [`Self::exit_reclaim_raw_roots`] operating on
+    /// [`OwnedWord`] roots over this heap's internal [`RetireQueue`].
+    pub fn exit_reclaim_owned_roots<C>(
+        &mut self,
+        resources: &mut ResourceFinalizerRegistry<C>,
+        ctx: &mut C,
+        pure_roots: &mut Vec<OwnedWord>,
+        policy: ExitReclaimPolicy,
+    ) -> Result<ExitReclaimReport, ExitReclaimError> {
+        let mut rq = std::mem::take(&mut self.retire);
+        let saved_quantum = std::mem::replace(&mut self.retire_quantum, 0);
+        let res = exit_reclaim_owned(self, &mut rq, resources, ctx, pure_roots, policy);
+        self.retire = rq;
+        self.retire_quantum = saved_quantum;
+        res
+    }
+}

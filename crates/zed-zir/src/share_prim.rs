@@ -123,6 +123,7 @@ const fn prim_is_non_aliasing_scalar(op: PrimOp) -> bool {
             | PrimOp::RangeContains
             | PrimOp::RangeSlice
             | PrimOp::SeqRangeSummary
+            | PrimOp::ParFold
             | PrimOp::AtomTag
             | PrimOp::AtomIs(_)
             | PrimOp::IsAnyAtom

@@ -93,6 +93,7 @@ main() -> int = 0;\n",
                 proof_file: Some(dir.join("missing.proof")),
                 json: false,
                 dot_assign: false,
+                replay_only: false,
             },
         }))
         .is_err()
@@ -846,6 +847,7 @@ fn round2_regressions_interp_diags_dot_assign_proof_merge_json_id_and_bench_hook
             proof_file: None,
             json: false,
             dot_assign: true,
+            replay_only: true,
         },
     }))
     .unwrap();
@@ -880,6 +882,7 @@ fn round2_regressions_interp_diags_dot_assign_proof_merge_json_id_and_bench_hook
                 proof_file: None,
                 json: false,
                 dot_assign: false,
+                replay_only: false,
             },
         }))
         .is_err()

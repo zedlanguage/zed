@@ -6,12 +6,21 @@
 use thiserror::Error;
 use zed_hash::Hasher;
 
-use super::catalog::{LoweringPassId, LoweringPhase, pass_descriptor};
+use super::catalog::{LoweringPassId, LoweringPhase, cranelift_default_pipeline, pass_descriptor};
+use super::profiles::target_profile;
 use super::spec_policy::validate_speculation_policy;
 use super::targets::{
     LowerSupport, MAX_COLLECTION_LOG2, MIN_TAU_FORK_US, NumericCarrier, SchedulerModel, TargetKind,
     TargetProfile,
 };
+
+const CLIF_FAST_PASSES: [LoweringPassId; 5] = [
+    LoweringPassId::ClifPreopt,
+    LoweringPassId::ClifIsleSelect,
+    LoweringPassId::ClifRegalloc2Fastalloc,
+    LoweringPassId::ClifFrameSlotLower,
+    LoweringPassId::ClifAbiTailCall,
+];
 
 /// Fail-closed validation error returned when a lowering plan violates target,
 /// `@cryptosafe`, fork-quantum, phase-ordering, swizzle, or complexity-floor
@@ -322,6 +331,63 @@ pub fn validate_lowering_plan(
         plan_digest: *hasher.finish().as_bytes(),
         passes: out,
     })
+}
+
+/// Validates the host Cranelift lowering plan and counts values eligible for
+/// safe niche tag elimination (`classify_canonical_niche`) in one pass.
+#[must_use]
+pub fn analyze_host_strategy_and_niches(
+    module: &zed_zir::ZirModule,
+    enabled: bool,
+) -> ([u8; 32], usize) {
+    let digest =
+        validate_host_lowering_plan_zero_alloc(!module.cryptosafe_funcs.is_empty(), enabled);
+    if !enabled {
+        return (digest, 0);
+    }
+    let ctx = zed_zir::CanonicalNicheContext::default();
+    let count = module
+        .edge_facts
+        .iter()
+        .filter(|f| {
+            zed_zir::classify_canonical_niche(&f.ty, f.domain.as_ref(), ctx).tag_bits_eliminated
+        })
+        .count();
+    (digest, count)
+}
+
+/// Zero-allocation `O(1)` host Cranelift lowering-plan validator used by
+/// `proof_opts` to certify active lowering schedules (`OptLevel::Fast`/`Speed`
+/// and `@cryptosafe`) and produce the exact canonical `plan_digest` matching
+/// [`validate_lowering_plan`].
+#[must_use]
+pub fn validate_host_lowering_plan_zero_alloc(is_cryptosafe: bool, optimized: bool) -> [u8; 32] {
+    let target = if cfg!(target_arch = "aarch64") {
+        TargetKind::Arm64Neon
+    } else {
+        TargetKind::X86_64Avx2
+    };
+    let profile = target_profile(target);
+    let passes = if optimized {
+        cranelift_default_pipeline()
+    } else {
+        &CLIF_FAST_PASSES[..]
+    };
+    let _ = validate_carrier_on_target(&profile, NumericCarrier::I64);
+    let mut prev: Option<(LoweringPassId, LoweringPhase)> = None;
+    let mut hasher = Hasher::with_domain("zed.codegen.lowering_plan.v1");
+    hasher.write_u8(profile.kind.tag());
+    hasher.write_bool(is_cryptosafe);
+    for (index, &pass) in passes.iter().enumerate() {
+        if let Ok(phase) = validate_pass_on_target(&profile, prev, index, pass, is_cryptosafe) {
+            let desc = pass_descriptor(pass);
+            hasher.write_bytes(&[phase as u8, desc.backend.tag()]);
+            hasher.write_u32(pass.payload_u32());
+            hasher.write_str(desc.name);
+            prev = Some((pass, phase));
+        }
+    }
+    *hasher.finish().as_bytes()
 }
 
 /// Zero-allocation `O(1)` check verifying whether `carrier` is admissible on

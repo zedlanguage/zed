@@ -454,27 +454,19 @@ fn match_fold_branches(
     let (base_br, rec_br) = (brs[base_bi], brs[rec_bi]);
     let reg = &m.regions.as_slice()[body.index()];
     let acc_slot = 1 - list_slot;
-    let g_fwds = &m.node_inputs(gamma_node).unwrap_or(&[])[1..];
-    if g_fwds.len() != 2
-        || use_counts[reg.params[list_slot].index()] != 2
-        || use_counts[reg.params[acc_slot].index()] != 1
-    {
-        return None;
-    }
-    let lp = g_fwds.iter().position(|&v| v == reg.params[list_slot])?;
-    let ap = g_fwds.iter().position(|&v| v == reg.params[acc_slot])?;
     let (base_reg, rec_reg) = (
         &m.regions.as_slice()[base_br.index()],
         &m.regions.as_slice()[rec_br.index()],
     );
-    let xs_fwd = rec_reg.params[lp];
+    let (xs_fwd, base_acc_param, rec_acc_param) = super::emit_deforest::resolve_fold_gamma_params(
+        m, use_counts, reg, gamma_node, base_reg, rec_reg, list_slot,
+    )?;
     let &tail_call = topo_nodes(ctx.region_orders, rec_br).last()?;
     let (hd_node, hd_val, tl_node, tl_val) =
         extract_cons_unpack(m, ctx.region_orders, rec_br, xs_fwd, tail_call)?;
     let tc_ins = m.node_inputs(tail_call).unwrap_or(&[]);
     let ok = !region_has_self_call(m, fid, base_br)
         && base_reg.results.len() == 1
-        && use_counts[base_reg.params[lp].index()] == 0
         && matches!(
             m.nodes.as_slice()[tail_call.index()].kind,
             NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid
@@ -482,15 +474,14 @@ fn match_fold_branches(
         && m.node_outputs(tail_call) == Some(&[rec_reg.results[0]])
         && tc_ins.len() == 2
         && tc_ins[list_slot] == tl_val
-        && use_counts[xs_fwd.index()] == 2
         && use_counts[tl_val.index()] == 1;
     ok.then_some(FoldConsumerInfo {
         body,
         base_br,
         rec_br,
         acc_slot,
-        base_acc_param: base_reg.params[ap],
-        rec_acc_param: rec_reg.params[ap],
+        base_acc_param,
+        rec_acc_param,
         hd_node,
         hd_val,
         tl_node,

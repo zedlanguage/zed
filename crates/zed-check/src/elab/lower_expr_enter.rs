@@ -174,8 +174,7 @@ fn enter_op_or_coll_expr(
             Ok(())
         }
         Expr::Annotated { expr: inner, .. } => {
-            work.push(LowerStep::EnterExpr(inner));
-            Ok(())
+            crate::elab::reduce_par_lower::enter_zir_annotated(ctx, eid, inner, fact, span, work)
         }
         Expr::ParBool { op, operands } => crate::elab::lower_par_bool::enter_zir_par_bool(
             ctx,

@@ -1,11 +1,12 @@
 //! Canonical two-phase Value-Hole TRMC stage-fusion emitter for independent TCB
 //! replay of [`super::RecFuseKind::TrmcStageFuse`].
 
+use zed_ds::Id;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, NodeId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirModule,
-    ZirType,
+    ConstVal, EdgeFact, NodeId, ParamSpec, PrimOp, Region, RegionId, RegionKind, ValueId,
+    ZirModule, ZirType,
 };
 
 use super::emit::{VerifyCloneScratch, VerifyEmitter, clone_node_iterative, topo_nodes};
@@ -377,4 +378,86 @@ fn emit_trmc_phase2_list(
         sp,
     )
     .1[0]
+}
+
+/// Resolves the cons-cell list value inside `rec_br` for either explicitly
+/// forwarded (`g_fwds`) or lexically captured (`g_fwds.is_empty()`) `Gamma`s.
+pub(crate) fn resolve_cons_xs_param(
+    module: &ZirModule,
+    body: RegionId,
+    gamma_node: NodeId,
+    rec_br: RegionId,
+) -> Option<ValueId> {
+    let p0 = module.regions.as_slice()[body.index()].params[0];
+    let g_fwds = &module.node_inputs(gamma_node).unwrap_or(&[])[1..];
+    if g_fwds.is_empty() {
+        return Some(p0);
+    }
+    let lp = g_fwds.iter().position(|&v| v == p0)?;
+    module.regions.as_slice()[rec_br.index()]
+        .params
+        .get(lp)
+        .copied()
+}
+
+/// Resolves `(xs_fwd, base_extra_params, rec_extra_params, expected_tail_extras)`
+/// for a TRMC stage-2 `Gamma` supporting both forwarded and lexically captured branches.
+#[expect(
+    clippy::type_complexity,
+    reason = "returns cons scrutinee, base/rec extra parameter lists, and expected recursive tail args"
+)]
+pub(crate) fn resolve_trmc_stage2_gamma_params<'a>(
+    module: &ZirModule,
+    use_counts: &[u32],
+    body_reg: &'a Region,
+    gamma_node: NodeId,
+    base_reg: &'a Region,
+    rec_reg: &'a Region,
+) -> Option<(ValueId, Vec<ValueId>, Vec<ValueId>, &'a [ValueId])> {
+    let g_fwds = &module.node_inputs(gamma_node).unwrap_or(&[])[1..];
+    let xs_p = body_reg.params[0];
+    if g_fwds.is_empty() {
+        let ok = base_reg.params.is_empty()
+            && rec_reg.params.is_empty()
+            && use_counts[xs_p.index()] == 3;
+        return ok.then(|| {
+            (
+                xs_p,
+                body_reg.params[1..].to_vec(),
+                body_reg.params[1..].to_vec(),
+                &body_reg.params[1..],
+            )
+        });
+    }
+    let ok = g_fwds == body_reg.params.as_slice()
+        && use_counts[xs_p.index()] == 2
+        && body_reg.params[1..]
+            .iter()
+            .all(|&p| use_counts[p.index()] == 1)
+        && use_counts[base_reg.params[0].index()] == 0
+        && use_counts[rec_reg.params[0].index()] == 2;
+    ok.then(|| {
+        (
+            rec_reg.params[0],
+            base_reg.params[1..].to_vec(),
+            rec_reg.params[1..].to_vec(),
+            &rec_reg.params[1..],
+        )
+    })
+}
+
+/// Returns `true` when `stage1_func == stage2_func` with lexically captured extra params.
+pub(crate) fn has_self_stage_capture_conflict(
+    module: &ZirModule,
+    stage1_func: zed_zir::FuncId,
+    stage2_func: zed_zir::FuncId,
+    stage2: &super::precond::TrmcStage2Info,
+) -> bool {
+    stage1_func == stage2_func
+        && !stage2.base_extra_params.is_empty()
+        && module
+            .node_inputs(stage2.trmc.gamma_node)
+            .unwrap_or(&[])
+            .len()
+            == 1
 }

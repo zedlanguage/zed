@@ -21,6 +21,7 @@ use crate::proof_fold::{
     record_const_val, region_preorder, static_gamma_choice, try_fold_prim,
 };
 use crate::proof_taint::{analyze_taint_and_calls, compute_region_has_calls};
+use crate::strategy::analyze_host_strategy_and_niches;
 
 /// Scalar constant known statically during lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -62,6 +63,8 @@ pub struct OptStats {
     pub contified_lambdas: usize,
     /// Self-recursive tail calls lowered to zero-frame loop-header jumps (`R2-04`).
     pub tail_calls_lowered: usize,
+    /// Union/singleton values eligible for safe niche tag elimination (`R7-00`).
+    pub niche_unboxed: usize,
 }
 
 /// Per-node optimization decisions consumed by SSA lowering.
@@ -96,6 +99,8 @@ pub struct ModuleOptPlan {
     pub node_opts: DenseMap<NodeId, NodeOptInfo>,
     /// Summary counters verifying which optimizations fired.
     pub stats: OptStats,
+    /// Canonical BLAKE3 digest of the validated `zed_codegen::strategy` lowering plan (`R7-00`).
+    pub strategy_plan_digest: [u8; 32],
     /// Precomputed bottom-up flag per [`RegionId`] indicating whether any `Apply` exists.
     pub(crate) region_calls: Vec<bool>,
 }
@@ -177,11 +182,14 @@ pub fn analyze_module_opts(
             &mut stats,
         );
     }
+    let (strategy_plan_digest, niche_unboxed) = analyze_host_strategy_and_niches(module, enabled);
+    stats.niche_unboxed = niche_unboxed;
     ModuleOptPlan {
         enabled,
         val_reprs,
         node_opts,
         stats,
+        strategy_plan_digest,
         region_calls,
     }
 }
@@ -270,12 +278,9 @@ fn inc_use(use_counts: &mut [u32], vid: ValueId) {
 }
 
 fn select_val_repr(fact: Option<&EdgeFact>) -> ValRepr {
-    let Some(f) = fact else {
+    let Some(f) = fact.filter(|f| !f.needs_rc()) else {
         return ValRepr::BoxedWord;
     };
-    if f.needs_rc() {
-        return ValRepr::BoxedWord;
-    }
     match &f.ty {
         ZirType::Unit | ZirType::State(_) => ValRepr::UnboxedUnit,
         ZirType::Bool => ValRepr::UnboxedBool,
@@ -296,18 +301,15 @@ fn seed_value_facts(
     known_bounds: &mut DenseMap<ValueId, Option<(i128, i128)>>,
 ) {
     for (vid, _) in module.values.iter_enumerated() {
-        let mut c = None;
-        let mut b = None;
-        let tainted = forced_boxed.get(vid.index()).copied().unwrap_or(false);
-        if !tainted
-            && let Some(fact) = module.edge_fact(vid)
-            && fact.ty == ZirType::Int
-            && let Some(dom) = &fact.domain
+        let (mut c, mut b) = (None, None);
+        if !forced_boxed.get(vid.index()).copied().unwrap_or(false)
+            && let Some(dom) = module
+                .edge_fact(vid)
+                .filter(|f| f.ty == ZirType::Int)
+                .and_then(|f| f.domain.as_ref())
         {
             b = domain_i128_bounds(dom);
-            if let Some(k) = domain_singleton_i64(dom) {
-                c = Some(ConstScalar::Int(k));
-            }
+            c = domain_singleton_i64(dom).map(ConstScalar::Int);
         }
         known_consts.insert(vid, c);
         known_bounds.insert(vid, b);

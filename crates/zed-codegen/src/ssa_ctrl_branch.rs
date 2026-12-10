@@ -11,6 +11,7 @@ use zed_zir::{NodeId, OwnershipMode, ValueId, ValueOrigin};
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
 use crate::tail_lower::jump_to_lazy_merge;
+use crate::tail_lower::tail_return_indirect::{emit_conditional_clo_drop, emit_direct_word_drops};
 
 /// Reusable `O(1)` per-function SSA value binding table avoiding `Θ(F * V)` allocations.
 #[derive(Debug, Default)]
@@ -399,9 +400,27 @@ pub(crate) fn emit_drop_args<M: Module>(
     }
 }
 
+fn emit_lambda_fail_cleanup<M: Module>(
+    mctx: &mut LowerModuleCtx<'_, M>,
+    builder: &mut cranelift_frontend::FunctionBuilder<'_>,
+    ctx_val: Value,
+    clo: (Value, Value, Value, bool),
+    args: (&[(Value, Value)], bool),
+    leave_stack: bool,
+) {
+    emit_direct_word_drops(mctx, builder, ctx_val, args.0, args.1);
+    emit_conditional_clo_drop(mctx, builder, ctx_val, clo.0, clo.1, clo.2, clo.3);
+    if leave_stack {
+        let leave_fn = mctx
+            .clif
+            .declare_func_in_func(mctx.rt.stack_leave, builder.func);
+        builder.ins().call(leave_fn, &[ctx_val]);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "validates one unboxed closure argument tag/bounds and cleans up call args on failure"
+    reason = "validates one unboxed closure argument tag/bounds and cleans up direct args and owned closure on failure"
 )]
 pub(crate) fn emit_lambda_param_tag_guard<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
@@ -411,25 +430,24 @@ pub(crate) fn emit_lambda_param_tag_guard<M: Module>(
     needs_stack_guard: bool,
     use_atomic: bool,
     ctx_val: Value,
-    args_ptr: Value,
-    args_len: Value,
+    clo: (Value, Value, Value),
+    clo_atomic: bool,
+    arg_words: &[(Value, Value)],
     wt: Value,
     wp: Value,
 ) {
-    let want = builder.ins().iconst(types::I64, want_tag as i64);
-    let mut ok = builder.ins().icmp(IntCC::Equal, wt, want);
+    let mut ok = builder.ins().icmp_imm_s(IntCC::Equal, wt, want_tag as i64);
     if let Some((lo, hi)) = bounds {
-        let lo_v = builder.ins().iconst(types::I64, lo);
-        let hi_v = builder.ins().iconst(types::I64, hi);
         let ge = builder
             .ins()
-            .icmp(IntCC::SignedGreaterThanOrEqual, wp, lo_v);
-        let le = builder.ins().icmp(IntCC::SignedLessThanOrEqual, wp, hi_v);
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, wp, lo);
+        let le = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThanOrEqual, wp, hi);
         let in_range = builder.ins().band(ge, le);
         ok = builder.ins().band(ok, in_range);
     }
-    let ok_blk = builder.create_block();
-    let bad_blk = builder.create_block();
+    let (ok_blk, bad_blk) = (builder.create_block(), builder.create_block());
     builder.ins().brif(ok, ok_blk, &[], bad_blk, &[]);
 
     builder.switch_to_block(bad_blk);
@@ -439,10 +457,8 @@ pub(crate) fn emit_lambda_param_tag_guard<M: Module>(
         .declare_func_in_func(mctx.rt.user_atom_id, builder.func);
     let id_call = builder.ins().call(check_fn, &[ctx_val, wt, wp]);
     let atom_id = builder.inst_results(id_call)[0];
-    let neg1 = builder.ins().iconst(types::I64, -1);
-    let is_atom = builder.ins().icmp(IntCC::NotEqual, atom_id, neg1);
-    let atom_blk = builder.create_block();
-    let tm_blk = builder.create_block();
+    let is_atom = builder.ins().icmp_imm_s(IntCC::NotEqual, atom_id, -1);
+    let (atom_blk, tm_blk) = (builder.create_block(), builder.create_block());
     builder.ins().brif(is_atom, atom_blk, &[], tm_blk, &[]);
 
     builder.switch_to_block(atom_blk);
@@ -450,24 +466,24 @@ pub(crate) fn emit_lambda_param_tag_guard<M: Module>(
     let inc_sym = mctx.share.rc_inc_for_flag(&mctx.rt, use_atomic);
     let inc = mctx.clif.declare_func_in_func(inc_sym, builder.func);
     builder.ins().call(inc, &[ctx_val, wt, wp]);
-    emit_drop_args(
+    emit_lambda_fail_cleanup(
         mctx,
         builder,
         ctx_val,
-        args_ptr,
-        args_len,
+        (clo.0, clo.1, clo.2, clo_atomic),
+        (arg_words, use_atomic),
         needs_stack_guard,
     );
     builder.ins().return_(&[wt, wp]);
 
     builder.switch_to_block(tm_blk);
     builder.seal_block(tm_blk);
-    emit_drop_args(
+    emit_lambda_fail_cleanup(
         mctx,
         builder,
         ctx_val,
-        args_ptr,
-        args_len,
+        (clo.0, clo.1, clo.2, clo_atomic),
+        (arg_words, use_atomic),
         needs_stack_guard,
     );
     let et = builder.ins().iconst(types::I64, tag::ATOM as i64);

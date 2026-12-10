@@ -1,30 +1,26 @@
 //! Cohesive orchestration helpers for stack `FrameCallable` scopes and runtime
 //! `@fuel(n)` lowering inside [`crate::ssa_lower::LowerModuleCtx`] (`0` `unsafe`).
 
-use cranelift_codegen::ir::{Block, InstBuilder, SourceLoc, Value};
+use cranelift_codegen::ir::{Block, InstBuilder, MaybeRelSourceLoc, SourceLoc, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{FuncId as ClifFuncId, Module};
-use zed_ds::Id;
+use cranelift_module::{DataDescription, FuncId as ClifFuncId, Module};
 use zed_hash::FastHashMap;
-use zed_zir::{
-    ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, RegionId, RegionKind, ValueId,
-    ValueOrigin, ZirModule,
-};
+use zed_span::Span;
+use zed_zir::{FuncId, ModuleRcPlan, NodeId, RegionId, RegionKind, ValueId, ZirModule};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr};
-use crate::atom_table::AtomTable;
 use crate::closure_gen::emit_lambda_alloc;
 use crate::intrinsics::define_func_for_tier;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_ctrl_branch::emit_theta_cond_branch;
 use crate::ssa_entry::{
-    FuncMeta, emit_stack_guard_prologue, finish_top_func_body, func_specialized_sig,
+    FuncDebugInfo, FuncMeta, PrologueGuardMask, emit_stack_guard_prologue, finish_top_func_body,
 };
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
 use crate::ssa_lower_frame::{
     FrameLowerIndex, FuncFrameSlots, declare_fueled_rest_workers, drop_frame_scope_slots,
-    emit_frame_callable_alloc, push_child_regions,
+    emit_frame_callable_alloc,
 };
 use crate::ssa_lower_fuel::{
     ActiveFuelCtx, FuelLimits, FuelSccPlan, declare_fueled_workers, define_fuel_trampoline_sig,
@@ -33,9 +29,11 @@ use crate::ssa_lower_fuel::{
 };
 use crate::ssa_restitute::compute_call_restitute_mask;
 use crate::tail_call::FuncTailPlan;
+use crate::tail_call::tail_borrow::TailBorrowPlan;
+use crate::tail_lower::tail_return_call::func_tail_sig;
 use crate::tail_lower::{BorrowedLoopSlot, append_merge_params, enter_tail_loop_header};
 
-/// Combined per-module `FrameCallable` and `@fuel(n)` lowering state.
+/// Combined per-module `FrameCallable`, `@fuel(n)`, and tail-borrow lowering state.
 #[derive(Default)]
 pub(crate) struct LowerExtState {
     pub(crate) frame_index: FrameLowerIndex,
@@ -46,24 +44,25 @@ pub(crate) struct LowerExtState {
     pub(crate) fueled_rest_workers: FastHashMap<FuncId, ClifFuncId>,
     pub(crate) active_fuel: Option<ActiveFuelCtx>,
     pub(crate) active_func_id: Option<FuncId>,
+    pub(crate) tail_borrow: TailBorrowPlan,
 }
 
 impl LowerExtState {
     pub(crate) fn build<M: Module>(
         zir: &ZirModule,
-        _rc: &ModuleRcPlan,
+        rc: &ModuleRcPlan,
         opt: &ModuleOptPlan,
         rest_funcs: &FastHashMap<FuncId, ClifFuncId>,
         fuel_limits: Option<&FuelLimits>,
-        _atoms: AtomTable,
         clif: &mut M,
     ) -> Result<Self, CodegenError> {
+        let tail_borrow = TailBorrowPlan::build(zir, rc);
         let fuel_scc = FuelSccPlan::build(zir, &fuel_limits.cloned().unwrap_or_default());
         let fuel_limits = fuel_scc.effective.clone();
         Ok(Self {
-            frame_index: FrameLowerIndex::build(zir),
+            frame_index: FrameLowerIndex::build(zir, rc, opt, &fuel_scc, &tail_borrow),
             active_frame_slots: FuncFrameSlots::default(),
-            fueled_workers: declare_fueled_workers(zir, opt, &fuel_limits, clif)?,
+            fueled_workers: declare_fueled_workers(zir, opt, &fuel_limits, &tail_borrow, clif)?,
             fueled_rest_workers: declare_fueled_rest_workers(
                 zir,
                 opt,
@@ -75,6 +74,7 @@ impl LowerExtState {
             fuel_scc,
             active_fuel: None,
             active_func_id: None,
+            tail_borrow,
         })
     }
 
@@ -198,6 +198,9 @@ pub(crate) fn emit_direct_call_or_fueled<M: Module>(
             return emit_fueled_self_apply(fl, nid, rest_worker_id, Some(fid), call_args);
         }
         if let Some(&worker_id) = fl.mctx.ext.fueled_workers.get(&fid) {
+            if fl.mctx.ext.tail_borrow.has_mask(fid) {
+                call_args.push(fl.builder.ins().iconst(types::I64, 0));
+            }
             return emit_fueled_self_apply(fl, nid, worker_id, None, call_args);
         }
     }
@@ -207,6 +210,9 @@ pub(crate) fn emit_direct_call_or_fueled<M: Module>(
         call_args.push(mask_val);
         (rest_id, true)
     } else {
+        if fl.mctx.ext.tail_borrow.has_mask(fid) {
+            call_args.push(fl.builder.ins().iconst(types::I64, 0));
+        }
         (fmeta.clif_id, false)
     };
     let callee_ref = fl
@@ -253,9 +259,23 @@ pub(crate) fn top_func_signature<M: Module>(
 ) -> (cranelift_codegen::ir::Signature, Option<ClifFuncId>) {
     let worker = mctx.ext.fueled_workers.get(&meta.zir_id).copied();
     let sig = if worker.is_some() {
-        fueled_worker_sig(mctx.zir, mctx.opt, mctx.clif, meta.body)
+        fueled_worker_sig(
+            mctx.zir,
+            mctx.opt,
+            mctx.clif,
+            meta.zir_id,
+            meta.body,
+            &mctx.ext.tail_borrow,
+        )
     } else {
-        func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body)
+        func_tail_sig(
+            mctx.zir,
+            mctx.opt,
+            mctx.clif,
+            meta.zir_id,
+            meta.body,
+            &mctx.ext.tail_borrow,
+        )
     };
     (sig, worker)
 }
@@ -277,6 +297,28 @@ pub(crate) fn init_top_func_ext<M: Module>(
         fuel_shadow_mask: 0,
     });
     mctx.ext.prepare_root(mctx.zir, meta.body, builder);
+}
+
+fn unpack_top_params<M: Module>(
+    mctx: &mut LowerModuleCtx<'_, M>,
+    fid: FuncId,
+    param_vids: &[ValueId],
+    raw_params: &[Value],
+) -> Result<(crate::ssa_lower::FuncValMap, Option<Value>, usize), CodegenError> {
+    let mut val_map = mctx.take_val_map();
+    let mut pos = 1usize;
+    for &pvid in param_vids {
+        val_map.insert(
+            pvid,
+            SsaVal::from_slice(mctx.opt.repr(pvid), raw_params, &mut pos)?,
+        );
+    }
+    let tail_borrow_mask = mctx.ext.tail_borrow.has_mask(fid).then(|| {
+        let m = raw_params[pos];
+        pos += 1;
+        m
+    });
+    Ok((val_map, tail_borrow_mask, pos))
 }
 
 #[expect(
@@ -304,14 +346,8 @@ pub(crate) fn build_top_func_ir<M: Module>(
     builder.seal_block(entry);
     let raw_params = builder.block_params(entry).to_vec();
     let ctx_val = raw_params[0];
-    let mut val_map = mctx.take_val_map();
-    let mut pos = 1usize;
-    for &pvid in param_vids {
-        val_map.insert(
-            pvid,
-            SsaVal::from_slice(mctx.opt.repr(pvid), &raw_params, &mut pos)?,
-        );
-    }
+    let (mut val_map, tail_borrow_mask, pos) =
+        unpack_top_params(mctx, meta.zir_id, param_vids, &raw_params)?;
     init_top_func_ext(
         mctx,
         meta,
@@ -322,6 +358,9 @@ pub(crate) fn build_top_func_ir<M: Module>(
         &mut builder,
     );
     if needs_stack_guard {
+        let guard_mask = tail_borrow_mask.map_or(PrologueGuardMask::None, |m| {
+            PrologueGuardMask::TailBorrow(meta.zir_id, m)
+        });
         emit_stack_guard_prologue(
             mctx,
             &mut builder,
@@ -329,9 +368,10 @@ pub(crate) fn build_top_func_ir<M: Module>(
             meta.body,
             param_vids,
             &val_map,
-            None,
+            guard_mask,
         );
     }
+    let borrowed_meta = mctx.ext.tail_borrow.borrowed_of(meta.zir_id).to_vec();
     let tail_loop = enter_tail_loop_header(
         &mut builder,
         mctx.opt,
@@ -339,6 +379,9 @@ pub(crate) fn build_top_func_ir<M: Module>(
         param_vids,
         &mut val_map,
         tail_plan,
+        &borrowed_meta,
+        tail_borrow_mask,
+        needs_stack_guard,
     )?;
     mctx.ext
         .active_frame_slots
@@ -370,7 +413,14 @@ pub(crate) fn finish_top_func_define<M: Module>(
         let limit = mctx.ext.fuel_limits.limit_of(meta.zir_id).unwrap_or(0);
         define_func_for_tier(mctx.clif, mctx.zir, meta.zir_id, worker_id, ctx)?;
         mctx.clif.clear_context(ctx);
-        let sig = func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body);
+        let sig = func_tail_sig(
+            mctx.zir,
+            mctx.opt,
+            mctx.clif,
+            meta.zir_id,
+            meta.body,
+            &mctx.ext.tail_borrow,
+        );
         define_fuel_trampoline_sig(
             mctx,
             meta,
@@ -386,115 +436,62 @@ pub(crate) fn finish_top_func_define<M: Module>(
     }
 }
 
-/// Disables stack `FrameCallable` lowering for any `Lambda` inside function `fid`
-/// that can flow into a self-recursive `Apply::Direct(fid)` argument (`O(V + E)`).
-pub(crate) fn disable_self_tail_arg_lambdas(zir: &ZirModule, is_frame: &mut [bool]) {
-    if !is_frame.iter().any(|&b| b) {
-        return;
-    }
-    let (mut reg_work, mut child_buf, mut val_work) = (Vec::new(), Vec::new(), Vec::new());
-    let mut parent_node: FastHashMap<RegionId, NodeId> = FastHashMap::default();
-    let (mut visited_gen, mut gen_stamp) = (vec![0u32; zir.values.len()], 0u32);
-    for (fid, fdef) in zir.funcs.iter_enumerated() {
-        parent_node.clear();
-        val_work.clear();
-        reg_work.push(fdef.body);
-        while let Some(rid) = reg_work.pop() {
-            if let Some(reg) = zir.regions.get(rid) {
-                for &nid in &reg.nodes {
-                    if let Some(node) = zir.nodes.get(nid) {
-                        if node.kind
-                            == (NodeKind::Apply {
-                                target: ApplyTarget::Direct(fid),
-                            })
-                        {
-                            val_work.extend_from_slice(zir.node_inputs(nid).unwrap_or(&[]));
-                        }
-                        child_buf.clear();
-                        push_child_regions(zir, node.kind, &mut child_buf);
-                        for &child in &child_buf {
-                            parent_node.insert(child, nid);
-                            reg_work.push(child);
-                        }
-                    }
-                }
-            }
-        }
-        if !val_work.is_empty() {
-            gen_stamp = gen_stamp.wrapping_add(1);
-            mark_reaching_lambdas(
-                zir,
-                &parent_node,
-                &mut val_work,
-                &mut child_buf,
-                &mut visited_gen,
-                gen_stamp,
-                is_frame,
-            );
-        }
+pub(crate) fn resolve_mach_srcloc(loc: MaybeRelSourceLoc, base: SourceLoc) -> SourceLoc {
+    if loc.is_abs() {
+        loc.as_abs()
+    } else {
+        loc.relocate(base)
     }
 }
 
-fn mark_reaching_lambdas(
-    zir: &ZirModule,
-    parent_node: &FastHashMap<RegionId, NodeId>,
-    val_work: &mut Vec<ValueId>,
-    child_buf: &mut Vec<RegionId>,
-    visited_gen: &mut [u32],
-    gen_stamp: u32,
-    is_frame: &mut [bool],
-) {
-    while let Some(vid) = val_work.pop() {
-        let Some(seen) = visited_gen
-            .get_mut(vid.index())
-            .filter(|s| **s != gen_stamp)
-        else {
-            continue;
-        };
-        *seen = gen_stamp;
-        let Some(vd) = zir.values.get(vid) else {
-            continue;
-        };
-        match vd.origin {
-            ValueOrigin::NodeOutput { node, .. } => {
-                let Some(nd) = zir.nodes.get(node) else {
-                    continue;
-                };
-                if matches!(nd.kind, NodeKind::Lambda { .. }) {
-                    if let Some(slot) = is_frame.get_mut(node.index()) {
-                        *slot = false;
-                    }
-                    continue;
-                }
-                val_work.extend_from_slice(zir.node_inputs(node).unwrap_or(&[]));
-                if let NodeKind::LoadParam { index } = nd.kind
-                    && let Some(&pv) = zir
-                        .regions
-                        .get(nd.region)
-                        .and_then(|r| r.params.get(index as usize))
-                {
-                    val_work.push(pv);
-                }
-                child_buf.clear();
-                push_child_regions(zir, nd.kind, child_buf);
-                for &child in child_buf.iter() {
-                    if let Some(creg) = zir.regions.get(child) {
-                        val_work.extend_from_slice(&creg.results);
-                    }
-                }
-            }
-            ValueOrigin::RegionParam { region, .. } => {
-                if let Some(&pnode) = parent_node.get(&region) {
-                    val_work.extend_from_slice(zir.node_inputs(pnode).unwrap_or(&[]));
-                    if matches!(
-                        zir.nodes.get(pnode).map(|n| n.kind),
-                        Some(NodeKind::Theta { .. })
-                    ) && let Some(treg) = zir.regions.get(region)
-                    {
-                        val_work.extend_from_slice(&treg.results);
-                    }
-                }
-            }
+pub(crate) fn extract_compiled_debug(
+    clif_id: ClifFuncId,
+    name: String,
+    span: Span,
+    span_table: &[Span],
+    ctx: &cranelift_codegen::Context,
+) -> Option<FuncDebugInfo> {
+    let code = ctx.compiled_code()?;
+    let code_size = code.buffer.data().len() as u32;
+    let base = ctx.func.params.base_srcloc();
+    let mut line_locs = Vec::new();
+    for msl in code.buffer.get_srclocs_sorted() {
+        let sl = resolve_mach_srcloc(msl.loc, base);
+        if let Some(&sp) = span_table.get(sl.bits() as usize)
+            && !sp.is_synthetic()
+        {
+            line_locs.push((msl.start, sp));
         }
     }
+    Some(FuncDebugInfo {
+        clif_id,
+        name,
+        span,
+        code_size,
+        line_locs,
+    })
+}
+
+pub(crate) fn intern_blob_in_func<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    bytes: &[u8],
+) -> Result<(Value, Value), CodegenError> {
+    if bytes.is_empty() {
+        let z = fl.builder.ins().iconst(types::I64, 0);
+        return Ok((z, z));
+    }
+    if fl.mctx.atoms_data.is_some() {
+        let did = fl.mctx.clif.declare_anonymous_data(false, false)?;
+        let mut desc = DataDescription::new();
+        desc.define(bytes.to_vec().into_boxed_slice());
+        fl.mctx.clif.define_data(did, &desc)?;
+        let gv = fl.mctx.clif.declare_data_in_func(did, fl.builder.func);
+        let pv = fl.builder.ins().symbol_value(types::I64, gv);
+        let lv = fl.builder.ins().iconst(types::I64, bytes.len() as i64);
+        return Ok((pv, lv));
+    }
+    let (ptr, len) = fl.mctx.blobs.intern_bytes(bytes);
+    let pv = fl.builder.ins().iconst(types::I64, ptr);
+    let lv = fl.builder.ins().iconst(types::I64, len);
+    Ok((pv, lv))
 }

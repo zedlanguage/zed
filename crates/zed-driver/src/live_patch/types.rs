@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 use thiserror::Error;
 use zed_hash::Digest;
 use zed_rt::{MemoryPortHost, PortCaps, RecordingHost, RtPortHost};
+use zed_stage::rt_compile::InputTaint;
+
+use crate::live_eval::{EvalCap, LivePatchCap as EvalLivePatchCap};
 
 pub use crate::live_patch::digest::{
     compute_body_alpha_hash, compute_code_page_digest, compute_sig_hash, compute_word_digest,
@@ -45,6 +48,10 @@ pub struct LivePatchCap {
     pub granted_caps: PortCaps,
     /// Whether this capability authorizes splicing/mutating live function slots.
     pub allow_splice: bool,
+    /// Whether this capability authorizes compiling/splicing `#secret` / `@cryptosafe` code.
+    pub allow_secret_access: bool,
+    /// Security taint classification inherited by code compiled/patched under this token.
+    pub source_taint: InputTaint,
 }
 
 impl LivePatchCap {
@@ -54,7 +61,51 @@ impl LivePatchCap {
         Self {
             granted_caps,
             allow_splice,
+            allow_secret_access: false,
+            source_taint: InputTaint::Clean,
         }
+    }
+
+    /// Configures whether `#secret` / `@cryptosafe` functions may be compiled and spliced.
+    #[must_use]
+    pub const fn with_secret_access(mut self, allow: bool) -> Self {
+        self.allow_secret_access = allow;
+        self
+    }
+
+    /// Sets the security taint classification inherited by code patched under this token.
+    #[must_use]
+    pub const fn with_source_taint(mut self, taint: InputTaint) -> Self {
+        self.source_taint = taint;
+        self
+    }
+
+    /// Projects this capability into the corresponding [`crate::live_eval::LivePatchCap`]
+    /// governing W^X `LiveCodeTable` compilation, verification, and splicing.
+    #[must_use]
+    pub fn to_eval_patch_cap(&self) -> EvalLivePatchCap {
+        let mut eval_cap = EvalCap::pure(1, "live_patch")
+            .with_secret_access(self.allow_secret_access)
+            .with_source_taint(self.source_taint);
+        if self.granted_caps.stdin {
+            eval_cap = eval_cap.with_port("stdin");
+        }
+        if self.granted_caps.stdout {
+            eval_cap = eval_cap.with_port("stdout");
+        }
+        if self.granted_caps.stderr {
+            eval_cap = eval_cap.with_port("stderr");
+        }
+        if self.granted_caps.clock {
+            eval_cap = eval_cap.with_port("clock");
+        }
+        if self.granted_caps.log {
+            eval_cap = eval_cap.with_port("log");
+        }
+        EvalLivePatchCap::new(1, "live_patch")
+            .with_eval_cap(eval_cap)
+            .with_native_codegen(self.allow_splice)
+            .with_table_mutation(self.allow_splice)
     }
 
     /// Returns `true` iff `required` port capabilities are contained in `self`.
@@ -225,6 +276,9 @@ pub enum LivePatchError {
         /// Detailed mismatch description.
         reason: String,
     },
+    /// Native W^X compilation or execution failed in `live_eval::LiveCodeTable`.
+    #[error("native W^X execution error: {0}")]
+    NativeExecution(String),
 }
 
 /// Structured post-patch telemetry and conservation proof (`design/05-08 §4.4`).

@@ -59,6 +59,7 @@ mod prim_str;
 mod prim_str_ext;
 mod pseq;
 pub mod reduce;
+mod reduce_exact;
 mod remap_prims;
 mod scan_prims;
 mod seq_prims;
@@ -96,6 +97,7 @@ pub use crate::prim_cast::eval_prim_cast;
 pub use crate::prim_str::eval_prim_str;
 pub use crate::prim_str_ext::eval_prim_str_ext;
 pub use crate::reduce::{CanonicalTreeFold, CompensatedSum, fold_values_prim};
+pub use crate::reduce_exact::ExactSum;
 pub use crate::term::{
     ClassesMode, DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, KernelDagChunk, MatchArm,
     ParBoolOp, ParForkJoinMode, Pattern, PortOp, Prim, ReindexWitness, Term, TermArena, TermId,

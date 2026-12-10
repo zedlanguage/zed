@@ -24,6 +24,7 @@ use crate::ssa_coll::{
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
+use crate::ssa_par_fold::try_emit_par_fold;
 use crate::ssa_restitute::has_dismantle_take;
 use crate::str_ops::try_emit_str_prim;
 
@@ -74,7 +75,7 @@ pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
         P::StrFromCodepoint | P::StrCharAt | P::StrSlice | P::StrByteAt | P::StrLen => None,
         P::StrByteLen | P::StrBytes | P::StrFromBytes | P::StrCodepoints | P::StrSplit => None,
         P::StrLower | P::StrUpper | P::StrTrim | P::CastToInt | P::CastToF64 => None,
-        P::CastToF32 | P::CastToStr | P::CastF32ToStr | P::CodecApply => None,
+        P::CastToF32 | P::CastToStr | P::CastF32ToStr | P::CodecApply | P::ParFold => None,
     };
     code.ok_or_else(|| {
         CodegenError::Backend(format!(
@@ -217,6 +218,7 @@ pub fn emit_prim<M: Module>(
         _ => match try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)?
             .or_else(|| try_emit_r3_join_prim(fl, nid, op, inputs, out_repr))
             .or_else(|| try_emit_str_prim(fl, op, inputs, out_repr))
+            .or_else(|| try_emit_par_fold(fl, op, inputs, out_repr))
         {
             Some(res) => res,
             None => emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?,
@@ -454,26 +456,25 @@ fn try_fast_f64_binop<M: Module>(
     a: Value,
     b: Value,
 ) -> Option<SsaVal> {
-    let arith = match op {
-        PrimOp::Add => Some(fl.builder.ins().fadd(a, b)),
-        PrimOp::Sub => Some(fl.builder.ins().fsub(a, b)),
-        PrimOp::Mul => Some(fl.builder.ins().fmul(a, b)),
-        PrimOp::Div => Some(fl.builder.ins().fdiv(a, b)),
-        _ => None,
+    let raw = match op {
+        PrimOp::Add => fl.builder.ins().fadd(a, b),
+        PrimOp::Sub => fl.builder.ins().fsub(a, b),
+        PrimOp::Mul => fl.builder.ins().fmul(a, b),
+        PrimOp::Div => fl.builder.ins().fdiv(a, b),
+        _ => {
+            let cc = match op {
+                PrimOp::Eq => FloatCC::Equal,
+                PrimOp::Ne => FloatCC::NotEqual,
+                PrimOp::Lt => FloatCC::LessThan,
+                PrimOp::Le => FloatCC::LessThanOrEqual,
+                PrimOp::Gt => FloatCC::GreaterThan,
+                PrimOp::Ge => FloatCC::GreaterThanOrEqual,
+                _ => return None,
+            };
+            return Some(SsaVal::Bool(fl.builder.ins().fcmp(cc, a, b)));
+        }
     };
-    if let Some(raw) = arith {
-        return Some(SsaVal::F64(canonicalize_f64_ssa(&mut fl.builder, raw)));
-    }
-    let cc = match op {
-        PrimOp::Eq => FloatCC::Equal,
-        PrimOp::Ne => FloatCC::NotEqual,
-        PrimOp::Lt => FloatCC::LessThan,
-        PrimOp::Le => FloatCC::LessThanOrEqual,
-        PrimOp::Gt => FloatCC::GreaterThan,
-        PrimOp::Ge => FloatCC::GreaterThanOrEqual,
-        _ => return None,
-    };
-    Some(SsaVal::Bool(fl.builder.ins().fcmp(cc, a, b)))
+    Some(SsaVal::F64(canonicalize_f64_ssa(&mut fl.builder, raw)))
 }
 
 fn try_fast_bool_binop<M: Module>(

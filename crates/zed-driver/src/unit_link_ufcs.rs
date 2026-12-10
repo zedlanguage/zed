@@ -8,7 +8,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{
     DefId, DefKind, EMBEDDED_PRELUDE_EXPORT_NAMES, EMBEDDED_PRELUDE_STRUCT_NAMES, OverloadSetId,
-    Resolution, ResolvedWorkspace, UnitId, Visibility, load_embedded_prelude,
+    Resolution, ResolvedWorkspace, UnitId, Visibility, is_embedded_prelude_unary_func,
 };
 use zed_span::FileId;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId};
@@ -160,21 +160,10 @@ pub(crate) fn collect_unary_mangled_defs(
             .get(id)
             .filter(|i| matches!(i.kind, DefKind::Prelude { is_func: true }))
     };
-    if mangled.keys().any(|&id| is_prel(id).is_some()) {
-        let mut pi = Interner::new();
-        let loaded = load_embedded_prelude(&mut pi, 0);
-        let mut prelude_unary = FastHashSet::default();
-        for u in &loaded.units {
-            for &id in &u.parsed.top_decls {
-                if let Some((_, sym)) = unary_callable_decl(&u.parsed.arena, id, true) {
-                    prelude_unary.insert(pi.resolve_or_empty(sym).to_owned());
-                }
-            }
-        }
-        unary.extend(mangled.keys().copied().filter(|&id| {
-            is_prel(id).is_some_and(|i| prelude_unary.contains(interner.resolve_or_empty(i.name)))
-        }));
-    }
+    unary.extend(mangled.keys().copied().filter(|&id| {
+        is_prel(id)
+            .is_some_and(|i| is_embedded_prelude_unary_func(interner.resolve_or_empty(i.name)))
+    }));
     unary
 }
 

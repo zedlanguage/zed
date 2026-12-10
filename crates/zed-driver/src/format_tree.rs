@@ -12,7 +12,14 @@ use zed_span::{FileId, SourceMap};
 use zed_syntax::{CanonicalFormatError, format_source_canonical, verify_formatted_ast_equality};
 
 use crate::diag_bridge::{DiagFormat, render_diagnostics, syntax_errors_to_docs};
-use crate::pipeline::FormatOutput;
+/// Result of canonical source formatting via [`crate::format_source`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatOutput {
+    /// Canonically formatted Zed source text.
+    pub formatted: String,
+    /// `true` iff `formatted != original`.
+    pub changed: bool,
+}
 use crate::{DriverError, atomic_write_file, io_err};
 
 /// Per-file outcome produced by [`format_path`] and [`format_path_with`].

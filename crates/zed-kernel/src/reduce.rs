@@ -9,6 +9,7 @@ use zed_num::{CanonF64, Int};
 
 use crate::error::{BuiltinAtoms, KernelError};
 use crate::prim::{CarrierKind, eval_prim_scalar, validate_prim_carrier};
+use crate::reduce_exact::ExactSum;
 use crate::term::{FoldPolicy, Prim};
 use crate::value::{Value, merge_failure_atoms};
 
@@ -160,7 +161,7 @@ pub fn fold_values_prim(
     if !is_associative_fold_prim(prim) {
         return Err(KernelError::TypeMismatch { prim });
     }
-    if matches!(policy, FoldPolicy::Compensated) && prim != Prim::Add {
+    if matches!(policy, FoldPolicy::Compensated | FoldPolicy::Exact) && prim != Prim::Add {
         return Err(KernelError::TypeMismatch { prim });
     }
     let mut found_atoms = Vec::new();
@@ -170,7 +171,9 @@ pub fn fold_values_prim(
             found_atoms.push(id_val.clone());
         } else {
             let id_kind = validate_prim_carrier(prim, id_val)?;
-            if matches!(policy, FoldPolicy::Compensated) && id_kind != CarrierKind::F64 {
+            if matches!(policy, FoldPolicy::Compensated | FoldPolicy::Exact)
+                && id_kind != CarrierKind::F64
+            {
                 return Err(KernelError::TypeMismatch { prim });
             }
             expected_kind = Some(id_kind);
@@ -197,7 +200,7 @@ pub fn fold_values_prim(
     let mut iter = values.into_iter();
     let Some(first) = iter.next() else {
         return Ok(identity.unwrap_or_else(|| {
-            if matches!(policy, FoldPolicy::Compensated) {
+            if matches!(policy, FoldPolicy::Compensated | FoldPolicy::Exact) {
                 Value::F64(CanonF64::new(-0.0))
             } else {
                 default_empty_identity(prim, atoms)
@@ -208,7 +211,7 @@ pub fn fold_values_prim(
     if matches!(expected_kind, Some(CarrierKind::F64)) {
         return fold_f64_values(prim, std::iter::once(first).chain(iter), policy, atoms);
     }
-    if matches!(policy, FoldPolicy::Compensated) {
+    if matches!(policy, FoldPolicy::Compensated | FoldPolicy::Exact) {
         return Err(KernelError::TypeMismatch { prim });
     }
     if prim == Prim::Concat && matches!(expected_kind, Some(CarrierKind::Str)) {
@@ -269,6 +272,15 @@ fn fold_f64_values(
             .finish()
             .map(Value::F64)
             .ok_or(KernelError::TypeMismatch { prim });
+    }
+    if matches!(policy, FoldPolicy::Exact) {
+        let mut exact = ExactSum::new();
+        for val in values {
+            if let Value::F64(x) = val {
+                exact.push(x.get());
+            }
+        }
+        return Ok(Value::F64(exact.finish()));
     }
     fold_canonical_tree(prim, values, atoms)
 }

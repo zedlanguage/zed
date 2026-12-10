@@ -26,8 +26,10 @@ pub mod abi_collections;
 pub mod abi_fuel;
 pub mod abi_maps;
 pub mod abi_objects;
+pub mod abi_par_fold;
 pub mod abi_ports;
 pub mod abi_str;
+pub mod abi_tls;
 pub mod bytes;
 pub mod cancel_group;
 pub mod cancel_group_abi;
@@ -103,6 +105,8 @@ mod pam_split;
 mod pam_types;
 pub mod par_fold;
 mod par_fold_f64;
+pub mod par_fold_rt;
+mod par_fold_rt_ops;
 mod par_fold_scan;
 mod par_fold_seq;
 pub mod patch;
@@ -163,6 +167,8 @@ pub mod store;
 mod store_handshake;
 mod store_schema;
 mod store_txn;
+pub mod tls_chain;
+pub mod tls_tcp;
 pub mod vfs;
 pub mod wavefront;
 mod wavefront_grid;
@@ -284,6 +290,10 @@ pub use par_fold::{
     par_scan_canonical_with_total, try_par_fold_canonical_tree, try_par_fold_map,
     try_par_fold_map_ctx, try_par_fold_seq_canonical, try_par_scan_canonical,
 };
+pub use par_fold_rt::{
+    PAR_FOLD_FLAG_EMPTY_ATOM, PAR_FOLD_MIN_PARALLEL_ELEMS, PAR_FOLD_WORKERS_ENV, par_fold_carrier,
+    par_fold_op, par_fold_policy, resolve_par_fold_workers,
+};
 pub use patch::{
     DeferredEdit, EditOp, EditRank, FoldSlot, FunctionOverrideSlot, FunctionPatchOverlay,
     HeapEditOp, HeapIndexEdit, HeapKeyedEdit, HeapOriginSeq, HeapSeqSpliceEdit, HeapSpliceKey,
@@ -331,6 +341,22 @@ pub use store::{
     CatalogHandshakeReport, Store, StoreAccessMode, StoreColType, StoreColumn, StoreError,
     StoreKind, StoreRow, StoreSchema, StoreTxn, StoreValue, TxnLifecycleState, TxnWrite,
     UnconsumedTxnViolation, verify_catalog_handshake,
+};
+pub use tls_chain::{
+    BasicConstraints, KeyUsage, MAX_CERT_DER_BYTES, MAX_CHAIN_LEN, MAX_RSA_MODULUS_BYTES,
+    MIN_RSA_MODULUS_BYTES, RsaPrivateKey, RsaPublicKey, TlsChainError, TrustStore, VerifiedChain,
+    X509BuildParams, X509Certificate, X509SigAlg, build_signed_x509_v3_der, ct_eq_bytes,
+    is_valid_dns_hostname, match_dns_pattern, rsa_pkcs1_sha256_sign, rsa_pkcs1_sha256_verify,
+    rsa_pss_sha256_sign, rsa_pss_sha256_verify, tls13_server_cert_verify_input,
+    verify_certificate_chain,
+};
+pub use tls_tcp::{
+    MAX_TLS_CIPHERTEXT, TLS_CT_HANDSHAKE, TLS_MAX_PLAINTEXT_BYTES, TlsClientConfig,
+    TlsReceivedPayload, TlsRecordState, TlsServerConfig, TlsTaintLabel, TlsTcpError,
+    TlsTcpListener, TlsTcpStream, X25519_BASEPOINT, chacha20_block, chacha20_poly1305_open,
+    chacha20_poly1305_seal, chacha20_xor, derive_secret, finished_verify_data, hkdf_expand,
+    hkdf_expand_label, hkdf_extract, hmac_sha256, poly1305_mac, tls_record_nonce, wipe_bytes,
+    x25519, x25519_public_key,
 };
 pub use wavefront::{
     CellOutcome, DpDep2D, PAR_CELL_THRESHOLD, SkewSchedule2D, Stencil2DConfig, StencilDep1D,

@@ -25,6 +25,8 @@ mod fold_plan_exact;
 /// Iterative canonical-tree, compensated, exact, and sequential fold executors.
 pub mod fold_plan_exec;
 mod fold_plan_f32;
+/// Active [`FoldPlan`] validation and `Theta`-to-[`zed_zir::PrimOp::ParFold`] middle-end lowering (`R3-04`).
+pub mod fold_plan_lower;
 /// Extraction of fold plans from `Theta` reduction loops in ZIR modules.
 pub mod fold_plan_zir;
 mod fold_plan_zir_map;
@@ -116,6 +118,7 @@ pub use fold_plan_exec::{
     canonical_tree_reverses, execute_plan, fold_f32, fold_f64, reduce_canonical_tree,
     reduce_left_to_right,
 };
+pub use fold_plan_lower::{FoldPlanApplyReport, apply_fold_plans};
 pub use fold_plan_zir::{
     ExtractedFold, carrier_of, const_matches_identity, emit_identity_const, extract_fold_plans,
     loop_policy, module_fold_digest, monoid_op_of, prim_op_of,
@@ -242,6 +245,9 @@ pub enum OptError {
     /// Emitted rewrite certificate failed structural validation.
     #[error("invalid rewrite certificate: {0}")]
     InvalidCert(#[from] zed_verify::CertError),
+    /// A `ParFold` or reduction plan violated algebraic or determinism rules.
+    #[error("invalid fold plan: {0}")]
+    InvalidFoldPlan(#[from] FoldPlanError),
 }
 
 /// Folds pure 64-bit integer constant arithmetic nodes (when no overflow occurs)

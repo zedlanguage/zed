@@ -298,7 +298,8 @@ pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
         | PrimOp::AtomPayload
         | PrimOp::AtomTag
         | PrimOp::AtomIs(_)
-        | PrimOp::IsAnyAtom => true,
+        | PrimOp::IsAnyAtom
+        | PrimOp::ParFold => true,
         PrimOp::MapGet => slot == 0,
         PrimOp::ArraySet | PrimOp::MapRemove | PrimOp::SetRemove => slot == 1,
         _ => false,

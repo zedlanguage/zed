@@ -79,6 +79,8 @@ pub mod layout;
 pub mod niche;
 /// Flat N-ary parallel temporal short-circuit boolean (`&&&` / `|||`) ZIR support (`R6-00b`).
 pub mod par_bool;
+/// Bit-level flag encoding for [`PrimOp::ParFold`] (`R3-04/par-fold`).
+pub mod par_fold_flags;
 /// Structured parallel fork-join, speculative select (`ParFork`), and coarsened `DagSchedule` ZIR metadata (`R7-02b`).
 pub mod par_fork;
 mod par_fork_codec;

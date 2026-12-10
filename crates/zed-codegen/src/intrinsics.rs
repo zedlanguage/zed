@@ -374,35 +374,48 @@ pub(crate) fn tier_isa_override(
     build_host_isa_for_mask(opt, is_pic, tier.req_mask).map(Some)
 }
 
-fn build_host_isa_for_mask(
+pub(crate) fn build_native_host_isa(
     opt: OptLevel,
     is_pic: bool,
-    mask: u64,
 ) -> Result<OwnedTargetIsa, CodegenError> {
+    let fb = build_isa_flags(opt, is_pic)?;
+    let isa_b = cranelift_native::builder().map_err(target_err)?;
+    isa_b.finish(fb).map_err(target_err)
+}
+
+fn build_isa_flags(opt: OptLevel, is_pic: bool) -> Result<settings::Flags, CodegenError> {
     let mut flag_builder = settings::builder();
     let level = match opt {
         OptLevel::Fast => "none",
         OptLevel::Speed => "speed",
     };
     flag_builder.set("opt_level", level).map_err(target_err)?;
+    flag_builder
+        .set("preserve_frame_pointers", "true")
+        .map_err(target_err)?;
     if is_pic {
         flag_builder.set("is_pic", "true").map_err(target_err)?;
     }
+    Ok(settings::Flags::new(flag_builder))
+}
+
+fn build_host_isa_for_mask(
+    opt: OptLevel,
+    is_pic: bool,
+    mask: u64,
+) -> Result<OwnedTargetIsa, CodegenError> {
+    let flags = build_isa_flags(opt, is_pic)?;
     #[cfg(target_arch = "x86_64")]
     {
         let mut isa_b = isa::lookup_by_name("x86_64").map_err(target_err)?;
         apply_x86_64_mask_flags(&mut isa_b, mask)?;
-        isa_b
-            .finish(settings::Flags::new(flag_builder))
-            .map_err(target_err)
+        isa_b.finish(flags).map_err(target_err)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = mask;
         let isa_b = cranelift_native::builder().map_err(target_err)?;
-        isa_b
-            .finish(settings::Flags::new(flag_builder))
-            .map_err(target_err)
+        isa_b.finish(flags).map_err(target_err)
     }
 }
 

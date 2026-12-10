@@ -6,12 +6,16 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use zed_hash::Digest;
+use zed_zir::FuncId;
 
+use crate::live_eval::VerifiedZirArtifact;
 use crate::live_patch::code_table::{FnPatchSpec, LiveCodeTable, LiveFnSlot};
 use crate::live_patch::txn::{PatchUndo, verify_patch_authority};
 use crate::live_patch::types::{
     ChangeCheckpoint, FnSlotId, HandleId, LivePatchCap, LivePatchError,
 };
+use crate::live_patch::wx_bridge::rollback_eval_ops;
+use crate::live_patch::zir_extract::ExtractedSourceModule;
 
 /// Output of the 3-checkpoint reactive `Source -> ZIR -> Native` diff planner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,6 +191,103 @@ impl LiveCodeTable {
         }
         Ok(())
     }
+
+    /// Applies one pre-verified [`VerifiedZirArtifact`] edit to `slot` with exact
+    /// Checkpoint-1 (`AlphaCutoff`) `O(1)` zero-recompile short-circuiting and real
+    /// `live_eval::LiveCodeTable` W^X splicing on change (`design/05-08 §2.2`).
+    pub fn apply_verified_zir_edit(
+        &mut self,
+        cap: &LivePatchCap,
+        slot: FnSlotId,
+        spec: FnPatchSpec,
+        artifact: VerifiedZirArtifact,
+    ) -> Result<ReactiveDiffPlan, LivePatchError> {
+        verify_patch_authority(cap, &spec)?;
+        let cur = self.resolve_callable(slot)?;
+        let (old_sig, old_alpha) = (cur.sig_hash, cur.alpha_hash);
+        let mut plan = empty_diff_plan();
+        if old_sig == spec.sig_hash && old_alpha == spec.alpha_hash {
+            plan.alpha_cutoff.push(slot);
+            return Ok(plan);
+        }
+        let mut undo = PatchUndo::new(self);
+        match self.swap_slot_with_artifact(cap, slot, &spec, artifact, &mut plan, Some(&mut undo)) {
+            Ok(_) => {
+                if old_sig == spec.sig_hash {
+                    plan.checkpoint = ChangeCheckpoint::BodyOnlyCutoff;
+                    plan.body_only_changed.push(slot);
+                } else {
+                    plan.checkpoint = ChangeCheckpoint::InterfaceDirtyCone;
+                    plan.interface_dirty_cone.push(slot);
+                }
+                Ok(plan)
+            }
+            Err(err) => {
+                rollback_code_only(self, undo);
+                Err(err)
+            }
+        }
+    }
+
+    /// Applies reactive 3-checkpoint diffing over real Zed source edits, lazily building
+    /// `VerifiedZirArtifact`s and compiling W^X `JitModule`s ONLY for changed slots.
+    pub(crate) fn apply_reactive_source_edits(
+        &mut self,
+        cap: &LivePatchCap,
+        edits: &[(FnSlotId, FnPatchSpec, FuncId)],
+        extracted: &ExtractedSourceModule,
+        mut undo: Option<&mut PatchUndo>,
+    ) -> Result<ReactiveDiffPlan, LivePatchError> {
+        let mut validated = Vec::with_capacity(edits.len());
+        for &(slot, ref spec, func_id) in edits {
+            verify_patch_authority(cap, spec)?;
+            let cur = self.resolve_callable(slot)?;
+            validated.push((slot, cur.sig_hash, cur.alpha_hash, spec, func_id));
+        }
+        let mut plan = empty_diff_plan();
+        let mut interface_seeds = VecDeque::new();
+        for (slot, old_sig, old_alpha, spec, func_id) in validated {
+            if old_sig == spec.sig_hash && old_alpha == spec.alpha_hash {
+                plan.alpha_cutoff.push(slot);
+                continue;
+            }
+            let artifact = extracted.build_verified_artifact(cap, func_id, &spec.name)?;
+            let sig_unchanged = old_sig == spec.sig_hash;
+            let callers = self.swap_slot_with_artifact(
+                cap,
+                slot,
+                spec,
+                artifact,
+                &mut plan,
+                undo.as_deref_mut(),
+            )?;
+            if sig_unchanged {
+                if plan.checkpoint == ChangeCheckpoint::AlphaCutoff {
+                    plan.checkpoint = ChangeCheckpoint::BodyOnlyCutoff;
+                }
+                plan.body_only_changed.push(slot);
+            } else {
+                plan.checkpoint = ChangeCheckpoint::InterfaceDirtyCone;
+                plan.interface_dirty_cone.push(slot);
+                interface_seeds.extend(callers);
+            }
+        }
+        self.propagate_interface_cone(cap, &mut interface_seeds, None, &mut plan, undo)?;
+        Ok(plan)
+    }
+}
+
+fn empty_diff_plan() -> ReactiveDiffPlan {
+    ReactiveDiffPlan {
+        checkpoint: ChangeCheckpoint::AlphaCutoff,
+        alpha_cutoff: Vec::new(),
+        body_only_changed: Vec::new(),
+        interface_dirty_cone: Vec::new(),
+        downstream_alpha_cutoffs: Vec::new(),
+        changed_slots: BTreeSet::new(),
+        invalidated_specializations: BTreeSet::new(),
+        invalidated_retained_ports: BTreeSet::new(),
+    }
 }
 
 pub(crate) fn rollback_code_only(code: &mut LiveCodeTable, undo: PatchUndo) {
@@ -202,4 +303,8 @@ pub(crate) fn rollback_code_only(code: &mut LiveCodeTable, undo: PatchUndo) {
     }
     code.retired_pages.truncate(undo.retired_mark);
     code.current_epoch = undo.epoch_mark;
+    for ep in undo.added_epoch_mappings {
+        code.patch_epoch_to_eval_epoch.remove(&ep);
+    }
+    rollback_eval_ops(&mut code.eval_table, undo.eval_ops);
 }

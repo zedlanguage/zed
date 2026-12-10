@@ -69,6 +69,13 @@ pub(crate) fn lower_compound_kexpr(
             crate::elab::kernel_bridge_reduce::enter_kernel_binary(ctx, op, lhs, rhs, span, work)
         }
         Expr::Annotated { expr: inner, .. } => {
+            if let Some((pol, _, lhs, rhs)) =
+                crate::elab::reduce_plan::unwrap_annotated_reduce(ctx.ast, ctx.interner, eid)
+            {
+                return crate::elab::kernel_bridge_reduce::enter_kernel_reduce_with_policy(
+                    ctx, lhs, rhs, pol, span, work,
+                );
+            }
             work.push(KStep::EnterExpr(inner));
             Ok(())
         }

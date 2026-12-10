@@ -39,6 +39,7 @@ pub(crate) fn step_else_and_match(
         } => crate::effects::finish_par_bool(env, inputs, id, op, &operands, span, vals),
         Step::FinishAnnotated { id } => {
             let ty = vals.pop().unwrap_or(env.arena.never);
+            crate::elab::reduce_plan::validate_annotated_fold_policy(env, inputs, id);
             record(env, id, ty, vals);
         }
         Step::EnterElse { .. }

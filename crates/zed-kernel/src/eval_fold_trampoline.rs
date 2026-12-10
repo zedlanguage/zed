@@ -14,6 +14,7 @@ use crate::fix_tx::{fix_pending_atom, value_contains_fix_pending};
 use crate::keypath::KeyStep;
 use crate::port::PureRegionKind;
 use crate::reduce::CompensatedSum;
+use crate::reduce_exact::ExactSum;
 use crate::term::{FoldPolicy, Prim, TermId};
 use crate::value::{FamilyId, Value};
 
@@ -137,8 +138,8 @@ impl EvalSession<'_, '_> {
             return Ok(self.finish_fold_immediate(fold_tid, fid, &folded_keys, atom_res));
         }
         let all_f64 = !values.is_empty() && values.iter().all(|v| matches!(v, Value::F64(_)));
-        if matches!(policy, FoldPolicy::Compensated) {
-            let res = self.eval_compensated_closure_fold(values, identity, all_f64)?;
+        if matches!(policy, FoldPolicy::Compensated | FoldPolicy::Exact) {
+            let res = self.eval_special_f64_closure_fold(values, identity, all_f64, policy)?;
             return Ok(self.finish_fold_immediate(fold_tid, fid, &folded_keys, res));
         }
         let mut iter = values.into_iter();
@@ -173,11 +174,12 @@ impl EvalSession<'_, '_> {
             .map_err(EvalBreak::Err)
     }
 
-    fn eval_compensated_closure_fold(
+    fn eval_special_f64_closure_fold(
         &self,
         values: Vec<Value>,
         identity: Option<Value>,
         all_f64: bool,
+        policy: FoldPolicy,
     ) -> Result<Value, EvalBreak> {
         if identity
             .as_ref()
@@ -188,6 +190,15 @@ impl EvalSession<'_, '_> {
         }
         if values.is_empty() {
             return Ok(identity.unwrap_or_else(|| Value::F64(CanonF64::new(-0.0))));
+        }
+        if matches!(policy, FoldPolicy::Exact) {
+            let mut exact = ExactSum::new();
+            for v in values {
+                if let Value::F64(f) = v {
+                    exact.push(f.get());
+                }
+            }
+            return Ok(Value::F64(exact.finish()));
         }
         let mut comp = CompensatedSum::new();
         for v in values {

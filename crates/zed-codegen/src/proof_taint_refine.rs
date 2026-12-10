@@ -25,6 +25,7 @@ use zed_zir::{
 
 use crate::proof_fold::domain_fits_signed_i64;
 use crate::ssa_restitute::collect_needed_restitute_funcs;
+use crate::tail_call::tail_borrow::TailBorrowPlan;
 use crate::tail_call::{analyze_func_tail_calls_unopt, region_has_non_tail_calls_unopt};
 
 /// Taint bit reserved for untracked runtime atoms (guarded calls, ports,
@@ -83,6 +84,7 @@ pub(super) fn compute_func_needs_stack_guard(
     region_calls: &[bool],
 ) -> Vec<bool> {
     let rest_funcs = collect_needed_restitute_funcs(module, rc_plan);
+    let tail_borrow = TailBorrowPlan::build(module, rc_plan);
     let mut guarded = vec![false; module.funcs.len()];
     for (fid, fdef) in module.funcs.iter_enumerated() {
         let has_any = region_calls.get(fdef.body.index()).copied().unwrap_or(true);
@@ -93,7 +95,8 @@ pub(super) fn compute_func_needs_stack_guard(
             guarded[fid.index()] = true;
             continue;
         }
-        let tail_plan = analyze_func_tail_calls_unopt(module, rc_plan, fid, fdef.body);
+        let tail_plan =
+            analyze_func_tail_calls_unopt(module, rc_plan, &tail_borrow, fid, fdef.body);
         guarded[fid.index()] = region_has_non_tail_calls_unopt(module, fdef.body, &tail_plan);
     }
     guarded

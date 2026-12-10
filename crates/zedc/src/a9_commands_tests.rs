@@ -393,6 +393,7 @@ main() -> int = checked_call(1) + clamp_pos(3);\n",
             proof_file: None,
             json: false,
             dot_assign: false,
+            replay_only: false,
         },
     }))
     .unwrap();
@@ -439,6 +440,7 @@ main() -> int = checked_call(1) + clamp_pos(3);\n",
                 proof_file: None,
                 json: false,
                 dot_assign: false,
+                replay_only: true,
             },
         }))
         .is_err()

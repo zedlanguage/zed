@@ -10,6 +10,9 @@ use crate::CodegenError;
 use crate::abi_map::make_sig;
 use crate::coll_ops::{CollRtSymbols, declare_coll_rt_symbols, register_coll_rt_symbols};
 use crate::join_ops::{JoinRtSymbols, declare_join_rt_symbols, register_join_rt_symbols};
+use crate::ssa_par_fold::{
+    ParFoldRtSymbols, declare_par_fold_rt_symbols, register_par_fold_rt_symbols,
+};
 use crate::str_ops::{StrRtSymbols, declare_str_rt_symbols, register_str_rt_symbols};
 use crate::{rt_arith, rt_atoms, rt_atoms_hole, rt_restitute, rt_shims};
 
@@ -150,6 +153,8 @@ pub struct RtSymbols {
     pub join: JoinRtSymbols,
     /// `R9-04` `Utf8String` scalar/codepoint/byte/slice runtime symbols.
     pub str_ops: StrRtSymbols,
+    /// `R3-04` bit-identical parallel reduction runtime symbols.
+    pub par_fold: ParFoldRtSymbols,
 }
 
 const I64: Type = types::I64;
@@ -159,6 +164,8 @@ const I8: Type = types::I8;
 const WORD: &[Type] = &[I64, I64];
 
 const CODEC_ARGS: &[Type] = &[I64, I32, I32, I32, I64, I64, I64, I64, I64, I64];
+const I64_6: &[Type] = &[I64, I64, I64, I64, I64, I64];
+const I64_8: &[Type] = &[I64, I64, I64, I64, I64, I64, I64, I64];
 const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_inc_rc", &[I64, I64, I64], &[]),
     ("zed_rt_dec_rc", &[I64, I64, I64], &[]),
@@ -178,33 +185,17 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_port_stdin_read_line", &[I64], WORD),
     ("zed_rt_port_clock_monotonic_ns", &[I64], WORD),
     ("zed_jit_tuple_new_owned", &[I64, I64, I64, I64], WORD),
-    (
-        "zed_jit_tuple_reuse_owned",
-        &[I64, I64, I64, I64, I64, I64],
-        WORD,
-    ),
+    ("zed_jit_tuple_reuse_owned", I64_6, WORD),
     ("zed_jit_tuple_get_owned", &[I64, I64, I64, I64, I64], WORD),
     ("zed_jit_array_new_owned", &[I64, I64, I64, I64], WORD),
-    (
-        "zed_jit_array_reuse_owned",
-        &[I64, I64, I64, I64, I64, I64],
-        WORD,
-    ),
-    (
-        "zed_jit_array_get_owned",
-        &[I64, I64, I64, I64, I64, I64],
-        WORD,
-    ),
+    ("zed_jit_array_reuse_owned", I64_6, WORD),
+    ("zed_jit_array_get_owned", I64_6, WORD),
     (
         "zed_jit_array_get_unchecked_owned",
         &[I64, I64, I64, I64],
         WORD,
     ),
-    (
-        "zed_jit_array_slice_owned",
-        &[I64, I64, I64, I64, I64, I64, I64, I64],
-        WORD,
-    ),
+    ("zed_jit_array_slice_owned", I64_8, WORD),
     ("zed_jit_len", &[I64, I64, I64, I64], WORD),
     ("zed_jit_atom_wrap_owned", &[I64, I64, I32, I64, I64], WORD),
     (
@@ -290,25 +281,24 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         WORD,
     ),
     ("zed_rt_ctx_is_cancelled", &[I64], &[I8]),
-    ("zed_rt_par_fork_all", &[I64, I64, I64, I64, I64, I64], WORD),
+    ("zed_rt_par_fork_all", &[I64; 6], WORD),
     (
         "zed_rt_par_fork_spec_select",
         &[I64, I64, I64, I32, I8, I64, I64],
         WORD,
     ),
-    (
-        "zed_rt_dag_schedule_run",
-        &[I64, I64, I64, I64, I64, I64],
-        WORD,
-    ),
+    ("zed_rt_dag_schedule_run", I64_6, WORD),
     ("zed_rt_cpu_features_mask", &[], &[I64]),
-    ("zed_rt_port_file_read", &[I64, I64, I64], WORD),
-    ("zed_rt_port_file_write", &[I64, I64, I64, I64, I64], WORD),
+    ("zed_rt_port_file_read", &[I64; 3], WORD),
+    ("zed_rt_port_file_write", &[I64; 5], WORD),
     ("zed_rt_port_clock_now", &[I64], WORD),
     ("zed_rt_codec_apply", CODEC_ARGS, WORD),
     ("zed_rt_port_clock_wall_ns", &[I64], WORD),
-    ("zed_rt_check_limits", &[I64, I64], WORD),
+    ("zed_rt_check_limits", &[I64; 2], WORD),
     ("zed_rt_ctx_new_with_limits", &[I64, I64, I64, I32], &[I64]),
+    ("zed_rt_tls_match_hostname", &[I64; 5], WORD),
+    ("zed_rt_tls_verify_chain", &[I64; 8], WORD),
+    ("zed_rt_tls_seal_record", &[I64; 8], WORD),
 ];
 
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
@@ -320,6 +310,7 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_coll_rt_symbols(builder);
     register_join_rt_symbols(builder);
     register_str_rt_symbols(builder);
+    register_par_fold_rt_symbols(builder);
 }
 
 macro_rules! reg_syms {
@@ -361,6 +352,7 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_par_fork_spec_select,
         zed_rt_dag_schedule_run,
         zed_rt_cpu_features_mask,
+        zed_rt_tls_match_hostname, zed_rt_tls_verify_chain, zed_rt_tls_seal_record,
     ]);
 }
 
@@ -496,5 +488,6 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         coll: declare_coll_rt_symbols(module)?,
         join: declare_join_rt_symbols(module)?,
         str_ops: declare_str_rt_symbols(module)?,
+        par_fold: declare_par_fold_rt_symbols(module)?,
     })
 }

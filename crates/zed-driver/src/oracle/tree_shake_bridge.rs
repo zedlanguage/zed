@@ -11,8 +11,8 @@
 
 use zed_check::elab::reach::decl_has_export_annot;
 use zed_codegen::{
-    AotConfig, AotObject, FuelLimits, JitConfig, JitModule, emit_module_object,
-    emit_module_object_with_fuel,
+    AotConfig, AotObject, FuelLimits, JitConfig, JitModule, emit_module_object_with_exit_reclaim,
+    emit_module_object_with_fuel_and_exit_reclaim,
 };
 use zed_stage::{TreeShakeStats, executable_entry_roots, shake_residual_module};
 use zed_syntax::ast::{AstArena, Decl, DeclId};
@@ -193,9 +193,24 @@ pub(crate) fn emit_aot_shaken(
     let fuel = remap_unit_fuel_limits(unit, raw_fuel, true, exec_remap);
     let (srcs, interner) = (Some(&unit.sources), Some(&unit.interner));
     let res = if !fuel.is_empty() {
-        emit_module_object_with_fuel(eff_mod, eff_rc, srcs, interner, &cfg, &fuel)
+        emit_module_object_with_fuel_and_exit_reclaim(
+            eff_mod,
+            eff_rc,
+            srcs,
+            interner,
+            &cfg,
+            &fuel,
+            config.exit_reclaim,
+        )
     } else {
-        emit_module_object(eff_mod, eff_rc, srcs, interner, &cfg)
+        emit_module_object_with_exit_reclaim(
+            eff_mod,
+            eff_rc,
+            srcs,
+            interner,
+            &cfg,
+            config.exit_reclaim,
+        )
     };
     res.map_err(DriverError::from)
 }

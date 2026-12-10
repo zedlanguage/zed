@@ -3,12 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+use zed_kernel::Value;
+use zed_rt::{OwnedWord, RtContext};
 use zed_stage::StageLimits;
 
-use crate::live_eval::cap::{EpochPin, ExecutionTier, LivePatchCap};
-use crate::live_eval::interp_topo::interp_supports_module;
-use crate::live_eval::types::{LiveEvalError, LiveTableStats, VerifiedZirArtifact};
-use crate::live_eval::wx_page::WxCodePage;
+use crate::live_eval::cap::{EpochPin, ExecutionTier, FnSlotId, LivePatchCap, WxPageId};
+use crate::live_eval::interp_topo::{compute_module_topo_orders, interp_supports_module};
+use crate::live_eval::types::{LiveEvalError, LiveTableStats, VerifiedZirArtifact, runtime_err};
+use crate::live_eval::wx_page::{LiveFnHandle, WxCodePage};
 
 use super::LiveCodeTable;
 
@@ -100,10 +102,177 @@ impl LiveCodeTable {
 
     /// Pins the current table epoch so in-flight readers keep older W^X pages alive.
     pub fn pin_epoch(&mut self) -> EpochPin {
-        let ep = self.current_epoch;
-        let count = self.pinned_epochs.entry(ep).or_insert(0);
+        self.pin_epoch_at(self.current_epoch)
+    }
+
+    /// Pins a specific table `epoch` (used by `live_patch` Tier-3 Policy-A deferred
+    /// frames that entered before a hot-swap advanced `current_epoch`).
+    pub(crate) fn pin_epoch_at(&mut self, epoch: u64) -> EpochPin {
+        let count = self.pinned_epochs.entry(epoch).or_insert(0);
         *count = count.saturating_add(1);
-        EpochPin(ep)
+        EpochPin(epoch)
+    }
+
+    /// Borrows the verified ZIR artifact of a live (non-removed) slot.
+    pub(crate) fn slot_artifact(&self, slot: FnSlotId) -> Option<&VerifiedZirArtifact> {
+        self.slots
+            .get(slot.0 as usize)
+            .filter(|s| !s.removed)
+            .map(|s| s.zir_handle.as_ref())
+    }
+
+    /// Returns a fresh [`LiveFnHandle`] for a live `NativeCodePage` slot.
+    pub(crate) fn live_handle_for_slot(&self, slot: FnSlotId) -> Option<LiveFnHandle> {
+        let entry = self.slots.get(slot.0 as usize).filter(|s| !s.removed)?;
+        let page = entry.code_page.as_ref()?;
+        Some(LiveFnHandle {
+            slot,
+            version: entry.version,
+            page_id: page.page_id(),
+            sig_hash: entry.sig_hash,
+            alpha_hash: entry.alpha_hash,
+            tier: entry.tier,
+            epoch: entry.epoch,
+        })
+    }
+
+    /// Executes a resident `NativeCodePage` slot immutably via `&self`.
+    pub(crate) fn invoke_native_ref(
+        &self,
+        slot: FnSlotId,
+        args: &[Value],
+    ) -> Result<Value, LiveEvalError> {
+        self.require_native_page(slot)?.invoke_values(args)
+    }
+
+    /// Executes a resident `NativeCodePage` slot directly on live Perceus [`OwnedWord`]s.
+    pub(crate) fn invoke_native_owned_ref(
+        &self,
+        slot: FnSlotId,
+        rt: &mut RtContext,
+        args: &[&OwnedWord],
+    ) -> Result<OwnedWord, LiveEvalError> {
+        self.require_native_page(slot)?.invoke_owned_words(rt, args)
+    }
+
+    fn resolve_pinned_page(&self, page_id: WxPageId) -> Result<&WxCodePage, LiveEvalError> {
+        if !self.resident_pages.contains(&page_id) {
+            return Err(runtime_err(format!(
+                "{page_id} is no longer resident (already unmapped)"
+            )));
+        }
+        for slot in &self.slots {
+            if let Some(page) = slot.code_page.as_deref()
+                && page.page_id() == page_id
+            {
+                return Ok(page);
+            }
+        }
+        let min_pinned = self.pinned_epochs.keys().next().copied();
+        for retired in self.retired_pages.iter().rev() {
+            if let Some(page) = retired.page.as_deref()
+                && page.page_id() == page_id
+            {
+                if min_pinned.is_some_and(|min_ep| retired.retire_epoch > min_ep) {
+                    return Ok(page);
+                }
+                return Err(runtime_err(format!(
+                    "{page_id} is retired without a protective epoch pin"
+                )));
+            }
+        }
+        Err(runtime_err(format!("{page_id} not found in table")))
+    }
+
+    /// Executes a still-pinned retired W^X page to its return boundary (`design/05-08 §4.3`).
+    pub(crate) fn invoke_pinned_page(
+        &self,
+        page_id: WxPageId,
+        args: &[Value],
+    ) -> Result<Value, LiveEvalError> {
+        self.resolve_pinned_page(page_id)?.invoke_values(args)
+    }
+
+    /// Executes a still-pinned retired W^X page directly on live Perceus [`OwnedWord`]s.
+    pub(crate) fn invoke_pinned_page_owned(
+        &self,
+        page_id: WxPageId,
+        rt: &mut RtContext,
+        args: &[&OwnedWord],
+    ) -> Result<OwnedWord, LiveEvalError> {
+        self.resolve_pinned_page(page_id)?
+            .invoke_owned_words(rt, args)
+    }
+
+    /// Transactional LIFO rollback for a newly added slot (drops page cleanly, zero leak).
+    pub(crate) fn rollback_last_add(&mut self, slot: FnSlotId) {
+        if self.slots.len() == slot.0 as usize + 1
+            && let Some(entry) = self.slots.pop()
+            && let Some(page) = entry.code_page
+        {
+            self.resident_pages.remove(&page.page_id());
+            drop(page);
+        }
+    }
+
+    /// Transactional LIFO rollback for a replaced slot (restores previous page without recompile).
+    pub(crate) fn rollback_last_replace(
+        &mut self,
+        slot: FnSlotId,
+        prev_table_epoch: u64,
+        prev_slot_epoch: u64,
+    ) {
+        let idx = slot.0 as usize;
+        let Some(retired) = self.retired_pages.pop_back() else {
+            return;
+        };
+        if retired.page.is_some() {
+            self.retired_page_count = self.retired_page_count.saturating_sub(1);
+        }
+        if let Some(entry) = self.slots.get_mut(idx) {
+            if let Some(aborted) = entry.code_page.take() {
+                self.resident_pages.remove(&aborted.page_id());
+                drop(aborted);
+            }
+            entry.code_page = retired.page;
+            if let Some(old_zir) = retired._zir {
+                entry.sig_hash = old_zir.sig_hash;
+                entry.alpha_hash = old_zir.alpha_hash;
+                entry.topo = compute_module_topo_orders(&old_zir.module);
+                entry.zir_handle = old_zir;
+            }
+            entry.tier = if entry.code_page.is_some() {
+                ExecutionTier::NativeCodePage
+            } else {
+                ExecutionTier::InterpretedZir
+            };
+            entry.version = entry.version.saturating_sub(1);
+            entry.epoch = prev_slot_epoch;
+        }
+        self.current_epoch = prev_table_epoch;
+    }
+
+    /// Transactional LIFO rollback for a tombstoned slot (restores live slot & W^X page).
+    pub(crate) fn rollback_last_remove(
+        &mut self,
+        slot: FnSlotId,
+        prev_table_epoch: u64,
+        prev_slot_epoch: u64,
+        had_page: bool,
+    ) {
+        let idx = slot.0 as usize;
+        let restored_page = if had_page {
+            self.retired_page_count = self.retired_page_count.saturating_sub(1);
+            self.retired_pages.pop_back().and_then(|r| r.page)
+        } else {
+            None
+        };
+        if let Some(entry) = self.slots.get_mut(idx) {
+            entry.removed = false;
+            entry.code_page = restored_page;
+            entry.epoch = prev_slot_epoch;
+        }
+        self.current_epoch = prev_table_epoch;
     }
 
     /// Releases a previously acquired [`EpochPin`]. Returns `true` if a matching pin existed.

@@ -10,7 +10,7 @@ use zed_intern::SymId;
 use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId};
-use zed_types::{TypeArena, TypeId, TypeNode};
+use zed_zir::par_fold_flags::ParFoldFlags;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, NodeId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId,
     ZirType,
@@ -19,6 +19,11 @@ use zed_zir::{
 use crate::elab::ElabError;
 use crate::elab::lower_expr::binop_to_prim;
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, pop_val};
+use crate::elab::reduce_par_lower::{
+    ParFoldEmitCfg, emit_zir_par_fold, extract_elem_fact, plan_zir_par_fold, strip_empty_atom,
+    type_matches_atom,
+};
+use crate::elab::reduce_plan::SurfaceFoldPolicy;
 
 /// Worklist completion frame for ZIR lowering of `lhs >< rhs`.
 pub(crate) struct ZirReduceStep {
@@ -26,6 +31,7 @@ pub(crate) struct ZirReduceStep {
     pub(crate) lhs: ExprId,
     pub(crate) rhs: ExprId,
     pub(crate) op_func: Option<BinOp>,
+    pub(crate) par_fold: Option<ParFoldFlags>,
     pub(crate) fact: EdgeFact,
     pub(crate) span: Span,
 }
@@ -50,18 +56,48 @@ pub(crate) fn enter_zir_reduce(
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
+    enter_zir_reduce_with_policy(
+        ctx,
+        eid,
+        lhs,
+        rhs,
+        SurfaceFoldPolicy::Default,
+        fact,
+        span,
+        work,
+    )
+}
+
+/// Enqueues ZIR lowering frames for `lhs >< rhs` with an explicit surface policy.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards unpacked reduce AST operands, policy, and lowering worklist"
+)]
+pub(crate) fn enter_zir_reduce_with_policy(
+    ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
+    lhs: ExprId,
+    rhs: ExprId,
+    policy: SurfaceFoldPolicy,
+    fact: EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+) -> Result<(), ElabError> {
     let op_func = unwrap_op_func(ctx.ast, rhs);
+    let par_fold = plan_zir_par_fold(ctx, lhs, rhs, policy);
+    let skip_rhs = op_func.is_some() || par_fold.is_some();
     work.push(LowerStep::Reduce(Box::new(ZirReduceStep {
         eid,
         lhs,
         rhs,
         op_func,
+        par_fold,
         fact,
         span,
     })));
     work.push(LowerStep::PopNonTail);
     ctx.non_tail_depth += 1;
-    if op_func.is_none() {
+    if !skip_rhs {
         work.push(LowerStep::EnterExpr(rhs));
     }
     work.push(LowerStep::EnterExpr(lhs));
@@ -74,7 +110,7 @@ pub(crate) fn run_zir_reduce(
     st: ZirReduceStep,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
-    let fn_val = if st.op_func.is_none() {
+    let fn_val = if st.op_func.is_none() && st.par_fold.is_none() {
         Some(pop_val(vals))
     } else {
         None
@@ -85,14 +121,26 @@ pub(crate) fn run_zir_reduce(
     let rhs_ty = ctx.typed.expr_type(st.rhs).unwrap_or(ctx.typed.arena.any);
     let out_ty = ctx.typed.expr_type(st.eid).unwrap_or(ctx.typed.arena.any);
     let lhs_may_atom = type_matches_atom(&ctx.typed.arena, lhs_ty, None);
+    let acc_ty = strip_empty_atom(&st.fact.ty, empty_sym);
+    let known_empty = acc_ty.is_none();
+    let reg = ctx.cur_region;
+    if let Some(flags) = st.par_fold {
+        let pcfg = ParFoldEmitCfg {
+            flags,
+            lhs_may_atom,
+            known_empty,
+            empty_sym,
+            out_fact: &st.fact,
+            span: st.span,
+        };
+        vals.push(emit_zir_par_fold(ctx, reg, lhs_val, &pcfg));
+        return Ok(());
+    }
     let rhs_may_atom = st.op_func.is_none() && type_matches_atom(&ctx.typed.arena, rhs_ty, None);
     let admits_empty = type_matches_atom(&ctx.typed.arena, out_ty, Some(empty_sym));
     let elem_fact = extract_elem_fact(ctx, lhs_ty);
-    let acc_ty = strip_empty_atom(&st.fact.ty, empty_sym);
-    let known_empty = acc_ty.is_none();
     let acc_fact = EdgeFact::typed(acc_ty.unwrap_or(ZirType::Unknown));
     let lhs_fact = ctx.expr_fact(st.lhs);
-    let reg = ctx.cur_region;
     let arr = if matches!(lhs_fact.ty, ZirType::Array(_)) && !lhs_may_atom {
         lhs_val
     } else {
@@ -430,66 +478,4 @@ fn emit_closure_combine(
         &cfg.acc_fact,
         cfg.span,
     ))
-}
-
-fn extract_elem_fact(ctx: &mut ZirLowerer<'_>, lhs_ty: TypeId) -> EdgeFact {
-    let elem = extract_coll_elem_ty(&ctx.typed.arena, lhs_ty);
-    ctx.ty_cache.lower_opt(&ctx.typed.arena, elem)
-}
-
-pub(crate) fn extract_coll_elem_ty(arena: &TypeArena, root: TypeId) -> Option<TypeId> {
-    let mut stack = vec![root];
-    let mut found: Option<TypeId> = None;
-    while let Some(tid) = stack.pop() {
-        let elem = match arena.get(tid) {
-            Some(
-                TypeNode::Array { elem, .. } | TypeNode::Range { elem, .. } | TypeNode::Set(elem),
-            ) => *elem,
-            Some(TypeNode::Morphism { val, .. }) => *val,
-            Some(TypeNode::Atom(_) | TypeNode::Never) => continue,
-            Some(TypeNode::Union(ms)) => {
-                stack.extend(ms.iter().copied());
-                continue;
-            }
-            _ => return None,
-        };
-        match found {
-            None => found = Some(elem),
-            Some(prev) if prev == elem => {}
-            Some(_) => return None,
-        }
-    }
-    found
-}
-
-fn type_matches_atom(arena: &TypeArena, root: TypeId, target: Option<SymId>) -> bool {
-    let mut stack = vec![root];
-    while let Some(tid) = stack.pop() {
-        match arena.get(tid) {
-            Some(TypeNode::Atom(s)) if target.is_none_or(|t| *s == t) => return true,
-            Some(TypeNode::Any) => return true,
-            Some(TypeNode::Union(ms)) => stack.extend(ms.iter().copied()),
-            _ => {}
-        }
-    }
-    false
-}
-
-fn strip_empty_atom(ty: &ZirType, empty_sym: SymId) -> Option<ZirType> {
-    match ty {
-        ZirType::Atom(Some(s)) if *s == empty_sym => None,
-        ZirType::Union(ms) => {
-            let mut kept: Vec<ZirType> = ms
-                .iter()
-                .filter(|m| !matches!(m, ZirType::Atom(Some(s)) if *s == empty_sym))
-                .cloned()
-                .collect();
-            match kept.len() {
-                0 => None,
-                1 => kept.pop(),
-                _ => Some(ZirType::Union(kept)),
-            }
-        }
-        other => Some(other.clone()),
-    }
 }

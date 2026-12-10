@@ -34,6 +34,14 @@ fn detect_trmc_candidates_with_liveness(
     module: &ZirModule,
     liveness: &ModuleLiveness,
 ) -> Vec<TrmcCandidate> {
+    if module.nodes.iter_enumerated().any(|(_, n)| {
+        matches!(
+            n.kind,
+            NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. }
+        )
+    }) {
+        return Vec::new();
+    }
     let mut remap_nodes = vec![false; module.nodes.len()];
     for info in &module.remaps {
         if let Some(slot) = remap_nodes.get_mut(info.node.index()) {
@@ -51,7 +59,7 @@ fn detect_trmc_candidates_with_liveness(
     let func_impure = compute_func_impure_mask(module);
     let mut out = Vec::new();
     for (fid, func) in module.funcs.iter_enumerated() {
-        if func_impure.get(fid.index()).copied().unwrap_or(true) {
+        if func_impure.get(fid.index()).copied().unwrap_or(true) || module.is_cryptosafe_func(fid) {
             continue;
         }
         if let Some(cand) = analyze_trmc_func(
@@ -378,6 +386,7 @@ pub fn lower_trmc_module(
     }
     remap_module_metadata(module, &mut e, &scratch);
     let mut out = e.finish()?;
+    out.cryptosafe_funcs = module.cryptosafe_funcs.clone();
     for ef in &mut out.edge_facts {
         if let AliasClass::Region(old_rid) = ef.alias {
             ef.alias = scratch

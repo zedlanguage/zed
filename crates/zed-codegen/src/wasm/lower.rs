@@ -4,7 +4,7 @@
 use super::WasmLowerError as Error;
 use crate::{
     AtomTable,
-    tail_call::{FuncTailPlan, analyze_func_tail_calls_unopt},
+    tail_call::{FuncTailPlan, analyze_func_self_tail_calls_unopt},
 };
 use std::fmt::Write as _;
 use zed_zir::{
@@ -40,7 +40,7 @@ pub(super) fn emit_func(
     data: &mut Vec<u8>,
     simd: Option<&str>,
 ) -> Result<String> {
-    let tail = analyze_func_tail_calls_unopt(zir, plan, id, root);
+    let tail = analyze_func_self_tail_calls_unopt(zir, plan, id, root);
     let mut f = Function {
         zir,
         plan,
@@ -66,11 +66,11 @@ pub(super) fn emit_func(
     f.region(root)?;
     f.gets(&reg.results);
     head.push_str(&f.locals);
-    if !f.tail.is_empty() {
+    if f.tail.has_self_tail() {
         head.push_str("\nloop $tail\n");
     }
     head.push_str(&f.code);
-    if !f.tail.is_empty() {
+    if f.tail.has_self_tail() {
         head.push_str("return end unreachable\n");
     }
     head.push_str(")\n");

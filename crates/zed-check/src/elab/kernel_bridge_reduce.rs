@@ -10,11 +10,17 @@ use zed_types::{TypeArena, TypeId, TypeNode, is_subtype};
 use crate::elab::ElabError;
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_step::{KStep, binop_to_kprim, pop_term};
-use crate::elab::lower_reduce::{extract_coll_elem_ty, unwrap_op_func};
+use crate::elab::lower_reduce::unwrap_op_func;
+use crate::elab::reduce_par_lower::extract_coll_elem_ty;
+use crate::elab::reduce_plan::{
+    ParFoldCombiner, SurfaceFoldPolicy, recognize_combiner, recognize_prelude_name,
+};
 
 /// Worklist completion frame for `zed-kernel` lowering of `lhs >< rhs`.
 pub(crate) struct KReduceStep {
     pub(crate) op_func: Option<BinOp>,
+    pub(crate) prelude_comb: Option<ParFoldCombiner>,
+    pub(crate) policy: FoldPolicy,
     pub(crate) use_fdiv: bool,
     pub(crate) concat_prim: Prim,
     pub(crate) span: Span,
@@ -72,7 +78,33 @@ pub(crate) fn enter_kernel_reduce(
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
+    enter_kernel_reduce_with_policy(ctx, lhs, rhs, SurfaceFoldPolicy::Default, span, work)
+}
+
+/// Enqueues `zed-kernel` lowering frames for `lhs >< rhs` with an explicit surface policy.
+pub(crate) fn enter_kernel_reduce_with_policy(
+    ctx: &KernelLowerer<'_>,
+    lhs: ExprId,
+    rhs: ExprId,
+    surface_policy: SurfaceFoldPolicy,
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
     let op_func = unwrap_op_func(ctx.ast, rhs);
+    let prelude_comb = recognize_prelude_name(ctx.ast, ctx.resolved, ctx.interner, rhs);
+    let is_assoc = recognize_combiner(ctx.ast, ctx.resolved, ctx.interner, rhs, |_| None).is_some();
+    let policy = match surface_policy {
+        SurfaceFoldPolicy::Compensated => FoldPolicy::Compensated,
+        SurfaceFoldPolicy::Exact => FoldPolicy::Exact,
+        SurfaceFoldPolicy::CanonicalTree => FoldPolicy::CanonicalTree,
+        SurfaceFoldPolicy::Default => {
+            if is_assoc {
+                FoldPolicy::CanonicalTree
+            } else {
+                FoldPolicy::Unordered
+            }
+        }
+    };
     let elem_ty = ctx
         .typed
         .expr_type(lhs)
@@ -86,14 +118,17 @@ pub(crate) fn enter_kernel_reduce(
     let concat_prim = elem_ty
         .map(|e| concat_prim_for_elem(&ctx.typed.arena, e))
         .unwrap_or(Prim::Concat);
+    let skip_rhs = op_func.is_some() || prelude_comb.is_some();
     work.push(KStep::Reduce(Box::new(KReduceStep {
         op_func,
+        prelude_comb,
+        policy,
         use_fdiv,
         concat_prim,
         span,
     })));
     work.push(KStep::PopNonTail);
-    if op_func.is_none() {
+    if !skip_rhs {
         work.push(KStep::EnterExpr(rhs));
     }
     work.push(KStep::EnterExpr(lhs));
@@ -107,9 +142,10 @@ pub(crate) fn run_kernel_reduce(
     st: KReduceStep,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
-    let fn_term = match st.op_func {
-        Some(op) => emit_op_func_klambda(ctx, op, st.use_fdiv, st.concat_prim, st.span)?,
-        None => pop_term(vals),
+    let fn_term = match (st.op_func, st.prelude_comb) {
+        (Some(op), _) => emit_op_func_klambda(ctx, op, st.use_fdiv, st.concat_prim, st.span)?,
+        (None, Some(comb)) => emit_prim_klambda(ctx, comb.kernel_prim(), st.span),
+        (None, None) => pop_term(vals),
     };
     let lhs_term = pop_term(vals);
     let ordered = ctx.arena.alloc_spanned(
@@ -119,6 +155,11 @@ pub(crate) fn run_kernel_reduce(
         },
         st.span,
     );
+    if matches!(st.policy, FoldPolicy::Compensated | FoldPolicy::Exact) {
+        let guarded = emit_empty_guarded_special_fold(ctx, ordered, fn_term, st.policy, st.span);
+        vals.push(guarded);
+        return Ok(());
+    }
     let family = ctx.arena.alloc_spanned(
         Term::Prim {
             prim: Prim::ArrayToFamily,
@@ -135,12 +176,101 @@ pub(crate) fn run_kernel_reduce(
             },
             identity: None,
             depth: 1,
-            policy: FoldPolicy::Unordered,
+            policy: st.policy,
         },
         st.span,
     );
     vals.push(fold);
     Ok(())
+}
+
+fn emit_empty_guarded_special_fold(
+    ctx: &mut KernelLowerer<'_>,
+    ordered: TermId,
+    fn_term: TermId,
+    policy: FoldPolicy,
+    span: Span,
+) -> TermId {
+    let ord_sym = ctx.fresh_sym();
+    let ord_var = ctx.arena.alloc_spanned(Term::Var(ord_sym), span);
+    let len_t = ctx.arena.alloc_spanned(
+        Term::Prim {
+            prim: Prim::ArrayLen,
+            args: vec![ord_var],
+        },
+        span,
+    );
+    let zero_t = ctx
+        .arena
+        .alloc_spanned(Term::Lit(Value::Int(zed_num::Int::zero())), span);
+    let is_empty = ctx.arena.alloc_spanned(
+        Term::Prim {
+            prim: Prim::Eq,
+            args: vec![len_t, zero_t],
+        },
+        span,
+    );
+    let empty_sym = ctx.interner.get("empty").unwrap_or(zed_intern::SymId(0));
+    let empty_lit = ctx
+        .arena
+        .alloc_spanned(Term::Lit(Value::atom(empty_sym)), span);
+    let family = ctx.arena.alloc_spanned(
+        Term::Prim {
+            prim: Prim::ArrayToFamily,
+            args: vec![ord_var],
+        },
+        span,
+    );
+    let fold = ctx.arena.alloc_spanned(
+        Term::Fold {
+            source: family,
+            op: FoldOp::Func {
+                func: fn_term,
+                consumes_atoms: false,
+            },
+            identity: None,
+            depth: 1,
+            policy,
+        },
+        span,
+    );
+    let body = ctx.arena.alloc_spanned(
+        Term::If {
+            cond: is_empty,
+            then_br: empty_lit,
+            else_br: fold,
+        },
+        span,
+    );
+    ctx.arena.alloc_spanned(
+        Term::Let {
+            name: ord_sym,
+            value: ordered,
+            body,
+        },
+        span,
+    )
+}
+
+fn emit_prim_klambda(ctx: &mut KernelLowerer<'_>, prim: Prim, span: Span) -> TermId {
+    let a = ctx.fresh_sym();
+    let b = ctx.fresh_sym();
+    let va = ctx.arena.alloc_spanned(Term::Var(a), span);
+    let vb = ctx.arena.alloc_spanned(Term::Var(b), span);
+    let body = ctx.arena.alloc_spanned(
+        Term::Prim {
+            prim,
+            args: vec![va, vb],
+        },
+        span,
+    );
+    ctx.arena.alloc_spanned(
+        Term::Lambda {
+            params: vec![a, b],
+            body,
+        },
+        span,
+    )
 }
 
 fn emit_op_func_klambda(

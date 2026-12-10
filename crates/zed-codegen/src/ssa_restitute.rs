@@ -17,7 +17,8 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::intrinsics::define_func_for_tier;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_entry::{
-    FuncMeta, emit_stack_guard_prologue, finish_top_func_body, func_specialized_sig,
+    FuncMeta, PrologueGuardMask, emit_stack_guard_prologue, finish_top_func_body,
+    func_specialized_sig,
 };
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
 use crate::ssa_lower_fuel::{ActiveFuelCtx, define_fuel_trampoline_sig, emit_fuel_shadow_inc};
@@ -309,7 +310,6 @@ fn build_restitute_body<M: Module>(
     });
     mctx.ext.prepare_root(mctx.zir, meta.body, &mut builder);
     if needs_stack_guard {
-        let rest = Some((rest_mask, ovf_untouched));
         emit_stack_guard_prologue(
             mctx,
             &mut builder,
@@ -317,7 +317,7 @@ fn build_restitute_body<M: Module>(
             meta.body,
             param_vids,
             &val_map,
-            rest,
+            PrologueGuardMask::Restitute(rest_mask, ovf_untouched),
         );
     }
     mctx.ext

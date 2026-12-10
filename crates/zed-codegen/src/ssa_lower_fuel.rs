@@ -19,10 +19,11 @@ use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, OwnershipMode, ValueId, Zir
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::ModuleOptPlan;
-use crate::ssa_entry::func_specialized_sig;
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::drop_all_frame_slots;
+use crate::tail_call::tail_borrow::TailBorrowPlan;
 use crate::tail_call::value_needs_rc;
+use crate::tail_lower::tail_return_call::func_tail_sig;
 use crate::tail_lower::{BorrowedLoopSlot, jump_with_results, unpack_block_results};
 
 pub(crate) use self::cleanup::emit_fuel_shadow_inc;
@@ -173,12 +174,13 @@ fn widen_value_with_atom(module: &mut ZirModule, vid: ValueId, atom_ty: &ZirType
     }
 }
 
-/// Declares companion `zed_fn_{fid}_fueled(ctx, params..., fuel_ptr: I64)` workers
-/// for every function configured in `fuel`.
+/// Declares companion `zed_fn_{fid}_fueled(ctx, params..., [tail_borrow_mask], fuel_ptr: I64)`
+/// workers for every function configured in `fuel`.
 pub(crate) fn declare_fueled_workers<M: Module>(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     fuel: &FuelLimits,
+    borrow: &TailBorrowPlan,
     clif: &mut M,
 ) -> Result<FastHashMap<FuncId, ClifFuncId>, CodegenError> {
     let mut workers = FastHashMap::default();
@@ -186,7 +188,7 @@ pub(crate) fn declare_fueled_workers<M: Module>(
         if fuel.limit_of(fid).is_none() {
             continue;
         }
-        let sig = fueled_worker_sig(zir, opt, clif, fdef.body);
+        let sig = fueled_worker_sig(zir, opt, clif, fid, fdef.body, borrow);
         let wid =
             clif.declare_function(&format!("zed_fn_{}_fueled", fid.0), Linkage::Local, &sig)?;
         workers.insert(fid, wid);
@@ -198,16 +200,18 @@ pub(crate) fn fueled_worker_sig<M: Module>(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     clif: &M,
+    fid: FuncId,
     body: zed_zir::RegionId,
+    borrow: &TailBorrowPlan,
 ) -> Signature {
-    let mut sig = func_specialized_sig(zir, opt, clif, body);
+    let mut sig = func_tail_sig(zir, opt, clif, fid, body, borrow);
     sig.params.push(AbiParam::new(types::I64));
     sig
 }
 
 /// Emits a zero-alloc fuel decrement check on the 16-byte `[rem, tripped]`
 /// counter at `fuel_ptr`, branching to `(ok_blk, exhausted_blk)`.
-pub(super) fn emit_fuel_step_branch(
+pub(crate) fn emit_fuel_step_branch(
     builder: &mut FunctionBuilder<'_>,
     fuel_ptr: Value,
 ) -> (Block, Block) {
@@ -230,7 +234,7 @@ pub(super) fn emit_fuel_step_branch(
     (ok_blk, exh_blk)
 }
 
-pub(super) fn mark_fuel_tripped(builder: &mut FunctionBuilder<'_>, fuel_ptr: Value) {
+pub(crate) fn mark_fuel_tripped(builder: &mut FunctionBuilder<'_>, fuel_ptr: Value) {
     let one = builder.ins().iconst(types::I64, 1);
     builder
         .ins()

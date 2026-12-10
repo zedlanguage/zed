@@ -27,6 +27,12 @@ pub use crate::abi_objects::{
     zed_rt_record_get, zed_rt_record_new, zed_rt_record_with, zed_rt_tuple_get, zed_rt_tuple_len,
     zed_rt_tuple_new, zed_rt_tuple_set_reuse,
 };
+pub use crate::abi_par_fold::{
+    zed_rt_par_fold_canonical_tree, zed_rt_par_fold_f64_canonical, zed_rt_par_fold_f64_compensated,
+    zed_rt_par_fold_f64_exact, zed_rt_par_fold_pam_cached, zed_rt_par_fold_seq_canonical,
+    zed_rt_par_fold_seq_f64_canonical, zed_rt_par_fold_seq_f64_compensated,
+    zed_rt_par_fold_seq_f64_exact, zed_rt_par_fold_set_workers,
+};
 pub use crate::abi_ports::{
     zed_rt_check_limits, zed_rt_ctx_new_with_limits, zed_rt_port_clock_monotonic_ns,
     zed_rt_port_clock_now, zed_rt_port_clock_wall_ns, zed_rt_port_file_read,
@@ -37,6 +43,9 @@ pub use crate::abi_str::{
     zed_rt_str_char_at, zed_rt_str_codepoints, zed_rt_str_from_bytes, zed_rt_str_from_codepoint,
     zed_rt_str_lower, zed_rt_str_slice, zed_rt_str_split_sep, zed_rt_str_to_bytes, zed_rt_str_trim,
     zed_rt_str_upper,
+};
+pub use crate::abi_tls::{
+    zed_rt_tls_match_hostname, zed_rt_tls_seal_record, zed_rt_tls_verify_chain,
 };
 pub use crate::cancel_group_abi::{
     PAR_BOOL_CANCELLED_ATOM, ParBoolLaneFn, zed_rt_ctx_is_cancelled,

@@ -190,6 +190,25 @@ impl WxCodePage {
         };
         Ok(num)
     }
+
+    /// Invokes this sealed W^X page directly on live Perceus [`OwnedWord`] arguments
+    /// inside caller-owned `rt`, returning the resulting [`OwnedWord`] without
+    /// intermediate value-codec serialization.
+    pub fn invoke_owned_words(
+        &self,
+        rt: &mut RtContext,
+        args: &[&OwnedWord],
+    ) -> Result<OwnedWord, LiveEvalError> {
+        if args.len() != self.param_count {
+            return Err(LiveEvalError::ArityMismatch {
+                expected: self.param_count,
+                got: args.len(),
+            });
+        }
+        self.jit
+            .call_func_owned(self.entry_func, rt, args)
+            .map_err(codegen_err)
+    }
 }
 
 pub(crate) fn value_matches_zir_type(root_val: &Value, root_ty: &ZirType) -> bool {

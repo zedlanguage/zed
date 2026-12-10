@@ -17,6 +17,7 @@ use crate::ssa_entry::FuncMeta;
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
 use crate::ssa_restitute::atom_untouched_mask;
 use crate::tail_call::value_needs_rc;
+use crate::tail_lower::tail_return_call::emit_tail_borrow_mask_prologue_drops;
 
 use super::{
     FUEL_TRIPPED_OFFSET, cleanup, emit_dec_ssa_val, emit_fuel_step_branch, mark_fuel_tripped,
@@ -236,6 +237,19 @@ fn emit_trampoline_owned_param_drops<M: Module>(
                 .map(|m| (m, idx));
             emit_trampoline_dec_param(mctx, builder, ctx_val, pvid, val, guarded);
         }
+    }
+    if !is_rest
+        && mctx.ext.tail_borrow.has_mask(meta.zir_id)
+        && let Some(&mask_val) = raw_params.get(pos)
+    {
+        emit_tail_borrow_mask_prologue_drops(
+            mctx,
+            builder,
+            ctx_val,
+            meta.zir_id,
+            mask_val,
+            |i, _| vals.get(i).copied(),
+        );
     }
     Ok(())
 }

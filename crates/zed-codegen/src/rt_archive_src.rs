@@ -30,6 +30,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_remap",
     "rt_str",
     "rt_cast_str",
+    "rt_par_fold",
 ];
 
 pub(crate) fn render_archive_cargo_toml(ws_root: &Path) -> String {
@@ -184,6 +185,19 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         41 => abi::zed_rt_check_limits as *const () as usize,
         43 => abi::zed_rt_codec_apply as *const () as usize,
         42 => abi::zed_rt_ctx_new_with_limits as *const () as usize,
+        44 => abi::zed_rt_par_fold_set_workers as *const () as usize,
+        45 => abi::zed_rt_par_fold_f64_canonical as *const () as usize,
+        46 => abi::zed_rt_par_fold_f64_compensated as *const () as usize,
+        47 => abi::zed_rt_par_fold_f64_exact as *const () as usize,
+        48 => abi::zed_rt_par_fold_canonical_tree as *const () as usize,
+        49 => abi::zed_rt_par_fold_seq_canonical as *const () as usize,
+        50 => abi::zed_rt_par_fold_seq_f64_canonical as *const () as usize,
+        51 => abi::zed_rt_par_fold_seq_f64_compensated as *const () as usize,
+        52 => abi::zed_rt_par_fold_seq_f64_exact as *const () as usize,
+        53 => abi::zed_rt_par_fold_pam_cached as *const () as usize,
+        54 => abi::zed_rt_tls_match_hostname as *const () as usize,
+        55 => abi::zed_rt_tls_verify_chain as *const () as usize,
+        56 => abi::zed_rt_tls_seal_record as *const () as usize,
         _ => 0,
     }
 }
@@ -293,6 +307,7 @@ export_shim!(zed_jit_str_split_owned => rt_cast_str::zed_jit_str_split_owned : (
 export_shim!(zed_jit_str_lower_owned => rt_cast_str::zed_jit_str_lower_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_upper_owned => rt_cast_str::zed_jit_str_upper_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_trim_owned => rt_cast_str::zed_jit_str_trim_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
+export_shim!(zed_jit_par_fold_bigint_fallback => rt_par_fold::zed_jit_par_fold_bigint_fallback : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, op: u8, ea: u8) -> Word);
 
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
 #[unsafe(no_mangle)]

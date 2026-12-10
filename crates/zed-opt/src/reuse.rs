@@ -177,7 +177,8 @@ pub fn optimize_reuse(
     validate_module(module)?;
     let before_digest = alpha_hash_module(module, interner)?;
 
-    let run_trmc = config.enable_trmc && config.opt_level != OptLevel::Fast;
+    let crypto_clean = module.cryptosafe_funcs.is_empty();
+    let run_trmc = config.enable_trmc && config.opt_level != OptLevel::Fast && crypto_clean;
     let (mut opt_module, trmc_funcs) = if run_trmc {
         lower_trmc_module(module)?
     } else {
@@ -187,7 +188,7 @@ pub fn optimize_reuse(
     let (mut plan, rc_plan) = plan_reuse_loop_with_trmc(&opt_module, trmc_funcs, interner)?;
 
     let mut unique_edges_written = 0usize;
-    if config.enable_unique_alias_writeback {
+    if config.enable_unique_alias_writeback && crypto_clean {
         let before_aliases: Vec<AliasClass> =
             opt_module.edge_facts.iter().map(|ef| ef.alias).collect();
         apply_alias_facts(&mut opt_module, &rc_plan);

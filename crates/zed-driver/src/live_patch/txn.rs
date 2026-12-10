@@ -14,8 +14,9 @@ use crate::live_patch::reconcile::{
     LiveClosure, LiveValueStore, MemoCell, ValuePartition, release_word,
 };
 use crate::live_patch::types::{
-    FieldTypeTag, FnSlotId, HandleId, LivePatchCap, LivePatchError, ValId,
+    Epoch, FieldTypeTag, FnSlotId, HandleId, LivePatchCap, LivePatchError, ValId,
 };
+use crate::live_patch::wx_bridge::{EvalUndoOp, rollback_eval_ops};
 
 /// Saved pre-image of a migrated structural record for transactional rollback.
 pub(crate) struct RecordPreImage {
@@ -34,6 +35,8 @@ pub(crate) struct PatchUndo {
     pub(crate) removed_names: Vec<(String, FnSlotId)>,
     pub(crate) retired_mark: usize,
     pub(crate) epoch_mark: u64,
+    pub(crate) eval_ops: Vec<EvalUndoOp>,
+    pub(crate) added_epoch_mappings: Vec<Epoch>,
     pub(crate) updated_cells: Vec<(ValId, OwnedWord, Digest, ValuePartition, Digest)>,
     pub(crate) meta_cells: Vec<(ValId, ValuePartition, Digest)>,
     pub(crate) removed_cells: Vec<MemoCell>,
@@ -53,6 +56,8 @@ impl PatchUndo {
             removed_names: Vec::new(),
             retired_mark: code.retired_pages.len(),
             epoch_mark: code.current_epoch,
+            eval_ops: Vec::new(),
+            added_epoch_mappings: Vec::new(),
             updated_cells: Vec::new(),
             meta_cells: Vec::new(),
             removed_cells: Vec::new(),
@@ -137,6 +142,10 @@ impl PatchUndo {
         }
         code.retired_pages.truncate(self.retired_mark);
         code.current_epoch = self.epoch_mark;
+        for ep in std::mem::take(&mut self.added_epoch_mappings) {
+            code.patch_epoch_to_eval_epoch.remove(&ep);
+        }
+        rollback_eval_ops(&mut code.eval_table, std::mem::take(&mut self.eval_ops));
 
         for (vid, old_word, old_dig, old_part, old_alpha) in
             std::mem::take(&mut self.updated_cells).into_iter().rev()

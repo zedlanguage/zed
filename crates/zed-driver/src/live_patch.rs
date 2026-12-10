@@ -9,6 +9,8 @@ mod code_table;
 mod diff;
 mod digest;
 mod engine;
+mod live_exec;
+mod live_resume;
 mod migrate;
 mod reconcile;
 mod reconcile_handles;
@@ -22,14 +24,23 @@ mod tests_a15;
 mod tests_a15_edges;
 #[cfg(test)]
 mod tests_r2;
+#[cfg(test)]
+mod tests_wx;
 mod txn;
 mod types;
+mod wx_bridge;
+#[cfg(test)]
+mod wx_cov_tests;
+mod wx_invoke;
+mod wx_page;
 mod zir_extract;
 mod zir_hash;
 
-pub use code_table::{FnPatchSpec, LiveCodeTable, LiveFnSlot, WxCodePage};
+pub use code_table::{FnPatchSpec, LiveCodeTable, LiveFnSlot, WxCodePage, WxPageBacking};
 pub use diff::ReactiveDiffPlan;
 pub use engine::{LivePatchEngine, PatchRequest};
+pub use live_exec::CooperativeFrameState;
+pub use live_resume::{LiveSourcePatchOptions, NativeResumeOutcome};
 pub use migrate::{LiveRecordValue, MigrateOutcome, SchemaFieldSpec, SchemaMigratePlan};
 pub use reconcile::{LiveClosure, LiveValueStore, MemoCell, RetainedHandleEntry, ValuePartition};
 pub use recovery::{RecoveryContext, recover_paused_stack};
@@ -43,5 +54,5 @@ pub use types::{
     LivePatchCap, LivePatchError, LivePatchReport, RecoveryTier, SandboxedReplayHost, ValId,
     compute_body_alpha_hash, compute_code_page_digest, compute_sig_hash, compute_word_digest,
 };
-pub use zir_extract::extract_zed_module_fn_specs;
+pub use zir_extract::{extract_zed_module_fn_specs, extract_zed_module_fn_specs_with_mode};
 pub use zir_hash::compute_local_func_alpha_hash;

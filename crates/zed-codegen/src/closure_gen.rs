@@ -1,13 +1,13 @@
-//! Closure environment packing, trampoline function generation, and indirect
-//! `call_indirect` codegen (`R1-08a` `closure-gen`).
+//! Closure environment packing and `CallConv::Tail` trampoline generation
+//! (`R1-08a`, `R2-04`). Direct-argument indirect call emission lives in
+//! `crate::tail_lower::tail_return_indirect`.
+
+use std::fmt::Write as _;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{
-    Block, BlockArg, InstBuilder, MachMemFlags, SourceLoc, StackSlotData, StackSlotKind, Value,
-    types,
-};
+use cranelift_codegen::ir::{InstBuilder, SourceLoc, StackSlotData, StackSlotKind, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId as ClifFuncId, Linkage, Module};
 use zed_ds::Id;
 use zed_hash::FastHashMap;
 use zed_rt::tag;
@@ -15,12 +15,23 @@ use zed_span::Span;
 use zed_zir::{NodeId, NodeKind, RegionId, ValueId, ZirModule};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, closure_trampoline_sig, unbox_from_word};
-use crate::ssa_ctrl_branch::{emit_drop_args, emit_lambda_param_tag_guard};
+use crate::abi_map::{
+    SsaVal, box_to_word, closure_tail_sig, closure_trampoline_sig, unbox_from_word,
+};
+use crate::ssa_ctrl_branch::emit_lambda_param_tag_guard;
 use crate::ssa_entry::{expected_word_tag, param_i64_bounds};
-use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region};
+use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region_outcome};
+use crate::tail_call::{analyze_lambda_tail_calls, region_has_non_tail_calls};
+use crate::tail_lower::tail_return_indirect::{
+    emit_c_closure_wrapper, emit_conditional_clo_drop, emit_direct_word_drops,
+};
+use crate::tail_lower::{
+    LambdaCloOwned, RegionOutcome, TailLoopState, emit_tail_borrowed_exit_drops,
+};
 
-/// Metadata for one discovered `NodeKind::Lambda` trampoline.
+pub use crate::tail_lower::tail_return_indirect::emit_indirect_apply;
+
+/// Metadata for one discovered `NodeKind::Lambda` trampoline and C-ABI adapter.
 #[derive(Clone, Copy, Debug)]
 pub struct LambdaMeta {
     /// Source `NodeKind::Lambda` node handle.
@@ -31,17 +42,22 @@ pub struct LambdaMeta {
     pub param_count: u32,
     /// Captured environment slot count (`body.params[param_count..]`).
     pub capture_count: u32,
-    /// Declared Cranelift trampoline function handle.
+    /// Declared `CallConv::Tail` direct-argument trampoline handle (`zed_lam_{nid}`).
     pub clif_id: ClifFuncId,
+    /// Declared SystemV/C-ABI adapter handle (`zed_lam_{nid}_c`).
+    pub c_clif_id: ClifFuncId,
+    /// Read-only 16-byte align-8 descriptor `[zed_lam_{nid}, zed_lam_{nid}_c]`.
+    pub desc_id: DataId,
 }
 
-/// Discovers and declares Cranelift trampoline functions for every `NodeKind::Lambda`
-/// in `module` in deterministic node-ID order.
+/// Discovers and declares Cranelift `CallConv::Tail` trampolines, C-ABI
+/// adapters, and read-only dispatch descriptors for every `NodeKind::Lambda`
+/// in `zir` in deterministic node-ID order.
 pub fn declare_lambdas<M: Module>(
     zir: &ZirModule,
     clif: &mut M,
 ) -> Result<(Vec<LambdaMeta>, FastHashMap<NodeId, LambdaMeta>), CodegenError> {
-    let sig = closure_trampoline_sig(clif);
+    let c_sig = closure_trampoline_sig(clif);
     let mut list = Vec::new();
     let mut by_node = FastHashMap::default();
     for (nid, node) in zir.nodes.iter_enumerated() {
@@ -51,14 +67,33 @@ pub fn declare_lambdas<M: Module>(
         {
             let cap_count =
                 u32::try_from(zir.node_inputs(nid).map_or(0, <[ValueId]>::len)).unwrap_or(u32::MAX);
-            let name = format!("zed_lam_{}", nid.0);
-            let clif_id = clif.declare_function(&name, Linkage::Local, &sig)?;
+            let tail_sig = closure_tail_sig(clif, param_count as usize);
+            let clif_id =
+                clif.declare_function(&format!("zed_lam_{}", nid.0), Linkage::Local, &tail_sig)?;
+            let c_clif_id =
+                clif.declare_function(&format!("zed_lam_{}_c", nid.0), Linkage::Local, &c_sig)?;
+            let desc_id = clif.declare_data(
+                &format!("zed_lam_desc_{}", nid.0),
+                Linkage::Local,
+                false,
+                false,
+            )?;
+            let mut desc = DataDescription::new();
+            desc.set_align(8);
+            desc.define(vec![0u8; 16].into_boxed_slice());
+            let tail_ref = clif.declare_func_in_data(clif_id, &mut desc);
+            let c_ref = clif.declare_func_in_data(c_clif_id, &mut desc);
+            desc.write_function_addr(0, tail_ref);
+            desc.write_function_addr(8, c_ref);
+            clif.define_data(desc_id, &desc)?;
             let meta = LambdaMeta {
                 node: nid,
                 body,
                 param_count,
                 capture_count: cap_count,
                 clif_id,
+                c_clif_id,
+                desc_id,
             };
             list.push(meta);
             by_node.insert(nid, meta);
@@ -90,6 +125,16 @@ pub fn pack_words_to_slot(builder: &mut FunctionBuilder<'_>, vals: &[SsaVal]) ->
     (ptr, len)
 }
 
+/// Emits the tagged pointer `(desc_addr | 1)` stored in closure `fn_ptr` slots.
+pub(crate) fn emit_tagged_lambda_desc_addr<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    desc_id: DataId,
+) -> Value {
+    let gv = fl.mctx.clif.declare_data_in_func(desc_id, fl.builder.func);
+    let desc_addr = fl.builder.ins().symbol_value(types::I64, gv);
+    fl.builder.ins().bor_imm_u(desc_addr, 1)
+}
+
 /// Lowers `NodeKind::Lambda` by allocating a refcounted closure holding `captures`.
 pub fn emit_lambda_alloc<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -100,11 +145,7 @@ pub fn emit_lambda_alloc<M: Module>(
     let meta = *crate::need(fl.mctx.lambdas.get(&nid), "missing lambda meta")?;
     let cap_vals = fl.vals(captures);
     let (cap_ptr, cap_len) = pack_words_to_slot(&mut fl.builder, &cap_vals);
-    let func_ref = fl
-        .mctx
-        .clif
-        .declare_func_in_func(meta.clif_id, fl.builder.func);
-    let fn_addr = fl.builder.ins().func_addr(types::I64, func_ref);
+    let fn_addr = emit_tagged_lambda_desc_addr(fl, meta.desc_id);
     let arity = fl
         .builder
         .ins()
@@ -138,116 +179,8 @@ pub fn emit_lambda_alloc<M: Module>(
     Ok(SsaVal::Word(res[0], res[1]))
 }
 
-/// Lowers `ApplyTarget::Indirect` via `zed_rt_closure_fn_ptr` + Cranelift `call_indirect`.
-pub fn emit_indirect_apply<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    nid: NodeId,
-    inputs: &[ValueId],
-    outputs: &[ValueId],
-    out_repr: ValRepr,
-) -> Result<SsaVal, CodegenError> {
-    let (&clo_vid, arg_vids) = crate::need(inputs.split_first(), "indirect apply missing callee")?;
-    let clo_val = fl.val(clo_vid);
-    let (ct, cp) = box_to_word(&mut fl.builder, clo_val);
-    let arg_vals = fl.vals(arg_vids);
-    let (args_ptr, args_len) = pack_words_to_slot(&mut fl.builder, &arg_vals);
-
-    let fn_ptr_callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.closure_fn_ptr, fl.builder.func);
-    let fn_ptr_call = fl.builder.ins().call(fn_ptr_callee, &[fl.ctx_val, ct, cp]);
-    let fn_ptr = fl.builder.inst_results(fn_ptr_call)[0];
-
-    let zero = fl.builder.ins().iconst(types::I64, 0);
-    let is_valid = fl.builder.ins().icmp(IntCC::NotEqual, fn_ptr, zero);
-
-    let call_blk = fl.builder.create_block();
-    let bad_blk = fl.builder.create_block();
-    let merge_blk = fl.builder.create_block();
-    fl.builder.append_block_param(merge_blk, types::I64);
-    fl.builder.append_block_param(merge_blk, types::I64);
-    fl.builder.ins().brif(is_valid, call_blk, &[], bad_blk, &[]);
-
-    fl.builder.switch_to_block(call_blk);
-    fl.builder.seal_block(call_blk);
-    let sig = closure_trampoline_sig(fl.mctx.clif);
-    let sig_ref = fl.builder.import_signature(sig);
-    let icall =
-        fl.builder
-            .ins()
-            .call_indirect(sig_ref, fn_ptr, &[fl.ctx_val, ct, cp, args_ptr, args_len]);
-    let ires = fl.builder.inst_results(icall);
-    let (rt, rp) = (ires[0], ires[1]);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
-
-    fl.builder.switch_to_block(bad_blk);
-    fl.builder.seal_block(bad_blk);
-    emit_indirect_bad_callee(fl, clo_vid, ct, cp, args_ptr, args_len, merge_blk);
-
-    fl.builder.switch_to_block(merge_blk);
-    fl.builder.seal_block(merge_blk);
-    let mparams = fl.builder.block_params(merge_blk);
-    let (mt, mp) = (mparams[0], mparams[1]);
-    let res = unbox_from_word(&mut fl.builder, out_repr, mt, mp);
-    crate::ssa_lower_fuel::emit_post_non_scc_fuel_check(fl, nid, None, outputs, &[res]);
-    Ok(res)
-}
-
-fn emit_indirect_bad_callee<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    clo_vid: ValueId,
-    ct: Value,
-    cp: Value,
-    args_ptr: Value,
-    args_len: Value,
-    merge_blk: Block,
-) {
-    let drop_fn = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.drop_words, fl.builder.func);
-    fl.builder
-        .ins()
-        .call(drop_fn, &[fl.ctx_val, args_ptr, args_len]);
-
-    let check_fn = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
-    let id_call = fl.builder.ins().call(check_fn, &[fl.ctx_val, ct, cp]);
-    let atom_id = fl.builder.inst_results(id_call)[0];
-    let neg1 = fl.builder.ins().iconst(types::I64, -1);
-    let is_atom = fl.builder.ins().icmp(IntCC::NotEqual, atom_id, neg1);
-
-    let atom_blk = fl.builder.create_block();
-    let tm_blk = fl.builder.create_block();
-    fl.builder.ins().brif(is_atom, atom_blk, &[], tm_blk, &[]);
-
-    fl.builder.switch_to_block(atom_blk);
-    fl.builder.seal_block(atom_blk);
-    let inc_sym = fl.mctx.share.rc_inc_sym(fl.mctx.zir, &fl.mctx.rt, clo_vid);
-    let inc_fn = fl.mctx.clif.declare_func_in_func(inc_sym, fl.builder.func);
-    fl.builder.ins().call(inc_fn, &[fl.ctx_val, ct, cp]);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(ct), BlockArg::Value(cp)]);
-
-    fl.builder.switch_to_block(tm_blk);
-    fl.builder.seal_block(tm_blk);
-    let err_t = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
-    let err_p = fl
-        .builder
-        .ins()
-        .iconst(types::I64, i64::from(fl.mctx.atoms.type_mismatch));
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(err_t), BlockArg::Value(err_p)]);
-}
-
-/// Defines the Cranelift trampoline function body for `meta`.
+/// Defines the `CallConv::Tail` closure trampoline `zed_lam_{nid}` and its
+/// SystemV/C-ABI adapter `zed_lam_{nid}_c`.
 pub fn define_lambda_function<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
     meta: LambdaMeta,
@@ -256,7 +189,21 @@ pub fn define_lambda_function<M: Module>(
     let region_params = crate::need(mctx.zir.regions.get(meta.body), "missing lambda region")?
         .params
         .clone();
-    let needs_stack_guard = mctx.opt.region_has_calls(meta.body);
+    let tail_plan = analyze_lambda_tail_calls(
+        mctx.zir,
+        mctx.rc,
+        mctx.opt,
+        &mctx.ext.tail_borrow,
+        meta.body,
+    );
+    let needs_stack_guard = region_has_non_tail_calls(mctx.zir, mctx.opt, meta.body, &tail_plan);
+    let par_body = mctx.share.is_region_parallel(meta.body);
+    let clo_atomic = par_body
+        || mctx
+            .zir
+            .node_outputs(meta.node)
+            .and_then(|o| o.first())
+            .is_some_and(|&v| mctx.share.is_atomic(mctx.zir, v));
     let lam_span = mctx
         .zir
         .node_spans
@@ -270,53 +217,32 @@ pub fn define_lambda_function<M: Module>(
     };
     let target_cfg = mctx.clif.target_config();
     let mut ctx = mctx.clif.make_context();
-    ctx.func.signature = closure_trampoline_sig(mctx.clif);
+    ctx.func.signature = closure_tail_sig(mctx.clif, meta.param_count as usize);
 
-    {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-        builder.set_srcloc(init_loc);
-        let entry = builder.create_block();
-        builder.append_block_params_for_function_params(entry);
-        builder.switch_to_block(entry);
-        builder.seal_block(entry);
+    build_lambda_body_ir(
+        mctx,
+        meta,
+        &region_params,
+        tail_plan,
+        needs_stack_guard,
+        par_body,
+        clo_atomic,
+        init_loc,
+        target_cfg,
+        &mut ctx,
+        fb_ctx,
+    )?;
 
-        let params = builder.block_params(entry).to_vec();
-        let (ctx_val, clo_t, clo_p, args_ptr, args_len) =
-            (params[0], params[1], params[2], params[3], params[4]);
-        emit_lambda_arity_guard(
-            mctx,
-            &mut builder,
-            meta.param_count,
-            ctx_val,
-            args_ptr,
-            args_len,
+    if let Some(buf) = &mut mctx.clif_dump {
+        let _ = writeln!(
+            buf,
+            "; zed_lam_{} clif=u0:{}",
+            meta.node.0,
+            meta.clif_id.as_u32()
         );
-        if needs_stack_guard {
-            emit_lambda_stack_guard(mctx, &mut builder, ctx_val, args_ptr, args_len);
-        }
-        let val_map = load_lambda_params(
-            mctx,
-            &mut builder,
-            meta,
-            &region_params,
-            needs_stack_guard,
-            ctx_val,
-            (clo_t, clo_p),
-            (args_ptr, args_len),
-        );
-
-        let fl = FuncLowerCtx {
-            mctx,
-            builder,
-            ctx_val,
-            val_map,
-            tail_loop: None,
-            restitute_mask: None,
-            rc_ledger: crate::ssa_lower_fuel::ledger::FuelRcLedger::new(false),
-        };
-        finish_lambda_body(fl, meta.body, needs_stack_guard, target_cfg)?;
+        buf.push_str(&ctx.func.display().to_string());
+        buf.push('\n');
     }
-
     mctx.clif.define_function(meta.clif_id, &mut ctx)?;
     mctx.record_compiled_debug(
         meta.clif_id,
@@ -325,7 +251,82 @@ pub fn define_lambda_function<M: Module>(
         &ctx,
     );
     mctx.clif.clear_context(&mut ctx);
-    Ok(())
+    emit_c_closure_wrapper(mctx, meta, fb_ctx)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lambda IR builder threads metadata, region params, tail plan, stack guard, atomic flags, and Cranelift builder"
+)]
+fn build_lambda_body_ir<M: Module>(
+    mctx: &mut LowerModuleCtx<'_, M>,
+    meta: LambdaMeta,
+    region_params: &[ValueId],
+    tail_plan: crate::tail_call::FuncTailPlan,
+    needs_stack_guard: bool,
+    par_body: bool,
+    clo_atomic: bool,
+    init_loc: SourceLoc,
+    target_cfg: cranelift_codegen::isa::TargetFrontendConfig,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+) -> Result<(), CodegenError> {
+    let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+    builder.set_srcloc(init_loc);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+
+    let params = builder.block_params(entry).to_vec();
+    let (ctx_val, clo_t, clo_p, clo_owned) = (params[0], params[1], params[2], params[3]);
+    let mut arg_words = Vec::with_capacity(meta.param_count as usize);
+    for idx in 0..(meta.param_count as usize) {
+        arg_words.push((params[4 + idx * 2], params[5 + idx * 2]));
+    }
+    if needs_stack_guard {
+        emit_lambda_stack_guard(
+            mctx,
+            &mut builder,
+            ctx_val,
+            (clo_t, clo_p, clo_owned),
+            clo_atomic,
+            &arg_words,
+            par_body,
+        );
+    }
+    let val_map = load_lambda_params(
+        mctx,
+        &mut builder,
+        meta,
+        region_params,
+        needs_stack_guard,
+        ctx_val,
+        (clo_t, clo_p, clo_owned),
+        clo_atomic,
+        &arg_words,
+    );
+    let tail_loop = TailLoopState::for_lambda(
+        meta.body,
+        tail_plan,
+        needs_stack_guard,
+        LambdaCloOwned {
+            clo_t,
+            clo_p,
+            clo_owned,
+            use_atomic: clo_atomic,
+        },
+    );
+    let fl = FuncLowerCtx {
+        mctx,
+        builder,
+        ctx_val,
+        val_map,
+        tail_loop: Some(tail_loop),
+        restitute_mask: None,
+        rc_ledger: crate::ssa_lower_fuel::ledger::FuelRcLedger::new(false),
+    };
+    finish_lambda_body(fl, meta.body, needs_stack_guard, target_cfg)
 }
 
 fn finish_lambda_body<M: Module>(
@@ -334,58 +335,43 @@ fn finish_lambda_body<M: Module>(
     needs_stack_guard: bool,
     target_cfg: cranelift_codegen::isa::TargetFrontendConfig,
 ) -> Result<(), CodegenError> {
-    let res = lower_region(&mut fl, body);
-    let results = match res {
-        Ok(r) => r,
+    let outcome = match lower_region_outcome(&mut fl, body, true) {
+        Ok(o) => o,
         Err(err) => {
             let val_map = fl.val_map;
             fl.mctx.return_val_map(val_map);
             return Err(err);
         }
     };
-    if needs_stack_guard {
-        let leave_fn = fl
-            .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.stack_leave, fl.builder.func);
-        fl.builder.ins().call(leave_fn, &[fl.ctx_val]);
+    if let RegionOutcome::Value(results) = outcome {
+        emit_tail_borrowed_exit_drops(&mut fl);
+        if needs_stack_guard {
+            let leave_fn = fl
+                .mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.stack_leave, fl.builder.func);
+            fl.builder.ins().call(leave_fn, &[fl.ctx_val]);
+        }
+        let ret_val = results.first().copied().unwrap_or(SsaVal::Unit);
+        let (rt, rp) = box_to_word(&mut fl.builder, ret_val);
+        fl.builder.ins().return_(&[rt, rp]);
     }
-    let ret_val = results.first().copied().unwrap_or(SsaVal::Unit);
-    let (rt, rp) = box_to_word(&mut fl.builder, ret_val);
-    fl.builder.ins().return_(&[rt, rp]);
     fl.builder.finalize(target_cfg);
     let val_map = fl.val_map;
     fl.mctx.return_val_map(val_map);
     Ok(())
 }
 
-fn emit_lambda_early_word<M: Module>(
-    mctx: &mut LowerModuleCtx<'_, M>,
-    builder: &mut FunctionBuilder<'_>,
-    cond: Value,
-    ret_word: (Value, Value),
-    ctx_val: Value,
-    args_ptr: Value,
-    args_len: Value,
-) {
-    let body_blk = builder.create_block();
-    let fail_blk = builder.create_block();
-    builder.ins().brif(cond, body_blk, &[], fail_blk, &[]);
-    builder.switch_to_block(fail_blk);
-    builder.seal_block(fail_blk);
-    emit_drop_args(mctx, builder, ctx_val, args_ptr, args_len, false);
-    builder.ins().return_(&[ret_word.0, ret_word.1]);
-    builder.switch_to_block(body_blk);
-    builder.seal_block(body_blk);
-}
-
 fn emit_lambda_stack_guard<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
     builder: &mut FunctionBuilder<'_>,
     ctx_val: Value,
-    args_ptr: Value,
-    args_len: Value,
+    clo: (Value, Value, Value),
+    clo_atomic: bool,
+    arg_words: &[(Value, Value)],
+    args_atomic: bool,
 ) {
+    let (clo_t, clo_p, clo_owned) = clo;
     let enter_fn = mctx
         .clif
         .declare_func_in_func(mctx.rt.stack_enter, builder.func);
@@ -394,39 +380,31 @@ fn emit_lambda_stack_guard<M: Module>(
         let r = builder.inst_results(call);
         (r[0], r[1])
     };
-    let unit_tag = builder.ins().iconst(types::I64, tag::UNIT as i64);
-    let ok = builder.ins().icmp(IntCC::Equal, st, unit_tag);
-    let cancel_id = builder
-        .ins()
-        .iconst(types::I64, i64::from(zed_rt::abi::PAR_BOOL_CANCELLED_ATOM));
-    let is_cancel = builder.ins().icmp(IntCC::Equal, sp, cancel_id);
+    let ok = builder.ins().icmp_imm_s(IntCC::Equal, st, tag::UNIT as i64);
+    let is_cancel = builder.ins().icmp_imm_s(
+        IntCC::Equal,
+        sp,
+        i64::from(zed_rt::abi::PAR_BOOL_CANCELLED_ATOM),
+    );
     let ovf_id = builder
         .ins()
         .iconst(types::I64, i64::from(mctx.atoms.stack_overflow));
     let ret_p = builder.ins().select(is_cancel, sp, ovf_id);
-    emit_lambda_early_word(mctx, builder, ok, (st, ret_p), ctx_val, args_ptr, args_len);
-}
 
-fn emit_lambda_arity_guard<M: Module>(
-    mctx: &mut LowerModuleCtx<'_, M>,
-    builder: &mut FunctionBuilder<'_>,
-    param_count: u32,
-    ctx_val: Value,
-    args_ptr: Value,
-    args_len: Value,
-) {
-    let expected = builder.ins().iconst(types::I64, i64::from(param_count));
-    let ok = builder.ins().icmp(IntCC::Equal, args_len, expected);
-    let et = builder.ins().iconst(types::I64, tag::ATOM as i64);
-    let ep = builder
-        .ins()
-        .iconst(types::I64, i64::from(mctx.atoms.arity_mismatch));
-    emit_lambda_early_word(mctx, builder, ok, (et, ep), ctx_val, args_ptr, args_len);
+    let (body_blk, fail_blk) = (builder.create_block(), builder.create_block());
+    builder.ins().brif(ok, body_blk, &[], fail_blk, &[]);
+    builder.switch_to_block(fail_blk);
+    builder.seal_block(fail_blk);
+    emit_direct_word_drops(mctx, builder, ctx_val, arg_words, args_atomic);
+    emit_conditional_clo_drop(mctx, builder, ctx_val, clo_t, clo_p, clo_owned, clo_atomic);
+    builder.ins().return_(&[st, ret_p]);
+    builder.switch_to_block(body_blk);
+    builder.seal_block(body_blk);
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "unpacks closure call args with tag validation and captured environment slots into SSA registers"
+    reason = "unpacks direct-arg closure parameters with tag validation and captured environment slots into SSA registers"
 )]
 fn load_lambda_params<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
@@ -435,21 +413,18 @@ fn load_lambda_params<M: Module>(
     region_params: &[ValueId],
     needs_stack_guard: bool,
     ctx_val: Value,
-    clo: (Value, Value),
-    args: (Value, Value),
+    clo: (Value, Value, Value),
+    clo_atomic: bool,
+    arg_words: &[(Value, Value)],
 ) -> FuncValMap {
-    let (clo_t, clo_p) = clo;
-    let (args_ptr, args_len) = args;
+    let (clo_t, clo_p, _) = clo;
     let param_count = meta.param_count as usize;
     let mut val_map = mctx.take_val_map();
-    let mf = MachMemFlags::trusted();
     let par_body = mctx.share.is_region_parallel(meta.body);
     for (idx, &pvid) in region_params.iter().enumerate() {
         let repr = mctx.opt.repr(pvid);
         let (wt, wp) = if idx < param_count {
-            let off = (idx * 16) as i32;
-            let wt = builder.ins().load(types::I64, mf, args_ptr, off);
-            let wp = builder.ins().load(types::I64, mf, args_ptr, off + 8);
+            let (wt, wp) = arg_words[idx];
             if let Some(want_tag) = expected_word_tag(repr) {
                 let bounds = param_i64_bounds(mctx.zir, pvid, repr);
                 let use_atomic = par_body || mctx.share.value_is_shared(pvid);
@@ -461,8 +436,9 @@ fn load_lambda_params<M: Module>(
                     needs_stack_guard,
                     use_atomic,
                     ctx_val,
-                    args_ptr,
-                    args_len,
+                    clo,
+                    clo_atomic,
+                    arg_words,
                     wt,
                     wp,
                 );

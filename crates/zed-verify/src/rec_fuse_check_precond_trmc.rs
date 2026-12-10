@@ -9,6 +9,9 @@ use zed_zir::{
 };
 
 use super::emit::topo_nodes;
+use super::emit_rec::{
+    has_self_stage_capture_conflict, resolve_cons_xs_param, resolve_trmc_stage2_gamma_params,
+};
 use super::precond::{
     EffectKind, PrecondCtx, TrmcListFuncInfo, TrmcStage2Info, TrmcStagePlan,
     backward_slice_is_total_pure, classify_node_subtree_effect, classify_region_effect,
@@ -80,10 +83,7 @@ fn find_structural_cons_tail(
     if usize::from(is_eq) != info.base_bi {
         return None;
     }
-    let lp = ctx.module.node_inputs(info.gamma_node).unwrap_or(&[])[1..]
-        .iter()
-        .position(|&v| v == p0)?;
-    let xs = ctx.module.regions.as_slice()[info.rec_br.index()].params[lp];
+    let xs = resolve_cons_xs_param(ctx.module, body, info.gamma_node, info.rec_br)?;
     let (_, _, tl_n, tl_v) = extract_cons_unpack(
         ctx.module,
         ctx.region_orders,
@@ -381,6 +381,9 @@ pub(crate) fn verify_trmc_stage_precond(
     )?;
     let stage1 = verify_trmc_list_func(ctx, stage1_func, step_index)?;
     let stage2 = verify_trmc_stage2_func(ctx, stage2_func, stage1.nil_tag, step_index)?;
+    if has_self_stage_capture_conflict(ctx.module, stage1_func, stage2_func, &stage2) {
+        return Err(err_trmc(step_index, "self-stage capture conflict"));
+    }
     check_trmc_stage_failure_safety(ctx, stage1, &stage2, step_index)?;
     check_caller_pair_order_pos(
         ctx.module,
@@ -460,12 +463,19 @@ fn match_trmc_stage2_struct(
     body_reg: &zed_zir::Region,
 ) -> Option<TrmcStage2Info> {
     let (module, use_counts) = (ctx.module, ctx.use_counts);
-    let g_fwds = &module.node_inputs(trmc.gamma_node).unwrap_or(&[])[1..];
     let (base_reg, rec_reg) = (
         &module.regions.as_slice()[trmc.base_br.index()],
         &module.regions.as_slice()[trmc.rec_br.index()],
     );
-    let xs_fwd = rec_reg.params[0];
+    let (xs_fwd, base_extra_params, rec_extra_params, tail_extras) =
+        resolve_trmc_stage2_gamma_params(
+            module,
+            use_counts,
+            body_reg,
+            trmc.gamma_node,
+            base_reg,
+            rec_reg,
+        )?;
     let (hd_node, hd_val, tl_node, tl_val) = extract_cons_unpack(
         module,
         ctx.region_orders,
@@ -474,21 +484,14 @@ fn match_trmc_stage2_struct(
         trmc.call_node,
     )?;
     let call_ins = module.node_inputs(trmc.call_node).unwrap_or(&[]);
-    let ok = g_fwds == body_reg.params.as_slice()
-        && use_counts[body_reg.params[0].index()] == 2
-        && body_reg.params[1..]
-            .iter()
-            .all(|&p| use_counts[p.index()] == 1)
-        && use_counts[base_reg.params[0].index()] == 0
-        && call_ins.len() == body_reg.params.len()
+    let ok = call_ins.len() == body_reg.params.len()
         && call_ins[0] == tl_val
-        && call_ins[1..] == rec_reg.params[1..]
-        && use_counts[xs_fwd.index()] == 2
+        && call_ins[1..] == *tail_extras
         && use_counts[tl_val.index()] == 1;
-    ok.then(|| TrmcStage2Info {
+    ok.then_some(TrmcStage2Info {
         trmc,
-        base_extra_params: base_reg.params[1..].to_vec(),
-        rec_extra_params: rec_reg.params[1..].to_vec(),
+        base_extra_params,
+        rec_extra_params,
         hd_node,
         hd_val,
         tl_node,

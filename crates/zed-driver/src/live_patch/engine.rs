@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zed_hash::Digest;
 use zed_rt::{CancelGroup, OwnedWord, RtHeap};
+use zed_syntax::SyntaxMode;
 
 use crate::live_patch::code_table::{FnPatchSpec, LiveCodeTable};
-use crate::live_patch::diff::{ReactiveDiffPlan, rollback_code_only};
+use crate::live_patch::diff::ReactiveDiffPlan;
 use crate::live_patch::migrate::{MigrateOutcome, SchemaMigratePlan};
 use crate::live_patch::reconcile::LiveValueStore;
 use crate::live_patch::recovery::{
@@ -25,7 +26,6 @@ use crate::live_patch::types::{
     ChangeCheckpoint, FnSlotId, HandleId, IrreversibleEffectPolicy, LivePatchCap, LivePatchError,
     LivePatchReport, RecoveryTier, SandboxedReplayHost, ValId,
 };
-use crate::live_patch::zir_extract::extract_zed_module_fn_specs_with_callees;
 
 /// Bundled live patch transaction request applied atomically at a clean safepoint.
 pub struct PatchRequest<'a> {
@@ -79,95 +79,33 @@ impl LivePatchEngine {
         Self::default()
     }
 
-    fn resolve_callee_slots(&self, names: &[String]) -> Vec<FnSlotId> {
+    pub(crate) fn resolve_callee_slots(&self, names: &[String]) -> Vec<FnSlotId> {
         names
             .iter()
             .filter_map(|cn| self.code.slot_by_name(cn))
             .collect()
     }
 
-    /// Registers all functions extracted from real Zed `source` into `self.code`,
-    /// wiring real direct call-graph `callees`/`callers` edges.
+    /// Registers all functions compiled from real Zed `source` (`SyntaxMode::Legacy`) into
+    /// real sealed W^X pages inside `self.code`, wiring direct call-graph `callees`/`callers`.
     pub fn register_zed_source(
         &mut self,
         cap: &LivePatchCap,
         unit_name: &str,
         source: &str,
     ) -> Result<Vec<FnSlotId>, LivePatchError> {
-        let pairs = extract_zed_module_fn_specs_with_callees(unit_name, source)?;
-        let mut undo = PatchUndo::new(&self.code);
-        let mut slots = Vec::with_capacity(pairs.len());
-        let mut pending_callees = Vec::with_capacity(pairs.len());
-        for (spec, cnames) in pairs {
-            let name = spec.name.clone();
-            match self.code.live_add_fn(cap, spec) {
-                Ok(slot) => {
-                    undo.record_added_slot(slot, name);
-                    slots.push(slot);
-                    pending_callees.push((slot, cnames));
-                }
-                Err(e) => {
-                    rollback_code_only(&mut self.code, undo);
-                    return Err(e);
-                }
-            }
-        }
-        for (slot, cnames) in pending_callees {
-            let resolved = self.resolve_callee_slots(&cnames);
-            self.code.set_slot_callees(slot, resolved);
-        }
-        Ok(slots)
+        self.register_zed_source_with_mode(cap, unit_name, source, SyntaxMode::Legacy)
     }
 
-    /// Extracts real Zed `source` edits and applies reactive 3-checkpoint diffing
-    /// atomically against already-registered functions of the same names, updating call edges.
+    /// Compiles real Zed `new_source` (`SyntaxMode::Legacy`) and applies reactive 3-checkpoint
+    /// diffing onto real `live_eval::LiveCodeTable` W^X pages atomically.
     pub fn apply_zed_source_edit(
         &mut self,
         cap: &LivePatchCap,
         unit_name: &str,
         new_source: &str,
     ) -> Result<ReactiveDiffPlan, LivePatchError> {
-        let pairs = extract_zed_module_fn_specs_with_callees(unit_name, new_source)?;
-        let mut undo = PatchUndo::new(&self.code);
-        let mut pending_edits = Vec::new();
-        let mut new_callees = Vec::new();
-        for (spec, cnames) in pairs {
-            if let Some(slot) = self.code.slot_by_name(&spec.name) {
-                pending_edits.push((slot, spec, cnames));
-            } else {
-                let name = spec.name.clone();
-                match self.code.live_add_fn(cap, spec) {
-                    Ok(slot) => {
-                        undo.record_added_slot(slot, name);
-                        new_callees.push((slot, cnames));
-                    }
-                    Err(e) => {
-                        rollback_code_only(&mut self.code, undo);
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        for (slot, cnames) in new_callees {
-            let resolved = self.resolve_callee_slots(&cnames);
-            self.code
-                .set_slot_callees_with_undo(slot, resolved, Some(&mut undo));
-        }
-        let mut edits = Vec::with_capacity(pending_edits.len());
-        for (slot, mut spec, cnames) in pending_edits {
-            spec.callees = self.resolve_callee_slots(&cnames);
-            edits.push((slot, spec));
-        }
-        match self
-            .code
-            .apply_reactive_specs_inner(cap, &edits, None, Some(&mut undo))
-        {
-            Ok(plan) => Ok(plan),
-            Err(e) => {
-                rollback_code_only(&mut self.code, undo);
-                Err(e)
-            }
-        }
+        self.apply_zed_source_edit_with_mode(cap, unit_name, new_source, SyntaxMode::Legacy)
     }
 
     /// Executes a complete, atomic cooperative live patch transaction (`design/05-08 §4`).
@@ -378,11 +316,12 @@ impl LivePatchEngine {
         let _ = self.code.drain_retired_pages();
         let live = heap.live_objects();
         let leaked_pages = self.code.retired_page_count();
+        let eval_leaked_pages = self.code.eval_retired_code_pages();
         let live_handles = self.values.active_handle_count();
-        if live != 0 || leaked_pages != 0 || live_handles != 0 {
+        if live != 0 || leaked_pages != 0 || eval_leaked_pages != 0 || live_handles != 0 {
             return Err(LivePatchError::IntegrityViolation {
                 reason: format!(
-                    "teardown conservation failed: live_objects={live}, retired_pages={leaked_pages}, active_handles={live_handles}"
+                    "teardown conservation failed: live_objects={live}, retired_pages={leaked_pages}, eval_retired_pages={eval_leaked_pages}, active_handles={live_handles}"
                 ),
             });
         }

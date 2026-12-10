@@ -190,7 +190,53 @@ pub fn collect_unit_opt_remarks(
             f.span, name, f.stats, opt_level, filter,
         ));
     }
+    let mod_span = funcs.first().map_or_else(Span::synthetic, |f| f.span);
+    append_middle_end_remarks(&mut bag, unit.middle_end, mod_span, opt_level, filter);
     Ok(bag.into_sorted())
+}
+
+fn append_middle_end_remarks(
+    bag: &mut DiagBag,
+    report: Option<crate::MiddleEndReport>,
+    span: Span,
+    opt_level: OptLevel,
+    filter: RemarkFilter,
+) {
+    let Some(rep) = report else {
+        return;
+    };
+    let opt_str = match opt_level {
+        OptLevel::Fast => "fast",
+        OptLevel::Speed => "speed",
+    };
+    if filter.allows_reuse() && rep.trmc_lowered > 0 {
+        bag.push(
+            DiagDoc::remark(
+                "R_OPT_TRMC",
+                span,
+                format!(
+                    "Value-Hole TRMC lowered {} constructor-tail recursive function(s) to O(1)-stack Theta loop(s)",
+                    rep.trmc_lowered
+                ),
+            )
+            .with_note("category: opt.reuse")
+            .with_note(format!("opt_level: {opt_str}")),
+        );
+    }
+    if filter.allows_bounds() && rep.rec_fusions_verified > 0 {
+        bag.push(
+            DiagDoc::remark(
+                "R_OPT_REC_FUSE",
+                span,
+                format!(
+                    "verified {} recursive/container fusion step(s) via zed-verify::rec_fuse_check",
+                    rep.rec_fusions_verified
+                ),
+            )
+            .with_note("category: opt.rec_fuse")
+            .with_note(format!("opt_level: {opt_str}")),
+        );
+    }
 }
 
 /// Renders only optimization remarks for `unit` in `format`.

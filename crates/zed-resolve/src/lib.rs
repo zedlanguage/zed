@@ -42,7 +42,12 @@ pub mod model;
 mod overload;
 pub mod pins;
 pub mod prelude;
+pub mod prelude_interface;
+mod prelude_interface_codec;
+mod prelude_interface_verify;
 pub mod prelude_load;
+pub mod prelude_scan;
+pub mod prelude_tables;
 pub mod scopes;
 mod suggest;
 pub mod units;
@@ -88,6 +93,11 @@ pub use prelude::{
     EMBEDDED_PRELUDE_TYPE_NAMES, OverloadInterner, PreludeConfig, STANDARD_PRELUDE_FUNCS,
     STANDARD_PRELUDE_TYPES, ScopeStack,
 };
+pub use prelude_interface::{
+    PRELUDE_INTERFACE_INTEGRITY_DOMAIN, PRELUDE_INTERFACE_MAGIC, PRELUDE_INTERFACE_VERSION,
+    PreludeDeclInterface, PreludeDeclKind, PreludeInterface, PreludeInterfaceError,
+    PreludeUnitInterface, build_embedded_prelude_interface, compute_interface_integrity_digest,
+};
 pub use prelude_load::{
     EMBEDDED_PRELUDE_ALGEBRAS_SOURCE, EMBEDDED_PRELUDE_CODEC_BIN_SOURCE,
     EMBEDDED_PRELUDE_CODEC_SOURCE, EMBEDDED_PRELUDE_CODEC_TEXT_SOURCE,
@@ -95,6 +105,12 @@ pub use prelude_load::{
     EMBEDDED_PRELUDE_STRUCT_NAMES, EMBEDDED_PRELUDE_TEXT_SOURCE, EMBEDDED_PRELUDE_UNITS,
     EmbeddedPreludeUnit, LoadedPrelude, PreludeUnitData, compute_embedded_prelude_hash,
     compute_prelude_bundle_hash, load_embedded_prelude, load_prelude_units,
+};
+pub use prelude_scan::visit_code_ident_tokens;
+pub use prelude_tables::{
+    EMBEDDED_PRELUDE_UNARY_FUNCS, EMBEDDED_PRELUDE_UNIT_DEP_MASKS, EMBEDDED_PRELUDE_UNIT_EXPORTS,
+    embedded_prelude_unit_mask, is_decl_unary_callable, is_embedded_prelude_export,
+    is_embedded_prelude_unary_func,
 };
 pub use scopes::LexicalEnv;
 pub use units::{

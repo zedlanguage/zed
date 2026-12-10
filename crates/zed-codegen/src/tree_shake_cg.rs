@@ -13,10 +13,10 @@ use std::collections::BTreeSet;
 
 use zed_ds::Id;
 use zed_zir::{
-    AliasClass, ContifyPlan, ContifyStats, FuncId, ModuleRcPlan, NodeKind, RegionId, ShareRoots,
-    TreeShakeRoots, TreeShakeStats, ZirModule, analyze_contification, apply_alias_facts,
-    compute_reachable_funcs, contify_module_in_place, plan_module_rc, tree_shake_module,
-    verify_rc_balance,
+    AliasClass, ContifyDecision, ContifyPlan, ContifyStats, FuncId, ModuleRcPlan, NodeKind,
+    RegionId, ShareRoots, TreeShakeRoots, TreeShakeStats, ZirModule, analyze_contification,
+    apply_alias_facts, compute_reachable_funcs, contify_module_in_place, plan_module_rc,
+    tree_shake_module, verify_rc_balance,
 };
 
 use crate::CodegenError;
@@ -24,7 +24,148 @@ use crate::abi_map::ValRepr;
 use crate::proof_fold::domain_i128_bounds;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower_fuel::FuelLimits;
-use crate::tail_call::{PreparedModule, count_contified_per_func};
+use crate::tail_call::FuncTailPlan;
+
+/// Returns `true` when `root` can execute at least one call that is NOT a
+/// lowered zero-frame tail call (self-loop, `return_call`, or `return_call_indirect`).
+pub(crate) fn region_has_non_tail_calls(
+    zir: &ZirModule,
+    opt: &ModuleOptPlan,
+    root: RegionId,
+    tail_plan: &FuncTailPlan,
+) -> bool {
+    region_has_non_tail_calls_inner(zir, Some(opt), root, tail_plan)
+}
+
+pub(crate) fn region_has_non_tail_calls_unopt(
+    zir: &ZirModule,
+    root: RegionId,
+    tail_plan: &FuncTailPlan,
+) -> bool {
+    region_has_non_tail_calls_inner(zir, None, root, tail_plan)
+}
+
+fn region_has_non_tail_calls_inner(
+    zir: &ZirModule,
+    opt: Option<&ModuleOptPlan>,
+    root: RegionId,
+    tail_plan: &FuncTailPlan,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(rid) = stack.pop() {
+        for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+            let nopt = opt.map(|o| o.node(nid)).unwrap_or_default();
+            if nopt.is_dead || tail_plan.is_any_tail_apply(nid) {
+                continue;
+            }
+            if let Some(node) = zir.nodes.get(nid) {
+                match node.kind {
+                    NodeKind::Apply { .. } => return true,
+                    NodeKind::Gamma { branches } => {
+                        let Some(brs) = zir.gamma_branches(branches) else {
+                            return true;
+                        };
+                        let chosen = nopt.static_gamma_branch.and_then(|c| brs.get(c));
+                        stack.extend_from_slice(chosen.map_or(brs, std::slice::from_ref));
+                    }
+                    kind => crate::ssa_lower_frame::push_child_regions(zir, kind, &mut stack),
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Contified and RC-verified [`ZirModule`] + [`ModuleRcPlan`] ready for codegen.
+pub(crate) enum PreparedModule<'a> {
+    /// Original module and RC plan borrowed without copying (zero contifiable lambdas).
+    Borrowed {
+        zir: &'a ZirModule,
+        rc: &'a ModuleRcPlan,
+        contify_stats: ContifyStats,
+    },
+    /// Freshly tree-shaken and/or contified module with recomputed, verified Perceus RC plan.
+    Owned {
+        owned: Box<(ZirModule, ModuleRcPlan)>,
+        contify_stats: ContifyStats,
+        per_func_contified: Vec<usize>,
+        shake_remap: Option<Vec<Option<FuncId>>>,
+    },
+}
+
+impl PreparedModule<'_> {
+    #[inline]
+    pub(crate) fn zir(&self) -> &ZirModule {
+        match self {
+            Self::Borrowed { zir, .. } => zir,
+            Self::Owned { owned, .. } => &owned.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rc(&self) -> &ModuleRcPlan {
+        match self {
+            Self::Borrowed { rc, .. } => rc,
+            Self::Owned { owned, .. } => &owned.1,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn contify_stats(&self) -> ContifyStats {
+        match self {
+            Self::Borrowed { contify_stats, .. } | Self::Owned { contify_stats, .. } => {
+                *contify_stats
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shake_remap(&self) -> Option<&[Option<FuncId>]> {
+        match self {
+            Self::Borrowed { .. } => None,
+            Self::Owned { shake_remap, .. } => shake_remap.as_deref(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contified_for_func(&self, fid: FuncId) -> usize {
+        match self {
+            Self::Borrowed { .. } => 0,
+            Self::Owned {
+                per_func_contified, ..
+            } => per_func_contified.get(fid.0 as usize).copied().unwrap_or(0),
+        }
+    }
+}
+
+fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
+    let mut counts = vec![0usize; zir.funcs.len()];
+    for (fid, fdef) in zir.funcs.iter_enumerated() {
+        let mut stack = vec![fdef.body];
+        let mut count = 0usize;
+        while let Some(rid) = stack.pop() {
+            let Some(reg) = zir.regions.get(rid) else {
+                continue;
+            };
+            for &nid in &reg.nodes {
+                if plan
+                    .decision(nid)
+                    .is_some_and(ContifyDecision::is_contified)
+                {
+                    count += 1;
+                }
+                if let Some(node) = zir.nodes.get(nid) {
+                    crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
+                    if let NodeKind::Lambda { body, .. } = node.kind {
+                        stack.push(body);
+                    }
+                }
+            }
+        }
+        counts[fid.0 as usize] = count;
+    }
+    counts
+}
 
 /// Compiled JIT parameter representation and proved integer domain bounds.
 #[derive(Clone, Copy, Debug)]

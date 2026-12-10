@@ -30,7 +30,6 @@ use zed_stage::interleave::{
 };
 use zed_stage::{MixOutput, MixResidualCache};
 
-use crate::ddg_emit::attach_compiled_ddg_certs;
 use crate::diag_bridge::collect_unit_diagnostics;
 use crate::pipeline::{CompileConfig, CompiledUnit};
 use crate::prelude::prepare_source_with_prelude;
@@ -255,18 +254,12 @@ fn compile_single_interleaved_unit(
     let mut diagnostics = collect_unit_diagnostics(&out.staged, &interner);
     diagnostics.extend_docs(out.residual_diags.iter().cloned());
     diagnostics.sort_and_dedup();
-    let middle_end = if diagnostics.has_errors() {
-        None
-    } else {
-        let level = compile_cfg.middle_end;
-        Some(crate::middle_end::run_middle_end(
-            &mut out.staged,
-            &interner,
-            level,
-        )?)
-    };
-    let (pre_spec_trace_order_cert, trace_order_cert) =
-        attach_compiled_ddg_certs(&mut out.staged, &diagnostics, &interner)?;
+    let me = crate::middle_end::run_middle_end_and_ddg(
+        &mut out.staged,
+        &diagnostics,
+        &interner,
+        compile_cfg.middle_end,
+    )?;
 
     let compiled = CompiledUnit {
         sources,
@@ -276,10 +269,11 @@ fn compile_single_interleaved_unit(
         staged: out.staged,
         diagnostics,
         prelude_used: prepared.prelude_used,
-        pre_spec_trace_order_cert,
-        trace_order_cert,
-        middle_end,
+        pre_spec_trace_order_cert: me.pre_spec_trace_order_cert,
+        trace_order_cert: me.trace_order_cert,
+        middle_end: me.middle_end,
         proof_discharge: crate::proof_discharge::ProofDischargeReport::default(),
+        egraph_certs: me.egraph_certs,
     };
 
     Ok(ParallelCompiledUnit {

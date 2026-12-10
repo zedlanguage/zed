@@ -1,10 +1,7 @@
 //! End-to-end interleaved DAG compilation pipeline (`R1-09` `pipeline`).
 //!
-//! Orchestrates `SourceMap -> zed-syntax -> zed-resolve ->
-//! zed-stage::compile_unit_interleaved (Check <-> PE with zero duplicated checks)
-//! -> ResidualZir + ModuleRcPlan -> zed-codegen (Cranelift JIT or AOT ELF + LLD)`,
-//! canonical formatting, structured `DiagDoc` rendering, and deterministic
-//! `ZEDRLOG2` recording/replay (decodes legacy `ZEDRLOG1`).
+//! Orchestrates `SourceMap -> syntax -> resolve -> interleaved stage -> codegen (JIT/AOT)`,
+//! canonical formatting, `DiagDoc` rendering, and deterministic `ZEDRLOG2` replay.
 
 use std::fs;
 use std::path::PathBuf;
@@ -17,7 +14,7 @@ use zed_codegen::{
 use zed_diag::DiagBag;
 use zed_intern::Interner;
 use zed_kernel::BuiltinAtoms;
-use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, ReplayLog, RtContext, RtPortHost};
+use zed_rt::{DEFAULT_STACK_LIMIT, ExitReclaimPolicy, PortCaps, ReplayLog, RtContext, RtPortHost};
 use zed_span::{FileId, SourceMap};
 use zed_stage::{
     ResidualZir, ScheduleMetrics, StagedUnit, compile_unit_interleaved_with_mode_and_hook,
@@ -26,10 +23,9 @@ use zed_syntax::SyntaxMode;
 use zed_verify::TraceOrderCert;
 use zed_zir::{ModuleRcPlan, ZirModule};
 
-use crate::ddg_emit::attach_compiled_ddg_certs;
 use crate::diag_bridge::{DiagFormat, collect_unit_diagnostics, render_diagnostics};
 use crate::oracle::fuel_bridge::{compile_jit_for_unit, emit_aot_for_unit};
-use crate::prelude::prepare_source_with_mode;
+use crate::prelude::{PreparedPreludeSource, prepare_source_with_mode};
 use crate::replay_host::{DroppingRecorder, DroppingReplayer};
 use crate::value_codec::{format_word_canonical, format_word_surface, word_to_kernel};
 use crate::{DriverError, check_zero_leaks, io_err, rt_err};
@@ -62,6 +58,8 @@ pub struct CompiledUnit {
     pub middle_end: Option<crate::middle_end::MiddleEndReport>,
     /// Layer-4 Farkas & Omega/Presburger residual obligation discharge report.
     pub proof_discharge: crate::proof_discharge::ProofDischargeReport,
+    /// Verified per-function e-graph optimization certificates emitted during `--opt release`.
+    pub egraph_certs: Vec<crate::middle_end::EGraphCertEntry>,
 }
 
 impl CompiledUnit {
@@ -118,6 +116,15 @@ pub fn compile_source_with_mode(
     mode: SyntaxMode,
 ) -> Result<CompiledUnit, DriverError> {
     let prepared = prepare_source_with_mode(source, config.use_prelude, mode);
+    compile_prepared_source(file_name, prepared, config, mode)
+}
+
+pub(crate) fn compile_prepared_source(
+    file_name: &str,
+    prepared: PreparedPreludeSource<'_>,
+    config: CompileConfig,
+    mode: SyntaxMode,
+) -> Result<CompiledUnit, DriverError> {
     let effective = prepared.source.as_ref();
     let mut sources = SourceMap::new();
     let file_id = sources.add_file_raw(file_name, effective).map_err(io_err)?;
@@ -141,19 +148,15 @@ pub fn compile_source_with_mode(
         },
     )?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
-    let middle_end = if diagnostics.has_errors() {
-        None
-    } else {
+    if !diagnostics.has_errors() {
         crate::intrinsics_driver::stage_unit_default_intrinsics(&mut staged)?;
-        let level = config.middle_end;
-        Some(crate::middle_end::run_middle_end(
-            &mut staged,
-            &interner,
-            level,
-        )?)
-    };
-    let (pre_spec_trace_order_cert, trace_order_cert) =
-        attach_compiled_ddg_certs(&mut staged, &diagnostics, &interner)?;
+    }
+    let me = crate::middle_end::run_middle_end_and_ddg(
+        &mut staged,
+        &diagnostics,
+        &interner,
+        config.middle_end,
+    )?;
     Ok(CompiledUnit {
         sources,
         file_id,
@@ -162,24 +165,17 @@ pub fn compile_source_with_mode(
         staged,
         diagnostics,
         prelude_used: prepared.prelude_used,
-        pre_spec_trace_order_cert,
-        trace_order_cert,
-        middle_end,
+        pre_spec_trace_order_cert: me.pre_spec_trace_order_cert,
+        trace_order_cert: me.trace_order_cert,
+        middle_end: me.middle_end,
         proof_discharge,
+        egraph_certs: me.egraph_certs,
     })
 }
 
-/// Result of canonical source formatting via [`format_source`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FormatOutput {
-    /// Canonically formatted Zed source text.
-    pub formatted: String,
-    /// `true` iff `formatted != original`.
-    pub changed: bool,
-}
+pub use crate::format_tree::FormatOutput;
 
-/// Parses and canonically formats `source` in `O(n)` using `zed-syntax`,
-/// preserving comments and proving fail-closed structural AST equality.
+/// Parses and canonically formats `source` in `O(n)` via `zed-syntax` with AST-equality verification.
 pub fn format_source(file_name: &str, source: &str) -> Result<FormatOutput, DriverError> {
     crate::format_tree::format_source_verified(file_name, source)
 }
@@ -421,6 +417,8 @@ pub struct BuildConfig {
     pub port_caps: PortCaps,
     /// Output/exit-code protocol for the generated C `main` shim.
     pub output_mode: AotOutputMode,
+    /// Normal-exit heap reclamation policy (`FullTeardownVerify` vs `ExitNoFreePure`).
+    pub exit_reclaim: ExitReclaimPolicy,
     /// DWARF5 compilation directory (`DW_AT_comp_dir`).
     pub comp_dir: String,
     /// Native linker driver (`Lld` auto-detected when available).
@@ -442,6 +440,7 @@ impl BuildConfig {
             stack_limit: DEFAULT_STACK_LIMIT,
             port_caps: PortCaps::default(),
             output_mode: AotOutputMode::PrintResult,
+            exit_reclaim: ExitReclaimPolicy::FullTeardownVerify,
             comp_dir: ".".to_owned(),
             linker: LinkerKind::detect(),
             archive: RuntimeArchiveConfig::default(),

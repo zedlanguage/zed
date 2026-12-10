@@ -3,10 +3,11 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    AbiParam, InstBuilder, MachMemFlags, MaybeRelSourceLoc, Signature, SourceLoc, Value, types,
+    AbiParam, InstBuilder, MachMemFlags, Signature, SourceLoc, Value, types,
 };
+use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataDescription, FuncId as ClifFuncId, Linkage, Module};
+use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
 use zed_ds::DenseMap;
 use zed_intern::SymId;
 use zed_rt::abi::PAR_BOOL_CANCELLED_ATOM;
@@ -20,9 +21,23 @@ use crate::abi_map::{
 };
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region_outcome};
-use crate::ssa_lower_ext::finish_top_frame_and_fuel;
+#[cfg(test)]
+pub(crate) use crate::ssa_lower_ext::resolve_mach_srcloc;
+pub(crate) use crate::ssa_lower_ext::{
+    extract_compiled_debug, finish_top_frame_and_fuel, intern_blob_in_func,
+};
 use crate::ssa_restitute::{emit_guarded_drop, emit_unconditional_dec_rc};
+use crate::tail_call::tail_borrow::TailBorrowPlan;
+use crate::tail_lower::tail_return_call::{emit_tail_borrow_mask_prologue_drops, func_tail_sig};
 use crate::tail_lower::{RegionOutcome, emit_tail_borrowed_exit_drops, seal_tail_loop_header};
+
+/// Mutually exclusive entry-mask cleanup mode for [`emit_stack_guard_prologue`].
+#[derive(Clone, Copy)]
+pub(crate) enum PrologueGuardMask {
+    None,
+    Restitute(Value, u64),
+    TailBorrow(zed_zir::FuncId, Value),
+}
 
 /// Declared Cranelift handles for one top-level ZIR function.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +60,7 @@ pub(crate) fn declare_top_funcs<M: Module>(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     rest_funcs: &zed_hash::FastHashMap<zed_zir::FuncId, ClifFuncId>,
+    tail_borrow: &TailBorrowPlan,
     clif: &mut M,
 ) -> Result<DenseMap<zed_zir::FuncId, FuncMeta>, CodegenError> {
     let mut funcs = DenseMap::with_capacity(zir.funcs.len());
@@ -55,7 +71,7 @@ pub(crate) fn declare_top_funcs<M: Module>(
         if !live_funcs[fid.0 as usize] {
             continue;
         }
-        let sig = func_specialized_sig(zir, opt, clif, fdef.body);
+        let sig = func_tail_sig(zir, opt, clif, fid, fdef.body, tail_borrow);
         let clif_id = clif.declare_function(&format!("zed_fn_{}", fid.0), Linkage::Local, &sig)?;
         let wrapper_id =
             clif.declare_function(&format!("zed_entry_{}", fid.0), Linkage::Export, &wrap_sig)?;
@@ -166,10 +182,10 @@ impl<M: Module> LowerModuleCtx<'_, M> {
 pub(crate) fn func_specialized_sig<M: Module>(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
-    clif: &M,
+    _clif: &M,
     body: RegionId,
 ) -> Signature {
-    let mut sig = clif.make_signature();
+    let mut sig = Signature::new(CallConv::Tail);
     sig.params.push(AbiParam::new(types::I64));
     if let Some(reg) = zir.regions.get(body) {
         for &pvid in &reg.params {
@@ -214,7 +230,7 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
     body: RegionId,
     param_vids: &[ValueId],
     val_map: &FuncValMap,
-    rest_guard: Option<(Value, u64)>,
+    guard_mask: PrologueGuardMask,
 ) {
     let enter_fn = mctx
         .clif
@@ -230,6 +246,10 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
 
     builder.switch_to_block(ovf_blk);
     builder.seal_block(ovf_blk);
+    let rest_guard = match guard_mask {
+        PrologueGuardMask::Restitute(mv, om) => Some((mv, om)),
+        PrologueGuardMask::None | PrologueGuardMask::TailBorrow(_, _) => None,
+    };
     if let Some(rp) = mctx.rc.region(body) {
         for (idx, (&pvid, &mode)) in param_vids.iter().zip(rp.param_modes.iter()).enumerate() {
             if mode == OwnershipMode::Owned
@@ -258,6 +278,11 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
                 }
             }
         }
+    }
+    if let PrologueGuardMask::TailBorrow(fid, mask_val) = guard_mask {
+        emit_tail_borrow_mask_prologue_drops(mctx, builder, ctx_val, fid, mask_val, |_, pv| {
+            val_map.get(pv).copied()
+        });
     }
     let is_cancel = builder
         .ins()
@@ -415,6 +440,9 @@ pub(crate) fn define_entry_wrapper<M: Module>(
         for (repr, wt, wp) in loaded {
             unbox_from_word(&mut builder, repr, wt, wp).push_values(&mut call_args);
         }
+        if mctx.ext.tail_borrow.has_mask(meta.zir_id) {
+            call_args.push(builder.ins().iconst(types::I64, 0));
+        }
         let target_ref = mctx.clif.declare_func_in_func(meta.clif_id, builder.func);
         let call = builder.ins().call(target_ref, &call_args);
         let raw_res = builder.inst_results(call).to_vec();
@@ -434,64 +462,4 @@ pub(crate) fn define_entry_wrapper<M: Module>(
     mctx.clif.define_function(meta.wrapper_id, &mut ctx)?;
     mctx.clif.clear_context(&mut ctx);
     Ok(())
-}
-
-pub(crate) fn resolve_mach_srcloc(loc: MaybeRelSourceLoc, base: SourceLoc) -> SourceLoc {
-    if loc.is_abs() {
-        loc.as_abs()
-    } else {
-        loc.relocate(base)
-    }
-}
-
-pub(crate) fn extract_compiled_debug(
-    clif_id: ClifFuncId,
-    name: String,
-    span: Span,
-    span_table: &[Span],
-    ctx: &cranelift_codegen::Context,
-) -> Option<FuncDebugInfo> {
-    let code = ctx.compiled_code()?;
-    let code_size = code.buffer.data().len() as u32;
-    let base = ctx.func.params.base_srcloc();
-    let mut line_locs = Vec::new();
-    for msl in code.buffer.get_srclocs_sorted() {
-        let sl = resolve_mach_srcloc(msl.loc, base);
-        if let Some(&sp) = span_table.get(sl.bits() as usize)
-            && !sp.is_synthetic()
-        {
-            line_locs.push((msl.start, sp));
-        }
-    }
-    Some(FuncDebugInfo {
-        clif_id,
-        name,
-        span,
-        code_size,
-        line_locs,
-    })
-}
-
-pub(crate) fn intern_blob_in_func<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    bytes: &[u8],
-) -> Result<(Value, Value), CodegenError> {
-    if bytes.is_empty() {
-        let z = fl.builder.ins().iconst(types::I64, 0);
-        return Ok((z, z));
-    }
-    if fl.mctx.atoms_data.is_some() {
-        let did = fl.mctx.clif.declare_anonymous_data(false, false)?;
-        let mut desc = DataDescription::new();
-        desc.define(bytes.to_vec().into_boxed_slice());
-        fl.mctx.clif.define_data(did, &desc)?;
-        let gv = fl.mctx.clif.declare_data_in_func(did, fl.builder.func);
-        let pv = fl.builder.ins().symbol_value(types::I64, gv);
-        let lv = fl.builder.ins().iconst(types::I64, bytes.len() as i64);
-        return Ok((pv, lv));
-    }
-    let (ptr, len) = fl.mctx.blobs.intern_bytes(bytes);
-    let pv = fl.builder.ins().iconst(types::I64, ptr);
-    let lv = fl.builder.ins().iconst(types::I64, len);
-    Ok((pv, lv))
 }

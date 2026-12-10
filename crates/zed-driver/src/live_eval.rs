@@ -19,7 +19,7 @@ mod interp_topo;
 mod sig_hash;
 mod table;
 mod types;
-mod verify;
+pub(crate) mod verify;
 mod wx_page;
 
 #[cfg(test)]
