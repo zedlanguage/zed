@@ -1,0 +1,233 @@
+//! Pure-Zed differential and integration probes for runtime `compile` Futamura projections (`rt_compile`,
+//! `rt_compile.*`).
+//!
+//! Mirrors: crates/zed-stage/src/rt_compile.rs, crates/zed-stage/src/rt_compile/project.rs,
+//! crates/zed-stage/src/rt_compile/futamura.rs (test probe reaching 100% of `rt_compile/*` modules).
+
+import intern.interner.{interner_new};
+
+import stage.bta.types.{bta_seeds_default};
+
+import stage.core_types.{spec_mask_from_indices, stage_limits_default};
+
+import stage.memo.{mix_cache_default};
+
+import stage.rt_compile.{
+  rt_coge_generate,
+  rt_compile_via_handle,
+  rt_default_config,
+  rt_make_cache,
+  rt_project,
+  rt_second_projection,
+  rt_third_projection,
+};
+
+import stage.rt_compile.cache.{
+  RtCompileCache,
+  RtCompileKey,
+  rt_cache_default,
+  rt_cache_lookup,
+  rt_cache_lookup_hex,
+  rt_cache_state_digest,
+};
+
+import stage.rt_compile.futamura.{SecondProjectionRequest};
+
+import stage.rt_compile.policy.{
+  capability_grant_new,
+  capability_grant_revoke,
+  sanitized_input_sanitize,
+  static_input_clean,
+  static_input_dynamic,
+  static_input_secret,
+  static_input_untrusted,
+};
+
+import stage.rt_compile.project.{RtCompileRequest, rt_outcome_is_compiled};
+
+import zir.codec_bin.{decode_binary};
+
+/// Runs 1st, 2nd, and 3rd Futamura projections on binary ZIR bytes, returning
+/// `"key_hex|res_hex|hit2|f2_hex|f3_hex|cache_state_hex"`.
+probe_rt_compile_futamura_bin(bs: [int], static_arg0: int) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err:decode",
+    (it, m) -> {
+      cap = capability_grant_new(1, "zed.test", stage_limits_default());
+      cfg = rt_default_config();
+      si0 = static_input_clean(#constArg(#int(static_arg0)));
+      req1 = RtCompileRequest(
+        pre_spec: m,
+        target: #some(0),
+        static_inputs: [si0, static_input_dynamic()],
+        source_taint: #clean,
+        seeds: bta_seeds_default(),
+        capability: cap,
+        config: cfg,
+      );
+      c0 = match rt_make_cache(16, 4_194_304, #lru) { #err(_) -> rt_cache_default(), #ok(c) -> c };
+      (c1, mc1, it1, o1) = rt_project(req1, c0, mix_cache_default(), it);
+      match o1 {
+        #err(_) -> "err:p1",
+        #ok(#fallback(_)) -> "err:fb1",
+        #ok(#compiled(co1)) -> {
+          (c2, mc2, it2, o2) = rt_project(req1, c1, mc1, it1);
+          hit2 = match o2 { #ok(#compiled(co2)) -> if co2.cache_hit then "1" else "0", _ -> "0" };
+          match rt_third_projection(cap, cfg) {
+            #err(_) -> "err:p3",
+            #ok(coge) -> {
+              req2 = SecondProjectionRequest(
+                interp_zir: m,
+                interp_func: 0,
+                program_mask: spec_mask_from_indices(2, [0]),
+                source_taint: #clean,
+                seeds: bta_seeds_default(),
+                capability: cap,
+                config: cfg,
+              );
+              match rt_coge_generate(coge, req2, it2) {
+                #err(_) -> "err:p2",
+                #ok(handle) -> {
+                  _ = match rt_second_projection(req2, it2) { #ok(_) -> 0, #err(_) -> 0 };
+                  (c3, _, _, o3) = rt_compile_via_handle(
+                    handle,
+                    [si0, static_input_dynamic()],
+                    cap,
+                    c2,
+                    mc2,
+                    it2,
+                  );
+                  ok3 = match o3 { #ok(oc) -> if rt_outcome_is_compiled(oc) then "1" else "0", _ -> "0" };
+                  co1.key.digest.to_hex
+                    ++ "|"
+                    ++ co1.residual_hash.to_hex
+                    ++ "|"
+                    ++ hit2
+                    ++ "|"
+                    ++ ok3
+                    ++ "|"
+                    ++ handle.compiler_digest.to_hex
+                    ++ "|"
+                    ++ coge.generator_digest.to_hex
+                    ++ "|"
+                    ++ rt_cache_state_digest(c3).to_hex
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Exercises fail-closed capability, revoked grant, `#untrusted` taint, `#secret` refusal, and sanitization.
+probe_rt_compile_refusals_bin(bs: [int]) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err:decode",
+    (it, m) -> {
+      cfg = rt_default_config();
+      cap_ok = capability_grant_new(7, "zed.test", stage_limits_default());
+      cap_rev = capability_grant_revoke(cap_ok);
+      r_nocap = rt_project(
+        RtCompileRequest(
+          pre_spec: m,
+          target: #none,
+          static_inputs: [],
+          source_taint: #clean,
+          seeds: bta_seeds_default(),
+          capability: #none,
+          config: cfg,
+        ),
+        rt_cache_default(),
+        mix_cache_default(),
+        it,
+      )[3];
+      r_rev = rt_project(
+        RtCompileRequest(
+          pre_spec: m,
+          target: #none,
+          static_inputs: [],
+          source_taint: #clean,
+          seeds: bta_seeds_default(),
+          capability: cap_rev,
+          config: cfg,
+        ),
+        rt_cache_default(),
+        mix_cache_default(),
+        it,
+      )[3];
+      r_unt = rt_project(
+        RtCompileRequest(
+          pre_spec: m,
+          target: #some(0),
+          static_inputs: [static_input_untrusted(#constArg(#int(1)))],
+          source_taint: #clean,
+          seeds: bta_seeds_default(),
+          capability: cap_ok,
+          config: cfg,
+        ),
+        rt_cache_default(),
+        mix_cache_default(),
+        it,
+      )[3];
+      r_sec = sanitized_input_sanitize(static_input_secret(#constArg(#int(1))), "ok_san");
+      r_san = sanitized_input_sanitize(static_input_untrusted(#constArg(#int(1))), "ok_san");
+      s_nocap = match r_nocap { #ok(_) -> "ok", #err(_) -> "err" };
+      s_rev = match r_rev { #ok(_) -> "ok", #err(_) -> "err" };
+      s_unt = match r_unt { #ok(_) -> "ok", #err(_) -> "err" };
+      s_sec = match r_sec { #ok(_) -> "ok", #err(_) -> "err" };
+      s_san = match r_san { #ok(_) -> "ok", #err(_) -> "err" };
+      s_nocap ++ "," ++ s_rev ++ "," ++ s_unt ++ "," ++ s_sec ++ "," ++ s_san
+    },
+  }
+}
+
+/// Pre-populated `RtCompileCache` fixture for `O(1)` zero-allocation cache-hit PMU scaling benchmarks.
+struct RtCacheBenchFixture { cache: RtCompileCache, key: RtCompileKey }
+
+/// Populates a bounded `RtCompileCache` with [n] entries outside the measured `O(1)` lookup closure.
+bench_build_rt_cache(bs: [int], n: int) -> RtCacheBenchFixture | #none {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> #none,
+    (it, m) -> {
+      cap = capability_grant_new(1, "zed.bench", stage_limits_default());
+      cfg = rt_default_config();
+      c0 = match rt_make_cache(n + 16, 64_000_000, #lru) { #err(_) -> rt_cache_default(), #ok(c) -> c };
+      res = loop i {
+        initial .c = c0;
+        initial .mc = mix_cache_default();
+        initial .it2 = it;
+        initial .last_key: RtCompileKey | #none = #none;
+        while i < n;
+        req = RtCompileRequest(
+          pre_spec: m,
+          target: #some(0),
+          static_inputs: [static_input_clean(#constArg(#int(i))), static_input_dynamic()],
+          source_taint: #clean,
+          seeds: bta_seeds_default(),
+          capability: cap,
+          config: cfg,
+        );
+        (c_n, mc_n, it_n, out_n) = rt_project(req, c, mc, it2);
+        c' = c_n;
+        mc' = mc_n;
+        it2' = it_n;
+        last_key' = match out_n {
+          #ok(#compiled(co)) -> {
+            _ = rt_cache_lookup_hex(c_n, co.key.digest.to_hex);
+            co.key
+          },
+          _ -> last_key,
+        };
+      };
+      match res.last_key { #none -> #none, key -> RtCacheBenchFixture(cache: res.c, key:) }
+    },
+  }
+}
+
+/// Measures strictly `O(1)` zero-allocation `rt_cache_lookup` hit on [fx_opt].
+bench_rt_cache_lookup_o1(fx_opt: RtCacheBenchFixture | #none) -> int = match fx_opt {
+  #none -> -1,
+  fx -> match rt_cache_lookup(fx.cache, fx.key) { #none -> -1, p -> p.estimated_bytes },
+};

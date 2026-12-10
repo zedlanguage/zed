@@ -1,0 +1,455 @@
+//! Structural `$A..$Z` metavariable AST rewrite-by-example engine supporting `zedc rewrite`
+//! (`zed/selfhost/stage/mix/rewrite.zed`, `design/06-01`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/rewrite.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_intern, interner_resolve};
+
+import num.error.{int_dec_str};
+
+import span.types.{Span, file_id_new, span_synthetic};
+
+import stage.ast_walk.{push_expr_children, unwrap_decl_id};
+
+import stage.core_arr.{min_int};
+
+import stage.mix.rewrite_match.{match_expr_pattern};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.format.{format_module};
+
+import syntax.parser.{parse_expr, parse_module};
+
+/// Result of applying a structural AST rewrite-by-example to Zed source code.
+struct RewritePlan { rewritten_source: Utf8String, match_count: int, matched_spans: [Span] }
+
+/// Planned non-overlapping byte-range splice.
+local struct RewriteEdit { lo: int, hi: int, rep: Utf8String, span: Span }
+
+/// Parses and validates metavariable bindings between `pattern` and `template`.
+local prepare_rewrite_pattern(pattern: Utf8String, template: Utf8String, interner0: StringInterner) -> (
+  StringInterner,
+  #ok((AstArena, ExprId, bool, Map(int, Utf8String))) | #err(Utf8String),
+) {
+  (prep_pat, pat_vars) = preprocess_metavars(pattern);
+  (prep_tpl, tpl_vars) = preprocess_metavars(template);
+  (it1, pat_arena, pat_root, pat_errs) = parse_expr(file_id_new(1), prep_pat, interner0);
+  if pat_errs.len > 0 { (it1, #err("invalid rewrite pattern `" ++ pattern ++ "`")) } else {
+    (it2, tpl_arena, tpl_root, tpl_errs) = parse_expr(file_id_new(2), prep_tpl, it1);
+    if tpl_errs.len > 0 { (it2, #err("invalid rewrite template `" ++ template ++ "`")) } else {
+      tpl_needs_parens = needs_parens(arena_expr(tpl_arena, tpl_root));
+      mv = loop i {
+        initial .it = it2;
+        initial .syms: Map(int, Utf8String) = Map();
+        initial .names: Set(Utf8String) = Set();
+        while i < pat_vars.len;
+        (synth, raw) = pat_vars[i] else #outOfBounds -> ("", "");
+        (it_n, sym) = interner_intern(it, synth);
+        it' = it_n;
+        syms' = syms.set(sym.raw, raw);
+        names' = names.insert(raw);
+      };
+      unbound = loop i {
+        initial .bad = "";
+        while i < tpl_vars.len && bad == "";
+        (_, raw) = tpl_vars[i] else #outOfBounds -> ("", "");
+        if !mv.names.contains(raw) {
+          bad' = raw;
+        };
+      }.bad;
+      if unbound != "" {
+        (mv.it, #err("rewrite template references unbound metavariable `" ++ unbound ++ "`"))
+      } else { (mv.it, #ok((pat_arena, pat_root, tpl_needs_parens, mv.syms))) }
+    }
+  }
+}
+
+/// Applies structural AST rewrite `pattern -> template` across [source] (optionally scoped to [scope_decl]),
+/// returning canonically formatted Zed source code.
+apply_structural_rewrite(
+  source: Utf8String,
+  pattern: Utf8String,
+  template: Utf8String,
+  scope_decl: Utf8String | #none,
+  interner0: StringInterner,
+) -> (StringInterner, #ok(RewritePlan) | #err(Utf8String)) {
+  (it_p, prep) = prepare_rewrite_pattern(pattern, template, interner0);
+  match prep {
+    #err(msg) -> (it_p, #err(msg)),
+    #ok((pat_arena, pat_root, tpl_needs_parens, mv_syms)) -> {
+      (it3, parsed) = parse_module(file_id_new(0), source, it_p);
+      if parsed.errors.len > 0 {
+        (it3, #err("target source failed to parse (" ++ int_dec_str(parsed.errors.len) ++ " error(s))"))
+      } else {
+        match collect_scope_expr_roots(parsed.arena, parsed.top_decls, scope_decl, it3) {
+          #err(msg) -> (it3, #err(msg)),
+          #ok(roots) -> {
+            edits = find_non_overlapping_edits(
+              source,
+              template,
+              tpl_needs_parens,
+              parsed.arena,
+              roots,
+              pat_arena,
+              pat_root,
+              mv_syms,
+              it3,
+            );
+            spans = loop i {
+              initial .out: [Span] = [];
+              while i < edits.len;
+              out' = match edits[i] { #outOfBounds -> out, e -> out.push(e.span) };
+            }.out;
+            spliced = apply_edits_bytes(source, edits);
+            (it4, reparsed) = parse_module(file_id_new(3), spliced, it3);
+            if reparsed.errors.len > 0 { (it4, #err("rewritten source failed to re-parse cleanly")) } else {
+              formatted = format_module(reparsed.arena, it4, reparsed.top_decls);
+              plan = RewritePlan(rewritten_source: formatted, match_count: edits.len, matched_spans: spans);
+              (it4, #ok(plan))
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Slices UTF-8 string [s] by byte range `[lo..hi)` (ASCII-safe byte-indexed helper).
+local slice_utf8_bytes(s: Utf8String, lo: int, hi: int) -> Utf8String {
+  if lo < 0 || hi < lo || hi > s.byte_len { "" } else {
+    raw = loop i {
+      initial .acc = Bytes();
+      while i < hi - lo;
+      acc' = acc ++ Bytes(s.byte_at(lo + i) else #outOfBounds -> 0);
+    }.acc;
+    str_from_bytes(raw) else #badEncoding -> ""
+  }
+}
+
+/// Applies sorted non-overlapping byte-offset [edits] onto [source].
+local apply_edits_bytes(source: Utf8String, edits: [RewriteEdit]) -> Utf8String {
+  def_e = RewriteEdit(lo: 0, hi: 0, rep: "", span: span_synthetic());
+  res = loop i {
+    initial .out = "";
+    initial .cursor = 0;
+    while i < edits.len;
+    e = edits[i] else #outOfBounds -> def_e;
+    out' = out ++ slice_utf8_bytes(source, cursor, e.lo) ++ e.rep;
+    cursor' = e.hi;
+  };
+  res.out ++ slice_utf8_bytes(source, res.cursor, source.byte_len)
+}
+
+/// Finds non-overlapping AST expression matches under [roots] in ascending source byte order.
+local find_non_overlapping_edits(
+  source: Utf8String,
+  template: Utf8String,
+  tpl_needs_parens: bool,
+  target_arena: AstArena,
+  roots: [ExprId],
+  pat_arena: AstArena,
+  pat_root: ExprId,
+  metavars: Map(int, Utf8String),
+  interner: StringInterner,
+) -> [RewriteEdit] {
+  work0 = loop i {
+    initial .s: [ExprId] = [];
+    while i < roots.len;
+    s' = s.push(roots[roots.len - 1 - i] else #outOfBounds -> 0);
+  }.s;
+  raw_edits = loop {
+    initial work = work0;
+    initial .edits: [RewriteEdit] = [];
+    while work.len > 0;
+    eid = work[work.len - 1] else #outOfBounds -> 0;
+    rest = work.slice(0, work.len - 1);
+    matched_ed: RewriteEdit | #none = match match_expr_pattern(
+      target_arena,
+      eid,
+      pat_arena,
+      pat_root,
+      metavars,
+      interner,
+    ) {
+      #none -> #none,
+      bindings -> match arena_expr_span(target_arena, eid) {
+        #none -> #none,
+        sp -> {
+          lo = sp.start.raw;
+          hi = sp.end.raw;
+          if lo <= hi && hi <= source.byte_len {
+            is_blk = match arena_expr(target_arena, eid) { #block(_) -> true, _ -> false };
+            rep = render_template(template, tpl_needs_parens, !is_blk, bindings, source, target_arena);
+            RewriteEdit(lo:, hi:, rep:, span: sp)
+          } else { #none }
+        },
+      },
+    };
+    match matched_ed {
+      #none -> {
+        kids = push_expr_children(target_arena, eid, []);
+        work' = loop j {
+          initial .w = rest;
+          while j < kids.len;
+          w' = w.push(kids[kids.len - 1 - j] else #outOfBounds -> 0);
+        }.w;
+      },
+      ed -> {
+        edits' = edits.push(ed);
+        work' = rest;
+      },
+    };
+  }.edits;
+  sorted = sort_edits(raw_edits);
+  def_e = RewriteEdit(lo: 0, hi: 0, rep: "", span: span_synthetic());
+  loop i {
+    initial .out: [RewriteEdit] = [];
+    initial last_end = 0;
+    while i < sorted.len;
+    e = sorted[i] else #outOfBounds -> def_e;
+    if e.lo >= last_end {
+      last_end' = e.hi;
+      out' = out.push(e);
+    };
+  }.out
+}
+
+/// Bottom-up merge sort for `[RewriteEdit]` by `(lo, hi)`.
+local sort_edits(xs: [RewriteEdit]) -> [RewriteEdit] {
+  n = xs.len;
+  def_e = RewriteEdit(lo: 0, hi: 0, rep: "", span: span_synthetic());
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [RewriteEdit] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = loop {
+          initial i = pos;
+          initial j = mid;
+          initial .o = acc;
+          while i < mid || j < hi;
+          if i < mid && j < hi {
+            a = cur[i] else #outOfBounds -> def_e;
+            b = cur[j] else #outOfBounds -> def_e;
+            if a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi {
+              o' = o.push(a);
+              i' = i + 1;
+            } else {
+              o' = o.push(b);
+              j' = j + 1;
+            };
+          } else if i < mid {
+            o' = o.push(cur[i] else #outOfBounds -> def_e);
+            i' = i + 1;
+          } else {
+            o' = o.push(cur[j] else #outOfBounds -> def_e);
+            j' = j + 1;
+          };
+        }.o;
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Returns `true` when byte [b] can start an identifier (`A-Z`, `a-z`, `_`).
+local is_ident_start(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+
+/// Returns `true` when byte [b] can continue an identifier (`A-Z`, `a-z`, `0-9`, `_`).
+local is_ident_cont(b: int) -> bool = is_ident_start(b) || b >= 48 && b <= 57;
+
+/// Rewrites `$Name` metavariables outside string literals into `__zed_mv_Name`.
+local preprocess_metavars(src: Utf8String) -> (Utf8String, [(Utf8String, Utf8String)]) {
+  n = src.byte_len;
+  res = loop {
+    initial i = 0;
+    initial in_str = false;
+    initial .out_b = Bytes();
+    initial .found: [(Utf8String, Utf8String)] = [];
+    while i < n;
+    b = src.byte_at(i) else #outOfBounds -> 0;
+    if in_str {
+      if b == 92 && i + 1 < n {
+        b2 = src.byte_at(i + 1) else #outOfBounds -> 0;
+        out_b' = out_b ++ Bytes(b) ++ Bytes(b2);
+        i' = i + 2;
+      } else {
+        out_b' = out_b ++ Bytes(b);
+        if b == 34 {
+          in_str' = false;
+        };
+        i' = i + 1;
+      };
+    } else if b == 34 {
+      in_str' = true;
+      out_b' = out_b ++ Bytes(b);
+      i' = i + 1;
+    } else if b == 36 && i + 1 < n && is_ident_start(src.byte_at(i + 1) else #outOfBounds -> 0) {
+      end_i = loop {
+        initial .k = i + 1;
+        while k < n && is_ident_cont(src.byte_at(k) else #outOfBounds -> 0);
+        k' = k + 1;
+      }.k;
+      raw = slice_utf8_bytes(src, i, end_i);
+      name = slice_utf8_bytes(src, i + 1, end_i);
+      synth = "__zed_mv_" ++ name;
+      out_b' = out_b ++ synth.bytes();
+      found' = found.push((synth, raw));
+      i' = end_i;
+    } else {
+      out_b' = out_b ++ Bytes(b);
+      i' = i + 1;
+    };
+  };
+  (str_from_bytes(res.out_b) else #badEncoding -> src, res.found)
+}
+
+/// Collects body expression roots for [scope_decl] (or all top-level callables/bindings when `#none`).
+local collect_scope_expr_roots(
+  arena: AstArena,
+  top_decls: [DeclId],
+  scope_decl: Utf8String | #none,
+  interner: StringInterner,
+) -> #ok([ExprId]) | #err(Utf8String) {
+  is_all = match scope_decl { #none -> true, _ -> false };
+  res = loop i {
+    initial .roots: [ExprId] = [];
+    initial .matched = is_all;
+    while i < top_decls.len;
+    did = unwrap_decl_id(arena, top_decls[i] else #outOfBounds -> 0);
+    info = match arena_decl(arena, did) {
+      #function(f) -> (interner_resolve(interner, f.name), f.body),
+      #method(m) -> (interner_resolve(interner, m.name), m.body),
+      #bind(b) -> (#none, b.value),
+      _ -> (#none, -1),
+    };
+    if info[1] >= 0 {
+      keep = match scope_decl {
+        #none -> true,
+        target -> match info[0] { #none -> false, nm -> nm == target },
+      };
+      if keep {
+        matched' = true;
+        roots' = roots.push(info[1]);
+      };
+    };
+  };
+  if !res.matched {
+    target = match scope_decl { #none -> "", t -> t };
+    #err("scope declaration `" ++ target ++ "` not found")
+  } else { #ok(res.roots) }
+}
+
+/// Renders replacement [template] with captured metavariable slices and precedence-safe parens.
+local render_template(
+  template: Utf8String,
+  tpl_needs_parens: bool,
+  allow_outer_parens: bool,
+  bindings: Map(Utf8String, ExprId),
+  source: Utf8String,
+  arena: AstArena,
+) -> Utf8String {
+  trimmed = template.trim();
+  match bindings.get(trimmed) {
+    #notFound -> render_template_walk(
+      template,
+      tpl_needs_parens,
+      allow_outer_parens,
+      bindings,
+      source,
+      arena,
+    ),
+    eid -> match arena_expr_span(arena, eid) {
+      #none -> render_template_walk(template, tpl_needs_parens, allow_outer_parens, bindings, source, arena),
+      sp -> {
+        sl = slice_utf8_bytes(source, sp.start.raw, sp.end.raw);
+        if allow_outer_parens && needs_parens(arena_expr(arena, eid)) then "(" ++ sl ++ ")" else sl
+      },
+    },
+  }
+}
+
+/// Scans [template] substituting `$Name` occurrences outside strings.
+local render_template_walk(
+  template: Utf8String,
+  tpl_needs_parens: bool,
+  allow_outer_parens: bool,
+  bindings: Map(Utf8String, ExprId),
+  source: Utf8String,
+  arena: AstArena,
+) -> Utf8String {
+  n = template.byte_len;
+  out_b = loop {
+    initial i = 0;
+    initial in_str = false;
+    initial .acc = Bytes();
+    while i < n;
+    b = template.byte_at(i) else #outOfBounds -> 0;
+    if in_str {
+      if b == 92 && i + 1 < n {
+        b2 = template.byte_at(i + 1) else #outOfBounds -> 0;
+        acc' = acc ++ Bytes(b) ++ Bytes(b2);
+        i' = i + 2;
+      } else {
+        acc' = acc ++ Bytes(b);
+        if b == 34 {
+          in_str' = false;
+        };
+        i' = i + 1;
+      };
+    } else if b == 34 {
+      in_str' = true;
+      acc' = acc ++ Bytes(b);
+      i' = i + 1;
+    } else if b == 36 && i + 1 < n && is_ident_start(template.byte_at(i + 1) else #outOfBounds -> 0) {
+      end_i = loop {
+        initial .k = i + 1;
+        while k < n && is_ident_cont(template.byte_at(k) else #outOfBounds -> 0);
+        k' = k + 1;
+      }.k;
+      raw = slice_utf8_bytes(template, i, end_i);
+      sub = match bindings.get(raw) {
+        #notFound -> raw,
+        eid -> match arena_expr_span(arena, eid) {
+          #none -> raw,
+          sp -> {
+            sl = slice_utf8_bytes(source, sp.start.raw, sp.end.raw);
+            if needs_parens(arena_expr(arena, eid)) then "(" ++ sl ++ ")" else sl
+          },
+        },
+      };
+      acc' = acc ++ sub.bytes();
+      i' = end_i;
+    } else {
+      acc' = acc ++ Bytes(b);
+      i' = i + 1;
+    };
+  }.acc;
+  out = str_from_bytes(out_b) else #badEncoding -> template;
+  if allow_outer_parens && tpl_needs_parens then "(" ++ out ++ ")" else out
+}
+
+/// Returns `true` when [expr_opt] may require outer parentheses when spliced into a larger expression.
+local needs_parens(expr_opt: Expr | #none) -> bool = match expr_opt {
+  #binary(_) -> true,
+  #unary(_) -> true,
+  #if(_) -> true,
+  #else(_) -> true,
+  #range(_) -> true,
+  #is(_) -> true,
+  #lambda(_) -> true,
+  _ -> false,
+};

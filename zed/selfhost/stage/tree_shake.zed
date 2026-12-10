@@ -1,0 +1,311 @@
+//! Mandatory post-specialization interprocedural IR tree-shaking for `ResidualZir`, `DeduplicatedSpecUnit`,
+//! and `mix` (`zed/selfhost/stage/tree_shake.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/tree_shake.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.core_arr.{ints_contain};
+
+import stage.core_types.{
+  DeduplicatedSpecUnit,
+  ResidualZir,
+  SpecDedupEntry,
+  SpecDedupTable,
+  StageError,
+  plan_and_verify_rc,
+};
+
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import zir.arr.{OptInt};
+
+import zir.facts.{EdgeFact, edge_fact_unknown, edge_fact_with_alias};
+
+import zir.ir.{FuncDef, ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.tree_shake.{tree_shake_module};
+
+import zir.tree_shake.types.{
+  TreeShakeRoots,
+  TreeShakeStats,
+  tree_shake_roots_entry_and_exported,
+  tree_shake_roots_explicit,
+  tree_shake_stats_remapped_func,
+};
+
+import zir.validate.{validate_module};
+
+/// Builds identity `TreeShakeStats` for a module whose functions were all retained (`O(|funcs|)`).
+identity_tree_shake_stats(m: ZirModule) -> TreeShakeStats {
+  n = m.funcs.len;
+  func_remap = loop i {
+    initial .out: [OptInt] = [];
+    while i < n;
+    out' = out.push(#some(i));
+  }.out;
+  TreeShakeStats(
+    funcs_before: n,
+    funcs_after: n,
+    funcs_removed: 0,
+    regions_removed: 0,
+    nodes_removed: 0,
+    func_remap:,
+  )
+}
+
+/// Selects default post-specialization root policy for [m] (`#none` for rootless synthetic fragments).
+default_residual_roots(m: ZirModule) -> TreeShakeRoots | #none {
+  has_entry = match m.entry { #none -> false, #some(_) -> true };
+  has_exp = loop i {
+    initial .found = false;
+    while i < m.funcs.len && !found;
+    f = m.funcs[i]
+      else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+    if f.exported {
+      found' = true;
+    };
+  }.found;
+  if has_entry || has_exp then tree_shake_roots_entry_and_exported() else #none
+}
+
+/// Builds an executable-focused explicit root set retaining `m.entry` plus [extra_roots].
+executable_entry_roots(m: ZirModule, extra_roots: [FuncId]) -> TreeShakeRoots {
+  r0: [FuncId] = match m.entry { #none -> [], #some(e) -> [e] };
+  roots = loop i {
+    initial .acc = r0;
+    while i < extra_roots.len;
+    fid = extra_roots[i] else #outOfBounds -> -1;
+    if !ints_contain(acc, fid) {
+      acc' = acc.push(fid);
+    };
+  }.acc;
+  if roots.len == 0 then tree_shake_roots_entry_and_exported() else tree_shake_roots_explicit(roots)
+}
+
+/// Builds the post-`mix` tree-shaking root set, preserving `entry`, exported funcs, and [target_func].
+mix_roots_for_target(m: ZirModule, target_func: #none | #some(FuncId)) -> TreeShakeRoots | #none {
+  match target_func {
+    #none -> default_residual_roots(m),
+    #some(target) -> {
+      is_entry = match m.entry { #none -> false, #some(e) -> e == target };
+      is_exp = if target >= 0 && target < m.funcs.len {
+        def_fd = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+        (m.funcs[target] else #outOfBounds -> def_fd).exported
+      } else { false };
+      if is_entry || is_exp { tree_shake_roots_entry_and_exported() } else {
+        r0: [FuncId] = match m.entry { #none -> [], #some(e) -> [e] };
+        r1 = loop i {
+          initial .acc = r0;
+          while i < m.funcs.len;
+          f = m.funcs[i]
+            else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+          if f.exported && !ints_contain(acc, i) {
+            acc' = acc.push(i);
+          };
+        }.acc;
+        r2 = if target >= 0 && target < m.funcs.len && !ints_contain(r1, target) { r1.push(target) } else {
+          r1
+        };
+        if r2.len == 0 then #none else tree_shake_roots_explicit(r2)
+      }
+    },
+  }
+}
+
+/// Resets every `edge_facts[i].alias` to `#unknown` after compaction.
+local clear_alias_facts(m: ZirModule) -> ZirModule {
+  efs = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < m.edge_facts.len;
+    f = m.edge_facts[i] else #outOfBounds -> edge_fact_unknown();
+    out' = out.push(edge_fact_with_alias(f, #unknown));
+  }.out;
+  m with { edge_facts = efs }
+}
+
+/// Validates [m] and computes + verifies exact Perceus RC balance.
+local validate_and_plan_rc(m: ZirModule) -> #ok((ZirModule, ModuleRcPlan)) | #err(StageError) {
+  match validate_module(m) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok -> match plan_and_verify_rc(m) { #err(e) -> #err(#rcPlan(e)), #ok(pair) -> #ok(pair) },
+  }
+}
+
+/// Runs `tree_shake_module` against [roots], clears stale alias facts, validates, and verifies RC balance.
+shake_residual_module(m: ZirModule, roots: TreeShakeRoots) -> #ok((ZirModule, ModuleRcPlan, TreeShakeStats))
+  | #err(StageError) {
+  match tree_shake_module(m, roots) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok((shaken0, stats)) -> {
+      changed = stats.funcs_removed > 0 || stats.regions_removed > 0 || stats.nodes_removed > 0;
+      shaken1 = if changed then clear_alias_facts(shaken0) else shaken0;
+      match validate_and_plan_rc(shaken1) {
+        #err(e) -> #err(e),
+        #ok((shaken2, rc_plan)) -> #ok((shaken2, rc_plan, stats)),
+      }
+    },
+  }
+}
+
+/// Applies default post-specialization tree-shaking to [m], preserving rootless synthetic fragments.
+shake_residual_module_default(m: ZirModule) -> #ok((ZirModule, ModuleRcPlan, TreeShakeStats))
+  | #err(StageError) {
+  match default_residual_roots(m) {
+    #none -> match validate_and_plan_rc(m) {
+      #err(e) -> #err(e),
+      #ok((m2, rc_plan)) -> #ok((m2, rc_plan, identity_tree_shake_stats(m2))),
+    },
+    roots -> shake_residual_module(m, roots),
+  }
+}
+
+/// Applies mandatory post-`mix` tree-shaking to [m] preserving [target_func] ahead of final RC planning.
+shake_mix_module(m: ZirModule, target_func: #none | #some(FuncId)) -> #ok((ZirModule, TreeShakeStats))
+  | #err(StageError) {
+  match mix_roots_for_target(m, target_func) {
+    #none -> #ok((m, identity_tree_shake_stats(m))),
+    roots -> match tree_shake_module(m, roots) { #err(e) -> #err(#invalidZir(e)), #ok(pair) -> #ok(pair) },
+  }
+}
+
+/// Composes two sequential `FuncId` remappings `first` (`A -> B`) and `second` (`B -> C`) in $O(|A|)$.
+compose_func_remap(first: [OptInt], second: [OptInt]) -> [OptInt] {
+  loop i {
+    initial .out: [OptInt] = [];
+    while i < first.len;
+    entry: OptInt = match first[i] else #outOfBounds -> #none {
+      #none -> #none,
+      #some(mid) -> if mid >= 0 && mid < second.len { second[mid] else #outOfBounds -> #none } else { #none },
+    };
+    out' = out.push(entry);
+  }.out
+}
+
+/// Composes two sequential `TreeShakeStats` passes.
+compose_tree_shake_stats(first: TreeShakeStats, second: TreeShakeStats) -> TreeShakeStats {
+  fb = first.funcs_before;
+  fa = second.funcs_after;
+  TreeShakeStats(
+    funcs_before: fb,
+    funcs_after: fa,
+    funcs_removed: if fb > fa then fb - fa else 0,
+    regions_removed: first.regions_removed + second.regions_removed,
+    nodes_removed: first.nodes_removed + second.nodes_removed,
+    func_remap: compose_func_remap(first.func_remap, second.func_remap),
+  )
+}
+
+/// Tree-shakes an existing `ResidualZir` against explicit [roots], composing `tree_shake_stats`.
+shake_residual_zir(residual: ResidualZir, roots: TreeShakeRoots) -> #ok((ResidualZir, TreeShakeStats))
+  | #err(StageError) {
+  match shake_residual_module(residual.residual_module, roots) {
+    #err(e) -> #err(e),
+    #ok((shaken_mod, rc_plan, step_stats)) -> {
+      combined = compose_tree_shake_stats(residual.tree_shake_stats, step_stats);
+      out = residual with {
+        residual_module = shaken_mod,
+        residual_rc_plan = rc_plan,
+        tree_shake_stats = combined,
+      };
+      #ok((out, step_stats))
+    },
+  }
+}
+
+/// Downgrades multi-use `#unique` value edge facts to `#shared` on [m].
+local downgrade_multi_use_unique(m: ZirModule) -> ZirModule {
+  bad = find_multi_use_unique_values(m);
+  if bad.len == 0 { m } else {
+    efs = loop i {
+      initial .fs = m.edge_facts;
+      while i < bad.len;
+      vid = bad[i] else #outOfBounds -> -1;
+      if vid >= 0 && vid < fs.len {
+        ef = fs[vid] else #outOfBounds -> edge_fact_unknown();
+        fs' = fs.set(vid, edge_fact_with_alias(ef, #shared)) else #outOfBounds -> [];
+      };
+    }.fs;
+    m with { edge_facts = efs }
+  }
+}
+
+/// Applies mandatory post-specialization tree-shaking to `(res, dedup)` and remaps all surviving entries.
+shake_deduplicated_residual(res: ResidualZir, dedup: DeduplicatedSpecUnit) -> #ok(
+  (ResidualZir, DeduplicatedSpecUnit),
+)
+  | #err(StageError) {
+  match default_residual_roots(res.residual_module) {
+    #none -> #ok((res, dedup)),
+    roots -> match tree_shake_module(res.residual_module, roots) {
+      #err(e) -> #err(#invalidZir(e)),
+      #ok((shaken0, stats)) -> if stats.funcs_removed == 0
+        && stats.regions_removed == 0
+        && stats.nodes_removed == 0 { #ok((res, dedup)) } else {
+        shaken1 = clear_alias_facts(shaken0);
+        match validate_and_plan_rc(shaken1) {
+          #err(e) -> #err(e),
+          #ok((shaken2, rc_plan)) -> {
+            shaken3 = downgrade_multi_use_unique(shaken2);
+            dedup2 = remap_dedup_unit_funcs(dedup, stats);
+            res2 = res with {
+              residual_module = shaken3,
+              residual_rc_plan = rc_plan,
+              tree_shake_stats = compose_tree_shake_stats(res.tree_shake_stats, stats),
+            };
+            #ok((res2, dedup2))
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Remaps every surviving `zir_func` and `canonical_to_func` entry in [dedup] according to [stats].
+remap_dedup_unit_funcs(dedup: DeduplicatedSpecUnit, stats: TreeShakeStats) -> DeduplicatedSpecUnit {
+  remap_opt = (opt: #none | #some(FuncId)) -> match opt {
+    #none -> #none,
+    #some(f) -> tree_shake_stats_remapped_func(stats, f),
+  };
+  shared2 = loop i {
+    initial .out: [SpecDedupEntry] = [];
+    while i < dedup.table.shared_entries.len;
+    out' = match dedup.table.shared_entries[i] {
+      #outOfBounds -> out,
+      e -> out.push(e with { zir_func = remap_opt(e.zir_func) }),
+    };
+  }.out;
+  bkeys = dedup.table.base_entries.keys();
+  base2 = loop i {
+    initial .mp: Map(int, SpecDedupEntry) = Map();
+    while i < bkeys.len;
+    k = bkeys[i] else #outOfBounds -> -1;
+    mp' = match dedup.table.base_entries.get(k) {
+      #notFound -> mp,
+      e -> mp.set(k, e with { zir_func = remap_opt(e.zir_func) }),
+    };
+  }.mp;
+  ckeys = dedup.canonical_to_func.keys();
+  c2f = loop i {
+    initial .mp: Map(Utf8String, FuncId) = Map();
+    while i < ckeys.len;
+    ck = ckeys[i] else #outOfBounds -> "";
+    mp' = match dedup.canonical_to_func.get(ck) {
+      #notFound -> mp,
+      old_f -> match tree_shake_stats_remapped_func(stats, old_f) {
+        #none -> mp,
+        #some(nf) -> mp.set(ck, nf),
+      },
+    };
+  }.mp;
+  DeduplicatedSpecUnit(
+    table: SpecDedupTable(shared_entries: shared2, base_entries: base2),
+    canonical_to_func: c2f,
+  )
+}

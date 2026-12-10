@@ -1,0 +1,310 @@
+//! Dependency-edge wiring helpers for `dag_build` (`zed/selfhost/stage/dag_build_wire.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/dag_build.rs (call-graph SCC PE-precondition barriers, fact-read edges, and
+//! value/type dependency wiring split from `dag_build.zed` for `<= 500` LOC compliance).
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{NodeId};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import num.error.{int_dec_str};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import stage.ast_walk.{collect_expr_def_refs, push_expr_children};
+
+import stage.core_arr.{get_bool_or, get_int_or, sort_dedup_ints};
+
+import stage.dag.{CompileDag, CompileNodeId, EdgeKind, compile_dag_add_edge, compile_dag_add_node};
+
+import stage.dag_build_if.{DagBuilderState, ExprNodeEntry, NodeRole};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Wires call-graph SCC PE-precondition barriers, fact-read edges, and value/type dependencies.
+wire_dependencies(
+  st0: DagBuilderState,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+) -> DagBuilderState {
+  def_en = ExprNodeEntry(role: #topExpr, node_id: 0, expr_id: 0);
+  scan = loop i {
+    initial .refs_all: [[int]] = [];
+    initial .freads_all: [[int]] = [];
+    initial .call_b = digraph_builder_with_nodes(st0.fn_defs.len);
+    initial .call_edges: [(int, int)] = [];
+    while i < st0.expr_nodes.len;
+    en = st0.expr_nodes[i] else #outOfBounds -> def_en;
+    raw_refs = def_ids_to_sorted_raws(collect_expr_def_refs(ast, resolved, en.expr_id, []));
+    raw_fr = def_ids_to_sorted_raws(collect_fact_read_targets(ast, resolved, interner, en.expr_id));
+    refs_all' = refs_all.push(raw_refs);
+    freads_all' = freads_all.push(raw_fr);
+    caller_opt = match en.role { #fnBody(d) -> d.raw, #fnGuard(d) -> d.raw, _ -> -1 };
+    if caller_opt >= 0 {
+      (ncb, nce) = match st0.fn_idx_by_def.get(caller_opt) {
+        #notFound -> (call_b, call_edges),
+        ci -> {
+          step = loop j {
+            initial .cb = call_b;
+            initial .ce = call_edges;
+            while j < raw_refs.len;
+            dep = raw_refs[j] else #outOfBounds -> -1;
+            (cb2, ce2) = match st0.fn_idx_by_def.get(dep) {
+              #notFound -> (cb, ce),
+              ti -> (digraph_builder_add_edge(cb, NodeId(raw: ci), NodeId(raw: ti)), ce.push((ci, ti))),
+            };
+            cb' = cb2;
+            ce' = ce2;
+          };
+          (step.cb, step.ce)
+        },
+      };
+      call_b' = ncb;
+      call_edges' = nce;
+    };
+  };
+  scc = tarjan_scc(digraph_builder_build(scan.call_b));
+  (st_mid, pe_scc) = wire_scc_readiness_nodes(st0, scc.components.len, scc.component_of, scan.call_edges);
+  loop i {
+    initial .cur = st_mid;
+    while i < st0.expr_nodes.len;
+    en = st0.expr_nodes[i] else #outOfBounds -> def_en;
+    empty_l: [int] = [];
+    fr = scan.freads_all[i] else #outOfBounds -> empty_l;
+    rf = scan.refs_all[i] else #outOfBounds -> empty_l;
+    d_fr = wire_fact_read_edges(cur, en.node_id, fr, scc.component_of, pe_scc);
+    cur' = wire_dep_list(d_fr, en.role, en.node_id, rf, scc.component_of, pe_scc);
+  }.cur
+}
+
+/// Allocates per-SCC `pe_ready#scc<c>` nodes and wires inter-SCC PE-precondition edges.
+local wire_scc_readiness_nodes(
+  st0: DagBuilderState,
+  comp_count: int,
+  component_of: [int],
+  call_edges: [(int, int)],
+) -> (DagBuilderState, [CompileNodeId]) {
+  ready = loop c {
+    initial .dag = st0.dag;
+    initial .pe_scc: [CompileNodeId] = [];
+    while c < comp_count;
+    (d1, pid) = compile_dag_add_node(dag, #effects(c), "pe_ready#scc" ++ int_dec_str(c), span_synthetic());
+    dag' = d1;
+    pe_scc' = pe_scc.push(pid);
+  };
+  dag1 = loop fi {
+    initial .d = ready.dag;
+    while fi < st0.fn_defs.len;
+    cid = get_int_or(component_of, fi, 0);
+    fn_d = st0.fn_defs[fi] else #outOfBounds -> DefId(raw: -1);
+    d' = match st0.fn_body_done.get(fn_d.raw) {
+      #notFound -> d,
+      done -> compile_dag_add_edge(d, done, get_int_or(ready.pe_scc, cid, 0), #pePrecondition),
+    };
+  }.d;
+  dag2 = loop ei {
+    initial .d = dag1;
+    while ei < call_edges.len;
+    (ci, ti) = call_edges[ei] else #outOfBounds -> (0, 0);
+    cc = get_int_or(component_of, ci, 0);
+    tc = get_int_or(component_of, ti, 0);
+    if cc != tc {
+      d' = compile_dag_add_edge(
+        d,
+        get_int_or(ready.pe_scc, tc, 0),
+        get_int_or(ready.pe_scc, cc, 0),
+        #pePrecondition,
+      );
+    };
+  }.d;
+  (st0 with { dag = dag2 }, ready.pe_scc)
+}
+
+/// Converts `[DefId]` to deduplicated ascending raw integers.
+local def_ids_to_sorted_raws(ds: [DefId]) -> [int] {
+  raws = loop i {
+    initial .out: [int] = [];
+    while i < ds.len;
+    out' = out.push((ds[i] else #outOfBounds -> DefId(raw: -1)).raw);
+  }.out;
+  sort_dedup_ints(raws)
+}
+
+/// Wires `#pePrecondition` edges from callee SCC readiness nodes into fact-reading nodes.
+local wire_fact_read_edges(
+  st: DagBuilderState,
+  node_id: CompileNodeId,
+  freads: [int],
+  fn_scc: [int],
+  pe_ready_scc: [CompileNodeId],
+) -> DagBuilderState {
+  dag1 = loop i {
+    initial .d = st.dag;
+    while i < freads.len;
+    dep = freads[i] else #outOfBounds -> -1;
+    d' = match st.fn_idx_by_def.get(dep) {
+      #notFound -> d,
+      tidx -> {
+        tscc = get_int_or(fn_scc, tidx, 0);
+        compile_dag_add_edge(d, get_int_or(pe_ready_scc, tscc, 0), node_id, #pePrecondition)
+      },
+    };
+  }.d;
+  st with { dag = dag1 }
+}
+
+/// Wires all referenced definition dependencies for one expression node.
+local wire_dep_list(
+  st: DagBuilderState,
+  role: NodeRole,
+  node_id: CompileNodeId,
+  refs: [int],
+  fn_scc: [int],
+  pe_ready_scc: [CompileNodeId],
+) -> DagBuilderState {
+  dag1 = loop i {
+    initial .d = st.dag;
+    while i < refs.len;
+    dep = refs[i] else #outOfBounds -> -1;
+    d' = wire_single_dep(st, d, role, node_id, dep, fn_scc, pe_ready_scc);
+  }.d;
+  st with { dag = dag1 }
+}
+
+/// Wires one dependency edge from [dep] to [node_id] based on [role] and SCC membership.
+local wire_single_dep(
+  st: DagBuilderState,
+  dag: CompileDag,
+  role: NodeRole,
+  node_id: CompileNodeId,
+  dep: int,
+  fn_scc: [int],
+  pe_ready_scc: [CompileNodeId],
+) -> CompileDag {
+  match st.bind_def_node.get(dep) {
+    #notFound -> match st.fn_idx_by_def.get(dep) {
+      #notFound -> match st.alias_def_node.get(dep) {
+        #notFound -> dag,
+        anode -> if anode != node_id then compile_dag_add_edge(dag, anode, node_id, #hardDep) else dag,
+      },
+      callee_idx -> {
+        callee_scc = get_int_or(fn_scc, callee_idx, 0);
+        match role {
+          #topBind -> compile_dag_add_edge(
+            dag,
+            get_int_or(pe_ready_scc, callee_scc, 0),
+            node_id,
+            #pePrecondition,
+          ),
+          #fnGuard(caller_d) -> {
+            same = match st.fn_idx_by_def.get(caller_d.raw) {
+              #notFound -> false,
+              ci -> get_int_or(fn_scc, ci, -1) == callee_scc,
+            };
+            if same {
+              match st.def_sig_node.get(dep) {
+                #notFound -> dag,
+                s -> compile_dag_add_edge(dag, s, node_id, #hardDep),
+              }
+            } else {
+              compile_dag_add_edge(dag, get_int_or(pe_ready_scc, callee_scc, 0), node_id, #pePrecondition)
+            }
+          },
+          #fnBody(caller_d) -> {
+            same = match st.fn_idx_by_def.get(caller_d.raw) {
+              #notFound -> false,
+              ci -> get_int_or(fn_scc, ci, -1) == callee_scc,
+            };
+            use_sig = get_bool_or(st.fn_has_ret_ann, callee_idx, false) || same;
+            src_opt = if use_sig then st.def_sig_node.get(dep) else st.fn_body_done.get(dep);
+            match src_opt {
+              #notFound -> dag,
+              s -> if s != node_id then compile_dag_add_edge(dag, s, node_id, #hardDep) else dag,
+            }
+          },
+          #topExpr -> {
+            use_sig = get_bool_or(st.fn_has_ret_ann, callee_idx, false);
+            src_opt = if use_sig then st.def_sig_node.get(dep) else st.fn_body_done.get(dep);
+            match src_opt {
+              #notFound -> dag,
+              s -> if s != node_id then compile_dag_add_edge(dag, s, node_id, #hardDep) else dag,
+            }
+          },
+        }
+      },
+    },
+    bnode -> {
+      ek: EdgeKind = match role {
+        #topBind -> #pePrecondition,
+        #fnGuard(_) -> #pePrecondition,
+        _ -> #hardDep,
+      };
+      compile_dag_add_edge(dag, bnode, node_id, ek)
+    },
+  }
+}
+
+/// Returns `true` when [name] is a compile-time fact or hint facet name.
+local is_compile_time_fact_name(name: Utf8String) -> bool {
+  match name {
+    "writesExternal" -> true,
+    "readsExternal" -> true,
+    "taint" -> true,
+    "grants" -> true,
+    "capability" -> true,
+    "effects" -> true,
+    "pure" -> true,
+    "total" -> true,
+    "cost" -> true,
+    "depth" -> true,
+    "plan" -> true,
+    "zir" -> true,
+    "residual" -> true,
+    _ -> false,
+  }
+}
+
+/// Collects every resolved target `DefId` queried by a compile-time `::fact` read under [root].
+local collect_fact_read_targets(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  root: ExprId,
+) -> [DefId] {
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .out: [DefId] = [];
+    while stack.len > 0;
+    eid = stack[stack.len - 1] else #outOfBounds -> 0;
+    rest = stack.slice(0, stack.len - 1);
+    out' = match arena_expr(ast, eid) {
+      #readFacet(rf) -> {
+        is_ct = match interner_resolve(interner, rf.facet) {
+          #none -> false,
+          nm -> is_compile_time_fact_name(nm),
+        };
+        if is_ct {
+          match lookup_expr_resolution(resolved.tables, rf.receiver) {
+            #resSingle(d) -> out.push(d),
+            _ -> out,
+          }
+        } else { out }
+      },
+      _ -> out,
+    };
+    stack' = push_expr_children(ast, eid, rest);
+  }.out
+}

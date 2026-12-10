@@ -1,0 +1,441 @@
+//! Iterative guard/loop region open-close helpers and binary relational (`length(f)`, `tagged(f, ...)`,
+//! captured integer decoding) lowering primitives for `grammar_mix.lower_scan`
+//! (`zed/selfhost/stage/grammar_mix/lower_scan_bin.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix/lower_scan_bin.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import span.types.{span_synthetic};
+
+import stage.grammar_mix.digest.{emit_max_int, env_facts, env_from_params, env_params_and_ins, push_env_ins};
+
+import stage.grammar_mix.lower_scan_leaf.{
+  emit_select_int,
+  emit_skip_ws,
+  gm_bool_fact,
+  gm_bytes_fact,
+  gm_emit_i,
+  gm_int_fact,
+  gm_nth_or,
+};
+
+import stage.grammar_mix.types.{
+  ScanEnv,
+  ZirEmitter,
+  bytes_per_zir_node,
+  em_charge,
+  em_create_region,
+  em_emit_gamma,
+  em_emit_prim,
+  em_emit_theta,
+  em_set_results,
+};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_item_facets, spec_sym_str};
+
+import zir.builder.{param_spec_new};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Deferred `Gamma` completion frame shared by guarded-position, choice, and tagged transitions.
+struct GuardClose {
+  parent_rid: RegionId,
+  pred: ValueId,
+  ins: [ValueId],
+  br_fail: RegionId,
+  br_ok: RegionId,
+  fb_pos: ValueId,
+  fb_far: ValueId,
+}
+
+/// Deferred counted-repeat (`with length(f)`) completion frame.
+struct CountedClose {
+  tbody: RegionId,
+  t_env: ScanEnv,
+  cur_rem: ValueId,
+  br_pos: RegionId,
+  theta_ins: [ValueId],
+  env_arity: int,
+  g_pos: GuardClose,
+  g_nonneg: GuardClose,
+}
+
+/// Optionally skips ASCII whitespace when [is_phrase] is `true`.
+maybe_skip_ws(em: ZirEmitter, is_phrase: bool, rid: RegionId, env: ScanEnv, pos: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+) = if is_phrase then emit_skip_ws(em, rid, env, pos) else (em, pos);
+
+/// Opens a `pos >= 0` guard `Gamma` returning `(em, br_ok, b_env, b_pos, b_far, b_extra, guard)`.
+open_guard(
+  em0: ZirEmitter,
+  rid: RegionId,
+  env: ScanEnv,
+  pos: ValueId,
+  far: ValueId,
+  extra: ValueId | #none,
+) -> (ZirEmitter, RegionId, ScanEnv, ValueId, ValueId, ValueId | #none, GuardClose) {
+  sp = span_synthetic();
+  (e1, zero) = gm_emit_i(em0, rid, 0);
+  (e2, ok) = em_emit_prim(e1, rid, #ge, [pos, zero], gm_bool_fact(), sp);
+  (ps0, ins0) = env_params_and_ins(env, [pos, far]);
+  (ps, ins) = match extra {
+    #none -> (ps0, ins0),
+    ev -> (ps0.push(param_spec_new(gm_int_fact())), ins0.push(ev)),
+  };
+  (e3, br_fail, bp_f) = em_create_region(e2, #gammaBranch, ps);
+  (_, off_f) = env_from_params(env, bp_f);
+  (e4, neg1) = gm_emit_i(e3, br_fail, -1);
+  e5 = em_set_results(e4, br_fail, [neg1, gm_nth_or(bp_f, off_f + 1, far)]);
+  (e6, br_ok, bp) = em_create_region(e5, #gammaBranch, ps);
+  (b_env, off) = env_from_params(env, bp);
+  b_pos = gm_nth_or(bp, off, pos);
+  b_far = gm_nth_or(bp, off + 1, far);
+  b_extra: ValueId | #none = match extra { #none -> #none, ev -> gm_nth_or(bp, off + 2, ev) };
+  e7 = em_charge(e6, 2, bytes_per_zir_node() * 2);
+  g = GuardClose(parent_rid: rid, pred: ok, ins:, br_fail:, br_ok:, fb_pos: pos, fb_far: far);
+  (e7, br_ok, b_env, b_pos, b_far, b_extra, g)
+}
+
+/// Opens a `pos >= 0` guard `Gamma` with no extra forwarded value.
+open_guard_plain(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId, far: ValueId) -> (
+  ZirEmitter,
+  RegionId,
+  ScanEnv,
+  ValueId,
+  ValueId,
+  GuardClose,
+) {
+  (e1, br, b_env, b_pos, b_far, b_extra, g) = open_guard(em0, rid, env, pos, far, #none);
+  _ = match b_extra { #none -> 0, _ -> 0 };
+  (e1, br, b_env, b_pos, b_far, g)
+}
+
+/// Closes a deferred `GuardClose` `Gamma` with `(br_pos, br_far)` from `g.br_ok`.
+close_guard(em0: ZirEmitter, g: GuardClose, br_pos: ValueId, br_far: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+  ValueId,
+) {
+  e1 = em_set_results(em0, g.br_ok, [br_pos, br_far]);
+  (e2, outs) = em_emit_gamma(
+    e1,
+    g.parent_rid,
+    g.pred,
+    g.ins,
+    [g.br_fail, g.br_ok],
+    [gm_int_fact(), gm_int_fact()],
+    span_synthetic(),
+  );
+  (e2, gm_nth_or(outs, 0, g.fb_pos), gm_nth_or(outs, 1, g.fb_far))
+}
+
+/// Opens one ordered-choice fallback step trying the next alternative only if `cur_best < 0`.
+open_choice_step(
+  em0: ZirEmitter,
+  rid: RegionId,
+  env: ScanEnv,
+  cur_best: ValueId,
+  cur_far: ValueId,
+  saved_pos: ValueId,
+) -> (ZirEmitter, RegionId, ScanEnv, ValueId, ValueId, GuardClose) {
+  sp = span_synthetic();
+  (e1, zero) = gm_emit_i(em0, rid, 0);
+  (e2, failed) = em_emit_prim(e1, rid, #lt, [cur_best, zero], gm_bool_fact(), sp);
+  (ps, ins) = env_params_and_ins(env, [cur_best, cur_far, saved_pos]);
+  (e3, br_keep, bp_k) = em_create_region(e2, #gammaBranch, ps);
+  (_, off_k) = env_from_params(env, bp_k);
+  e4 = em_set_results(e3, br_keep, [gm_nth_or(bp_k, off_k, cur_best), gm_nth_or(bp_k, off_k + 1, cur_far)]);
+  (e5, br_try, bp_t) = em_create_region(e4, #gammaBranch, ps);
+  (b_env, off) = env_from_params(env, bp_t);
+  e6 = em_charge(e5, 2, bytes_per_zir_node() * 2);
+  g = GuardClose(
+    parent_rid: rid,
+    pred: failed,
+    ins:,
+    br_fail: br_keep,
+    br_ok: br_try,
+    fb_pos: cur_best,
+    fb_far: cur_far,
+  );
+  (e6, br_try, b_env, gm_nth_or(bp_t, off + 2, saved_pos), gm_nth_or(bp_t, off + 1, cur_far), g)
+}
+
+/// Opens one `with tagged(f, ...)` branch matching `tag_val == tag_const`.
+open_tag_step(
+  em0: ZirEmitter,
+  rid: RegionId,
+  env: ScanEnv,
+  orig_pos: ValueId,
+  tag_val: ValueId,
+  tag_const: int,
+  cur_res: ValueId,
+  cur_far: ValueId,
+) -> (ZirEmitter, RegionId, ScanEnv, ValueId, ValueId, GuardClose) {
+  sp = span_synthetic();
+  (e1, tv) = gm_emit_i(em0, rid, tag_const);
+  (e2, is_match) = em_emit_prim(e1, rid, #eq, [tag_val, tv], gm_bool_fact(), sp);
+  (ps, ins) = env_params_and_ins(env, [orig_pos, cur_res, cur_far]);
+  (e3, br_skip, bp_s) = em_create_region(e2, #gammaBranch, ps);
+  (_, off_s) = env_from_params(env, bp_s);
+  e4 = em_set_results(
+    e3,
+    br_skip,
+    [gm_nth_or(bp_s, off_s + 1, cur_res), gm_nth_or(bp_s, off_s + 2, cur_far)],
+  );
+  (e5, br_hit, bp_h) = em_create_region(e4, #gammaBranch, ps);
+  (b_env, off) = env_from_params(env, bp_h);
+  e6 = em_charge(e5, 2, bytes_per_zir_node() * 2);
+  g = GuardClose(
+    parent_rid: rid,
+    pred: is_match,
+    ins:,
+    br_fail: br_skip,
+    br_ok: br_hit,
+    fb_pos: cur_res,
+    fb_far: cur_far,
+  );
+  (e6, br_hit, b_env, gm_nth_or(bp_h, off, orig_pos), gm_nth_or(bp_h, off + 2, cur_far), g)
+}
+
+/// Opens a counted repetition (`with length(f)`) guarding negative and zero counts before a `Theta` loop.
+open_counted_repeat(
+  em0: ZirEmitter,
+  rid: RegionId,
+  env: ScanEnv,
+  init_pos: ValueId,
+  init_far: ValueId,
+  count_val: ValueId,
+) -> (ZirEmitter, RegionId, ScanEnv, ValueId, ValueId, CountedClose) {
+  sp = span_synthetic();
+  (e1, zero0) = gm_emit_i(em0, rid, 0);
+  (e2, nonneg) = em_emit_prim(e1, rid, #ge, [count_val, zero0], gm_bool_fact(), sp);
+  (ps, ins) = env_params_and_ins(env, [init_pos, init_far, count_val]);
+  (e3, br_neg, bp_n) = em_create_region(e2, #gammaBranch, ps);
+  (_, off_n) = env_from_params(env, bp_n);
+  (e4, neg1) = gm_emit_i(e3, br_neg, -1);
+  nf_a = gm_nth_or(bp_n, off_n + 1, init_far);
+  nf_b = gm_nth_or(bp_n, off_n, init_pos);
+  (e5, neg_far) = emit_max_int(e4, br_neg, nf_a, nf_b);
+  e6 = em_set_results(e5, br_neg, [neg1, neg_far]);
+  (e7, br_nonneg, bp_nn) = em_create_region(e6, #gammaBranch, ps);
+  (nn_env, off) = env_from_params(env, bp_nn);
+  nn_pos = gm_nth_or(bp_nn, off, init_pos);
+  nn_far = gm_nth_or(bp_nn, off + 1, init_far);
+  nn_cnt = gm_nth_or(bp_nn, off + 2, count_val);
+  (e8, zero1) = gm_emit_i(e7, br_nonneg, 0);
+  (e9, is_pos) = em_emit_prim(e8, br_nonneg, #gt, [nn_cnt, zero1], gm_bool_fact(), sp);
+  (e10, br_zero, bp_z) = em_create_region(e9, #gammaBranch, ps);
+  e11 = em_set_results(e10, br_zero, [gm_nth_or(bp_z, off, nn_pos), gm_nth_or(bp_z, off + 1, nn_far)]);
+  (e12, br_pos, bp_p) = em_create_region(e11, #gammaBranch, ps);
+  (p_env, _) = env_from_params(env, bp_p);
+  p_pos = gm_nth_or(bp_p, off, nn_pos);
+  p_far = gm_nth_or(bp_p, off + 1, nn_far);
+  p_cnt = gm_nth_or(bp_p, off + 2, nn_cnt);
+  (e13, tbody, tp) = em_create_region(e12, #thetaBody, ps);
+  (t_env, _) = env_from_params(env, tp);
+  cur_pos = gm_nth_or(tp, off, p_pos);
+  cur_far = gm_nth_or(tp, off + 1, p_far);
+  cur_rem = gm_nth_or(tp, off + 2, p_cnt);
+  (_, theta_ins) = env_params_and_ins(p_env, [p_pos, p_far, p_cnt]);
+  (_, nn_ins) = env_params_and_ins(nn_env, [nn_pos, nn_far, nn_cnt]);
+  e14 = em_charge(e13, 4, bytes_per_zir_node() * 4);
+  cc = CountedClose(
+    tbody:,
+    t_env:,
+    cur_rem:,
+    br_pos:,
+    theta_ins:,
+    env_arity: off,
+    g_pos: GuardClose(
+      parent_rid: br_nonneg,
+      pred: is_pos,
+      ins: nn_ins,
+      br_fail: br_zero,
+      br_ok: br_pos,
+      fb_pos: nn_pos,
+      fb_far: nn_far,
+    ),
+    g_nonneg: GuardClose(
+      parent_rid: rid,
+      pred: nonneg,
+      ins:,
+      br_fail: br_neg,
+      br_ok: br_nonneg,
+      fb_pos: init_pos,
+      fb_far: init_far,
+    ),
+  );
+  (e14, tbody, t_env, cur_pos, cur_far, cc)
+}
+
+/// Closes a counted repetition loop and its enclosing `> 0` and `>= 0` guards.
+close_counted_repeat(em0: ZirEmitter, cc: CountedClose, tried_pos: ValueId, tried_far: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+  ValueId,
+) {
+  sp = span_synthetic();
+  (e1, zero) = gm_emit_i(em0, cc.tbody, 0);
+  (e2, one) = gm_emit_i(e1, cc.tbody, 1);
+  (e3, step_ok) = em_emit_prim(e2, cc.tbody, #ge, [tried_pos, zero], gm_bool_fact(), sp);
+  (e4, rem_next) = em_emit_prim(e3, cc.tbody, #sub, [cc.cur_rem, one], gm_int_fact(), sp);
+  (e5, more) = em_emit_prim(e4, cc.tbody, #gt, [rem_next, zero], gm_bool_fact(), sp);
+  (e6, keep) = em_emit_prim(e5, cc.tbody, #and, [step_ok, more], gm_bool_fact(), sp);
+  res_vals = push_env_ins(cc.t_env, [keep]).push(tried_pos).push(tried_far).push(rem_next);
+  e7 = em_charge(em_set_results(e6, cc.tbody, res_vals), 4, bytes_per_zir_node() * 4);
+  facts = env_facts(cc.t_env, 3);
+  (e8, outs) = em_emit_theta(e7, cc.br_pos, cc.tbody, cc.theta_ins, facts, sp);
+  pos_res = gm_nth_or(outs, cc.env_arity, gm_nth_or(cc.theta_ins, cc.env_arity, 0));
+  far_res = gm_nth_or(outs, cc.env_arity + 1, gm_nth_or(cc.theta_ins, cc.env_arity + 1, 0));
+  (e9, nn_p, nn_f) = close_guard(e8, cc.g_pos, pos_res, far_res);
+  close_guard(e9, cc.g_nonneg, nn_p, nn_f)
+}
+
+/// Collects names of earlier integer fields referenced by `length(f)` or `tagged(f, ...)` in [kids].
+collect_referenced_fields(spec: UserGrammarSpec, kids: [GExprId]) -> Set(Utf8String) {
+  loop i {
+    initial .out: Set(Utf8String) = Set();
+    while i < kids.len;
+    out' = match referenced_field_of_item(spec, kids[i] else #outOfBounds -> 0) {
+      #none -> out,
+      nm -> out.insert(nm),
+    };
+  }.out
+}
+
+/// Returns the referenced field name for `with length(f)` / `with tagged(f, ...)` on [eid], if any.
+referenced_field_of_item(spec: UserGrammarSpec, eid: GExprId) -> Utf8String | #none {
+  match spec.exprs[eid] else #outOfBounds -> #literal("") {
+    #item(it) -> {
+      facets = spec_item_facets(spec, it.facets_start, it.facets_len);
+      loop i {
+        initial .found: Utf8String | #none = #none;
+        while i < facets.len && match found { #none -> true, _ -> false };
+        found' = match facets[i] else #outOfBounds -> #bits(0) {
+          #length(sym) -> spec_sym_str(spec, sym),
+          #tagged(tg) -> spec_sym_str(spec, tg.tag_field),
+          _ -> found,
+        };
+      }.found
+    },
+    _ -> #none,
+  }
+}
+
+/// Captured binary integer field decode metadata.
+struct BinIntCapture {
+  name: Utf8String,
+  width: int,
+  is_little: bool,
+  is_signed: bool,
+  at_offset: int | #none,
+}
+
+/// Returns a [BinIntCapture] when [eid] captures a fixed-width integer field referenced in [ref_fields].
+captured_bin_int_spec(spec: UserGrammarSpec, eid: GExprId, ref_fields: Set(Utf8String)) -> BinIntCapture
+  | #none {
+  match spec.exprs[eid] else #outOfBounds -> #literal("") {
+    #item(it) -> match (it.capture, it.repeat, it.sep) {
+      (#none, _, _) -> #none,
+      (cap_sym, #one, #none) -> {
+        name = spec_sym_str(spec, cap_sym);
+        if !ref_fields.contains(name) { #none } else {
+          match spec.exprs[it.primary] else #outOfBounds -> #literal("") {
+            #scalar(sc) -> {
+              ws: (int, bool) | #none = match sc {
+                #u8 -> (1, false),
+                #i8 -> (1, true),
+                #u16 -> (2, false),
+                #i16 -> (2, true),
+                #u32 -> (4, false),
+                #i32 -> (4, true),
+                _ -> #none,
+              };
+              match ws {
+                #none -> #none,
+                (width, is_signed) -> {
+                  facets = spec_item_facets(spec, it.facets_start, it.facets_len);
+                  st = loop i {
+                    initial .little = false;
+                    initial .at_off: int | #none = #none;
+                    initial .ok = true;
+                    while i < facets.len && ok;
+                    (nl, na, nok) = match facets[i] else #outOfBounds -> #bits(0) {
+                      #endian(#little) -> (true, at_off, ok),
+                      #at(off) -> (little, off, ok),
+                      #bits(_) -> (little, at_off, false),
+                      #terminated(_) -> (little, at_off, false),
+                      _ -> (little, at_off, ok),
+                    };
+                    little' = nl;
+                    at_off' = na;
+                    ok' = nok;
+                  };
+                  if !st.ok { #none } else {
+                    BinIntCapture(name:, width:, is_little: st.little, is_signed:, at_offset: st.at_off)
+                  }
+                },
+              }
+            },
+            _ -> #none,
+          }
+        }
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  }
+}
+
+/// Emits ZIR decoding a big/little-endian signed/unsigned integer field at [cur].
+emit_read_bin_int(em0: ZirEmitter, rid: RegionId, env: ScanEnv, cur: ValueId, cap: BinIntCapture) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  sp = span_synthetic();
+  (e1, zero) = gm_emit_i(em0, rid, 0);
+  (e2, wv) = gm_emit_i(e1, rid, cap.width);
+  (e3, pos_ok) = em_emit_prim(e2, rid, #ge, [cur, zero], gm_bool_fact(), sp);
+  (e4, end_p) = em_emit_prim(e3, rid, #add, [cur, wv], gm_int_fact(), sp);
+  (e5, room_ok) = em_emit_prim(e4, rid, #le, [end_p, env.len], gm_bool_fact(), sp);
+  (e6, ok) = em_emit_prim(e5, rid, #and, [pos_ok, room_ok], gm_bool_fact(), sp);
+  ps = [param_spec_new(gm_bytes_fact()), param_spec_new(gm_int_fact())];
+  (e7, br_no, _) = em_create_region(e6, #gammaBranch, ps);
+  (e8, neg1) = gm_emit_i(e7, br_no, -1);
+  e9 = em_set_results(e8, br_no, [neg1]);
+  (e10, br_yes, bp) = em_create_region(e9, #gammaBranch, ps);
+  b_in = gm_nth_or(bp, 0, env.input);
+  b_pos = gm_nth_or(bp, 1, cur);
+  (e11, acc0) = gm_emit_i(e10, br_yes, 0);
+  (e12, c256) = gm_emit_i(e11, br_yes, 256);
+  rd = loop k {
+    initial .e = e12;
+    initial .acc = acc0;
+    while k < cap.width;
+    bidx = if cap.is_little then cap.width - 1 - k else k;
+    (ea, off) = gm_emit_i(e, br_yes, bidx);
+    (eb, at) = em_emit_prim(ea, br_yes, #add, [b_pos, off], gm_int_fact(), sp);
+    (ec, b) = em_emit_prim(eb, br_yes, #bytesGet, [b_in, at], gm_int_fact(), sp);
+    if k == 0 {
+      e' = ec;
+      acc' = b;
+    } else {
+      (ed, hi) = em_emit_prim(ec, br_yes, #mul, [acc, c256], gm_int_fact(), sp);
+      (ee, sum) = em_emit_prim(ed, br_yes, #add, [hi, b], gm_int_fact(), sp);
+      e' = ee;
+      acc' = sum;
+    };
+  };
+  w_cap = cap.width;
+  (e13, final_acc) = if cap.is_signed && w_cap > 0 && w_cap <= 7 {
+    bits = w_cap * 8;
+    (ea, half) = gm_emit_i(rd.e, br_yes, shl(1, bits - 1));
+    (eb, full) = gm_emit_i(ea, br_yes, shl(1, bits));
+    (ec, is_neg) = em_emit_prim(eb, br_yes, #ge, [rd.acc, half], gm_bool_fact(), sp);
+    (ed, adj) = em_emit_prim(ec, br_yes, #sub, [rd.acc, full], gm_int_fact(), sp);
+    emit_select_int(ed, br_yes, is_neg, rd.acc, adj)
+  } else { (rd.e, rd.acc) };
+  e14 = em_charge(em_set_results(e13, br_yes, [final_acc]), cap.width * 2 + 2, bytes_per_zir_node() * 4);
+  (e15, outs) = em_emit_gamma(e14, rid, ok, [env.input, cur], [br_no, br_yes], [gm_int_fact()], sp);
+  (e15, gm_nth_or(outs, 0, cur))
+}

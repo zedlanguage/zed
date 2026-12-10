@@ -1,0 +1,394 @@
+//! Recursive direct-call specialization, active-stack knot-tying, loop-invariant-preserving parameter
+//! widening under `D_spec`, clone cap `K_spec` canonical fallback, and two-level `MixResidualCache`
+//! integration (`zed/selfhost/stage/mix/spec_call.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/spec_call.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{set_int};
+
+import intern.interner.{interner_intern, interner_resolve, sym_id};
+
+import num.error.{int_dec_str};
+
+import span.types.{Span, span_synthetic};
+
+import stage.bta.types.{bta_summary_func_summary, bta_summary_trick_for_consumer};
+
+import stage.core_arr.{get_int_or};
+
+import stage.core_topo.{find_region_return_span};
+
+import stage.core_types.{SpecArg, spec_arg_eq, spec_arg_is_dynamic, spec_args_eq, spec_mask_project};
+
+import stage.memo.{MixL1Key, mix_cache_lookup_l1, mix_l1_key_compute, mix_l1_key_eq, mix_l1_key_hex};
+
+import stage.mix.env.{
+  eng_bind_const,
+  eng_bind_entry,
+  eng_get_const,
+  eng_is_node_security_isolated,
+  eng_is_security_isolated,
+  eng_latch_zir,
+  eng_record_const_val,
+  eng_topo_nodes,
+  eng_undo_mark,
+};
+
+import stage.mix.local_hash.{project_spec_params};
+
+import stage.mix.spec_call_emit.{emit_plain_apply, emit_projected_call, eng_finish_spec_func_impl};
+
+import stage.mix.trick_emit.{eng_start_apply_trick};
+
+import stage.mix.types.{
+  ActiveSpecFrame,
+  MixEngine,
+  MixRegionWork,
+  SpecFuncFinish,
+  mix_budget_charge_mem,
+  mix_region_work_normal,
+  node_arena_bytes,
+};
+
+import zir.builder.{builder_begin_function};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{FuncDef, Region};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget, ConstVal};
+
+/// Finalizes a specialized callee clone (delegates to `spec_call_emit`).
+eng_finish_spec_func(eng0: MixEngine, fin: SpecFuncFinish) -> MixEngine = eng_finish_spec_func_impl(
+  eng0,
+  fin,
+);
+
+/// Handles `#apply` during `mix`: Jones's Trick, call-site specialization, or plain residual apply.
+eng_step_apply(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  nid: NodeId,
+  target: ApplyTarget,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (MixEngine, bool) {
+  isolated = eng_is_node_security_isolated(eng, nid, old_ins);
+  match target {
+    #direct(callee) -> {
+      trick_res = if !isolated && !eng.budget.limit_hit && eng.config.enable_jones_trick {
+        match bta_summary_trick_for_consumer(eng.bta, nid) {
+          #none -> (eng, false),
+          trick -> match eng_get_const(eng, trick.value) {
+            #none -> eng_start_apply_trick(eng, rw, nid, callee, old_ins, old_outs, out_facts, span, trick),
+            _ -> (eng, false),
+          },
+        }
+      } else { (eng, false) };
+      if trick_res[1] { trick_res } else {
+        e1 = trick_res[0];
+        if !isolated && !e1.budget.limit_hit && should_specialize_call(e1, callee, old_ins) {
+          specialize_direct_call(e1, rw, callee, old_ins, old_outs, out_facts, span)
+        } else {
+          mapped = get_int_or(e1.base_fids, callee, callee);
+          (emit_plain_apply(e1, rw.dst_region, #direct(mapped), old_ins, old_outs, out_facts, span), false)
+        }
+      }
+    },
+    #indirect -> (emit_plain_apply(eng, rw.dst_region, #indirect, old_ins, old_outs, out_facts, span), false),
+  }
+}
+
+/// Returns `true` when [callee] is a pure non-cryptosafe function called with at least one static constant.
+local should_specialize_call(eng: MixEngine, callee: FuncId, old_ins: [ValueId]) -> bool {
+  if eng.seeds.cryptosafe_funcs.contains(callee) { false } else {
+    match bta_summary_func_summary(eng.bta, callee) {
+      #none -> false,
+      fsum -> if !fsum.is_pure_static_callable || fsum.introduces_secret || fsum.introduces_untrusted {
+        false
+      } else {
+        loop i {
+          initial .hit = false;
+          while i < old_ins.len && !hit;
+          v = old_ins[i] else #outOfBounds -> -1;
+          if !eng_is_security_isolated(eng, v) {
+            hit' = match eng_get_const(eng, v) { #none -> hit, _ -> true };
+          };
+        }.hit
+      },
+    }
+  }
+}
+
+/// Runs active-stack widening, L1/L2 reuse lookup, `K_spec` cap check, and callee clone spawning.
+local specialize_direct_call(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  callee: FuncId,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (MixEngine, bool) {
+  raw_args = build_call_spec_args(eng0, old_ins);
+  (e1, args0) = apply_recursive_widening(eng0, callee, raw_args);
+  all_dyn = loop i {
+    initial .ok = true;
+    while i < args0.len && ok;
+    if !spec_arg_is_dynamic(args0[i] else #outOfBounds -> #dynamicArg) {
+      ok' = false;
+    };
+  }.ok;
+  if all_dyn {
+    base = get_int_or(e1.base_fids, callee, callee);
+    (emit_plain_apply(e1, rw.dst_region, #direct(base), old_ins, old_outs, out_facts, span), false)
+  } else {
+    mask_opt = match e1.seeds.spec_masks.get(callee) { #notFound -> #none, m -> #some(m) };
+    def_opt = match e1.seeds.func_defs.get(callee) { #notFound -> #none, d -> d };
+    l1_key = mix_l1_key_compute(
+      callee,
+      def_opt,
+      mask_opt,
+      args0,
+      e1.l1_context_digest,
+      e1.config.limits,
+      e1.interner,
+    );
+    (e2, reused) = try_reuse_active_or_cached(e1, rw.dst_region, l1_key, old_ins, old_outs, out_facts, span);
+    if reused { (e2, false) } else if get_int_or(e2.clone_counts, callee, 0) >= e2.config.max_spec_clones {
+      base = get_int_or(e2.base_fids, callee, callee);
+      (emit_plain_apply(e2, rw.dst_region, #direct(base), old_ins, old_outs, out_facts, span), false)
+    } else {
+      args = match mask_opt { #none -> args0, #some(m) -> spec_mask_project(m, args0) };
+      spawn_specialized_callee(e2, rw, callee, l1_key, args, old_ins, old_outs, out_facts, span)
+    }
+  }
+}
+
+/// Checks cross-pass `MixResidualCache` for a folded constant hit on [l1_key].
+local try_reuse_global_l1(eng: MixEngine, l1_key: MixL1Key, old_outs: [ValueId]) -> (MixEngine, bool) {
+  (c2, hit_opt) = mix_cache_lookup_l1(eng.cache, l1_key);
+  e1 = eng with { cache = c2 };
+  match hit_opt {
+    #none -> (e1, false),
+    hit -> match hit.folded_const {
+      #none -> (e1, false),
+      cval -> if old_outs.len > 0 {
+        e2 = e1 with { stats = e1.stats with { folded_values = e1.stats.folded_values + 1 } };
+        (eng_record_const_val(e2, old_outs[0] else #outOfBounds -> -1, cval), true)
+      } else { (e1, true) },
+    },
+  }
+}
+
+/// Checks active stack for recursive knot-tying, then local L1 table, then cross-pass `MixResidualCache`.
+local try_reuse_active_or_cached(
+  eng: MixEngine,
+  dst_region: RegionId,
+  l1_key: MixL1Key,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (MixEngine, bool) {
+  act_idx = loop i {
+    initial .found = -1;
+    while i < eng.active_specs.len && found < 0;
+    found' = match eng.active_specs[i] {
+      #outOfBounds -> found,
+      fr -> if mix_l1_key_eq(fr.l1_key, l1_key) then i else found,
+    };
+  }.found;
+  if act_idx >= 0 {
+    match eng.active_specs[act_idx] {
+      #outOfBounds -> (eng, false),
+      active -> {
+        e1 = eng with {
+          stats = eng.stats with { recursive_knots_tied = eng.stats.recursive_knots_tied + 1 },
+        };
+        (
+          emit_projected_call(
+            e1,
+            dst_region,
+            active.emitted_fid,
+            active.surviving_params,
+            old_ins,
+            old_outs,
+            out_facts,
+            span,
+          ),
+          true,
+        )
+      },
+    }
+  } else {
+    khex = mix_l1_key_hex(l1_key);
+    match eng.local_specs.get(khex) {
+      #notFound -> try_reuse_global_l1(eng, l1_key, old_outs),
+      entry -> {
+        (c2, hit_opt) = mix_cache_lookup_l1(eng.cache, l1_key);
+        _ = match hit_opt { #none -> 0, _ -> 0 };
+        e1 = eng with { cache = c2 };
+        match entry.folded_const {
+          #none -> (
+            emit_projected_call(
+              e1,
+              dst_region,
+              entry.emitted_fid,
+              entry.surviving_params,
+              old_ins,
+              old_outs,
+              out_facts,
+              span,
+            ),
+            true,
+          ),
+          cval -> if old_outs.len > 0 {
+            e2 = e1 with { stats = e1.stats with { folded_values = e1.stats.folded_values + 1 } };
+            (eng_record_const_val(e2, old_outs[0] else #outOfBounds -> -1, cval), true)
+          } else { (e1, true) },
+        }
+      },
+    }
+  }
+}
+
+/// Extracts `[SpecArg]` summary from call-site inputs [old_ins].
+local build_call_spec_args(eng: MixEngine, old_ins: [ValueId]) -> [SpecArg] {
+  loop i {
+    initial .out: [SpecArg] = [];
+    while i < old_ins.len;
+    v = old_ins[i] else #outOfBounds -> -1;
+    arg: SpecArg = if !eng_is_security_isolated(eng, v) {
+      match eng_get_const(eng, v) { #none -> #dynamicArg, c -> #constArg(c) }
+    } else { #dynamicArg };
+    out' = out.push(arg);
+  }.out
+}
+
+/// Applies loop-invariant-preserving recursive parameter widening once depth reaches `max_spec_depth`.
+local apply_recursive_widening(eng: MixEngine, callee: FuncId, args: [SpecArg]) -> (MixEngine, [SpecArg]) {
+  same = loop i {
+    initial .out: [ActiveSpecFrame] = [];
+    while i < eng.active_specs.len;
+    out' = match eng.active_specs[i] {
+      #outOfBounds -> out,
+      fr -> if fr.callee == callee then out.push(fr) else out,
+    };
+  }.out;
+  exact_hit = loop i {
+    initial .hit = false;
+    while i < same.len && !hit;
+    hit' = match same[i] { #outOfBounds -> hit, fr -> spec_args_eq(fr.args, args) };
+  }.hit;
+  if same.len == 0 || exact_hit || same.len < eng.config.max_spec_depth { (eng, args) } else {
+    empty_args: [SpecArg] = [];
+    first_args = match same[0] { #outOfBounds -> empty_args, fr -> fr.args };
+    widened = loop i {
+      initial .out: [SpecArg] = [];
+      while i < args.len;
+      a = args[i] else #outOfBounds -> #dynamicArg;
+      keep = i < first_args.len && spec_arg_eq(first_args[i] else #outOfBounds -> #dynamicArg, a);
+      out' = out.push(if keep then a else #dynamicArg);
+    }.out;
+    (eng with { stats = eng.stats with { widened_calls = eng.stats.widened_calls + 1 } }, widened)
+  }
+}
+
+/// Binds projected parameters and static constants for a newly spawned specialized clone.
+local bind_spawned_callee_params(
+  eng0: MixEngine,
+  old_params: [ValueId],
+  remap: [int],
+  new_params: [ValueId],
+  static_binds: [(ValueId, ConstVal)],
+) -> MixEngine {
+  e1 = loop idx {
+    initial .e = eng0;
+    while idx < old_params.len;
+    old_p = old_params[idx] else #outOfBounds -> -1;
+    ni = get_int_or(remap, idx, -1);
+    mapped = if ni >= 0 then get_int_or(new_params, ni, -1) else -1;
+    e' = eng_bind_entry(e, old_p, mapped, #none);
+  }.e;
+  loop i {
+    initial .e = e1;
+    while i < static_binds.len;
+    (vid, cval) = static_binds[i] else #outOfBounds -> (-1, #unit);
+    e' = eng_bind_const(e, vid, cval);
+  }.e
+}
+
+/// Spawns a specialized callee function clone and pushes its body work item onto `eng.stack`.
+local spawn_specialized_callee(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  callee: FuncId,
+  l1_key: MixL1Key,
+  args: [SpecArg],
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (MixEngine, bool) {
+  if callee < 0 || callee >= eng0.src.funcs.len { (eng0, false) } else {
+    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    fdef = eng0.src.funcs[callee] else #outOfBounds -> def_f;
+    if fdef.body < 0 || fdef.body >= eng0.src.regions.len { (eng0, false) } else {
+      old_body_reg = eng0.src.regions[fdef.body] else #outOfBounds -> def_reg;
+      ret_span = find_region_return_span(eng0.src, old_body_reg);
+      proj = project_spec_params(eng0.src, old_body_reg.params, args);
+      clone_idx = get_int_or(eng0.clone_counts, callee, 0);
+      base_name = match interner_resolve(eng0.interner, fdef.name) { #none -> "fn", s -> s };
+      (it2, spec_name) = interner_intern(eng0.interner, base_name ++ "__mix_" ++ int_dec_str(clone_idx));
+      (bdg1, _) = mix_budget_charge_mem(eng0.budget, node_arena_bytes() * 2);
+      e1 = eng0 with {
+        interner = it2,
+        budget = bdg1,
+        clone_counts = set_int(eng0.clone_counts, callee, clone_idx + 1),
+      };
+      match builder_begin_function(e1.builder, spec_name, proj.specs, false, fdef.span) {
+        #err(ze) -> (eng_latch_zir(e1, ze), false),
+        (b2, emitted_fid, emitted_body, new_params) -> {
+          e2 = e1 with {
+            builder = b2,
+            stats = e1.stats with { specialized_funcs = e1.stats.specialized_funcs + 1 },
+            stack = e1.stack.push(#regionItem(rw)),
+          };
+          scope_mark = eng_undo_mark(e2);
+          e3 = bind_spawned_callee_params(e2, old_body_reg.params, proj.remap, new_params, proj.static_binds);
+          frame = ActiveSpecFrame(callee:, l1_key:, args:, surviving_params: proj.surviving, emitted_fid:);
+          fin = SpecFuncFinish(
+            caller_region: rw.dst_region,
+            callee_old_fid: callee,
+            emitted_fid:,
+            emitted_body:,
+            l1_key:,
+            surviving_params: proj.surviving,
+            old_ins:,
+            old_outs:,
+            out_facts:,
+            span:,
+            scope_mark:,
+          );
+          nodes = eng_topo_nodes(e3, fdef.body);
+          work = mix_region_work_normal(fdef.body, emitted_body, callee, nodes) with {
+            is_fn_root = true,
+            param_remap = proj.remap,
+            return_span = ret_span,
+          };
+          e4 = e3 with {
+            active_specs = e3.active_specs.push(frame),
+            stack = e3.stack.push(#finishSpecFuncItem(fin)).push(#regionItem(work)),
+          };
+          (e4, true)
+        },
+      }
+    }
+  }
+}

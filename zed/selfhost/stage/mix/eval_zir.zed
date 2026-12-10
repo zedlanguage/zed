@@ -1,0 +1,468 @@
+//! Strictly iterative, metered ZIR interpreter backing `verify_mix_equivalence` exhaustive finite-domain
+//! certification and concrete counterexample probing (`zed/selfhost/stage/mix/eval_zir.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/eval_zir.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.core_arr.{sat_add_u64, sat_sub_u64};
+
+import stage.core_topo.{ModuleTopoDeps, module_topo_deps_build, topo_order_region_nodes_with_deps};
+
+import stage.core_types.{StageLimits};
+
+import stage.mix.eval_kernel.{eval_static_prim_via_kernel};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ZirModule,
+  zir_const_val,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, OptRegionId, ParBoolOp, PrimOp};
+
+import zir.par_bool.{par_bool_absorbing_bool, par_bool_identity_bool};
+
+/// Explicit non-panicking stop condition from metered ZIR evaluation.
+type ZirEvalStop = #workLimitExceeded | #memoryLimitExceeded | #unsupportedOp;
+
+/// Active `ParBool` multi-branch evaluation state.
+local struct ParBoolEvalState {
+  op: ParBoolOp,
+  full_scan: bool,
+  branches: [RegionId],
+  next_idx: int,
+  fwd: [ConstVal],
+  acc_bool: bool,
+  first_atom: ConstVal | #none,
+  parent_outs: [ValueId],
+}
+
+/// Continuation kind executed when a region frame finishes.
+local type FrameKind = #rootFrame
+  | #writeOutputs([ValueId])
+  | #thetaStep(RegionId, [ValueId])
+  | #elseBody([ElseArm], OptRegionId, [ConstVal], [ValueId])
+  | #parBoolStep(ParBoolEvalState);
+
+/// One active call/region frame on the explicit VM stack.
+local struct EvalFrame {
+  region: RegionId,
+  nodes: [NodeId],
+  cursor: int,
+  locals: Map(int, ConstVal),
+  kind: FrameKind,
+}
+
+/// Mutable state of the iterative metered ZIR VM.
+local struct EvalVm {
+  deps: ModuleTopoDeps,
+  interner: StringInterner,
+  limits: StageLimits,
+  stack: [EvalFrame],
+  work_used: int,
+  final_vals: [ConstVal],
+  stop: ZirEvalStop | #none,
+}
+
+/// Strictly iterative, metered evaluator for pure scalar/structured ZIR functions returning all region
+/// results and delegating every primitive step to `zed/selfhost/kernel` under exact `StageLimits`.
+eval_zir_func_results_metered(
+  m: ZirModule,
+  func: FuncId,
+  args: [ConstVal],
+  interner: StringInterner,
+  limits: StageLimits,
+) -> (StringInterner, #ok([ConstVal]) | #err(ZirEvalStop)) {
+  if func < 0 || func >= m.funcs.len { (interner, #err(#unsupportedOp)) } else {
+    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    fdef = m.funcs[func] else #outOfBounds -> def_f;
+    vm0 = EvalVm(
+      deps: module_topo_deps_build(m),
+      interner:,
+      limits:,
+      stack: [],
+      work_used: 0,
+      final_vals: [],
+      stop: #none,
+    );
+    vm1 = push_frame(vm0, m, fdef.body, args, #rootFrame);
+    vm_end = run_vm(vm1, m);
+    match vm_end.stop {
+      #none -> (vm_end.interner, #ok(vm_end.final_vals)),
+      err -> (vm_end.interner, #err(err)),
+    }
+  }
+}
+
+/// Single-result convenience helper wrapping [eval_zir_func_results_metered].
+eval_zir_func_metered(
+  m: ZirModule,
+  func: FuncId,
+  args: [ConstVal],
+  interner: StringInterner,
+  limits: StageLimits,
+) -> (StringInterner, #ok(ConstVal) | #err(ZirEvalStop)) {
+  (it1, res) = eval_zir_func_results_metered(m, func, args, interner, limits);
+  match res {
+    #err(e) -> (it1, #err(e)),
+    #ok(vs) -> if vs.len == 0 { (it1, #err(#unsupportedOp)) } else {
+      (it1, #ok(vs[0] else #outOfBounds -> #unit))
+    },
+  }
+}
+
+/// Latches the first stop condition onto [vm].
+local vm_fail(vm: EvalVm, reason: ZirEvalStop) -> EvalVm = match vm.stop {
+  #none -> vm with { stop = reason },
+  _ -> vm,
+};
+
+/// Pushes a new region frame onto `vm.stack` binding [args] to region parameters.
+local push_frame(vm: EvalVm, m: ZirModule, region: RegionId, args: [ConstVal], kind: FrameKind) -> EvalVm {
+  if region < 0 || region >= m.regions.len { vm_fail(vm, #unsupportedOp) } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    reg = m.regions[region] else #outOfBounds -> def_reg;
+    locals = loop i {
+      initial .mp: Map(int, ConstVal) = Map();
+      while i < reg.params.len && i < args.len;
+      mp' = mp.set(reg.params[i] else #outOfBounds -> -1, args[i] else #outOfBounds -> #unit);
+    }.mp;
+    nodes = topo_order_region_nodes_with_deps(m, region, vm.deps);
+    fr = EvalFrame(region:, nodes:, cursor: 0, locals:, kind:);
+    vm with { stack = vm.stack.push(fr) }
+  }
+}
+
+/// Main iterative trampoline draining `vm0.stack`.
+local run_vm(vm0: EvalVm, m: ZirModule) -> EvalVm {
+  def_fr: EvalFrame = EvalFrame(region: -1, nodes: [], cursor: 0, locals: Map(), kind: #rootFrame);
+  loop {
+    initial .vm = vm0;
+    while vm.stack.len > 0 && match vm.stop { #none -> true, _ -> false };
+    fr = vm.stack[vm.stack.len - 1] else #outOfBounds -> def_fr;
+    vm1 = vm with { stack = vm.stack.slice(0, vm.stack.len - 1) };
+    if fr.cursor < fr.nodes.len {
+      w1 = sat_add_u64(vm1.work_used, 1);
+      if w1 > vm1.limits.work_limit {
+        vm' = vm_fail(vm1, #workLimitExceeded);
+      } else {
+        nid = fr.nodes[fr.cursor] else #outOfBounds -> -1;
+        fr2 = fr with { cursor = fr.cursor + 1 };
+        vm' = step_node(vm1 with { work_used = w1 }, m, fr2, nid);
+      };
+    } else {
+      (vm2, res_opt) = collect_region_results(vm1, m, fr);
+      vm' = match res_opt { #none -> vm2, results -> finish_frame(vm2, m, fr.kind, results) };
+    };
+  }.vm
+}
+
+/// Handles frame completion according to [kind].
+local finish_frame(vm: EvalVm, m: ZirModule, kind: FrameKind, results: [ConstVal]) -> EvalVm {
+  match kind {
+    #rootFrame -> vm with { final_vals = results },
+    #writeOutputs(parent_outs) -> bind_parent_outs(vm, parent_outs, results),
+    #thetaStep(body, parent_outs) -> if results.len == 0 { vm_fail(vm, #unsupportedOp) } else {
+      match results[0] else #outOfBounds -> #unit {
+        #bool(cont) -> {
+          next_c = results.slice(1, results.len);
+          if cont { push_frame(vm, m, body, next_c, #thetaStep(body, parent_outs)) } else {
+            bind_parent_outs(vm, parent_outs, next_c)
+          }
+        },
+        _ -> vm_fail(vm, #unsupportedOp),
+      }
+    },
+    #elseBody(arms, def_arm, fwd, parent_outs) -> handle_else_exit(
+      vm,
+      m,
+      arms,
+      def_arm,
+      fwd,
+      parent_outs,
+      results,
+    ),
+    #parBoolStep(st) -> finish_par_bool_step(vm, m, st, results),
+  }
+}
+
+/// Advances one evaluated branch of a `#parBool` node.
+local finish_par_bool_step(vm: EvalVm, m: ZirModule, st0: ParBoolEvalState, results: [ConstVal]) -> EvalVm {
+  absorbing = par_bool_absorbing_bool(st0.op);
+  if results.len == 0 { vm_fail(vm, #unsupportedOp) } else {
+    match results[0] else #outOfBounds -> #unit {
+      #bool(b) -> {
+        acc2 = match st0.op { #and -> st0.acc_bool && b, #or -> st0.acc_bool || b };
+        if !st0.full_scan && b == absorbing {
+          bind_parent_outs(vm, st0.parent_outs, [#bool(absorbing)])
+        } else { advance_par_bool(vm, m, st0 with { acc_bool = acc2 }) }
+      },
+      #atom(sym) -> {
+        atom: ConstVal = #atom(sym);
+        if !st0.full_scan { bind_parent_outs(vm, st0.parent_outs, [atom]) } else {
+          fa = match st0.first_atom { #none -> atom, prev -> prev };
+          advance_par_bool(vm, m, st0 with { first_atom = fa })
+        }
+      },
+      _ -> vm_fail(vm, #unsupportedOp),
+    }
+  }
+}
+
+/// Pushes next `#parBool` branch or binds final reduced boolean/atom result.
+local advance_par_bool(vm: EvalVm, m: ZirModule, st: ParBoolEvalState) -> EvalVm {
+  if st.next_idx < st.branches.len {
+    next_br = st.branches[st.next_idx] else #outOfBounds -> -1;
+    push_frame(vm, m, next_br, st.fwd, #parBoolStep(st with { next_idx = st.next_idx + 1 }))
+  } else {
+    out: ConstVal = match st.first_atom { #none -> #bool(st.acc_bool), a -> a };
+    bind_parent_outs(vm, st.parent_outs, [out])
+  }
+}
+
+/// Evaluates one RVSDG node [nid] inside [frame].
+local step_node(vm: EvalVm, m: ZirModule, frame: EvalFrame, nid: NodeId) -> EvalVm {
+  if nid < 0 || nid >= m.nodes.len { vm_fail(vm, #unsupportedOp) } else {
+    def_n = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    nd = m.nodes[nid] else #outOfBounds -> def_n;
+    ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+    outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+    match nd.kind {
+      #constVal(cid) -> match zir_const_val(m, cid) {
+        #none -> vm_fail(vm, #unsupportedOp),
+        #some(val) -> vm with { stack = vm.stack.push(bind_first_out(frame, outs, val)) },
+      },
+      #loadParam(index) -> {
+        val_opt: ConstVal | #none = if frame.region >= 0 && frame.region < m.regions.len {
+          reg = m.regions[frame.region] else #outOfBounds -> def_reg;
+          if index >= 0 && index < reg.params.len {
+            lookup_val(vm, frame, reg.params[index] else #outOfBounds -> -1)
+          } else { #none }
+        } else { #none };
+        match val_opt {
+          #none -> vm_fail(vm, #unsupportedOp),
+          v -> vm with { stack = vm.stack.push(bind_first_out(frame, outs, v)) },
+        }
+      },
+      #returnNode -> vm with { stack = vm.stack.push(frame) },
+      #prim(op) -> step_prim(vm, frame, op, ins, outs),
+      other -> step_ctrl(vm, m, frame, other, ins, outs),
+    }
+  }
+}
+
+/// Evaluates one pure `PrimOp` through `eval_static_prim_via_kernel`.
+local step_prim(vm: EvalVm, frame: EvalFrame, op: PrimOp, ins: [ValueId], outs: [ValueId]) -> EvalVm {
+  (vm1, args_opt) = collect_vals(vm, frame, ins);
+  match args_opt {
+    #none -> vm1,
+    arg_vals -> {
+      rem_w = sat_sub_u64(vm1.limits.work_limit, vm1.work_used);
+      (it2, outcome) = eval_static_prim_via_kernel(
+        op,
+        arg_vals,
+        vm1.interner,
+        rem_w,
+        vm1.limits.mem_limit_bytes,
+      );
+      vm2 = vm1 with { interner = it2 };
+      match outcome {
+        #evaluated(val, w, _) -> vm2 with {
+          work_used = sat_add_u64(vm2.work_used, w),
+          stack = vm2.stack.push(bind_first_out(frame, outs, val)),
+        },
+        #workLimitExceeded -> vm_fail(vm2, #workLimitExceeded),
+        #memoryLimitExceeded -> vm_fail(vm2, #memoryLimitExceeded),
+        #residualize -> vm_fail(vm2, #unsupportedOp),
+      }
+    },
+  }
+}
+
+/// Dispatches structured control-flow nodes (`Gamma`, `Theta`, `Apply(Direct)`, `ElseHandle`, `ParBool`).
+local step_ctrl(
+  vm: EvalVm,
+  m: ZirModule,
+  frame: EvalFrame,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> EvalVm {
+  (vm1, args_opt) = collect_vals(vm, frame, ins);
+  match args_opt {
+    #none -> vm1,
+    arg_vals -> match kind {
+      #gamma(branches) -> {
+        brs: [int] = match zir_region_pool_slice(m, branches) { #none -> [], #some(xs) -> xs };
+        idx = if arg_vals.len > 0 {
+          select_gamma_branch(arg_vals[0] else #outOfBounds -> #unit, brs.len)
+        } else { -1 };
+        if idx < 0 { vm_fail(vm1, #unsupportedOp) } else {
+          fwd = arg_vals.slice(1, arg_vals.len);
+          vm2 = vm1 with { stack = vm1.stack.push(frame) };
+          push_frame(vm2, m, brs[idx] else #outOfBounds -> -1, fwd, #writeOutputs(outs))
+        }
+      },
+      #theta(body) -> {
+        vm2 = vm1 with { stack = vm1.stack.push(frame) };
+        push_frame(vm2, m, body, arg_vals, #thetaStep(body, outs))
+      },
+      #apply(#direct(callee)) -> if callee < 0 || callee >= m.funcs.len {
+        vm_fail(vm1, #unsupportedOp)
+      } else {
+        def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+        body = (m.funcs[callee] else #outOfBounds -> def_f).body;
+        vm2 = vm1 with { stack = vm1.stack.push(frame) };
+        push_frame(vm2, m, body, arg_vals, #writeOutputs(outs))
+      },
+      #elseHandle(body, arms, def_arm) -> {
+        arms_vec = match zir_else_arms(m, arms) { #none -> [], #some(xs) -> xs };
+        vm2 = vm1 with { stack = vm1.stack.push(frame) };
+        push_frame(vm2, m, body, arg_vals, #elseBody(arms_vec, def_arm, arg_vals, outs))
+      },
+      #parBool(op, full_scan, branches) -> {
+        brs: [int] = match zir_region_pool_slice(m, branches) { #none -> [], #some(xs) -> xs };
+        if brs.len == 0 { vm_fail(vm1, #unsupportedOp) } else {
+          st = ParBoolEvalState(
+            op:,
+            full_scan:,
+            branches: brs,
+            next_idx: 1,
+            fwd: arg_vals,
+            acc_bool: par_bool_identity_bool(op),
+            first_atom: #none,
+            parent_outs: outs,
+          );
+          vm2 = vm1 with { stack = vm1.stack.push(frame) };
+          push_frame(vm2, m, brs[0] else #outOfBounds -> -1, arg_vals, #parBoolStep(st))
+        }
+      },
+      _ -> vm_fail(vm1, #unsupportedOp),
+    },
+  }
+}
+
+/// Dispatches failure-atom catching upon exiting an `#elseHandle` guarded body.
+local handle_else_exit(
+  vm: EvalVm,
+  m: ZirModule,
+  arms: [ElseArm],
+  def_arm: OptRegionId,
+  fwd: [ConstVal],
+  parent_outs: [ValueId],
+  results: [ConstVal],
+) -> EvalVm {
+  if results.len == 0 { bind_parent_outs(vm, parent_outs, results) } else {
+    match results[0] else #outOfBounds -> #unit {
+      #atom(sym) -> {
+        matched = loop i {
+          initial .hr = -1;
+          while i < arms.len && hr < 0;
+          arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
+          if arm.atom.raw == sym.raw {
+            hr' = arm.handler;
+          };
+        }.hr;
+        target = if matched >= 0 { matched } else { match def_arm { #none -> -1, #some(d) -> d } };
+        if target >= 0 {
+          h_args = loop i {
+            initial .xs: [ConstVal] = [#atom(sym)];
+            while i < fwd.len;
+            xs' = xs.push(fwd[i] else #outOfBounds -> #unit);
+          }.xs;
+          push_frame(vm, m, target, h_args, #writeOutputs(parent_outs))
+        } else { bind_parent_outs(vm, parent_outs, results) }
+      },
+      _ -> bind_parent_outs(vm, parent_outs, results),
+    }
+  }
+}
+
+/// Looks up [vid] in [frame] and enclosing ancestor frames on `vm.stack`.
+local lookup_val(vm: EvalVm, frame: EvalFrame, vid: ValueId) -> ConstVal | #none {
+  match frame.locals.get(vid) {
+    #notFound -> loop i {
+      initial .found: ConstVal | #none = #none;
+      while i < vm.stack.len && match found { #none -> true, _ -> false };
+      idx = vm.stack.len - 1 - i;
+      found' = match vm.stack[idx] {
+        #outOfBounds -> found,
+        anc -> match anc.locals.get(vid) { #notFound -> found, v -> v },
+      };
+    }.found,
+    v -> v,
+  }
+}
+
+/// Resolves all `ValueId`s in [ids] into `[ConstVal]`, failing closed if any is unbound.
+local collect_vals(vm: EvalVm, frame: EvalFrame, ids: [ValueId]) -> (EvalVm, [ConstVal] | #none) {
+  res = loop i {
+    initial .out: [ConstVal] = [];
+    initial .ok = true;
+    while i < ids.len && ok;
+    match lookup_val(vm, frame, ids[i] else #outOfBounds -> -1) {
+      #none -> {
+        ok' = false;
+      },
+      v -> {
+        out' = out.push(v);
+      },
+    };
+  };
+  if res.ok then (vm, res.out) else (vm_fail(vm, #unsupportedOp), #none)
+}
+
+/// Collects evaluated results for `frame.region`.
+local collect_region_results(vm: EvalVm, m: ZirModule, frame: EvalFrame) -> (EvalVm, [ConstVal] | #none) {
+  if frame.region < 0 || frame.region >= m.regions.len { (vm_fail(vm, #unsupportedOp), #none) } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    reg = m.regions[frame.region] else #outOfBounds -> def_reg;
+    collect_vals(vm, frame, reg.results)
+  }
+}
+
+/// Binds [results] onto [parent_outs] inside the top frame of `vm.stack`.
+local bind_parent_outs(vm: EvalVm, parent_outs: [ValueId], results: [ConstVal]) -> EvalVm {
+  if vm.stack.len == 0 { vm } else {
+    top_idx = vm.stack.len - 1;
+    def_fr: EvalFrame = EvalFrame(region: -1, nodes: [], cursor: 0, locals: Map(), kind: #rootFrame);
+    top = vm.stack[top_idx] else #outOfBounds -> def_fr;
+    locs = loop i {
+      initial .mp = top.locals;
+      while i < parent_outs.len && i < results.len;
+      mp' = mp.set(parent_outs[i] else #outOfBounds -> -1, results[i] else #outOfBounds -> #unit);
+    }.mp;
+    upd = top with { locals = locs };
+    stk2 = vm.stack.set(top_idx, upd) else #outOfBounds -> [];
+    vm with { stack = stk2 }
+  }
+}
+
+/// Binds [val] onto `outs[0]` in `frame.locals`.
+local bind_first_out(frame: EvalFrame, outs: [ValueId], val: ConstVal) -> EvalFrame = if outs.len == 0 {
+  frame
+} else { frame with { locals = frame.locals.set(outs[0] else #outOfBounds -> -1, val) } };
+
+/// Selects branch index for `Gamma` scrutinee [sel] (`-1` when out of bounds or invalid).
+local select_gamma_branch(sel: ConstVal, count: int) -> int = match sel {
+  #bool(b) -> if count == 2 then if b then 1 else 0 else -1,
+  #int(n) -> if n >= 0 && n < count then n else -1,
+  _ -> -1,
+};

@@ -1,0 +1,399 @@
+//! Five closed-form placement admission rules (`design/05-07 §4`) over the static variability lattice,
+//! enforcing all four resource axes and hard security/trap-safety ceilings
+//! (`zed/selfhost/stage/reactive/planner.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive/planner.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import stage.core_arr.{
+  get_bool_or,
+  get_int_or,
+  max_int,
+  min_int,
+  sat_add_u64,
+  sat_mul_u64,
+  sat_sub_u64,
+  u64_max,
+};
+
+import stage.reactive.cost.{
+  estimate_code_bytes,
+  estimate_domain_card,
+  estimate_value_bytes,
+  max_finite_lut_card,
+};
+
+import stage.reactive.effects.{is_fallible_node};
+
+import stage.reactive.hash.{compute_plan_digest};
+
+import stage.reactive.lattice.{LatticeAnalysis, analyze_lattice};
+
+import stage.reactive.memo_plan.{
+  MemoCandidate,
+  admit_memo_knapsack,
+  mk_remark,
+  set_action,
+  stage_memo_candidate,
+};
+
+import stage.reactive.model.{
+  ChangeStratum,
+  ReactiveAction,
+  ReactivePlanError,
+  ReactiveReason,
+  ReactiveRemark,
+  ReactivityPlan,
+  ReactivityProfile,
+  WaveRootSpec,
+  stratum_eq,
+  stratum_is_hot_path,
+};
+
+import stage.reactive.seed.{get_stratum};
+
+import zir.ir.{Node, ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Mutable accounting state across Rules 1–4.
+local struct BudgetState { compile_work_used: int, lut_bytes_used: int, memo_bytes_used: int }
+
+/// Executes Pass 1 over all RVSDG nodes to decide Rules 1-3 and collect Rule-4 memo candidates.
+local run_rules_pass1(m: ZirModule, lat: LatticeAnalysis, spec: WaveRootSpec, profile: ReactivityProfile) -> (
+  [ReactiveAction],
+  [ReactiveRemark],
+  BudgetState,
+  [MemoCandidate],
+) {
+  n_len = m.nodes.len;
+  init_acts = loop i {
+    initial .out: [ReactiveAction] = [];
+    while i < n_len;
+    out' = out.push(#inlineRecompute);
+  }.out;
+  has_wave_roots = spec.wave_values.len > 0;
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  pass1 = loop nid {
+    initial .acts = init_acts;
+    initial .rems: [ReactiveRemark] = [];
+    initial .budgets = BudgetState(compile_work_used: 0, lut_bytes_used: 0, memo_bytes_used: 0);
+    initial .cands: [MemoCandidate] = [];
+    while nid < n_len;
+    nd = m.nodes[nid] else #outOfBounds -> def_n;
+    stratum = get_stratum(lat.node_strata, nid);
+    (rem, b2, c2) = decide_rules_1_to_3_or_stage_memo(
+      m,
+      nid,
+      nd,
+      stratum,
+      lat,
+      spec,
+      profile,
+      has_wave_roots,
+      budgets,
+      cands,
+    );
+    acts' = set_action(acts, nid, rem.action);
+    rems' = rems.push(rem);
+    budgets' = b2;
+    cands' = c2;
+  };
+  (pass1.acts, pass1.rems, pass1.budgets, pass1.cands)
+}
+
+/// Computes the deterministic `ReactivityPlan` for [m] under [spec] and [profile] in strictly iterative
+/// $O(V + E + |M| \log |M|)$ time (`design/05-07 §§2–5`).
+plan_reactivity(m: ZirModule, spec: WaveRootSpec, profile: ReactivityProfile) -> #ok(ReactivityPlan)
+  | #err(ReactivePlanError) {
+  match analyze_lattice(m, spec) {
+    #err(e) -> #err(e),
+    #ok(lat) -> {
+      (acts1, rems1, budgets1, cands1) = run_rules_pass1(m, lat, spec, profile);
+      (memo_used, final_acts, final_rems) = admit_memo_knapsack(
+        profile,
+        budgets1.memo_bytes_used,
+        cands1,
+        acts1,
+        rems1,
+      );
+      hot_path_nodes = loop idx {
+        initial .out: [NodeId] = [];
+        while idx < lat.node_strata.len;
+        if stratum_is_hot_path(get_stratum(lat.node_strata, idx), spec.wave_depth) {
+          out' = out.push(idx);
+        };
+      }.out;
+      plan_digest = compute_plan_digest(
+        profile,
+        lat.node_strata,
+        final_acts,
+        final_rems,
+        budgets1.compile_work_used,
+        budgets1.lut_bytes_used,
+        memo_used,
+      );
+      #ok(
+        ReactivityPlan(
+          profile:,
+          node_strata: lat.node_strata,
+          value_strata: lat.value_strata,
+          node_actions: final_acts,
+          hot_path_nodes:,
+          remarks: final_rems,
+          compile_work_used: budgets1.compile_work_used,
+          lut_bytes_used: budgets1.lut_bytes_used,
+          memo_bytes_used: memo_used,
+          plan_digest:,
+        ),
+      )
+    },
+  }
+}
+
+/// Checks Axis-4 non-overridable safety ceilings (`@cryptosafe`/`#secret`, impurity, structural control).
+local check_axis4_ceilings(
+  nid: NodeId,
+  kind: NodeKind,
+  stratum: ChangeStratum,
+  lat: LatticeAnalysis,
+) -> ReactiveRemark | #none {
+  is_data = match kind { #constVal(_) -> true, #prim(_) -> true, #apply(_) -> true, _ -> false };
+  if get_bool_or(lat.node_secret, nid, false) {
+    mk_remark(nid, stratum, #inlineRecompute, 0, 0, #secretOrCryptosafeCeiling)
+  } else if get_bool_or(lat.node_impure, nid, false) {
+    mk_remark(nid, stratum, #inlineRecompute, 0, 0, #impureEffectCeiling)
+  } else if !is_data { mk_remark(nid, stratum, #inlineRecompute, 0, 0, #structuralControlNode) } else {
+    #none
+  }
+}
+
+/// Evaluates Axis-4 ceilings and Rules 1–3 before staging Rule-4 memo candidates.
+local decide_rules_1_to_3_or_stage_memo(
+  m: ZirModule,
+  nid: NodeId,
+  nd: Node,
+  stratum: ChangeStratum,
+  lat: LatticeAnalysis,
+  spec: WaveRootSpec,
+  profile: ReactivityProfile,
+  has_wave_roots: bool,
+  budgets: BudgetState,
+  cands: [MemoCandidate],
+) -> (ReactiveRemark, BudgetState, [MemoCandidate]) {
+  match check_axis4_ceilings(nid, nd.kind, stratum, lat) {
+    #none -> {
+      c_eval = get_int_or(lat.node_costs, nid, 1);
+      s_val = estimate_value_bytes(m, nid);
+      s_code = estimate_code_bytes(nd.kind);
+      if stratum_eq(stratum, #staticStratum) {
+        (rem, b2) = evaluate_static_node(nid, c_eval, s_val, s_code, profile, budgets);
+        (rem, b2, cands)
+      } else {
+        (lut_opt, b2) = try_finite_domain_lut(m, nid, stratum, c_eval, s_val, spec, profile, budgets);
+        match lut_opt {
+          #none -> {
+            node_depth = get_int_or(lat.region_loop_depth, nd.region, 0);
+            elig_io = stratum_eq(stratum, #initOnce) && (node_depth > 0 || has_wave_roots);
+            elig_li = match stratum { #loopInvariant(d) -> d < node_depth, _ -> false };
+            if elig_io || elig_li {
+              rem = evaluate_hoist_rule(nid, nd, stratum, node_depth, c_eval, s_val, lat, spec, profile);
+              (rem, b2, cands)
+            } else if stratum_is_hot_path(stratum, spec.wave_depth) {
+              (rem, c2) = stage_memo_candidate(m, nid, stratum, c_eval, s_val, lat, spec, profile, cands);
+              (rem, b2, c2)
+            } else { (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #belowMemoComputeFloor), b2, cands) }
+          },
+          rem -> (rem, b2, cands),
+        }
+      }
+    },
+    ceiling -> (ceiling, budgets, cands),
+  }
+}
+
+/// Evaluates Rule 1 (`FoldStatic`) and Rule 2A (static `.rodata` precomputation) on `#staticStratum`.
+local evaluate_static_node(
+  nid: NodeId,
+  c_eval: int,
+  s_val: int,
+  s_code: int,
+  profile: ReactivityProfile,
+  budgets: BudgetState,
+) -> (ReactiveRemark, BudgetState) {
+  if c_eval <= 1_024 && s_val <= s_code {
+    saved = sat_mul_u64(max_int(profile.expected_runs, 1), sat_sub_u64(c_eval, 1));
+    (mk_remark(nid, #staticStratum, #foldStatic, saved, 0, #staticFoldProfitable), budgets)
+  } else {
+    extra = sat_sub_u64(s_val, s_code);
+    rem_w = sat_sub_u64(profile.compile_work_budget, budgets.compile_work_used);
+    rem_l = sat_sub_u64(profile.lut_code_budget_bytes, budgets.lut_bytes_used);
+    if c_eval > rem_w || s_val > rem_l {
+      (mk_remark(nid, #staticStratum, #inlineRecompute, 0, 0, #compileOrLutBudgetExhausted), budgets)
+    } else {
+      benefit = sat_mul_u64(profile.expected_runs, sat_sub_u64(c_eval, 1));
+      cost = sat_add_u64(
+        sat_mul_u64(profile.compile_weight, c_eval),
+        sat_mul_u64(profile.code_size_weight, extra),
+      );
+      if benefit > cost {
+        b2 = budgets with {
+          compile_work_used = sat_add_u64(budgets.compile_work_used, c_eval),
+          lut_bytes_used = sat_add_u64(budgets.lut_bytes_used, s_val),
+        };
+        rem = mk_remark(
+          nid,
+          #staticStratum,
+          #emitStaticLut(1, s_val),
+          sat_sub_u64(benefit, cost),
+          s_val,
+          #staticLutProfitable,
+        );
+        (rem, b2)
+      } else {
+        (mk_remark(nid, #staticStratum, #inlineRecompute, 0, 0, #compileOrLutBudgetExhausted), budgets)
+      }
+    }
+  }
+}
+
+/// Evaluates Rule 2B finite-domain static LUT emission against compile and `.rodata` budgets.
+local try_finite_domain_lut(
+  m: ZirModule,
+  nid: NodeId,
+  stratum: ChangeStratum,
+  c_eval: int,
+  s_val: int,
+  spec: WaveRootSpec,
+  profile: ReactivityProfile,
+  budgets: BudgetState,
+) -> (ReactiveRemark | #none, BudgetState) {
+  card = estimate_domain_card(m, nid, spec);
+  if card <= 1 || card > max_finite_lut_card() { (#none, budgets) } else {
+    s_lut = sat_mul_u64(card, s_val);
+    work_need = sat_mul_u64(card, c_eval);
+    rem_w = sat_sub_u64(profile.compile_work_budget, budgets.compile_work_used);
+    rem_l = sat_sub_u64(profile.lut_code_budget_bytes, budgets.lut_bytes_used);
+    if s_lut > rem_l || work_need > rem_w { (#none, budgets) } else {
+      benefit = sat_mul_u64(profile.expected_runs, sat_sub_u64(c_eval, 4));
+      cost = sat_mul_u64(profile.code_size_weight, s_lut);
+      if benefit > cost {
+        b2 = budgets with {
+          compile_work_used = sat_add_u64(budgets.compile_work_used, work_need),
+          lut_bytes_used = sat_add_u64(budgets.lut_bytes_used, s_lut),
+        };
+        rem = mk_remark(
+          nid,
+          stratum,
+          #emitStaticLut(card, s_lut),
+          sat_sub_u64(benefit, cost),
+          s_lut,
+          #staticLutProfitable,
+        );
+        (rem, b2)
+      } else { (#none, budgets) }
+    }
+  }
+}
+
+/// Evaluates Rule 3 trap-safe and memory-bounded `InitOnce` / `LoopInvariant` hoisting.
+local evaluate_hoist_rule(
+  nid: NodeId,
+  nd: Node,
+  stratum: ChangeStratum,
+  node_depth: int,
+  c_eval: int,
+  s_val: int,
+  lat: LatticeAnalysis,
+  spec: WaveRootSpec,
+  profile: ReactivityProfile,
+) -> ReactiveRemark {
+  rid = nd.region;
+  eff_s: ChangeStratum = if stratum_eq(stratum, #initOnce)
+    && node_depth > 0
+    && crosses_conditional(rid, stratum, lat)
+    && !crosses_conditional(rid, #loopInvariant(0), lat) { #loopInvariant(0) } else { stratum };
+  if crosses_conditional(rid, eff_s, lat) {
+    mk_remark(nid, stratum, #inlineRecompute, 0, 0, #fallibleZeroTripRefused)
+  } else {
+    target_depth = match eff_s { #loopInvariant(d) -> d, _ -> 0 };
+    t_min = min_crossed_loop_trips(rid, target_depth, lat, spec);
+    fallible = is_fallible_node(nd.kind) && !spec.discharged_fallible_nodes.contains(nid);
+    lazy_guarded = fallible && node_depth > 0 && t_min == 0;
+    reuse_mult = if stratum_eq(eff_s, #initOnce) {
+      sat_sub_u64(max_int(max_int(profile.expected_waves, t_min), 2), 1)
+    } else { max_int(sat_sub_u64(t_min, 1), 1) };
+    saved = sat_mul_u64(reuse_mult, c_eval);
+    if s_val > 32 {
+      mem_cost = sat_add_u64(12, sat_mul_u64(profile.mem_weight, s_val));
+      if saved <= mem_cost { mk_remark(nid, stratum, #inlineRecompute, 0, 0, #hoistMemoryCostTooHigh) } else {
+        emit_hoist_remark(nid, eff_s, lazy_guarded, saved, s_val)
+      }
+    } else { emit_hoist_remark(nid, eff_s, lazy_guarded, saved, s_val) }
+  }
+}
+
+/// Returns `true` when hoisting [rid] to [stratum] crosses any conditional region.
+local crosses_conditional(rid: RegionId, stratum: ChangeStratum, lat: LatticeAnalysis) -> bool {
+  stop_depth = match stratum { #loopInvariant(d) -> d, _ -> -1 };
+  loop {
+    initial cur = rid;
+    initial .crossed = false;
+    while cur >= 0 && !crossed;
+    if stop_depth >= 0 && get_int_or(lat.region_loop_depth, cur, 0) <= stop_depth {
+      cur' = -1;
+    } else if get_bool_or(lat.region_in_cond, cur, false) {
+      crossed' = true;
+    } else {
+      cur' = get_int_or(lat.region_parent, cur, -1);
+    };
+  }.crossed
+}
+
+/// Returns minimum statically proved trip count across loops crossed up to [target_depth].
+local min_crossed_loop_trips(
+  rid: RegionId,
+  target_depth: int,
+  lat: LatticeAnalysis,
+  spec: WaveRootSpec,
+) -> int {
+  m = loop {
+    initial cur = rid;
+    initial .min_t = u64_max();
+    while cur >= 0;
+    if get_int_or(lat.region_loop_depth, cur, 0) <= target_depth {
+      cur' = -1;
+    } else {
+      th = get_int_or(lat.region_enclosing_theta, cur, -1);
+      if th >= 0 {
+        t = spec.loop_min_trips.get(th) else #notFound -> 0;
+        min_t' = min_int(min_t, t);
+      };
+      cur' = get_int_or(lat.region_parent, cur, -1);
+    };
+  }.min_t;
+  if m == u64_max() then 0 else m
+}
+
+/// Constructs the hoist [ReactiveRemark] (`#hoistInitOnce` vs `#hoistLoopInvariant`).
+local emit_hoist_remark(
+  nid: NodeId,
+  stratum: ChangeStratum,
+  lazy_guarded: bool,
+  saved: int,
+  s_val: int,
+) -> ReactiveRemark {
+  if stratum_eq(stratum, #initOnce) && !lazy_guarded {
+    mk_remark(nid, stratum, #hoistInitOnce, saved, s_val, #initOnceHoisted)
+  } else {
+    target_depth = match stratum { #loopInvariant(d) -> d, _ -> 0 };
+    reason: ReactiveReason = if lazy_guarded then #loopInvariantLazyGuarded else #loopInvariantHoisted;
+    mk_remark(nid, stratum, #hoistLoopInvariant(target_depth, lazy_guarded), saved, s_val, reason)
+  }
+}

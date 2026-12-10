@@ -1,0 +1,116 @@
+//! Runtime `compile` Futamura projection facade keyed by static-input content address with fail-closed
+//! capability & taint admission, deterministic bounded caching, and graceful budget fallback
+//! (`zed/selfhost/stage/rt_compile.zed`, `design/05-02 §3.2, §3.3, §3.6, §3.7`).
+//!
+//! Mirrors: crates/zed-stage/src/rt_compile.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import stage.bta.types.{BtaSeeds};
+
+import stage.core_types.{ResidualZir, SpecArg};
+
+import stage.memo.{MixResidualCache};
+
+import stage.rt_compile.admit.{hash_bta_seeds};
+
+import stage.rt_compile.cache.{
+  EvictionPolicy,
+  RtCompileCache,
+  RtCompileKey,
+  compute_rt_compile_key,
+  estimate_residual_bytes,
+  rt_cache_new,
+};
+
+import stage.rt_compile.futamura.{
+  CompilerGeneratorHandle,
+  SecondProjectionRequest,
+  StagedCompilerHandle,
+  coge_generate_compiler,
+  rt_compile_second_projection,
+  rt_compile_third_projection,
+  staged_compiler_compile_program,
+};
+
+import stage.rt_compile.policy.{
+  CompileCapabilityGrant,
+  RtCompileConfig,
+  RtCompileError,
+  StaticInput,
+  rt_compile_config_default,
+};
+
+import stage.rt_compile.project.{RtCompileOutcome, RtCompileRequest, project_rt_compile};
+
+import zir.ir_ids.{FuncId};
+
+/// Re-exports 1st Futamura runtime `compile` projection.
+rt_project(
+  req: RtCompileRequest,
+  cache: RtCompileCache,
+  mix_cache: MixResidualCache,
+  interner: StringInterner,
+) -> (RtCompileCache, MixResidualCache, StringInterner, #ok(RtCompileOutcome) | #err(RtCompileError)) {
+  project_rt_compile(req, cache, mix_cache, interner)
+}
+
+/// Re-exports 2nd Futamura projection (`StagedCompilerHandle` construction).
+rt_second_projection(req: SecondProjectionRequest, interner: StringInterner) -> #ok(StagedCompilerHandle)
+  | #err(RtCompileError) = rt_compile_second_projection(req, interner);
+
+/// Re-exports 2nd-projection static program compilation.
+rt_compile_via_handle(
+  handle: StagedCompilerHandle,
+  static_inputs: [StaticInput],
+  capability: CompileCapabilityGrant | #none,
+  cache: RtCompileCache,
+  mix_cache: MixResidualCache,
+  interner: StringInterner,
+) -> (RtCompileCache, MixResidualCache, StringInterner, #ok(RtCompileOutcome) | #err(RtCompileError)) {
+  staged_compiler_compile_program(handle, static_inputs, capability, cache, mix_cache, interner)
+}
+
+/// Re-exports 3rd Futamura projection (`CompilerGeneratorHandle` construction).
+rt_third_projection(capability: CompileCapabilityGrant | #none, config: RtCompileConfig) -> #ok(
+  CompilerGeneratorHandle,
+)
+  | #err(RtCompileError) = rt_compile_third_projection(capability, config);
+
+/// Re-exports compiler synthesis through a 3rd-projection `CompilerGeneratorHandle`.
+rt_coge_generate(gen: CompilerGeneratorHandle, req: SecondProjectionRequest, interner: StringInterner) -> #ok(
+  StagedCompilerHandle,
+)
+  | #err(RtCompileError) = coge_generate_compiler(gen, req, interner);
+
+/// Re-exports bounded `RtCompileCache` constructor.
+rt_make_cache(max_entries: int, max_bytes: int, policy: EvictionPolicy) -> #ok(RtCompileCache)
+  | #err(RtCompileError) = rt_cache_new(max_entries, max_bytes, policy);
+
+/// Re-exports content-addressed `RtCompileKey` calculation.
+rt_key(
+  alpha_inv_zir_digest: Digest,
+  target_func: #none | #some(FuncId),
+  static_args: [SpecArg],
+  seeds: BtaSeeds,
+  config: RtCompileConfig,
+  interner: StringInterner,
+) -> RtCompileKey = compute_rt_compile_key(
+  alpha_inv_zir_digest,
+  target_func,
+  static_args,
+  seeds,
+  config,
+  interner,
+);
+
+/// Re-exports canonical `BtaSeeds` digest calculation.
+rt_seeds_digest(seeds: BtaSeeds, interner: StringInterner) -> Digest = hash_bta_seeds(seeds, interner);
+
+/// Re-exports deterministic residual byte estimation.
+rt_estimate_bytes(residual: ResidualZir) -> int = estimate_residual_bytes(residual);
+
+/// Re-exports default `RtCompileConfig`.
+rt_default_config() -> RtCompileConfig = rt_compile_config_default();

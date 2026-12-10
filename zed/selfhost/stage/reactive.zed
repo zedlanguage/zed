@@ -1,0 +1,71 @@
+//! Unified Reactivity, Soft-Reactive Hoisting, and Multi-Axis Cost Planner facade
+//! (`zed/selfhost/stage/reactive.zed`, `design/05-07`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import stage.reactive.hash.{compute_plan_digest, dom_reactive_plan_v1, format_remarks_table};
+
+import stage.reactive.model.{
+  ChangeStratum,
+  ReactiveAction,
+  ReactivePlanError,
+  ReactiveRemark,
+  ReactivityPlan,
+  ReactivityProfile,
+  WaveRootSpec,
+  profile_balanced,
+  profile_playground,
+  profile_throughput,
+  profile_tiny,
+  wave_root_spec_default,
+};
+
+import stage.reactive.planner.{plan_reactivity};
+
+import zir.ir.{ZirModule};
+
+/// Computes the deterministic `ReactivityPlan` for [m] under [spec] and [profile].
+reactive_plan_module(m: ZirModule, spec: WaveRootSpec, profile: ReactivityProfile) -> #ok(ReactivityPlan)
+  | #err(ReactivePlanError) = plan_reactivity(m, spec, profile);
+
+/// Re-exports the canonical domain tag `DOM_REACTIVE_PLAN_V1`.
+reactive_plan_domain() -> Utf8String = dom_reactive_plan_v1();
+
+/// Re-exports canonical reactivity plan BLAKE3 hashing.
+reactive_compute_digest(
+  profile: ReactivityProfile,
+  strata: [ChangeStratum],
+  actions: [ReactiveAction],
+  remarks: [ReactiveRemark],
+  compile_work_used: int,
+  lut_bytes_used: int,
+  memo_bytes_used: int,
+) -> Digest = compute_plan_digest(
+  profile,
+  strata,
+  actions,
+  remarks,
+  compile_work_used,
+  lut_bytes_used,
+  memo_bytes_used,
+);
+
+/// Re-exports `--remarks=reactive` explanation table rendering.
+reactive_format_remarks(plan: ReactivityPlan) -> Utf8String = format_remarks_table(plan);
+
+/// Re-exports built-in `#tiny` profile constructor.
+reactive_profile_tiny() -> ReactivityProfile = profile_tiny();
+
+/// Re-exports built-in `#balanced` profile constructor.
+reactive_profile_balanced() -> ReactivityProfile = profile_balanced();
+
+/// Re-exports built-in `#throughput` profile constructor.
+reactive_profile_throughput() -> ReactivityProfile = profile_throughput();
+
+/// Re-exports built-in `#playground` profile constructor.
+reactive_profile_playground() -> ReactivityProfile = profile_playground();
+
+/// Re-exports default empty `WaveRootSpec`.
+reactive_wave_root_spec() -> WaveRootSpec = wave_root_spec_default();

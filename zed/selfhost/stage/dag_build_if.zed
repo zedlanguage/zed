@@ -1,0 +1,313 @@
+//! Iterative `if` / `else if` / trivial-block chain decomposition and `#guardSelect` node emission for
+//! `dag_build` (`zed/selfhost/stage/dag_build_if.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/dag_build_if.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import num.error.{int_dec_str};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import stage.dag.{CompileDag, CompileNodeId, GuardSelectKind, compile_dag_add_edge, compile_dag_add_node};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Join-node metadata linking a `CheckDecl` join back to its enclosing `if` expression.
+struct IfJoinInfo { if_expr: ExprId, wrapper_blocks: [ExprId], is_root: bool }
+
+/// One decomposed level of an `if` / `else if` expression chain.
+struct IfChainLevel {
+  if_expr: ExprId,
+  wrapper_blocks: [ExprId],
+  cond: ExprId,
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+  span: Span,
+}
+
+/// Role tag classifying an expression node during dependency wiring.
+type NodeRole = #topBind | #topExpr | #fnGuard(DefId) | #fnBody(DefId);
+
+/// Recorded expression-to-node link queued for dependency wiring.
+struct ExprNodeEntry { role: NodeRole, node_id: CompileNodeId, expr_id: ExprId }
+
+/// Mutable accumulator threaded through `dag_build_if` and `dag_build`.
+struct DagBuilderState {
+  dag: CompileDag,
+  def_sig_node: Map(int, CompileNodeId),
+  fn_body_done: Map(int, CompileNodeId),
+  fn_idx_by_def: Map(int, int),
+  fn_defs: [DefId],
+  fn_has_ret_ann: [bool],
+  bind_def_node: Map(int, CompileNodeId),
+  bind_defs: [(DefId, CompileNodeId)],
+  alias_def_node: Map(int, CompileNodeId),
+  arm_parent_if: Map(int, ExprId),
+  if_join_nodes: Map(int, IfJoinInfo),
+  guard_prune_subtrees: Map(int, [CompileNodeId]),
+  expr_nodes: [ExprNodeEntry],
+}
+
+/// Nodes allocated for a single `if` / `else if` level.
+local struct LevelNodes {
+  guard_id: CompileNodeId,
+  then_id: CompileNodeId,
+  else_entry: CompileNodeId | #none,
+  else_join: CompileNodeId | #none,
+  join_id: CompileNodeId,
+}
+
+/// Nested `else if` linkage carried upward while folding levels in reverse.
+local struct NestedElse { guard_id: CompileNodeId, join_id: CompileNodeId, subtree: [CompileNodeId] }
+
+/// Unwraps trivial single-tail blocks wrapping an `#if` expression iteratively.
+local unwrap_trivial_if(ast: AstArena, root: ExprId) -> (ExprId, [ExprId]) | #none {
+  res = loop {
+    initial .cur = root;
+    initial .wrappers: [ExprId] = [];
+    initial .found = false;
+    initial .done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #if(_) -> {
+        found' = true;
+        done' = true;
+      },
+      #block(bl) -> match bl.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> if bl.stmts.len == 0 {
+          wrappers' = wrappers.push(cur);
+          cur' = t;
+        } else {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if res.found then (res.cur, res.wrappers) else #none
+}
+
+/// Iteratively decomposes a root `if` / `else if` chain into ordered [IfChainLevel]s.
+collect_if_chain(ast: AstArena, root: ExprId, fallback_span: Span) -> [IfChainLevel] {
+  loop {
+    initial cur = root;
+    initial .levels: [IfChainLevel] = [];
+    initial done = false;
+    while !done;
+    match unwrap_trivial_if(ast, cur) {
+      #none -> {
+        done' = true;
+      },
+      (if_expr, wrapper_blocks) -> match arena_expr(ast, if_expr) {
+        #if(ix) -> {
+          sp = match arena_expr_span(ast, if_expr) { #none -> fallback_span, s -> s };
+          lvl = IfChainLevel(
+            if_expr:,
+            wrapper_blocks:,
+            cond: ix.cond,
+            then_branch: ix.then_branch,
+            else_branch: ix.else_branch,
+            span: sp,
+          );
+          levels' = levels.push(lvl);
+          match ix.else_branch {
+            #none -> {
+              done' = true;
+            },
+            eb -> {
+              cur' = eb;
+            },
+          };
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+    };
+  }.levels
+}
+
+/// Emits `#guardSelect`, branch `#checkExpr`, and join `#checkDecl` nodes for all [levels].
+add_if_chain_nodes(
+  st0: DagBuilderState,
+  ast: AstArena,
+  inner: DeclId,
+  def_opt: DefId | #none,
+  sig_id: CompileNodeId | #none,
+  label: Utf8String,
+  param_defaults: [ExprId],
+  levels: [IfChainLevel],
+) -> (DagBuilderState, CompileNodeId) {
+  body_role: NodeRole = match def_opt { #none -> #topExpr, d -> #fnBody(d) };
+  guard_role: NodeRole = match def_opt { #none -> #topExpr, d -> #fnGuard(d) };
+  def_lvl = IfChainLevel(
+    if_expr: 0,
+    wrapper_blocks: [],
+    cond: 0,
+    then_branch: 0,
+    else_branch: #none,
+    span: span_synthetic(),
+  );
+  res = loop idx {
+    initial .st = st0;
+    initial nested: NestedElse | #none = #none;
+    initial .root_join = 0;
+    while idx < levels.len;
+    depth = levels.len - 1 - idx;
+    level = levels[depth] else #outOfBounds -> def_lvl;
+    is_root = depth == 0;
+    suffix = if is_root then "" else "::elif" ++ int_dec_str(depth);
+    (st1, else_entry, else_join, subtree0) = add_if_else_arm(
+      st,
+      ast,
+      inner,
+      label,
+      suffix,
+      body_role,
+      level,
+      nested,
+    );
+    join_def: DefId | #none = if is_root then def_opt else #none;
+    (st2, nodes) = add_if_level_nodes(
+      st1,
+      ast,
+      inner,
+      join_def,
+      is_root,
+      label,
+      suffix,
+      else_entry,
+      else_join,
+      level,
+    );
+    st3 = wire_if_level(st2, nodes, body_role, guard_role, level);
+    if is_root {
+      dag1 = match sig_id {
+        #none -> st3.dag,
+        sid -> compile_dag_add_edge(st3.dag, sid, nodes.guard_id, #hardDep),
+      };
+      en1 = loop j {
+        initial .acc = st3.expr_nodes;
+        while j < param_defaults.len;
+        acc' = acc.push(
+          ExprNodeEntry(
+            role: body_role,
+            node_id: nodes.guard_id,
+            expr_id: param_defaults[j] else #outOfBounds -> 0,
+          ),
+        );
+      }.acc;
+      st' = st3 with { dag = dag1, expr_nodes = en1 };
+      root_join' = nodes.join_id;
+      nested' = #none;
+    } else {
+      sub1 = subtree0.push(nodes.guard_id).push(nodes.then_id).push(nodes.join_id);
+      st' = st3;
+      nested' = NestedElse(guard_id: nodes.guard_id, join_id: nodes.join_id, subtree: sub1);
+    };
+  };
+  (res.st, res.root_join)
+}
+
+/// Emits or links the `else` arm for one `if` chain level.
+local add_if_else_arm(
+  st: DagBuilderState,
+  ast: AstArena,
+  inner: DeclId,
+  label: Utf8String,
+  suffix: Utf8String,
+  body_role: NodeRole,
+  level: IfChainLevel,
+  nested_else: NestedElse | #none,
+) -> (DagBuilderState, CompileNodeId | #none, CompileNodeId | #none, [CompileNodeId]) {
+  match nested_else {
+    #none -> match level.else_branch {
+      #none -> (st, #none, #none, []),
+      eb -> {
+        sp = match arena_expr_span(ast, eb) { #none -> level.span, s -> s };
+        (dag1, eid) = compile_dag_add_node(st.dag, #checkExpr(inner, eb), label ++ suffix ++ "::else", sp);
+        en1 = st.expr_nodes.push(ExprNodeEntry(role: body_role, node_id: eid, expr_id: eb));
+        (st with { dag = dag1, expr_nodes = en1 }, eid, eid, [eid])
+      },
+    },
+    ne -> {
+      gps = st.guard_prune_subtrees.set(ne.guard_id, ne.subtree);
+      (st with { guard_prune_subtrees = gps }, ne.guard_id, ne.join_id, ne.subtree)
+    },
+  }
+}
+
+/// Allocates `then`, `guard`, and `join` nodes for one `if` chain level.
+local add_if_level_nodes(
+  st: DagBuilderState,
+  ast: AstArena,
+  inner: DeclId,
+  join_def: DefId | #none,
+  is_root: bool,
+  label: Utf8String,
+  suffix: Utf8String,
+  else_entry: CompileNodeId | #none,
+  else_join: CompileNodeId | #none,
+  level: IfChainLevel,
+) -> (DagBuilderState, LevelNodes) {
+  then_sp = match arena_expr_span(ast, level.then_branch) { #none -> level.span, s -> s };
+  (dag1, then_id) = compile_dag_add_node(
+    st.dag,
+    #checkExpr(inner, level.then_branch),
+    label ++ suffix ++ "::then",
+    then_sp,
+  );
+  gkind = GuardSelectKind(decl: inner, if_expr: level.if_expr, then_node: then_id, else_node: else_entry);
+  (dag2, guard_id) = compile_dag_add_node(
+    dag1,
+    #guardSelect(gkind),
+    label ++ suffix ++ "::guard",
+    level.span,
+  );
+  (dag3, join_id) = compile_dag_add_node(
+    dag2,
+    #checkDecl(inner, join_def),
+    label ++ suffix ++ "::join",
+    level.span,
+  );
+  jinfo = IfJoinInfo(if_expr: level.if_expr, wrapper_blocks: level.wrapper_blocks, is_root:);
+  st1 = st with { dag = dag3, if_join_nodes = st.if_join_nodes.set(join_id, jinfo) };
+  (st1, LevelNodes(guard_id:, then_id:, else_entry:, else_join:, join_id:))
+}
+
+/// Wires PE-outcome and hard-dep edges for one `if` chain level.
+local wire_if_level(
+  st: DagBuilderState,
+  nodes: LevelNodes,
+  body_role: NodeRole,
+  guard_role: NodeRole,
+  level: IfChainLevel,
+) -> DagBuilderState {
+  d1 = compile_dag_add_edge(st.dag, nodes.guard_id, nodes.then_id, #peOutcome);
+  d2 = compile_dag_add_edge(d1, nodes.then_id, nodes.join_id, #hardDep);
+  d3 = compile_dag_add_edge(d2, nodes.guard_id, nodes.join_id, #hardDep);
+  ap1 = st.arm_parent_if.set(nodes.then_id, level.if_expr);
+  en1: [ExprNodeEntry] = st.expr_nodes
+    .push(ExprNodeEntry(role: body_role, node_id: nodes.then_id, expr_id: level.then_branch))
+    .push(ExprNodeEntry(role: guard_role, node_id: nodes.guard_id, expr_id: level.cond));
+  match nodes.else_entry {
+    #none -> st with { dag = d3, arm_parent_if = ap1, expr_nodes = en1 },
+    e_entry -> match nodes.else_join {
+      #none -> st with { dag = d3, arm_parent_if = ap1, expr_nodes = en1 },
+      e_join -> {
+        d4 = compile_dag_add_edge(d3, nodes.guard_id, e_entry, #peOutcome);
+        d5 = compile_dag_add_edge(d4, e_join, nodes.join_id, #hardDep);
+        ap2 = ap1.set(e_join, level.if_expr);
+        st with { dag = d5, arm_parent_if = ap2, expr_nodes = en1 }
+      },
+    },
+  }
+}

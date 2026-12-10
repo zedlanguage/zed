@@ -1,0 +1,352 @@
+//! Structured control-region (`Lambda`, `Gamma`, `ParBool`, `Theta`, `ElseHandle`) BTA value-dependency
+//! wiring helpers for `bta.reach_wire` (`zed/selfhost/stage/bta/reach_wire_ctrl.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/reach_wire.rs (structured node wiring split for `<= 500` LOC).
+
+import intern.interner.{sym_id};
+
+import stage.bta.hints.{
+  RegionTreeMeta,
+  region_subtree_impure_dynamic,
+  region_subtree_merge,
+  region_subtree_pure,
+  rmeta_region_summary,
+};
+
+import stage.bta.reach_par.{
+  ValueWireState,
+  set_opt_csum,
+  wire_add_dep,
+  wire_seed_if_unsettled,
+  wire_seed_impure_outputs,
+  wire_seed_val,
+  wire_set_gamma_ctrl,
+};
+
+import stage.bta.types.{BtaConfig, BtaSeeds, value_bta_dynamic, value_bta_join};
+
+import zir.ir.{Region, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+/// Wires `Lambda` formal parameter dynamic seeds, capture edges, and closure subtree summary.
+wire_lambda(
+  st0: ValueWireState,
+  m: ZirModule,
+  rmeta: RegionTreeMeta,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  body: RegionId,
+  param_count: int,
+  ins: [ValueId],
+  outs: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  def_reg: Region = Region(kind: #lambda, params: [], nodes: [], results: []);
+  step1 = if body >= 0 && body < m.regions.len {
+    breg = m.regions[body] else #outOfBounds -> def_reg;
+    s_fp = loop i {
+      initial .st = st0;
+      while i < param_count && i < breg.params.len;
+      fp = breg.params[i] else #outOfBounds -> -1;
+      s1 = wire_seed_val(st, fp, value_bta_dynamic());
+      cs1 = set_opt_csum(s1.data.closure_seed, fp, region_subtree_impure_dynamic());
+      st' = s1 with { data = s1.data with { closure_seed = cs1 } };
+    }.st;
+    cap = loop j {
+      initial .st = s_fp;
+      initial .w = work0;
+      initial .mem = mem0;
+      while j < ins.len;
+      slot = param_count + j;
+      if slot < breg.params.len {
+        (s2, w2, m2) = wire_add_dep(
+          st,
+          seeds,
+          config,
+          breg.params[slot] else #outOfBounds -> -1,
+          ins[j] else #outOfBounds -> -1,
+          w,
+          mem,
+        );
+        st' = s2;
+        w' = w2;
+        mem' = m2;
+      };
+    };
+    (cap.st, cap.w, cap.mem)
+  } else { (st0, work0, mem0) };
+  if outs.len == 0 { step1 } else {
+    lam_val = outs[0] else #outOfBounds -> -1;
+    out_step = loop j {
+      initial .st = step1[0];
+      initial .w = step1[1];
+      initial .mem = step1[2];
+      while j < ins.len;
+      (s2, w2, m2) = wire_add_dep(st, seeds, config, lam_val, ins[j] else #outOfBounds -> -1, w, mem);
+      st' = s2;
+      w' = w2;
+      mem' = m2;
+    };
+    cs_upd = set_opt_csum(out_step.st.data.closure_seed, lam_val, rmeta_region_summary(rmeta, body));
+    (out_step.st with { data = out_step.st.data with { closure_seed = cs_upd } }, out_step.w, out_step.mem)
+  }
+}
+
+/// Wires forwarded inputs and branch outputs across a slice of branch regions [brs].
+wire_branch_list(
+  st0: ValueWireState,
+  m: ZirModule,
+  rmeta: RegionTreeMeta,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  brs: [RegionId],
+  fwd: [ValueId],
+  outs: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  def_reg: Region = Region(kind: #gammaBranch, params: [], nodes: [], results: []);
+  res = loop bi {
+    initial .st = st0;
+    initial .w = work0;
+    initial .mem = mem0;
+    initial .sub = region_subtree_pure();
+    while bi < brs.len;
+    br_rid = brs[bi] else #outOfBounds -> -1;
+    sub' = region_subtree_merge(sub, rmeta_region_summary(rmeta, br_rid));
+    if br_rid >= 0 && br_rid < m.regions.len {
+      br = m.regions[br_rid] else #outOfBounds -> def_reg;
+      (s1, w1, m1) = wire_zip_deps(st, seeds, config, br.params, fwd, w, mem);
+      (s2, w2, m2) = wire_zip_deps(s1, seeds, config, outs, br.results, w1, m1);
+      st' = s2;
+      w' = w2;
+      mem' = m2;
+    };
+  };
+  (wire_seed_impure_outputs(res.st, seeds, res.sub, outs), res.w, res.mem)
+}
+
+/// Wires pairwise `consumers[i] -> producers[i]` dependencies.
+local wire_zip_deps(
+  st0: ValueWireState,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  consumers: [ValueId],
+  producers: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  res = loop i {
+    initial .st = st0;
+    initial .w = work0;
+    initial .mem = mem0;
+    while i < consumers.len && i < producers.len;
+    (s2, w2, m2) = wire_add_dep(
+      st,
+      seeds,
+      config,
+      consumers[i] else #outOfBounds -> -1,
+      producers[i] else #outOfBounds -> -1,
+      w,
+      mem,
+    );
+    st' = s2;
+    w' = w2;
+    mem' = m2;
+  };
+  (res.st, res.w, res.mem)
+}
+
+/// Wires `Gamma` scrutinee control dependence (including static hint guard isolation) and branches.
+wire_gamma(
+  st0: ValueWireState,
+  m: ZirModule,
+  rmeta: RegionTreeMeta,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  branches: IdSpan,
+  ins: [ValueId],
+  outs: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  fwd = if ins.len > 1 then ins.slice(1, ins.len) else [];
+  brs: [int] = match zir_region_pool_slice(m, branches) { #none -> [], #some(xs) -> xs };
+  (st1, w1, m1) = wire_branch_list(st0, m, rmeta, seeds, config, brs, fwd, outs, work0, mem0);
+  if ins.len == 0 { (st1, w1, m1) } else {
+    s = ins[0] else #outOfBounds -> -1;
+    def_reg: Region = Region(kind: #gammaBranch, params: [], nodes: [], results: []);
+    res = loop k {
+      initial .st = st1;
+      initial .w = w1;
+      initial .mem = m1;
+      while k < outs.len;
+      ov = outs[k] else #outOfBounds -> -1;
+      (s2, w2, m2) = wire_add_dep(st, seeds, config, ov, s, w, mem);
+      ret_as_data = loop bi {
+        initial .hit = false;
+        while bi < brs.len && !hit;
+        br_rid = brs[bi] else #outOfBounds -> -1;
+        if br_rid >= 0 && br_rid < m.regions.len {
+          r = m.regions[br_rid] else #outOfBounds -> def_reg;
+          if k < r.results.len && (r.results[k] else #outOfBounds -> -1) == s {
+            hit' = true;
+          };
+        };
+      }.hit;
+      st' = if !ret_as_data then wire_set_gamma_ctrl(s2, ov, s) else s2;
+      w' = w2;
+      mem' = m2;
+    };
+    (res.st, res.w, res.mem)
+  }
+}
+
+/// Wires `Theta` cyclic carried-state dependencies and predicate control dependence.
+wire_theta(
+  st0: ValueWireState,
+  m: ZirModule,
+  rmeta: RegionTreeMeta,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  body: RegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  if body < 0 || body >= m.regions.len { (st0, work0, mem0) } else {
+    def_reg: Region = Region(kind: #thetaBody, params: [], nodes: [], results: []);
+    breg = m.regions[body] else #outOfBounds -> def_reg;
+    sub = rmeta_region_summary(rmeta, body);
+    has_cont = breg.results.len > 0;
+    cv = if has_cont then (breg.results[0] else #outOfBounds -> -1) else -1;
+    eff = value_bta_join(sub.effects, value_bta_dynamic());
+    res = loop i {
+      initial .st = st0;
+      initial .w = work0;
+      initial .mem = mem0;
+      while i < ins.len && i < breg.params.len && i < outs.len && i + 1 < breg.results.len;
+      iv = ins[i] else #outOfBounds -> -1;
+      bp = breg.params[i] else #outOfBounds -> -1;
+      ov = outs[i] else #outOfBounds -> -1;
+      nv = breg.results[i + 1] else #outOfBounds -> -1;
+      (s1, w1, m1) = wire_add_dep(st, seeds, config, bp, iv, w, mem);
+      (s2, w2, m2) = wire_add_dep(s1, seeds, config, bp, nv, w1, m1);
+      (s3, w3, m3) = wire_add_dep(s2, seeds, config, ov, iv, w2, m2);
+      (s4, w4, m4) = wire_add_dep(s3, seeds, config, ov, nv, w3, m3);
+      (s5, w5, m5) = if has_cont {
+        (sa, wa, ma) = wire_add_dep(s4, seeds, config, bp, cv, w4, m4);
+        wire_add_dep(sa, seeds, config, ov, cv, wa, ma)
+      } else { (s4, w4, m4) };
+      st' = if !sub.is_pure {
+        wire_seed_if_unsettled(wire_seed_if_unsettled(s5, seeds, bp, eff), seeds, ov, eff)
+      } else { s5 };
+      w' = w5;
+      mem' = m5;
+    };
+    (res.st, res.w, res.mem)
+  }
+}
+
+/// Wires one `ElseHandle` handler region [hrid] against [atom_srcs], [ins], and [outs].
+local wire_else_handler(
+  st0: ValueWireState,
+  m: ZirModule,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  hrid: RegionId,
+  atom_srcs: [ValueId],
+  ins: [ValueId],
+  outs: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  if hrid < 0 || hrid >= m.regions.len { (st0, work0, mem0) } else {
+    def_reg: Region = Region(kind: #elseHandler, params: [], nodes: [], results: []);
+    hreg = m.regions[hrid] else #outOfBounds -> def_reg;
+    (s1, w1, m1) = if hreg.params.len > 0 {
+      ap = hreg.params[0] else #outOfBounds -> -1;
+      st_ap = loop j {
+        initial .s = st0;
+        initial .w = work0;
+        initial .mem = mem0;
+        while j < atom_srcs.len;
+        (s2, w2, m2) = wire_add_dep(s, seeds, config, ap, atom_srcs[j] else #outOfBounds -> -1, w, mem);
+        s' = s2;
+        w' = w2;
+        mem' = m2;
+      };
+      (st_ap.s, st_ap.w, st_ap.mem)
+    } else { (st0, work0, mem0) };
+    h_fwd_params = if hreg.params.len > 1 then hreg.params.slice(1, hreg.params.len) else [];
+    (s2, w2, m2) = wire_zip_deps(s1, seeds, config, h_fwd_params, ins, w1, m1);
+    wire_zip_deps(s2, seeds, config, outs, hreg.results, w2, m2)
+  }
+}
+
+/// Wires `ElseHandle` body, failure atom handler arms, default handler, and impure effects.
+wire_else(
+  st0: ValueWireState,
+  m: ZirModule,
+  rmeta: RegionTreeMeta,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  body: RegionId,
+  arms: IdSpan,
+  def_arm: OptRegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  def_reg: Region = Region(kind: #elseBody, params: [], nodes: [], results: []);
+  body_res: [int] = if body >= 0 && body < m.regions.len {
+    (m.regions[body] else #outOfBounds -> def_reg).results
+  } else { [] };
+  (st1, w1, m1) = if body >= 0 && body < m.regions.len {
+    breg = m.regions[body] else #outOfBounds -> def_reg;
+    wire_zip_deps(st0, seeds, config, breg.params, ins, work0, mem0)
+  } else { (st0, work0, mem0) };
+  (st2, w2, m2) = wire_zip_deps(st1, seeds, config, outs, body_res, w1, m1);
+  arm_list: [ElseArm] = match zir_else_arms(m, arms) { #none -> [], #some(xs) -> xs };
+  h_rids0 = loop i {
+    initial .rs: [RegionId] = [];
+    while i < arm_list.len;
+    rs' = rs.push((arm_list[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1)).handler);
+  }.rs;
+  h_rids = match def_arm { #none -> h_rids0, #some(d) -> h_rids0.push(d) };
+  atom_srcs = if body_res.len == 0 then ins else body_res;
+  h_st = loop hi {
+    initial .s = st2;
+    initial .w = w2;
+    initial .mem = m2;
+    initial .sub = rmeta_region_summary(rmeta, body);
+    while hi < h_rids.len;
+    hrid = h_rids[hi] else #outOfBounds -> -1;
+    sub' = region_subtree_merge(sub, rmeta_region_summary(rmeta, hrid));
+    (sa, wa, ma) = wire_else_handler(s, m, seeds, config, hrid, atom_srcs, ins, outs, w, mem);
+    s' = sa;
+    w' = wa;
+    mem' = ma;
+  };
+  (fs, fw, fm) = if h_rids.len > 0 && body_res.len > 0 {
+    r0 = body_res[0] else #outOfBounds -> -1;
+    final_st = loop j {
+      initial .s = h_st.s;
+      initial .w = h_st.w;
+      initial .mem = h_st.mem;
+      while j < outs.len;
+      (sa, wa, ma) = wire_add_dep(s, seeds, config, outs[j] else #outOfBounds -> -1, r0, w, mem);
+      s' = sa;
+      w' = wa;
+      mem' = ma;
+    };
+    (final_st.s, final_st.w, final_st.mem)
+  } else { (h_st.s, h_st.w, h_st.mem) };
+  (wire_seed_impure_outputs(fs, seeds, h_st.sub, outs), fw, fm)
+}

@@ -1,0 +1,136 @@
+//! Compile-time partial-evaluation folding for numeric/string casts and extended string methods over
+//! `ConstVal` (`zed/selfhost/stage/mix/eval_cast_const.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/eval_cast_const.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import kernel.prim_cast.{f64_bits_to_f32_bits};
+
+import num.convert_cast.{
+  f64_to_int_trunc,
+  format_f32_canonical_bits,
+  format_f64_canonical,
+  int_to_f32_round_bits,
+  int_to_f64_round,
+  rat_to_f32_round_bits,
+  rat_to_f64_round,
+  rat_to_int_trunc,
+};
+
+import num.error.{int_dec_str};
+
+import num.float.{canon_f64_get, canon_f64_new, canon_f64_to_bits, f32_bits_to_f64};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
+
+import num.int.{int_from_zed, int_to_zed};
+
+import num.rat.{rat_den, rat_num};
+
+import stage.core_const.{const_val_mem_bytes};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Outcome of evaluating a single pure static `PrimOp` through the kernel bridge.
+type KernelPrimOutcome = #evaluated(ConstVal, int, int)
+  | #workLimitExceeded
+  | #memoryLimitExceeded
+  | #residualize;
+
+/// Checks memory headroom for [value] and wraps it in `#evaluated` or `#memoryLimitExceeded`.
+finish_const_outcome(value: ConstVal, remaining_mem: int) -> KernelPrimOutcome {
+  bytes = const_val_mem_bytes(value);
+  if bytes > remaining_mem then #memoryLimitExceeded else #evaluated(value, 1, bytes)
+}
+
+/// Returns `true` when [op] is a pure, non-trapping cast or extended string primitive eligible for folding.
+is_pure_non_trapping_cast_or_str_op(op: PrimOp) -> bool = match op {
+  #castToF64 -> true,
+  #castToF32 -> true,
+  #castToStr -> true,
+  #castF32ToStr -> true,
+  #strCodepoints -> true,
+  #strSplit -> true,
+  #strLower -> true,
+  #strUpper -> true,
+  #strTrim -> true,
+  _ -> false,
+};
+
+/// Formats scalar [arg] into canonical string form for `#castToStr` / `#castF32ToStr`.
+local fold_cast_to_str(arg: ConstVal, is_f32: bool) -> ConstVal | #none {
+  match arg {
+    #str(s) -> #str(s),
+    #int(n) -> #str(int_dec_str(n)),
+    #bool(b) -> #str(if b then "true" else "false"),
+    #f32(f) -> #str(format_f32_canonical_bits(canon_f32_to_bits(f))),
+    #f64(f) -> #str(
+      if is_f32 { format_f32_canonical_bits(f64_bits_to_f32_bits(canon_f64_to_bits(f))) } else {
+        format_f64_canonical(canon_f64_get(f))
+      },
+    ),
+    #rat(r) -> #str(int_dec_str(int_to_zed(rat_num(r))) ++ "/" ++ int_dec_str(int_to_zed(rat_den(r)))),
+    _ -> #none,
+  }
+}
+
+/// Attempts compile-time folding of cast (`CastTo*`) and unary string transformation (`StrLower`, `StrUpper`,
+/// `StrTrim`) primitives over constants.
+try_eval_cast_or_str_ext(op: PrimOp, args: [ConstVal], remaining_mem: int) -> KernelPrimOutcome | #none {
+  if args.len != 1 { #none } else {
+    arg = args[0] else #outOfBounds -> #unit;
+    is_atom = match arg { #atom(_) -> true, _ -> false };
+    if is_atom {
+      if match op {
+        #castToInt -> true,
+        _ -> is_pure_non_trapping_cast_or_str_op(op),
+      } then #residualize else #none
+    } else {
+      handled = match op {
+        #castToInt -> true,
+        #castToF64 -> true,
+        #castToF32 -> true,
+        #castToStr -> true,
+        #castF32ToStr -> true,
+        #strLower -> true,
+        #strUpper -> true,
+        #strTrim -> true,
+        _ -> false,
+      };
+      if !handled { #none } else {
+        folded: ConstVal | #none = match op {
+          #castToInt -> match arg {
+            #int(n) -> #int(n),
+            #f64(f) -> match f64_to_int_trunc(canon_f64_get(f)) { #none -> #none, n -> #int(int_to_zed(n)) },
+            #f32(f) -> match f64_to_int_trunc(f32_bits_to_f64(canon_f32_to_bits(f))) {
+              #none -> #none,
+              n -> #int(int_to_zed(n)),
+            },
+            #rat(r) -> #int(int_to_zed(rat_to_int_trunc(r))),
+            _ -> #none,
+          },
+          #castToF64 -> match arg {
+            #f64(f) -> #f64(canon_f64_new(canon_f64_get(f))),
+            #f32(f) -> #f64(canon_f64_new(f32_bits_to_f64(canon_f32_to_bits(f)))),
+            #int(n) -> #f64(canon_f64_new(int_to_f64_round(int_from_zed(n)))),
+            #rat(r) -> #f64(canon_f64_new(rat_to_f64_round(r))),
+            _ -> #none,
+          },
+          #castToF32 -> match arg {
+            #f32(f) -> #f32(f),
+            #f64(f) -> #f32(canon_f32_from_bits(f64_bits_to_f32_bits(canon_f64_to_bits(f)))),
+            #int(n) -> #f32(canon_f32_from_bits(int_to_f32_round_bits(int_from_zed(n)))),
+            #rat(r) -> #f32(canon_f32_from_bits(rat_to_f32_round_bits(r))),
+            _ -> #none,
+          },
+          #castToStr -> fold_cast_to_str(arg, false),
+          #castF32ToStr -> fold_cast_to_str(arg, true),
+          #strLower -> match arg { #str(s) -> #str(s.lower()), _ -> #none },
+          #strUpper -> match arg { #str(s) -> #str(s.upper()), _ -> #none },
+          #strTrim -> match arg { #str(s) -> #str(s.trim()), _ -> #none },
+          _ -> #none,
+        };
+        match folded { #none -> #residualize, c -> finish_const_outcome(c, remaining_mem) }
+      }
+    }
+  }
+}

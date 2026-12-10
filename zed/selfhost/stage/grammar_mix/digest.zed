@@ -1,0 +1,465 @@
+//! Canonical, declaration-order-invariant, and interning-order-invariant BLAKE3 content addressing plus
+//! scanner environment packing and UTF-8 offset helpers for staged user grammars
+//! (`zed/selfhost/stage/grammar_mix/digest.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix/digest.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import stage.core_arr.{sort_digests};
+
+import stage.grammar_mix.lower_scan_leaf.{
+  emit_select_int,
+  gm_bool_fact,
+  gm_bytes_fact,
+  gm_emit_i,
+  gm_int_fact,
+  gm_nth_or,
+};
+
+import stage.grammar_mix.types.{
+  ScanEnv,
+  ZirEmitter,
+  bytes_per_zir_node,
+  dom_user_grammar_plan,
+  em_charge,
+  em_create_region,
+  em_emit_apply,
+  em_emit_gamma,
+  em_emit_prim,
+  em_emit_theta,
+  em_set_results,
+  scan_env_plain,
+  scan_pack_base,
+};
+
+import syntax.user_grammar.ir.{
+  CharClass,
+  GExprId,
+  GrammarFacet,
+  GrammarMode,
+  RepeatKind,
+  RuleKind,
+  ScalarType,
+  UserGrammarSpec,
+  spec_child_slice,
+  spec_item_facets,
+  spec_sym_str,
+};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Computes a canonical BLAKE3 digest of [spec] independent of top-level rule declaration order and symbol
+/// interning IDs while preserving ordered-choice alternative order.
+compute_spec_digest(spec: UserGrammarSpec, mode: GrammarMode) -> Digest {
+  raw = loop i {
+    initial .ds: [Digest] = [];
+    while i < spec.rules.len;
+    ds' = match spec.rules[i] {
+      #outOfBounds -> ds,
+      rule -> ds.push(hash_single_rule(spec, rule.name, rule.kind, rule.body)),
+    };
+  }.ds;
+  sorted = sort_digests(raw);
+  mtag = match mode { #text -> 0x01, #binary -> 0x02 };
+  h0 = hasher_new(#zir).write_tag(dom_user_grammar_plan()).write_tag(mtag).write_u64(sorted.len);
+  h_end = loop i {
+    initial .h = h0;
+    while i < sorted.len;
+    h' = h.write_digest(sorted[i] else #outOfBounds -> digest_zero());
+  }.h;
+  h_end.finish
+}
+
+/// Combines mode, canonical spec digest, parser ZIR digest, and printer ZIR digest into one plan digest.
+compute_combined_plan_digest(
+  mode: GrammarMode,
+  spec_digest: Digest,
+  parser_zir_digest: Digest,
+  printer_zir_digest: Digest,
+) -> Digest {
+  mtag = match mode { #text -> 0x01, #binary -> 0x02 };
+  hasher_new(#zir)
+    .write_tag(dom_user_grammar_plan())
+    .write_tag(0xFF)
+    .write_tag(mtag)
+    .write_digest(spec_digest)
+    .write_digest(parser_zir_digest)
+    .write_digest(printer_zir_digest).finish
+}
+
+/// Hashes one grammar rule's name, kind, and expression tree iteratively.
+local hash_single_rule(spec: UserGrammarSpec, name: SymId, kind: RuleKind, body: GExprId) -> Digest {
+  ktag = match kind { #structPhrase -> 0x01, #token -> 0x02, #union -> 0x03, #binaryStruct -> 0x04 };
+  h0 = hasher_new(#zir).write_tag(0x11).write_str(spec_sym_str(spec, name)).write_tag(ktag);
+  hash_expr_iterative(spec, body, h0).finish
+}
+
+/// Iteratively hashes the grammar expression tree rooted at [root] into [h0].
+local hash_expr_iterative(spec: UserGrammarSpec, root: GExprId, h0: FramedHasher) -> FramedHasher {
+  loop {
+    initial stk: [GExprId] = [root];
+    initial .h = h0;
+    while stk.len > 0;
+    id = stk[stk.len - 1] else #outOfBounds -> 0;
+    rest = stk.slice(0, stk.len - 1);
+    match spec.exprs[id] else #outOfBounds -> #literal("") {
+      #choice(sl) -> {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        h' = h.write_tag(0x21).write_u32(sl.len);
+        stk' = push_gexprs_rev(kids, rest);
+      },
+      #seq(sl) -> {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        h' = h.write_tag(0x22).write_u32(sl.len);
+        stk' = push_gexprs_rev(kids, rest);
+      },
+      #item(it) -> {
+        has_sep = match it.sep { #none -> false, _ -> true };
+        h' = hash_item_header(spec, it.capture, it.repeat, has_sep, it.facets_start, it.facets_len, h);
+        s1 = match it.sep { #none -> rest, s -> rest.push(s) };
+        stk' = s1.push(it.primary);
+      },
+      #literal(s) -> {
+        h' = h.write_tag(0x24).write_str(s);
+        stk' = rest;
+      },
+      #bytesLit(bs) -> {
+        h' = h.write_tag(0x25).write_bytes(bs);
+        stk' = rest;
+      },
+      #charClass(cc) -> {
+        h' = h.write_tag(0x26).write_tag(char_class_tag(cc));
+        stk' = rest;
+      },
+      #scalar(sc) -> {
+        h' = h.write_tag(0x27).write_tag(scalar_type_tag(sc));
+        stk' = rest;
+      },
+      #ruleRef(sym) -> {
+        h' = h.write_tag(0x28).write_str(spec_sym_str(spec, sym));
+        stk' = rest;
+      },
+    };
+  }.h
+}
+
+/// Pushes child `GExprId`s in reverse onto [stk].
+local push_gexprs_rev(kids: [GExprId], stk: [GExprId]) -> [GExprId] {
+  loop i {
+    initial .s = stk;
+    while i < kids.len;
+    s' = s.push(kids[kids.len - 1 - i] else #outOfBounds -> 0);
+  }.s
+}
+
+/// Hashes `GExpr::Item` header (capture, repeat, has_sep, facets) into [h0].
+local hash_item_header(
+  spec: UserGrammarSpec,
+  capture: SymId | #none,
+  repeat: RepeatKind,
+  has_sep: bool,
+  facets_start: int,
+  facets_len: int,
+  h0: FramedHasher,
+) -> FramedHasher {
+  h1 = h0.write_tag(0x23);
+  h2 = match capture {
+    #none -> h1.write_bool(false),
+    sym -> h1.write_bool(true).write_str(spec_sym_str(spec, sym)),
+  };
+  rtag = match repeat { #one -> 0x01, #zeroOrMore -> 0x02, #oneOrMore -> 0x03, #optional -> 0x04 };
+  facets = spec_item_facets(spec, facets_start, facets_len);
+  h3 = h2.write_tag(rtag).write_bool(has_sep).write_u32(facets.len);
+  loop i {
+    initial .h = h3;
+    while i < facets.len;
+    h' = match facets[i] { #outOfBounds -> h, f -> hash_facet(spec, f, h) };
+  }.h
+}
+
+/// Canonical tag byte for `CharClass`.
+local char_class_tag(cc: CharClass) -> int = match cc {
+  #alpha -> 0x01,
+  #digit -> 0x02,
+  #alnum -> 0x03,
+  #space -> 0x04,
+  #any -> 0x05,
+};
+
+/// Canonical tag byte for `ScalarType`.
+local scalar_type_tag(sc: ScalarType) -> int = match sc {
+  #int -> 0x01,
+  #bool -> 0x02,
+  #f64 -> 0x03,
+  #f32 -> 0x04,
+  #u8 -> 0x05,
+  #u16 -> 0x06,
+  #u32 -> 0x07,
+  #u64 -> 0x08,
+  #i8 -> 0x09,
+  #i16 -> 0x0A,
+  #i32 -> 0x0B,
+  #i64 -> 0x0C,
+};
+
+/// Hashes one `GrammarFacet` into [h].
+local hash_facet(spec: UserGrammarSpec, facet: GrammarFacet, h: FramedHasher) -> FramedHasher {
+  match facet {
+    #bits(b) -> h.write_tag(0x41).write_u32(b),
+    #endian(e) -> h.write_tag(0x42).write_tag(match e { #big -> 0x01, #little -> 0x02 }),
+    #bitOrder(bo) -> h.write_tag(0x43).write_tag(match bo { #msb -> 0x01, #lsb -> 0x02 }),
+    #length(f) -> h.write_tag(0x44).write_str(spec_sym_str(spec, f)),
+    #tagged(tg) -> {
+      h1 = h.write_tag(0x45).write_str(spec_sym_str(spec, tg.tag_field)).write_u64(tg.tags.len);
+      loop i {
+        initial .ht = h1;
+        while i < tg.tags.len;
+        ht' = ht.write_i64(tg.tags[i] else #outOfBounds -> 0);
+      }.ht
+    },
+    #at(off) -> h.write_tag(0x46).write_u64(off),
+    #terminated(b) -> h.write_tag(0x47).write_tag(b),
+    #hintAlt(w) -> h.write_tag(0x48).write_str(spec_sym_str(spec, w)),
+  }
+}
+
+/// Appends [env] SSA inputs onto [ins].
+push_env_ins(env: ScanEnv, ins: [ValueId]) -> [ValueId] {
+  s1 = ins.push(env.input).push(env.len).push(env.depth);
+  match env.scc_start {
+    #none -> s1,
+    spos -> loop i {
+      initial .acc = s1.push(spos);
+      while i < env.scc_bests.len;
+      acc' = acc.push(env.scc_bests[i] else #outOfBounds -> 0);
+    }.acc,
+  }
+}
+
+/// Builds `(ParamSpec[], ValueId[])` carrying [env] plus [extra] integer inputs.
+env_params_and_ins(env: ScanEnv, extra: [ValueId]) -> ([ParamSpec], [ValueId]) {
+  ins0 = push_env_ins(env, []);
+  ins = loop i {
+    initial .acc = ins0;
+    while i < extra.len;
+    acc' = acc.push(extra[i] else #outOfBounds -> 0);
+  }.acc;
+  ps = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < ins.len;
+    out' = out.push(param_spec_new(if i == 0 then gm_bytes_fact() else gm_int_fact()));
+  }.out;
+  (ps, ins)
+}
+
+/// Reconstructs `ScanEnv` from branch/loop params [bp] matching [template], returning `(env, off)`.
+env_from_params(template: ScanEnv, bp: [ValueId]) -> (ScanEnv, int) {
+  base = scan_env_plain(
+    gm_nth_or(bp, 0, template.input),
+    gm_nth_or(bp, 1, template.len),
+    gm_nth_or(bp, 2, template.depth),
+  );
+  match template.scc_start {
+    #none -> (base, 3),
+    spos -> {
+      s_val = gm_nth_or(bp, 3, spos);
+      bests = loop j {
+        initial .out: [ValueId] = [];
+        while j < template.scc_bests.len;
+        def_b = template.scc_bests[j] else #outOfBounds -> 0;
+        out' = out.push(gm_nth_or(bp, 4 + j, def_b));
+      }.out;
+      (base with { scc_start = s_val, scc_bests = bests }, 4 + template.scc_bests.len)
+    },
+  }
+}
+
+/// Builds `[EdgeFact]` for a `Theta` carrying [env] plus [extra_ints] integers.
+env_facts(env: ScanEnv, extra_ints: int) -> [EdgeFact] {
+  has_s = match env.scc_start { #none -> 0, _ -> 1 };
+  total = 1 + 2 + has_s + env.scc_bests.len + extra_ints;
+  loop i {
+    initial .out: [EdgeFact] = [];
+    while i < total;
+    out' = out.push(if i == 0 then gm_bytes_fact() else gm_int_fact());
+  }.out
+}
+
+/// Emits `max(a, b)` for two integers.
+emit_max_int(em0: ZirEmitter, rid: RegionId, a: ValueId, b: ValueId) -> (ZirEmitter, ValueId) {
+  (e1, gt) = em_emit_prim(em0, rid, #gt, [b, a], gm_bool_fact(), span_synthetic());
+  emit_select_int(e1, rid, gt, a, b)
+}
+
+/// Updates farthest-failure offset after a leaf scanner returns [next].
+finish_leaf_far(em0: ZirEmitter, rid: RegionId, pos: ValueId, far: ValueId, next: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+  ValueId,
+) {
+  (e1, zero) = gm_emit_i(em0, rid, 0);
+  (e2, ok) = em_emit_prim(e1, rid, #ge, [next, zero], gm_bool_fact(), span_synthetic());
+  (e3, bumped) = emit_max_int(e2, rid, far, pos);
+  (e4, out_far) = emit_select_int(e3, rid, ok, bumped, far);
+  (e4, next, out_far)
+}
+
+/// Packs `(pos, far)` into `(pos + 1) * SCAN_PACK_BASE + far`.
+emit_pack_pos_far(em0: ZirEmitter, rid: RegionId, pos: ValueId, far: ValueId) -> (ZirEmitter, ValueId) {
+  sp = span_synthetic();
+  (e1, one) = gm_emit_i(em0, rid, 1);
+  (e2, base) = gm_emit_i(e1, rid, scan_pack_base());
+  (e3, enc) = em_emit_prim(e2, rid, #add, [pos, one], gm_int_fact(), sp);
+  (e4, hi) = em_emit_prim(e3, rid, #mul, [enc, base], gm_int_fact(), sp);
+  em_emit_prim(e4, rid, #add, [hi, far], gm_int_fact(), sp)
+}
+
+/// Unpacks `(pos, far)` from [packed].
+emit_unpack_pos_far(em0: ZirEmitter, rid: RegionId, packed: ValueId) -> (ZirEmitter, ValueId, ValueId) {
+  sp = span_synthetic();
+  (e1, one) = gm_emit_i(em0, rid, 1);
+  (e2, base) = gm_emit_i(e1, rid, scan_pack_base());
+  (e3, enc) = em_emit_prim(e2, rid, #div, [packed, base], gm_int_fact(), sp);
+  (e4, pos) = em_emit_prim(e3, rid, #sub, [enc, one], gm_int_fact(), sp);
+  (e5, far) = em_emit_prim(e4, rid, #mod, [packed, base], gm_int_fact(), sp);
+  (e5, pos, far)
+}
+
+/// Counts UTF-8 Unicode scalar values in `input[0..byte_pos]` for `#syntaxError(pos)`.
+emit_utf8_cp_offset(em0: ZirEmitter, rid: RegionId, input: ValueId, byte_pos: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  sp = span_synthetic();
+  (e1, zero) = gm_emit_i(em0, rid, 0);
+  (e2, pos_gt0) = em_emit_prim(e1, rid, #gt, [byte_pos, zero], gm_bool_fact(), sp);
+  ps = [param_spec_new(gm_bytes_fact()), param_spec_new(gm_int_fact())];
+  (e3, br_z, _) = em_create_region(e2, #gammaBranch, ps);
+  (e4, z_out) = gm_emit_i(e3, br_z, 0);
+  e5 = em_set_results(e4, br_z, [z_out]);
+  (e6, br_nz, bp) = em_create_region(e5, #gammaBranch, ps);
+  b_in = gm_nth_or(bp, 0, input);
+  b_lim = gm_nth_or(bp, 1, byte_pos);
+  t_ps = [
+    param_spec_new(gm_bytes_fact()),
+    param_spec_new(gm_int_fact()),
+    param_spec_new(gm_int_fact()),
+    param_spec_new(gm_int_fact()),
+  ];
+  (e7, tbody, tp) = em_create_region(e6, #thetaBody, t_ps);
+  ti = gm_nth_or(tp, 0, b_in);
+  tlim = gm_nth_or(tp, 1, b_lim);
+  tidx = gm_nth_or(tp, 2, zero);
+  tcp = gm_nth_or(tp, 3, zero);
+  (e8, b) = em_emit_prim(e7, tbody, #bytesGet, [ti, tidx], gm_int_fact(), sp);
+  (e9, c128) = gm_emit_i(e8, tbody, 128);
+  (e10, c192) = gm_emit_i(e9, tbody, 192);
+  (e11, lt128) = em_emit_prim(e10, tbody, #lt, [b, c128], gm_bool_fact(), sp);
+  (e12, ge192) = em_emit_prim(e11, tbody, #ge, [b, c192], gm_bool_fact(), sp);
+  (e13, is_lead) = em_emit_prim(e12, tbody, #or, [lt128, ge192], gm_bool_fact(), sp);
+  (e14, one) = gm_emit_i(e13, tbody, 1);
+  (e15, cp_plus) = em_emit_prim(e14, tbody, #add, [tcp, one], gm_int_fact(), sp);
+  (e16, next_cp) = emit_select_int(e15, tbody, is_lead, tcp, cp_plus);
+  (e17, next_i) = em_emit_prim(e16, tbody, #add, [tidx, one], gm_int_fact(), sp);
+  (e18, cont) = em_emit_prim(e17, tbody, #lt, [next_i, tlim], gm_bool_fact(), sp);
+  e19 = em_set_results(e18, tbody, [cont, ti, tlim, next_i, next_cp]);
+  (e20, z_in) = gm_emit_i(e19, br_nz, 0);
+  (e21, t_outs) = em_emit_theta(
+    e20,
+    br_nz,
+    tbody,
+    [b_in, b_lim, z_in, z_in],
+    [gm_bytes_fact(), gm_int_fact(), gm_int_fact(), gm_int_fact()],
+    sp,
+  );
+  e22 = em_set_results(e21, br_nz, [gm_nth_or(t_outs, 3, z_in)]);
+  (e23, g) = em_emit_gamma(e22, rid, pos_gt0, [input, byte_pos], [br_z, br_nz], [gm_int_fact()], sp);
+  (e23, gm_nth_or(g, 0, zero))
+}
+
+/// Emits a direct scanner call to [target_fid] decrementing recursion depth.
+emit_direct_rule_call(
+  em0: ZirEmitter,
+  rid: RegionId,
+  input: ValueId,
+  depth: ValueId,
+  pos: ValueId,
+  far: ValueId,
+  target_fid: FuncId,
+) -> (ZirEmitter, ValueId, ValueId) {
+  sp = span_synthetic();
+  (e1, one) = gm_emit_i(em0, rid, 1);
+  (e2, next_depth) = em_emit_prim(e1, rid, #sub, [depth, one], gm_int_fact(), sp);
+  e3 = em_charge(e2, 2, bytes_per_zir_node() * 2);
+  (e4, outs) = em_emit_apply(
+    e3,
+    rid,
+    #direct(target_fid),
+    [input, pos, next_depth, far],
+    [gm_int_fact()],
+    sp,
+  );
+  emit_unpack_pos_far(e4, rid, gm_nth_or(outs, 0, far))
+}
+
+/// Emits an intra-SCC left-recursive helper call to [lr_fid].
+emit_lr_apply(em0: ZirEmitter, rid: RegionId, env: ScanEnv, spos: ValueId, far: ValueId, lr_fid: FuncId) -> (
+  ZirEmitter,
+  ValueId,
+  ValueId,
+) {
+  sp = span_synthetic();
+  (e1, one) = gm_emit_i(em0, rid, 1);
+  (e2, next_dep) = em_emit_prim(e1, rid, #sub, [env.depth, one], gm_int_fact(), sp);
+  st = match env.scc_start { #none -> spos, s -> s };
+  args = loop i {
+    initial .xs: [ValueId] = [env.input, env.len, next_dep, st, far];
+    while i < env.scc_bests.len;
+    xs' = xs.push(env.scc_bests[i] else #outOfBounds -> 0);
+  }.xs;
+  (e3, outs) = em_emit_apply(e2, rid, #direct(lr_fid), args, [gm_int_fact()], sp);
+  emit_unpack_pos_far(e3, rid, gm_nth_or(outs, 0, far))
+}
+
+/// Checks `pos == off`, returning [pos] on match or `-1` otherwise.
+emit_check_at_offset(em0: ZirEmitter, rid: RegionId, pos: ValueId, off: int) -> (ZirEmitter, ValueId) {
+  sp = span_synthetic();
+  (e1, ov) = gm_emit_i(em0, rid, off);
+  (e2, ok) = em_emit_prim(e1, rid, #eq, [pos, ov], gm_bool_fact(), sp);
+  (e3, neg1) = gm_emit_i(e2, rid, -1);
+  emit_select_int(e3, rid, ok, neg1, pos)
+}
+
+/// Extracts `(at_opt, term_opt, tags_opt, has_len)` facet metadata from [facets].
+inspect_item_facets(facets: [GrammarFacet]) -> (int | #none, int | #none, [int] | #none, bool) {
+  res = loop i {
+    initial .at_opt: int | #none = #none;
+    initial .term_opt: int | #none = #none;
+    initial .tags_opt: [int] | #none = #none;
+    initial .has_len = false;
+    while i < facets.len;
+    (na, nt, ntg, nh) = match facets[i] else #outOfBounds -> #bits(0) {
+      #at(off) -> (match at_opt { #none -> off, _ -> at_opt }, term_opt, tags_opt, has_len),
+      #terminated(s) -> (at_opt, match term_opt { #none -> s, _ -> term_opt }, tags_opt, has_len),
+      #tagged(tg) -> (at_opt, term_opt, match tags_opt { #none -> tg.tags, _ -> tags_opt }, has_len),
+      #length(_) -> (at_opt, term_opt, tags_opt, true),
+      _ -> (at_opt, term_opt, tags_opt, has_len),
+    };
+    at_opt' = na;
+    term_opt' = nt;
+    tags_opt' = ntg;
+    has_len' = nh;
+  };
+  (res.at_opt, res.term_opt, res.tags_opt, res.has_len)
+}

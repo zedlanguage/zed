@@ -1,0 +1,258 @@
+//! Canonical Level-1 key hashing and insertion-order-independent state digesting helpers for
+//! `MixResidualCache` (`zed/selfhost/stage/memo_hash.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/memo.rs (canonical hashing & sorting split for `<= 500` LOC).
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import stage.core_arr.{max_int, min_int};
+
+import stage.core_const.{hash_const_val};
+
+import stage.core_types.{
+  CanonicalSpecHash,
+  CanonicalSpecId,
+  SpecArg,
+  SpecMask,
+  StageLimits,
+  canon_spec_hash_cmp,
+  spec_mask_is_relevant,
+};
+
+import zir.ir_ids.{FuncId};
+
+/// Overhead in bytes charged for a Level-1 key mapping entry (`96` bytes).
+mix_l1_entry_overhead_bytes() -> int = 96;
+
+/// Overhead in bytes charged for a Level-2 canonical entry (`128` bytes).
+mix_l2_entry_overhead_bytes() -> int = 128;
+
+/// Deterministic telemetry counters for `MixResidualCache`.
+struct MixCacheTelemetry {
+  l1_hits: int,
+  l2_hits: int,
+  misses: int,
+  evictions: int,
+  total_bytes: int,
+  l1_entries: int,
+  l2_entries: int,
+}
+
+/// Zero-initialized [MixCacheTelemetry].
+mix_cache_telemetry_zero() -> MixCacheTelemetry = MixCacheTelemetry(
+  l1_hits: 0,
+  l2_hits: 0,
+  misses: 0,
+  evictions: 0,
+  total_bytes: 0,
+  l1_entries: 0,
+  l2_entries: 0,
+);
+
+/// Explicit BLAKE3 domain-separation tag for `MixL1Key` digests (`0x7A`).
+dom_mix_l1_key_tag() -> int = 0x7A;
+
+/// Explicit BLAKE3 domain-separation tag for `MixResidualCache::state_digest` (`0x7B`).
+dom_mix_cache_state_tag() -> int = 0x7B;
+
+/// Hashes `SpecMask`-projected static arguments matching Rust `hash_projected_args`.
+hash_projected_args(mask_opt: #none | #some(SpecMask), args: [SpecArg], interner: StringInterner) -> Digest {
+  len = match mask_opt { #none -> args.len, #some(m) -> max_int(m.arity, args.len) };
+  h0 = hasher_new(#value).write_tag(dom_mix_l1_key_tag()).write_u64(len);
+  h_end = loop idx {
+    initial .h = h0;
+    while idx < len;
+    relevant = match mask_opt { #none -> true, #some(m) -> spec_mask_is_relevant(m, idx) };
+    arg: SpecArg = if relevant && idx < args.len { args[idx] else #outOfBounds -> #dynamicArg } else {
+      #dynamicArg
+    };
+    h' = match arg {
+      #dynamicArg -> h.write_tag(0),
+      #constArg(cv) -> hash_const_val(h.write_tag(1), cv, #some(interner)),
+      #refinedArg(d) -> h.write_tag(2).write_digest(d),
+      #closureArg(def) -> h.write_tag(3).write_u32(def.raw),
+    };
+  }.h;
+  h_end.finish
+}
+
+/// Computes the canonical 32-byte BLAKE3 digest for a Level-1 key tuple.
+hash_l1_key_parts(
+  func: FuncId,
+  def: DefId | #none,
+  args_hash: Digest,
+  bta_digest: Digest,
+  limits: StageLimits,
+) -> Digest {
+  h0 = hasher_new(#value).write_tag(dom_mix_l1_key_tag()).write_u32(func);
+  h1 = match def { #none -> h0.write_tag(0), d -> h0.write_tag(1).write_u32(d.raw) };
+  h1
+    .write_digest(args_hash)
+    .write_digest(bta_digest)
+    .write_u64(limits.work_limit)
+    .write_u64(limits.mem_limit_bytes).finish
+}
+
+/// Lightweight L2 state-digest view for sorting and hashing without cyclic imports.
+struct L2DigestView {
+  canonical_id: CanonicalSpecId,
+  canonical_hash: CanonicalSpecHash,
+  surviving_params: [int],
+  estimated_bytes: int,
+}
+
+/// Sorts `[L2DigestView]` by ascending `canonical_hash`.
+local sort_l2_views(xs: [L2DigestView]) -> [L2DigestView] {
+  n = xs.len;
+  def_r = L2DigestView(
+    canonical_id: #shared(0),
+    canonical_hash: CanonicalSpecHash(digest: digest_zero()),
+    surviving_params: [],
+    estimated_bytes: 0,
+  );
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [L2DigestView] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = loop {
+          initial i = pos;
+          initial j = mid;
+          initial .o = acc;
+          while i < mid || j < hi;
+          if i < mid && j < hi {
+            a = cur[i] else #outOfBounds -> def_r;
+            b = cur[j] else #outOfBounds -> def_r;
+            if canon_spec_hash_cmp(a.canonical_hash, b.canonical_hash) <= 0 {
+              o' = o.push(a);
+              i' = i + 1;
+            } else {
+              o' = o.push(b);
+              j' = j + 1;
+            };
+          } else if i < mid {
+            o' = o.push(cur[i] else #outOfBounds -> def_r);
+            i' = i + 1;
+          } else {
+            o' = o.push(cur[j] else #outOfBounds -> def_r);
+            j' = j + 1;
+          };
+        }.o;
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Sorts `[(Digest, Digest)]` L1 `(key_digest, canon_hash)` pairs in ascending lexicographic order.
+local sort_l1_pairs(xs: [(Digest, Digest)]) -> [(Digest, Digest)] {
+  n = xs.len;
+  z = digest_zero();
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [(Digest, Digest)] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = loop {
+          initial i = pos;
+          initial j = mid;
+          initial .o = acc;
+          while i < mid || j < hi;
+          if i < mid && j < hi {
+            (ak, ah) = cur[i] else #outOfBounds -> (z, z);
+            (bk, bh) = cur[j] else #outOfBounds -> (z, z);
+            c = digest_cmp(ak, bk);
+            if c < 0 || c == 0 && digest_cmp(ah, bh) <= 0 {
+              o' = o.push((ak, ah));
+              i' = i + 1;
+            } else {
+              o' = o.push((bk, bh));
+              j' = j + 1;
+            };
+          } else if i < mid {
+            o' = o.push(cur[i] else #outOfBounds -> (z, z));
+            i' = i + 1;
+          } else {
+            o' = o.push(cur[j] else #outOfBounds -> (z, z));
+            j' = j + 1;
+          };
+        }.o;
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Computes canonical insertion-order-independent BLAKE3 state digest for `MixResidualCache`.
+compute_mix_cache_state_digest(
+  mem_limit_bytes: int,
+  total_bytes: int,
+  l1_hits: int,
+  l2_hits: int,
+  misses: int,
+  evictions: int,
+  l2_raw: [L2DigestView],
+  l1_raw: [(Digest, Digest)],
+) -> Digest {
+  l2_sorted = sort_l2_views(l2_raw);
+  l1_sorted = sort_l1_pairs(l1_raw);
+  h0 = hasher_new(#value)
+    .write_tag(dom_mix_cache_state_tag())
+    .write_u64(mem_limit_bytes)
+    .write_u64(total_bytes)
+    .write_u64(l1_hits)
+    .write_u64(l2_hits)
+    .write_u64(misses)
+    .write_u64(evictions)
+    .write_u64(l2_sorted.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < l2_sorted.len;
+    h' = match l2_sorted[i] {
+      #outOfBounds -> h,
+      entry -> {
+        (tag, id) = match entry.canonical_id { #base(d) -> (0, d.raw), #shared(s) -> (1, s) };
+        ha = h
+          .write_digest(entry.canonical_hash.digest)
+          .write_tag(tag)
+          .write_u32(id)
+          .write_u64(entry.surviving_params.len);
+        hb = loop j {
+          initial .hp = ha;
+          while j < entry.surviving_params.len;
+          hp' = hp.write_u64(entry.surviving_params[j] else #outOfBounds -> 0);
+        }.hp;
+        hb.write_u64(entry.estimated_bytes)
+      },
+    };
+  }.h;
+  h2 = loop i {
+    initial .h = h1.write_u64(l1_sorted.len);
+    while i < l1_sorted.len;
+    (kd, chd) = l1_sorted[i] else #outOfBounds -> (digest_zero(), digest_zero());
+    h' = h.write_digest(kd).write_digest(chd);
+  }.h;
+  h2.finish
+}

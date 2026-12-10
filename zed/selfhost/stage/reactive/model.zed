@@ -1,0 +1,330 @@
+//! Data types for the five-tier variability stratum lattice, four-axis `ReactivityProfile`, wave root
+//! specifications, and explainable `ReactivityPlan` (`zed/selfhost/stage/reactive/model.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive/model.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import stage.core_arr.{u64_max};
+
+import zir.error.{ZirError};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+/// Five-tier totally ordered variability stratum lattice (`design/05-07 §2`).
+///
+/// ## Variants
+/// - [#staticStratum]: Known completely at compile time (`S_0`).
+/// - [#initOnce]: Established once at runtime before waves or loops begin (`I_1`).
+/// - [#loopInvariant]: Varies at enclosing loop depth `d >= 1`, invariant inside deeper loops (`L_d`).
+/// - [#waveReactive]: Inside forward hot-path closure of wave-varying inputs at depth `D` (`W_D`).
+/// - [#hotTransient]: Uncacheable ceiling: impure effects, `@cryptosafe`/`#secret`, or uncached transients.
+type ChangeStratum = #staticStratum | #initOnce | #loopInvariant(int) | #waveReactive(int) | #hotTransient;
+
+/// Returns total-order rank pair `(tier, depth)` for exact lattice ordering.
+stratum_order_key(s: ChangeStratum) -> (int, int) {
+  match s {
+    #staticStratum -> (0, 0),
+    #initOnce -> (1, 0),
+    #loopInvariant(d) -> (2, d),
+    #waveReactive(d) -> (3, d),
+    #hotTransient -> (4, 65_535),
+  }
+}
+
+/// Returns `true` when [a] >= [b] in the total [ChangeStratum] order.
+stratum_ge(a: ChangeStratum, b: ChangeStratum) -> bool {
+  (ta, da) = stratum_order_key(a);
+  (tb, db) = stratum_order_key(b);
+  ta > tb || ta == tb && da >= db
+}
+
+/// Exact equality of two [ChangeStratum] values.
+stratum_eq(a: ChangeStratum, b: ChangeStratum) -> bool {
+  (ta, da) = stratum_order_key(a);
+  (tb, db) = stratum_order_key(b);
+  ta == tb && da == db
+}
+
+/// Lattice supremum (`join`) over two variability strata.
+stratum_join(a: ChangeStratum, b: ChangeStratum) -> ChangeStratum = if stratum_ge(a, b) then a else b;
+
+/// Returns `true` iff [s] lies inside the hot-path closure `>= #waveReactive(wave_depth)`.
+stratum_is_hot_path(s: ChangeStratum, wave_depth: int) -> bool = stratum_ge(s, #waveReactive(wave_depth));
+
+/// Short canonical label for `--remarks=reactive` diagnostics and hashing.
+stratum_label(s: ChangeStratum) -> Utf8String = match s {
+  #staticStratum -> "Static",
+  #initOnce -> "InitOnce",
+  #loopInvariant(_) -> "LoopInvariant",
+  #waveReactive(_) -> "WaveReactive",
+  #hotTransient -> "HotTransient",
+};
+
+/// Named preset category for [ReactivityProfile].
+type ReactivityProfileKind = #tiny | #balanced | #throughput | #playground | #custom;
+
+/// Canonical lowercase profile tag (`"tiny"`, `"balanced"`, `"throughput"`, `"playground"`, `"custom"`).
+profile_kind_as_str(k: ReactivityProfileKind) -> Utf8String = match k {
+  #tiny -> "tiny",
+  #balanced -> "balanced",
+  #throughput -> "throughput",
+  #playground -> "playground",
+  #custom -> "custom",
+};
+
+/// Four-axis explicit resource tradeoff profile (`design/05-07 §3`).
+struct ReactivityProfile {
+  kind: ReactivityProfileKind,
+  compile_work_budget: int,
+  compile_weight: int,
+  lut_code_budget_bytes: int,
+  code_size_weight: int,
+  memo_budget_bytes: int,
+  mem_weight: int,
+  max_untrusted_entries: int,
+  reactive_enabled: bool,
+  expected_runs: int,
+  expected_waves: int,
+}
+
+/// Built-in `#tiny` profile (`design/05-07 §3.1`): folding + scalar hoisting only, `0 B` memo.
+profile_tiny() -> ReactivityProfile = ReactivityProfile(
+  kind: #tiny,
+  compile_work_budget: 100_000,
+  compile_weight: 4,
+  lut_code_budget_bytes: 4_096,
+  code_size_weight: 16,
+  memo_budget_bytes: 0,
+  mem_weight: u64_max(),
+  max_untrusted_entries: 0,
+  reactive_enabled: false,
+  expected_runs: 64,
+  expected_waves: 0,
+);
+
+/// Built-in `#balanced` profile (`design/05-07 §3.1`, default).
+profile_balanced() -> ReactivityProfile = ReactivityProfile(
+  kind: #balanced,
+  compile_work_budget: 10_000_000,
+  compile_weight: 2,
+  lut_code_budget_bytes: 65_536,
+  code_size_weight: 4,
+  memo_budget_bytes: 4_194_304,
+  mem_weight: 2,
+  max_untrusted_entries: 1_024,
+  reactive_enabled: true,
+  expected_runs: 256,
+  expected_waves: 64,
+);
+
+/// Built-in `#throughput` profile (`design/05-07 §3.1`).
+profile_throughput() -> ReactivityProfile = ReactivityProfile(
+  kind: #throughput,
+  compile_work_budget: 100_000_000,
+  compile_weight: 1,
+  lut_code_budget_bytes: 1_048_576,
+  code_size_weight: 1,
+  memo_budget_bytes: 67_108_864,
+  mem_weight: 1,
+  max_untrusted_entries: 16_384,
+  reactive_enabled: true,
+  expected_runs: 1_024,
+  expected_waves: 256,
+);
+
+/// Built-in `#playground` profile (`design/05-07 §3.1`): fast compile + responsive waves.
+profile_playground() -> ReactivityProfile = ReactivityProfile(
+  kind: #playground,
+  compile_work_budget: 500_000,
+  compile_weight: 4,
+  lut_code_budget_bytes: 32_768,
+  code_size_weight: 8,
+  memo_budget_bytes: 16_777_216,
+  mem_weight: 1,
+  max_untrusted_entries: 4_096,
+  reactive_enabled: true,
+  expected_runs: 128,
+  expected_waves: 128,
+);
+
+/// Returns the default [ReactivityProfile] (`#balanced`).
+profile_default() -> ReactivityProfile = profile_balanced();
+
+/// Enables or disables opt-in `@reactive` Rule-4 memoization on [p].
+profile_with_reactive_enabled(p: ReactivityProfile, enabled: bool) -> ReactivityProfile = p with {
+  reactive_enabled = enabled,
+};
+
+/// Applies explicit per-axis overrides to [p], setting `kind` to `#custom`.
+profile_with_budgets(
+  p: ReactivityProfile,
+  compile_work_budget: int,
+  lut_code_budget_bytes: int,
+  memo_budget_bytes: int,
+  mem_weight: int,
+) -> ReactivityProfile = p with {
+  kind = #custom,
+  compile_work_budget = compile_work_budget,
+  lut_code_budget_bytes = lut_code_budget_bytes,
+  memo_budget_bytes = memo_budget_bytes,
+  mem_weight = mem_weight,
+};
+
+/// Explicit root classification and domain/security seeds for `plan_reactivity`.
+struct WaveRootSpec {
+  wave_depth: int,
+  init_once_values: Map(int, bool),
+  wave_values: Map(int, bool),
+  loop_induction_values: Map(int, int),
+  secret_values: Map(int, bool),
+  secret_nodes: Map(int, bool),
+  in_cryptosafe: bool,
+  untrusted_values: Map(int, bool),
+  untrusted_nodes: Map(int, bool),
+  impure_nodes: Map(int, bool),
+  discharged_fallible_nodes: Map(int, bool),
+  loop_min_trips: Map(int, int),
+  finite_domain_cards: Map(int, int),
+  narrow_waist_nodes: Map(int, bool),
+  explicit_node_costs: Map(int, int),
+}
+
+/// Returns an empty default [WaveRootSpec].
+wave_root_spec_default() -> WaveRootSpec = WaveRootSpec(
+  wave_depth: 0,
+  init_once_values: Map(),
+  wave_values: Map(),
+  loop_induction_values: Map(),
+  secret_values: Map(),
+  secret_nodes: Map(),
+  in_cryptosafe: false,
+  untrusted_values: Map(),
+  untrusted_nodes: Map(),
+  impure_nodes: Map(),
+  discharged_fallible_nodes: Map(),
+  loop_min_trips: Map(),
+  finite_domain_cards: Map(),
+  narrow_waist_nodes: Map(),
+  explicit_node_costs: Map(),
+);
+
+/// Deterministic placement action chosen by the five closed-form rules (`design/05-07 §4`).
+type ReactiveAction = #foldStatic
+  | #emitStaticLut(int, int)
+  | #hoistInitOnce
+  | #hoistLoopInvariant(int, bool)
+  | #memoCheckpoint(int, int, int)
+  | #inlineRecompute;
+
+/// Canonical action label for `--remarks=reactive` reporting and hashing.
+reactive_action_label(a: ReactiveAction) -> Utf8String = match a {
+  #foldStatic -> "FoldStatic",
+  #emitStaticLut(_, _) -> "EmitStaticLut",
+  #hoistInitOnce -> "HoistInitOnce",
+  #hoistLoopInvariant(_, _) -> "HoistLoopInvariant",
+  #memoCheckpoint(_, _, _) -> "MemoCheckpoint",
+  #inlineRecompute -> "InlineRecompute",
+};
+
+/// Structured explanation code emitted in [ReactiveRemark] for `--remarks=reactive`.
+type ReactiveReason = #staticFoldProfitable
+  | #staticLutProfitable
+  | #compileOrLutBudgetExhausted
+  | #initOnceHoisted
+  | #loopInvariantHoisted
+  | #loopInvariantLazyGuarded
+  | #fallibleZeroTripRefused
+  | #hoistMemoryCostTooHigh
+  | #memoCheckpointAdmitted
+  | #reactiveDisabled
+  | #belowMemoComputeFloor
+  | #insufficientMemoBenefit
+  | #memoBudgetExhausted
+  | #secretOrCryptosafeCeiling
+  | #impureEffectCeiling
+  | #structuralControlNode;
+
+/// Canonical discriminant byte (`0..=15`) matching Rust `ReactiveReason as u8`.
+reactive_reason_tag(r: ReactiveReason) -> int = match r {
+  #staticFoldProfitable -> 0,
+  #staticLutProfitable -> 1,
+  #compileOrLutBudgetExhausted -> 2,
+  #initOnceHoisted -> 3,
+  #loopInvariantHoisted -> 4,
+  #loopInvariantLazyGuarded -> 5,
+  #fallibleZeroTripRefused -> 6,
+  #hoistMemoryCostTooHigh -> 7,
+  #memoCheckpointAdmitted -> 8,
+  #reactiveDisabled -> 9,
+  #belowMemoComputeFloor -> 10,
+  #insufficientMemoBenefit -> 11,
+  #memoBudgetExhausted -> 12,
+  #secretOrCryptosafeCeiling -> 13,
+  #impureEffectCeiling -> 14,
+  #structuralControlNode -> 15,
+};
+
+/// Canonical debug name matching Rust `Debug` for `ReactiveReason`.
+reactive_reason_name(r: ReactiveReason) -> Utf8String = match r {
+  #staticFoldProfitable -> "StaticFoldProfitable",
+  #staticLutProfitable -> "StaticLutProfitable",
+  #compileOrLutBudgetExhausted -> "CompileOrLutBudgetExhausted",
+  #initOnceHoisted -> "InitOnceHoisted",
+  #loopInvariantHoisted -> "LoopInvariantHoisted",
+  #loopInvariantLazyGuarded -> "LoopInvariantLazyGuarded",
+  #fallibleZeroTripRefused -> "FallibleZeroTripRefused",
+  #hoistMemoryCostTooHigh -> "HoistMemoryCostTooHigh",
+  #memoCheckpointAdmitted -> "MemoCheckpointAdmitted",
+  #reactiveDisabled -> "ReactiveDisabled",
+  #belowMemoComputeFloor -> "BelowMemoComputeFloor",
+  #insufficientMemoBenefit -> "InsufficientMemoBenefit",
+  #memoBudgetExhausted -> "MemoBudgetExhausted",
+  #secretOrCryptosafeCeiling -> "SecretOrCryptosafeCeiling",
+  #impureEffectCeiling -> "ImpureEffectCeiling",
+  #structuralControlNode -> "StructuralControlNode",
+};
+
+/// Explainable per-node decision record for `--remarks=reactive` and visualizers.
+struct ReactiveRemark {
+  node: NodeId,
+  stratum: ChangeStratum,
+  action: ReactiveAction,
+  est_cycles_saved: int,
+  bytes_spent: int,
+  reason: ReactiveReason,
+}
+
+/// Complete deterministic reactivity, hoisting, and partial-evaluation plan for a `ZirModule`.
+struct ReactivityPlan {
+  profile: ReactivityProfile,
+  node_strata: [ChangeStratum],
+  value_strata: [ChangeStratum],
+  node_actions: [ReactiveAction],
+  hot_path_nodes: [NodeId],
+  remarks: [ReactiveRemark],
+  compile_work_used: int,
+  lut_bytes_used: int,
+  memo_bytes_used: int,
+  plan_digest: Digest,
+}
+
+/// Looks up the variability stratum of [node] in [plan], or `#none` if out of bounds.
+plan_stratum_of(plan: ReactivityPlan, node: NodeId) -> ChangeStratum | #none = if node >= 0
+  && node < plan.node_strata.len { plan.node_strata[node] else #outOfBounds -> #none } else { #none };
+
+/// Looks up the assigned [ReactiveAction] of [node] in [plan], or `#none` if out of bounds.
+plan_action_of(plan: ReactivityPlan, node: NodeId) -> ReactiveAction | #none = if node >= 0
+  && node < plan.node_actions.len { plan.node_actions[node] else #outOfBounds -> #none } else { #none };
+
+/// Looks up the [ReactiveRemark] of [node] in [plan], or `#none` if out of bounds.
+plan_remark_of(plan: ReactivityPlan, node: NodeId) -> ReactiveRemark | #none = if node >= 0
+  && node < plan.remarks.len { plan.remarks[node] else #outOfBounds -> #none } else { #none };
+
+/// Fail-closed error returned by `plan_reactivity`.
+type ReactivePlanError = #invalidModule(ZirError)
+  | #invalidRootId(Utf8String, int, int)
+  | #invalidLoopDepth(int);
+
+/// Convenience alias for `ValueId` list validation.
+type ReactiveValueId = ValueId;

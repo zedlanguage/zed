@@ -1,0 +1,323 @@
+//! Full `EdgeFact` + security-seed signature verification and function-seed projection for `mix.equiv`
+//! (`zed/selfhost/stage/mix/equiv_sig.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/equiv_domain.rs (signature checking split for `<= 500` LOC).
+
+import ds.id.{ints_eq};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, interner_resolve, sym_id};
+
+import num.error.{int_dec_str};
+
+import span.types.{span_synthetic};
+
+import stage.bta.types.{BtaSeeds, bta_seeds_default};
+
+import stage.core_arr.{min_int};
+
+import stage.core_types.{StageLimits, stage_limits_default};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.facts.{DomainSummary};
+
+import zir.hash_facts_core.{utf8_cmp};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+import zir.ir_ops.{ConstVal};
+
+/// Default maximum Cartesian product cardinality for exhaustive finite-domain certification (`64`).
+default_max_exhaustive_domain_val() -> int = 64;
+
+/// Configuration governing proof-backed equivalence verification.
+struct EquivConfig { limits: StageLimits, max_exhaustive_domain: int, probe_ints: [int] }
+
+/// Default [EquivConfig].
+equiv_config_default_val() -> EquivConfig = EquivConfig(
+  limits: stage_limits_default(),
+  max_exhaustive_domain: default_max_exhaustive_domain_val(),
+  probe_ints: [0, 1, -1, 2, -3, 7, 42],
+);
+
+/// Structured fail-closed mismatch or refusal returned by equivalence verification.
+type EquivalenceMismatch = #compilationFailed(Utf8String, Utf8String)
+  | #missingFunction(Utf8String, Utf8String)
+  | #signatureMismatch(Utf8String, Utf8String)
+  | #valueDivergence(Utf8String, [ConstVal], ConstVal, ConstVal)
+  | #uncertifiableDivergence(Utf8String, Digest, Digest, Utf8String);
+
+/// Projects function-level security seeds from [before] onto matching functions in [after].
+project_func_level_seeds_impl(
+  before: ZirModule,
+  before_seeds: BtaSeeds,
+  after: ZirModule,
+  interner: StringInterner,
+) -> BtaSeeds {
+  def_f = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  after_by_name = loop af {
+    initial .mp: Map(Utf8String, FuncId) = Map();
+    while af < after.funcs.len;
+    f = after.funcs[af] else #outOfBounds -> def_f;
+    mp' = match interner_resolve(interner, f.name) { #none -> mp, nm -> mp.set(nm, af) };
+  }.mp;
+  sp_keys = before_seeds.secret_params.keys();
+  up_keys = before_seeds.untrusted_params.keys();
+  loop bf {
+    initial .mapped = bta_seeds_default() with { pinned_ports = before_seeds.pinned_ports };
+    while bf < before.funcs.len;
+    f = before.funcs[bf] else #outOfBounds -> def_f;
+    mapped' = match interner_resolve(interner, f.name) {
+      #none -> mapped,
+      nm -> match after_by_name.get(nm) {
+        #notFound -> mapped,
+        af -> {
+          m1 = if before_seeds.cryptosafe_funcs.contains(bf) {
+            mapped with { cryptosafe_funcs = mapped.cryptosafe_funcs.set(af, true) }
+          } else { mapped };
+          m2 = if before_seeds.impure_funcs.contains(bf) {
+            m1 with { impure_funcs = m1.impure_funcs.set(af, true) }
+          } else { m1 };
+          m3 = loop j {
+            initial .cur = m2;
+            while j < sp_keys.len;
+            (sf, slot) = sp_keys[j] else #outOfBounds -> (-1, -1);
+            if sf == bf {
+              cur' = cur with { secret_params = cur.secret_params.set((af, slot), true) };
+            };
+          }.cur;
+          loop j {
+            initial .cur = m3;
+            while j < up_keys.len;
+            (uf, slot) = up_keys[j] else #outOfBounds -> (-1, -1);
+            if uf == bf {
+              cur' = cur with { untrusted_params = cur.untrusted_params.set((af, slot), true) };
+            };
+          }.cur
+        },
+      },
+    };
+  }.mapped
+}
+
+/// Verifies exact arity, type, domain, purity, and security-seed compatibility between `bf` and `af`.
+check_signatures_impl(
+  name: Utf8String,
+  before: ZirModule,
+  before_seeds: BtaSeeds,
+  bf: FuncId,
+  after: ZirModule,
+  after_seeds: BtaSeeds,
+  af: FuncId,
+) -> #ok | #err(EquivalenceMismatch) {
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  bb = if bf >= 0 && bf < before.funcs.len { (before.funcs[bf] else #outOfBounds -> def_f).body } else { -1 };
+  ab = if af >= 0 && af < after.funcs.len { (after.funcs[af] else #outOfBounds -> def_f).body } else { -1 };
+  if bb < 0 || bb >= before.regions.len || ab < 0 || ab >= after.regions.len {
+    #err(#signatureMismatch(name, "missing function body region"))
+  } else {
+    br = before.regions[bb] else #outOfBounds -> def_reg;
+    ar = after.regions[ab] else #outOfBounds -> def_reg;
+    if br.params.len != ar.params.len || br.results.len != ar.results.len {
+      msg = "arity changed ("
+        ++ int_dec_str(br.params.len)
+        ++ "->"
+        ++ int_dec_str(br.results.len)
+        ++ " vs "
+        ++ int_dec_str(ar.params.len)
+        ++ "->"
+        ++ int_dec_str(ar.results.len)
+        ++ ")";
+      #err(#signatureMismatch(name, msg))
+    } else if before_seeds.cryptosafe_funcs.contains(bf) != after_seeds.cryptosafe_funcs.contains(af) {
+      #err(#signatureMismatch(name, "@cryptosafe isolation annotation changed"))
+    } else {
+      p_err = check_param_facts(name, before, before_seeds, bf, br.params, after, after_seeds, af, ar.params);
+      match p_err {
+        #err(e) -> #err(e),
+        #ok -> check_result_facts(name, before, br.results, after, ar.results),
+      }
+    }
+  }
+}
+
+/// Checks parameter `EdgeFact` and `#secret`/`#untrusted` parity.
+local check_param_facts(
+  name: Utf8String,
+  before: ZirModule,
+  before_seeds: BtaSeeds,
+  bf: FuncId,
+  b_params: [ValueId],
+  after: ZirModule,
+  after_seeds: BtaSeeds,
+  af: FuncId,
+  a_params: [ValueId],
+) -> #ok | #err(EquivalenceMismatch) {
+  loop idx {
+    initial .res: #ok | #err(EquivalenceMismatch) = #ok;
+    while idx < b_params.len && idx < a_params.len && match res { #ok -> true, #err(_) -> false };
+    bp = b_params[idx] else #outOfBounds -> -1;
+    ap = a_params[idx] else #outOfBounds -> -1;
+    fact_bad = match (zir_edge_fact(before, bp), zir_edge_fact(after, ap)) {
+      (#some(bef), #some(aef)) -> !zir_type_eq(bef.ty, aef.ty)
+        || !opt_dom_eq(bef.domain, aef.domain)
+        || bef.purity != aef.purity,
+      _ -> false,
+    };
+    ut_chg = before_seeds.untrusted_params.contains((bf, idx))
+      != after_seeds.untrusted_params.contains((af, idx));
+    if fact_bad {
+      res' = #err(
+        #signatureMismatch(name, "parameter " ++ int_dec_str(idx) ++ " type/domain/purity changed"),
+      );
+    } else if before_seeds.secret_params.contains((bf, idx)) != after_seeds.secret_params.contains((af, idx))
+      || ut_chg {
+      res' = #err(
+        #signatureMismatch(name, "parameter " ++ int_dec_str(idx) ++ " security classification changed"),
+      );
+    };
+  }.res
+}
+
+/// Structural equality of optional `DomainSummary`.
+local opt_dom_eq(a: DomainSummary | #none, b: DomainSummary | #none) -> bool = match (a, b) {
+  (#none, #none) -> true,
+  (#none, _) -> false,
+  (_, #none) -> false,
+  (da, db) -> da.is_bottom == db.is_bottom
+    && match (da.interval, db.interval) {
+      (#none, #none) -> true,
+      (#none, _) -> false,
+      (_, #none) -> false,
+      (ia, ib) -> ia.lo == ib.lo && ia.hi == ib.hi,
+    }
+    && match (da.congruence, db.congruence) {
+      (#none, #none) -> true,
+      (#none, _) -> false,
+      (_, #none) -> false,
+      (ca, cb) -> ca.rem == cb.rem && ca.modulus == cb.modulus,
+    }
+    && match (da.finite_set, db.finite_set) {
+      (#none, #none) -> true,
+      (#some(sa), #some(sb)) -> ints_eq(sa, sb),
+      _ -> false,
+    },
+};
+
+/// Checks result `EdgeFact` type and purity parity.
+local check_result_facts(
+  name: Utf8String,
+  before: ZirModule,
+  b_results: [ValueId],
+  after: ZirModule,
+  a_results: [ValueId],
+) -> #ok | #err(EquivalenceMismatch) {
+  loop idx {
+    initial .res: #ok | #err(EquivalenceMismatch) = #ok;
+    while idx < b_results.len && idx < a_results.len && match res { #ok -> true, #err(_) -> false };
+    brv = b_results[idx] else #outOfBounds -> -1;
+    arv = a_results[idx] else #outOfBounds -> -1;
+    bad = match (zir_edge_fact(before, brv), zir_edge_fact(after, arv)) {
+      (#some(bef), #some(aef)) -> !zir_type_eq(bef.ty, aef.ty) || bef.purity != aef.purity,
+      _ -> false,
+    };
+    if bad {
+      res' = #err(#signatureMismatch(name, "result " ++ int_dec_str(idx) ++ " type/purity changed"));
+    };
+  }.res
+}
+
+/// Explicit BLAKE3 domain-separation tag for `EquivalenceCert::cert_digest` (`0x7C`).
+dom_equiv_cert() -> int = 0x7C;
+
+/// How semantic equivalence was certified for one function.
+type EquivStatus = #alphaIdentical | #residualAlphaIdentical | #exhaustiveDomainVerified(int);
+
+/// Per-function equivalence proof record inside an `EquivalenceCert`.
+struct FuncEquivProof {
+  func_name: Utf8String,
+  status: EquivStatus,
+  before_residual_hash: Digest,
+  after_residual_hash: Digest,
+}
+
+/// Sorts `[FuncEquivProof]` by ascending `func_name`.
+sort_equiv_proofs(xs: [FuncEquivProof]) -> [FuncEquivProof] {
+  n = xs.len;
+  def_p = FuncEquivProof(
+    func_name: "",
+    status: #alphaIdentical,
+    before_residual_hash: digest_zero(),
+    after_residual_hash: digest_zero(),
+  );
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [FuncEquivProof] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = loop {
+          initial i = pos;
+          initial j = mid;
+          initial .o = acc;
+          while i < mid || j < hi;
+          if i < mid && j < hi {
+            a = cur[i] else #outOfBounds -> def_p;
+            b = cur[j] else #outOfBounds -> def_p;
+            if utf8_cmp(a.func_name, b.func_name) <= 0 {
+              o' = o.push(a);
+              i' = i + 1;
+            } else {
+              o' = o.push(b);
+              j' = j + 1;
+            };
+          } else if i < mid {
+            o' = o.push(cur[i] else #outOfBounds -> def_p);
+            i' = i + 1;
+          } else {
+            o' = o.push(cur[j] else #outOfBounds -> def_p);
+            j' = j + 1;
+          };
+        }.o;
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Computes canonical domain-separated BLAKE3 digest over sorted [proofs] matching `compute_cert_digest`.
+compute_equiv_cert_digest(proofs: [FuncEquivProof]) -> Digest {
+  def_p = FuncEquivProof(
+    func_name: "",
+    status: #alphaIdentical,
+    before_residual_hash: digest_zero(),
+    after_residual_hash: digest_zero(),
+  );
+  h_end = loop i {
+    initial .h = hasher_new(#value).write_tag(dom_equiv_cert()).write_u64(proofs.len);
+    while i < proofs.len;
+    p = proofs[i] else #outOfBounds -> def_p;
+    h1 = h.write_str(p.func_name);
+    h2 = match p.status {
+      #alphaIdentical -> h1.write_tag(1),
+      #residualAlphaIdentical -> h1.write_tag(2),
+      #exhaustiveDomainVerified(pts) -> h1.write_tag(3).write_u64(pts),
+    };
+    h' = h2.write_digest(p.before_residual_hash).write_digest(p.after_residual_hash);
+  }.h;
+  h_end.finish
+}

@@ -1,0 +1,448 @@
+//! Proof-backed semantic equivalence verification (`verify_mix_equivalence`,
+//! `verify_rt_projection_equivalence`) for `zedc rewrite --verify-equiv` and `rt_compile`
+//! (`zed/selfhost/stage/mix/equiv.zed`, `design/05-02 §4`, `design/06-01`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/equiv.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import stage.bta.types.{BtaSeeds, bta_seeds_default};
+
+import stage.core_const.{const_val_eq};
+
+import stage.memo.{mix_cache_with_limits};
+
+import stage.mix.{mix_module};
+
+import stage.mix.equiv_domain.{
+  build_probe_inputs,
+  check_signatures,
+  enumerate_exact_finite_domain,
+  first_diverging_val,
+  is_pure_func_tree,
+  match_module_funcs_with_policy,
+  project_func_level_seeds,
+};
+
+import stage.mix.equiv_sig.{
+  EquivConfig,
+  EquivStatus,
+  EquivalenceMismatch,
+  FuncEquivProof,
+  compute_equiv_cert_digest,
+  sort_equiv_proofs,
+};
+
+import stage.mix.eval_zir.{eval_zir_func_results_metered};
+
+import stage.mix.types.{MixConfig, mix_config_default, mix_config_with_limits};
+
+import zir.arr.{OptInt};
+
+import zir.hash.{alpha_hash_funcs};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.validate.{validate_module};
+
+/// Canonical proof certificate produced when equivalence verification succeeds.
+struct EquivalenceCert { proofs: [FuncEquivProof], cert_digest: Digest }
+
+/// Prepared verification state for one side (`"before"` or `"after"`).
+local struct PreparedSide {
+  raw: int ->? Digest,
+  residual: ZirModule,
+  res_hashes: int ->? Digest,
+  func_remap: [OptInt] | #none,
+}
+
+/// Remaps [fid] through `side.func_remap` when post-mix tree shaking ran.
+local prepared_remap(side: PreparedSide, fid: FuncId) -> OptInt {
+  match side.func_remap {
+    #none -> #some(fid),
+    mp -> if fid >= 0 && fid < mp.len then (mp[fid] else #outOfBounds -> #none) else #none,
+  }
+}
+
+/// Certifies semantic equivalence between [before] and [after] ZIR modules (optionally restricted to
+/// [scope_func]), failing closed on any divergence.
+verify_mix_equivalence(
+  before: ZirModule,
+  after: ZirModule,
+  scope_func: Utf8String | #none,
+  interner: StringInterner,
+  config: EquivConfig,
+) -> (StringInterner, #ok(EquivalenceCert) | #err(EquivalenceMismatch)) {
+  def_seeds = bta_seeds_default();
+  verify_mix_equivalence_with_seeds(
+    before,
+    def_seeds,
+    after,
+    def_seeds,
+    scope_func,
+    false,
+    #none,
+    interner,
+    config,
+  )
+}
+
+/// Certifies semantic equivalence of a runtime `compile` residual [after] against [before] under
+/// [before_seeds] and [mix_cfg], permitting unexported `__mix_*` clones.
+verify_rt_projection_equivalence(
+  before: ZirModule,
+  before_seeds: BtaSeeds,
+  after: ZirModule,
+  mix_cfg: MixConfig,
+  interner: StringInterner,
+  config: EquivConfig,
+) -> (StringInterner, #ok(EquivalenceCert) | #err(EquivalenceMismatch)) {
+  after_seeds = project_func_level_seeds(before, before_seeds, after, interner);
+  verify_mix_equivalence_with_seeds(
+    before,
+    before_seeds,
+    after,
+    after_seeds,
+    #none,
+    true,
+    #some(mix_cfg),
+    interner,
+    config,
+  )
+}
+
+/// Verifies one matched `(name, bf, af)` function pair across all 3 certification tiers.
+local verify_one_func_pair(
+  name: Utf8String,
+  bf: FuncId,
+  af: FuncId,
+  before: ZirModule,
+  before_seeds: BtaSeeds,
+  after: ZirModule,
+  after_seeds: BtaSeeds,
+  sb: PreparedSide,
+  sa: PreparedSide,
+  it0: StringInterner,
+  config: EquivConfig,
+) -> (StringInterner, #ok(FuncEquivProof) | #err(EquivalenceMismatch)) {
+  match check_signatures(name, before, before_seeds, bf, after, after_seeds, af) {
+    #err(e) -> (it0, #err(e)),
+    #ok -> {
+      bf_res = prepared_remap(sb, bf);
+      af_res = prepared_remap(sa, af);
+      bh = lookup_side_hash(sb, bf, bf_res);
+      ah = lookup_side_hash(sa, af, af_res);
+      raw_eq = match sb.raw.get(bf) {
+        #notFound -> match sa.raw.get(af) { #notFound -> true, _ -> false },
+        db -> match sa.raw.get(af) { #notFound -> false, da -> digest_eq(db, da) },
+      };
+      if raw_eq {
+        (
+          it0,
+          #ok(
+            FuncEquivProof(
+              func_name: name,
+              status: #alphaIdentical,
+              before_residual_hash: bh,
+              after_residual_hash: ah,
+            ),
+          ),
+        )
+      } else if digest_eq(bh, ah) {
+        (
+          it0,
+          #ok(
+            FuncEquivProof(
+              func_name: name,
+              status: #residualAlphaIdentical,
+              before_residual_hash: bh,
+              after_residual_hash: ah,
+            ),
+          ),
+        )
+      } else {
+        (b_mod, b_fid) = match bf_res { #none -> (before, bf), #some(f) -> (sb.residual, f) };
+        (a_mod, a_fid) = match af_res { #none -> (after, af), #some(f) -> (sa.residual, f) };
+        (it1, dom_res) = verify_by_domain_or_counterexample(
+          name,
+          b_mod,
+          b_fid,
+          a_mod,
+          a_fid,
+          bh,
+          ah,
+          it0,
+          config,
+        );
+        match dom_res {
+          #err(e) -> (it1, #err(e)),
+          #ok(st) -> (
+            it1,
+            #ok(
+              FuncEquivProof(func_name: name, status: st, before_residual_hash: bh, after_residual_hash: ah),
+            ),
+          ),
+        }
+      }
+    },
+  }
+}
+
+/// Core fail-closed 3-tier equivalence verifier (`AlphaIdentical`, `ResidualAlphaIdentical`,
+/// `ExhaustiveDomainVerified`).
+verify_mix_equivalence_with_seeds(
+  before: ZirModule,
+  before_seeds: BtaSeeds,
+  after: ZirModule,
+  after_seeds: BtaSeeds,
+  scope_func: Utf8String | #none,
+  allow_mix_clones: bool,
+  rt_before_mix_cfg: #none | #some(MixConfig),
+  interner0: StringInterner,
+  config: EquivConfig,
+) -> (StringInterner, #ok(EquivalenceCert) | #err(EquivalenceMismatch)) {
+  before_cfg = match rt_before_mix_cfg {
+    #none -> mix_config_with_limits(mix_config_default(), config.limits),
+    #some(mc) -> mix_config_with_limits(mc, config.limits),
+  };
+  after_cfg: #none | #some(MixConfig) = match rt_before_mix_cfg {
+    #none -> #some(mix_config_with_limits(mix_config_default(), config.limits)),
+    #some(_) -> #none,
+  };
+  (it1, sb_res) = prepare_side("before", before, before_seeds, #some(before_cfg), interner0);
+  match sb_res {
+    #err(e) -> (it1, #err(e)),
+    #ok(sb) -> {
+      (it2, sa_res) = prepare_side("after", after, after_seeds, after_cfg, it1);
+      match sa_res {
+        #err(e) -> (it2, #err(e)),
+        #ok(sa) -> match match_module_funcs_with_policy(before, after, scope_func, allow_mix_clones, it2) {
+          #err(e) -> (it2, #err(e)),
+          #ok(pairs) -> {
+            res = loop i {
+              initial .it = it2;
+              initial .proofs: [FuncEquivProof] = [];
+              initial .err: EquivalenceMismatch | #none = #none;
+              while i < pairs.len && match err { #none -> true, _ -> false };
+              (name, bf, af) = pairs[i] else #outOfBounds -> ("", 0, 0);
+              (it_n, p_res) = verify_one_func_pair(
+                name,
+                bf,
+                af,
+                before,
+                before_seeds,
+                after,
+                after_seeds,
+                sb,
+                sa,
+                it,
+                config,
+              );
+              it' = it_n;
+              match p_res {
+                #err(e) -> {
+                  err' = e;
+                },
+                #ok(pf) -> {
+                  proofs' = proofs.push(pf);
+                },
+              };
+            };
+            match res.err {
+              #none -> {
+                sorted = sort_equiv_proofs(res.proofs);
+                (res.it, #ok(EquivalenceCert(proofs: sorted, cert_digest: compute_equiv_cert_digest(sorted))))
+              },
+              e -> (res.it, #err(e)),
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Resolves residual or fallback raw function digest for one prepared side.
+local lookup_side_hash(side: PreparedSide, orig_fid: FuncId, remapped: OptInt) -> Digest {
+  from_res: Digest | #none = match remapped {
+    #none -> #none,
+    #some(f) -> match side.res_hashes.get(f) { #notFound -> #none, d -> d },
+  };
+  match from_res { #none -> side.raw.get(orig_fid) else #notFound -> digest_zero(), d -> d }
+}
+
+/// Validates [m], computes raw function hashes, and optionally runs `mix_module`.
+local prepare_side(
+  side: Utf8String,
+  m: ZirModule,
+  seeds: BtaSeeds,
+  mix_cfg_opt: #none | #some(MixConfig),
+  interner: StringInterner,
+) -> (StringInterner, #ok(PreparedSide) | #err(EquivalenceMismatch)) {
+  match validate_module(m) {
+    #err(_) -> (interner, #err(#compilationFailed(side, "ZIR validation failed"))),
+    #ok -> match alpha_hash_funcs(m, interner) {
+      #err(_) -> (interner, #err(#compilationFailed(side, "alpha hash failed"))),
+      raw -> match mix_cfg_opt {
+        #none -> (interner, #ok(PreparedSide(raw:, residual: m, res_hashes: raw, func_remap: #none))),
+        #some(mc) -> {
+          cache0 = mix_cache_with_limits(mc.limits);
+          (it2, _, m_res) = mix_module(m, seeds, interner, mc, cache0);
+          match m_res {
+            #err(_) -> (it2, #err(#compilationFailed(side, "mix specialization failed"))),
+            #ok(mixed) -> match alpha_hash_funcs(mixed.residual.residual_module, it2) {
+              #err(_) -> (it2, #err(#compilationFailed(side, "residual alpha hash failed"))),
+              res_hashes -> (
+                it2,
+                #ok(
+                  PreparedSide(
+                    raw:,
+                    residual: mixed.residual.residual_module,
+                    res_hashes:,
+                    func_remap: mixed.residual.tree_shake_stats.func_remap,
+                  ),
+                ),
+              ),
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Exact equality of two `[ConstVal]` evaluation result vectors.
+local const_vecs_eq(b: [ConstVal], a: [ConstVal]) -> bool {
+  if b.len != a.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < b.len && ok;
+      if !const_val_eq(b[i] else #outOfBounds -> #unit, a[i] else #outOfBounds -> #unit) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Runs Tier-3 exhaustive finite-domain evaluation or deterministic counterexample probing.
+local verify_by_domain_or_counterexample(
+  name: Utf8String,
+  before: ZirModule,
+  bf: FuncId,
+  after: ZirModule,
+  af: FuncId,
+  before_hash: Digest,
+  after_hash: Digest,
+  interner0: StringInterner,
+  config: EquivConfig,
+) -> (StringInterner, #ok(EquivStatus) | #err(EquivalenceMismatch)) {
+  if !is_pure_func_tree(before, bf) || !is_pure_func_tree(after, af) {
+    (
+      interner0,
+      #err(
+        #uncertifiableDivergence(
+          name,
+          before_hash,
+          after_hash,
+          "effectful/port-calling function residuals differ",
+        ),
+      ),
+    )
+  } else {
+    match enumerate_exact_finite_domain(before, bf, interner0, config) {
+      #none -> probe_unbounded_counterexamples(
+        name,
+        before,
+        bf,
+        after,
+        af,
+        before_hash,
+        after_hash,
+        interner0,
+        config,
+      ),
+      pts_list -> {
+        empty_row: [ConstVal] = [];
+        res = loop i {
+          initial .it = interner0;
+          initial .err: EquivalenceMismatch | #none = #none;
+          while i < pts_list.len && match err { #none -> true, _ -> false };
+          pts = pts_list[i] else #outOfBounds -> empty_row;
+          (it1, bv) = eval_zir_func_results_metered(before, bf, pts, it, config.limits);
+          (it2, av) = eval_zir_func_results_metered(after, af, pts, it1, config.limits);
+          it' = it2;
+          match (bv, av) {
+            (#ok(b), #ok(a)) -> if !const_vecs_eq(b, a) {
+              (bval, aval) = first_diverging_val(b, a);
+              err' = #valueDivergence(name, pts, bval, aval);
+            },
+            _ -> {
+              err' = #uncertifiableDivergence(
+                name,
+                before_hash,
+                after_hash,
+                "metered kernel evaluation stopped",
+              );
+            },
+          };
+        };
+        match res.err {
+          #none -> (res.it, #ok(#exhaustiveDomainVerified(pts_list.len))),
+          e -> (res.it, #err(e)),
+        }
+      },
+    }
+  }
+}
+
+/// Probes deterministic unbounded-domain inputs to report concrete counterexamples before failing closed.
+local probe_unbounded_counterexamples(
+  name: Utf8String,
+  before: ZirModule,
+  bf: FuncId,
+  after: ZirModule,
+  af: FuncId,
+  before_hash: Digest,
+  after_hash: Digest,
+  interner0: StringInterner,
+  config: EquivConfig,
+) -> (StringInterner, #ok(EquivStatus) | #err(EquivalenceMismatch)) {
+  probes = build_probe_inputs(before, bf, config);
+  empty_row: [ConstVal] = [];
+  res = loop i {
+    initial .it = interner0;
+    initial .err: EquivalenceMismatch | #none = #none;
+    while i < probes.len && match err { #none -> true, _ -> false };
+    pts = probes[i] else #outOfBounds -> empty_row;
+    (it1, bv) = eval_zir_func_results_metered(before, bf, pts, it, config.limits);
+    (it2, av) = eval_zir_func_results_metered(after, af, pts, it1, config.limits);
+    it' = it2;
+    err' = match (bv, av) {
+      (#ok(b), #ok(a)) -> if !const_vecs_eq(b, a) {
+        (bval, aval) = first_diverging_val(b, a);
+        #valueDivergence(name, pts, bval, aval)
+      } else { err },
+      _ -> err,
+    };
+  };
+  match res.err {
+    #none -> (
+      res.it,
+      #err(
+        #uncertifiableDivergence(
+          name,
+          before_hash,
+          after_hash,
+          "post-mix residual ZIR differs over unbounded domain",
+        ),
+      ),
+    ),
+    e -> (res.it, #err(e)),
+  }
+}

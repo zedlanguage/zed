@@ -1,0 +1,458 @@
+//! First Futamura projection (`project_rt_compile`) with content-addressed caching, post-projection ZIR +
+//! Perceus RC verification, optional equivalence certification, and non-security fallback handling
+//! (`zed/selfhost/stage/rt_compile/project.zed`, `design/05-02 §3.6`).
+//!
+//! Mirrors: crates/zed-stage/src/rt_compile/project.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner, interner_resolve, sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.bta.types.{BtaSeeds, BtaSummary, bta_summary_value_bta};
+
+import stage.core_types.{ResidualZir, SpecArg, spec_arg_is_dynamic, spec_mask_is_relevant};
+
+import stage.memo.{MixResidualCache};
+
+import stage.mix.{mix_function, mix_module};
+
+import stage.mix.equiv.{EquivalenceCert, verify_rt_projection_equivalence};
+
+import stage.mix.types.{MixError, MixOutput, MixStats};
+
+import stage.rt_compile.admit.{collect_target_param_taints, validate_admission};
+
+import stage.rt_compile.admit_facts.{has_transitive_secret_or_cryptosafe, validate_static_arg_facts};
+
+import stage.rt_compile.cache.{
+  CachedProjection,
+  RtCompileCache,
+  RtCompileKey,
+  compute_rt_compile_key,
+  estimate_residual_bytes,
+  rt_cache_insert,
+  rt_cache_record_miss,
+  rt_cache_touch_and_get,
+};
+
+import stage.rt_compile.policy.{
+  CompileCapabilityGrant,
+  FallbackPolicy,
+  FallbackReason,
+  InputTaint,
+  RtCompileConfig,
+  RtCompileError,
+  StaticInput,
+  rt_compile_config_synced_mix,
+};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{FuncDef, Region, ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.tree_shake.types.{tree_shake_stats_remapped_func};
+
+import zir.validate.{validate_module};
+
+/// Request descriptor for a runtime `compile` projection ([project_rt_compile]).
+struct RtCompileRequest {
+  pre_spec: ZirModule,
+  target: #none | #some(FuncId),
+  static_inputs: [StaticInput],
+  source_taint: InputTaint,
+  seeds: BtaSeeds,
+  capability: CompileCapabilityGrant | #none,
+  config: RtCompileConfig,
+}
+
+/// Payload of `#compiled` in [RtCompileOutcome].
+struct RtCompiledOutcome {
+  key: RtCompileKey,
+  residual: ResidualZir,
+  pre_spec_hash: Digest,
+  residual_hash: Digest,
+  target_func: #none | #some(FuncId),
+  surviving_params: [int],
+  stats: MixStats,
+  equiv_cert: EquivalenceCert | #none,
+  cache_hit: bool,
+  cached_in_table: bool,
+}
+
+/// Payload of `#fallback` in [RtCompileOutcome].
+struct RtFallbackOutcome {
+  key: RtCompileKey,
+  reason: FallbackReason,
+  unspecialized_target: #none | #some(FuncId),
+  pre_spec_hash: Digest,
+}
+
+/// Deterministic outcome of [project_rt_compile].
+type RtCompileOutcome = #compiled(RtCompiledOutcome) | #fallback(RtFallbackOutcome);
+
+/// Returns the content-addressed `RtCompileKey` for either [RtCompileOutcome] variant.
+rt_outcome_key(o: RtCompileOutcome) -> RtCompileKey = match o {
+  #compiled(c) -> c.key,
+  #fallback(f) -> f.key,
+};
+
+/// Returns `true` iff [o] produced a specialized compiled residual.
+rt_outcome_is_compiled(o: RtCompileOutcome) -> bool = match o { #compiled(_) -> true, #fallback(_) -> false };
+
+/// Runs a content-addressed runtime `compile` Futamura projection with strict capability, `#untrusted` taint,
+/// `#secret`/`@cryptosafe`, `StageLimits(W, M)`, ZIR validation, and Perceus RC balance checks.
+project_rt_compile(
+  req: RtCompileRequest,
+  cache0: RtCompileCache,
+  mix_cache0: MixResidualCache,
+  interner0: StringInterner,
+) -> (RtCompileCache, MixResidualCache, StringInterner, #ok(RtCompileOutcome) | #err(RtCompileError)) {
+  match admit_and_key(req, interner0) {
+    #err(e) -> (cache0, mix_cache0, interner0, #err(e)),
+    #ok((clean_args, pre_spec_hash, key)) -> {
+      (cache1, hit_opt) = rt_cache_touch_and_get(cache0, key);
+      match hit_opt {
+        #none -> {
+          cache2 = rt_cache_record_miss(cache1);
+          (it1, mc1, attempt) = run_and_verify_mix(req, clean_args, mix_cache0, interner0);
+          match attempt {
+            #err(e) -> (cache2, mc1, it1, #err(e)),
+            #ok(#fbAttempt(reason)) -> (
+              cache2,
+              mc1,
+              it1,
+              #ok(
+                #fallback(RtFallbackOutcome(key:, reason:, unspecialized_target: req.target, pre_spec_hash:)),
+              ),
+            ),
+            #ok(#projAttempt(mix_out)) -> if req.config.require_specialization_progress
+              && req.config.fallback_policy == #allowInterpreterFallback
+              && digest_eq(mix_out.residual_hash, pre_spec_hash)
+              && !has_specialization_progress(mix_out.stats) {
+              (
+                cache2,
+                mc1,
+                it1,
+                #ok(
+                  #fallback(
+                    RtFallbackOutcome(
+                      key:,
+                      reason: #noSpecializationProgress,
+                      unspecialized_target: req.target,
+                      pre_spec_hash:,
+                    ),
+                  ),
+                ),
+              )
+            } else {
+              (it2, cert_res) = maybe_certify_equivalence(req, clean_args, mix_out, pre_spec_hash, it1);
+              match cert_res {
+                #err(e) -> (cache2, mc1, it2, #err(e)),
+                #ok(equiv_cert) -> {
+                  surviving_params = compute_surviving_params(
+                    req.pre_spec,
+                    req.target,
+                    clean_args,
+                    mix_out.bta,
+                    req.seeds,
+                  );
+                  remapped_target: #none | #some(FuncId) = match req.target {
+                    #none -> #none,
+                    #some(fid) -> tree_shake_stats_remapped_func(mix_out.residual.tree_shake_stats, fid),
+                  };
+                  (cache3, outcome) = cache_and_finalize(
+                    key,
+                    pre_spec_hash,
+                    remapped_target,
+                    surviving_params,
+                    mix_out,
+                    equiv_cert,
+                    cache2,
+                  );
+                  (cache3, mc1, it2, #ok(outcome))
+                },
+              }
+            },
+          }
+        },
+        hit -> (cache1, mix_cache0, interner0, #ok(compiled_from_cache_hit(key, hit))),
+      }
+    },
+  }
+}
+
+/// Validates module, admission policy, transitive secrets, static arg facts, and builds `RtCompileKey`.
+local admit_and_key(req: RtCompileRequest, interner: StringInterner) -> #ok(([SpecArg], Digest, RtCompileKey))
+  | #err(RtCompileError) {
+  match validate_module(req.pre_spec) {
+    #err(ze) -> #err(#stageErr(#invalidZir(ze))),
+    #ok -> {
+      t_res: #ok((FuncId, [InputTaint]) | #none) | #err(RtCompileError) = match req.target {
+        #none -> #ok(#none),
+        #some(fid) -> match collect_target_param_taints(req.pre_spec, fid, req.seeds) {
+          #err(e) -> #err(e),
+          #ok(taints) -> #ok((fid, taints)),
+        },
+      };
+      match t_res {
+        #err(e) -> #err(e),
+        #ok(target_taints) -> match validate_admission(
+          req.capability,
+          req.source_taint,
+          target_taints,
+          req.static_inputs,
+          req.seeds,
+          req.config,
+          false,
+        ) {
+          #err(e) -> #err(e),
+          #ok(clean_args) -> {
+            fact_err: #ok | #err(RtCompileError) = match req.target {
+              #none -> #ok,
+              #some(fid) -> {
+                any_st = loop i {
+                  initial .h = false;
+                  while i < req.static_inputs.len && !h;
+                  si = req.static_inputs[i] else #outOfBounds -> StaticInput(arg: #dynamicArg, taint: #clean);
+                  if !spec_arg_is_dynamic(si.arg) {
+                    h' = true;
+                  };
+                }.h;
+                if any_st && has_transitive_secret_or_cryptosafe(req.pre_spec, fid, req.seeds) {
+                  #err(#refused(#secretInputForbidden(#none)))
+                } else { validate_static_arg_facts(req.pre_spec, fid, req.static_inputs) }
+              },
+            };
+            match fact_err {
+              #err(e) -> #err(e),
+              #ok -> match alpha_hash_module(req.pre_spec, interner) {
+                #err(ze) -> #err(#stageErr(#invalidZir(ze))),
+                pre_spec_hash -> {
+                  key = compute_rt_compile_key(
+                    pre_spec_hash,
+                    req.target,
+                    clean_args,
+                    req.seeds,
+                    req.config,
+                    interner,
+                  );
+                  #ok((clean_args, pre_spec_hash, key))
+                },
+              },
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Converts a cache hit into `#compiled(...)` with `cache_hit = true`.
+local compiled_from_cache_hit(key: RtCompileKey, hit: CachedProjection) -> RtCompileOutcome = #compiled(
+  RtCompiledOutcome(
+    key:,
+    residual: hit.residual,
+    pre_spec_hash: hit.pre_spec_hash,
+    residual_hash: hit.residual_hash,
+    target_func: hit.target_func,
+    surviving_params: hit.surviving_params,
+    stats: hit.stats,
+    equiv_cert: hit.equiv_cert,
+    cache_hit: true,
+    cached_in_table: true,
+  ),
+);
+
+/// Inserts a newly verified projection into `cache` and returns `(cache1, outcome)`.
+local cache_and_finalize(
+  key: RtCompileKey,
+  pre_spec_hash: Digest,
+  target_func: #none | #some(FuncId),
+  surviving_params: [int],
+  mix_out: MixOutput,
+  equiv_cert: EquivalenceCert | #none,
+  cache0: RtCompileCache,
+) -> (RtCompileCache, RtCompileOutcome) {
+  estimated_bytes = estimate_residual_bytes(mix_out.residual);
+  proj = CachedProjection(
+    key:,
+    residual: mix_out.residual,
+    pre_spec_hash:,
+    residual_hash: mix_out.residual_hash,
+    target_func:,
+    surviving_params:,
+    stats: mix_out.stats,
+    equiv_cert:,
+    estimated_bytes:,
+    hit_count: 0,
+  );
+  (cache1, cached_in_table) = rt_cache_insert(cache0, proj);
+  out: RtCompileOutcome = #compiled(
+    RtCompiledOutcome(
+      key:,
+      residual: mix_out.residual,
+      pre_spec_hash:,
+      residual_hash: mix_out.residual_hash,
+      target_func:,
+      surviving_params:,
+      stats: mix_out.stats,
+      equiv_cert:,
+      cache_hit: false,
+      cached_in_table:,
+    ),
+  );
+  (cache1, out)
+}
+
+/// Internal outcome of running `mix` + post-validation + Perceus RC verification.
+local type MixAttempt = #projAttempt(MixOutput) | #fbAttempt(FallbackReason);
+
+/// Runs `mix_function` or `mix_module`, handles non-security fallback, and validates ZIR + RC balance.
+local run_and_verify_mix(
+  req: RtCompileRequest,
+  clean_args: [SpecArg],
+  mix_cache0: MixResidualCache,
+  interner0: StringInterner,
+) -> (StringInterner, MixResidualCache, #ok(MixAttempt) | #err(RtCompileError)) {
+  mix_cfg = rt_compile_config_synced_mix(req.config);
+  (it1, mc1, m_res) = match req.target {
+    #some(fid) -> mix_function(req.pre_spec, fid, clean_args, req.seeds, interner0, mix_cfg, mix_cache0),
+    #none -> mix_module(req.pre_spec, req.seeds, interner0, mix_cfg, mix_cache0),
+  };
+  match m_res {
+    #err(err) -> match classify_budget_fallback(err, req.config.fallback_policy) {
+      #none -> (it1, mc1, #err(#mixErr(err))),
+      reason -> (it1, mc1, #ok(#fbAttempt(reason))),
+    },
+    #ok(mix_out) -> match validate_module(mix_out.residual.residual_module) {
+      #err(ze) -> (it1, mc1, #err(#stageErr(#invalidZir(ze)))),
+      #ok -> match verify_rc_balance(mix_out.residual.residual_module, mix_out.residual.residual_rc_plan) {
+        #err(rce) -> (it1, mc1, #err(#stageErr(#rcPlan(rce)))),
+        #ok -> (it1, mc1, #ok(#projAttempt(mix_out))),
+      },
+    },
+  }
+}
+
+/// Optionally certifies semantic equivalence of the projected residual against `req.pre_spec`.
+local maybe_certify_equivalence(
+  req: RtCompileRequest,
+  clean_args: [SpecArg],
+  mix_out: MixOutput,
+  pre_spec_hash: Digest,
+  interner0: StringInterner,
+) -> (StringInterner, #ok(EquivalenceCert | #none) | #err(RtCompileError)) {
+  if !req.config.verify_equivalence { (interner0, #ok(#none)) } else {
+    all_dyn = loop i {
+      initial .ok = true;
+      while i < clean_args.len && ok;
+      if !spec_arg_is_dynamic(clean_args[i] else #outOfBounds -> #dynamicArg) {
+        ok' = false;
+      };
+    }.ok;
+    no_target = match req.target { #none -> true, #some(_) -> false };
+    if no_target || all_dyn {
+      eq_cfg = req.config.equiv_config with { limits = req.config.limits };
+      (it1, res) = verify_rt_projection_equivalence(
+        req.pre_spec,
+        req.seeds,
+        mix_out.residual.residual_module,
+        rt_compile_config_synced_mix(req.config),
+        interner0,
+        eq_cfg,
+      );
+      match res { #err(e) -> (it1, #err(#equivalenceFailed(e))), #ok(cert) -> (it1, #ok(cert)) }
+    } else {
+      def_f = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+      fname = match req.target {
+        #none -> "<target>",
+        #some(fid) -> if fid >= 0 && fid < req.pre_spec.funcs.len {
+          f = req.pre_spec.funcs[fid] else #outOfBounds -> def_f;
+          match interner_resolve(interner0, f.name) { #none -> "<target>", s -> s }
+        } else { "<target>" },
+      };
+      reason = "partial static-argument specialization narrows input domain; certify whole-module entry or "
+        ++ "disable verify_equivalence";
+      (
+        interner0,
+        #err(
+          #equivalenceFailed(#uncertifiableDivergence(fname, pre_spec_hash, mix_out.residual_hash, reason)),
+        ),
+      )
+    }
+  }
+}
+
+/// Computes exact original parameter indices surviving in the specialized residual function.
+local compute_surviving_params(
+  pre_spec: ZirModule,
+  target: #none | #some(FuncId),
+  clean_args: [SpecArg],
+  bta: BtaSummary,
+  seeds: BtaSeeds,
+) -> [int] {
+  match target {
+    #none -> [],
+    #some(fid) -> if fid < 0 || fid >= pre_spec.funcs.len { [] } else {
+      def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+      def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+      body = (pre_spec.funcs[fid] else #outOfBounds -> def_f).body;
+      if body < 0 || body >= pre_spec.regions.len { [] } else {
+        reg = pre_spec.regions[body] else #outOfBounds -> def_reg;
+        if clean_args.len == 0 {
+          loop i {
+            initial .out: [int] = [];
+            while i < reg.params.len;
+            out' = out.push(i);
+          }.out
+        } else {
+          loop idx {
+            initial .surv: [int] = [];
+            while idx < reg.params.len;
+            pvid = reg.params[idx] else #outOfBounds -> -1;
+            blocked = match bta_summary_value_bta(bta, pvid) {
+              #none -> false,
+              vb -> vb.is_secret || vb.is_untrusted,
+            };
+            relevant = match seeds.spec_masks.get(fid) {
+              #notFound -> true,
+              m -> spec_mask_is_relevant(m, idx),
+            };
+            is_c = idx < clean_args.len
+              && match clean_args[idx] else #outOfBounds -> #dynamicArg { #constArg(_) -> true, _ -> false };
+            if !(!blocked && relevant && is_c) {
+              surv' = surv.push(idx);
+            };
+          }.surv
+        }
+      }
+    },
+  }
+}
+
+/// Classifies `StageLimits(W, M)` exhaustion errors into a `FallbackReason` when policy permits.
+local classify_budget_fallback(err: MixError, policy: FallbackPolicy) -> FallbackReason | #none {
+  if policy != #allowInterpreterFallback { #none } else {
+    match err {
+      #stageErr(#workLimitExceeded(lim)) -> #workLimitExceeded(lim),
+      #btaErr(#stageErr(#workLimitExceeded(lim))) -> #workLimitExceeded(lim),
+      #stageErr(#memoryLimitExceeded(lim)) -> #memoryLimitExceeded(lim),
+      #btaErr(#stageErr(#memoryLimitExceeded(lim))) -> #memoryLimitExceeded(lim),
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns `true` when `mix` performed at least one specialization transformation.
+local has_specialization_progress(stats: MixStats) -> bool = stats.folded_values > 0
+  || stats.pruned_branches > 0
+  || stats.loops_unrolled > 0
+  || stats.specialized_funcs > 0
+  || stats.tricks_applied > 0
+  || stats.erased_proof_nodes > 0;

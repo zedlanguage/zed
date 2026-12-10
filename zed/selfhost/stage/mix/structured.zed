@@ -1,0 +1,389 @@
+//! Strictly iterative structured-region partial evaluation (`Gamma` splicing, Hint Ceiling guard resolution,
+//! `ElseHandle`, and `Lambda`) for `MixEngine` (`zed/selfhost/stage/mix/structured.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/structured.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{sym_id};
+
+import span.types.{Span};
+
+import stage.bta.types.{bta_summary_trick_for_consumer};
+
+import stage.core_topo.{mark_dead_region_subtree_pruned};
+
+import stage.mix.env.{
+  eng_bind_entry,
+  eng_bind_node_outs,
+  eng_create_mapped_region,
+  eng_get_const,
+  eng_is_node_security_isolated,
+  eng_is_security_isolated,
+  eng_latch_err,
+  eng_latch_zir,
+  eng_materialize_val,
+  eng_materialize_vals,
+  eng_topo_nodes,
+};
+
+import stage.mix.structured_par.{
+  eng_finish_dag_schedule,
+  eng_finish_par_bool,
+  eng_finish_par_fork,
+  eng_map_branch_work,
+  eng_push_frames_rev,
+  eng_step_par_node,
+};
+
+import stage.mix.theta_unroll.{eng_finish_theta_unroll, eng_step_theta};
+
+import stage.mix.trick_emit.{eng_start_gamma_trick};
+
+import stage.mix.types.{
+  ElseFinish,
+  GammaFinish,
+  LambdaFinish,
+  MixEngine,
+  MixRegionWork,
+  StructuredFinish,
+  mix_budget_charge_mem,
+  mix_region_work_normal,
+  node_arena_bytes,
+};
+
+import zir.builder.{builder_set_region_results};
+
+import zir.builder_emit.{
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_theta,
+};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{Region, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, OptRegionId};
+
+/// Selects static `Gamma` branch index for constant [sel], or `-1` when not statically resolvable.
+static_gamma_branch_index(sel: ConstVal, count: int) -> int = match sel {
+  #bool(b) -> if count == 2 then if b then 1 else 0 else -1,
+  #int(n) -> if n >= 0 && n < count then n else -1,
+  _ -> -1,
+};
+
+/// Dispatches structured RVSDG nodes (`Gamma`, `Lambda`, `Theta`, `ElseHandle`, `Par*`, `DagSchedule`).
+eng_step_structured_node(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  nid: NodeId,
+  kind: NodeKind,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (MixEngine, bool) {
+  match kind {
+    #gamma(branches) -> (step_gamma(eng, rw, nid, branches, old_ins, old_outs, out_facts, span), true),
+    #lambda(body, pc, rc) -> {
+      out0 = if old_outs.len > 0 then (old_outs[0] else #outOfBounds -> 0) else 0;
+      f0 = if out_facts.len > 0 { out_facts[0] else #outOfBounds -> edge_fact_unknown() } else {
+        edge_fact_unknown()
+      };
+      (step_lambda(eng, rw, body, pc, rc, old_ins, out0, f0, span), true)
+    },
+    #theta(body) -> (eng_step_theta(eng, rw, nid, body, old_ins, old_outs, out_facts, span), true),
+    #elseHandle(body, arms, def_arm) -> (
+      step_else_handle(eng, rw, body, arms, def_arm, old_ins, old_outs, out_facts, span),
+      true,
+    ),
+    _ -> eng_step_par_node(eng, rw, nid, kind, old_ins, old_outs, out_facts, span),
+  }
+}
+
+/// Completes a deferred structured region emission item popped from `eng.stack`.
+eng_finish_structured_item(eng: MixEngine, item: StructuredFinish) -> MixEngine {
+  match item {
+    #gammaFin(g) -> {
+      (b1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
+      e1 = eng with { budget = b1 };
+      match builder_emit_gamma(
+        e1.builder,
+        g.dst_region,
+        g.new_pred,
+        g.new_fwd,
+        g.new_branches,
+        g.out_facts,
+        g.span,
+      ) {
+        #err(ze) -> eng_latch_zir(e1, ze),
+        (b2, _, outs) -> eng_bind_node_outs(e1 with { builder = b2 }, g.old_outs, outs),
+      }
+    },
+    #lambdaFin(l) -> {
+      (b1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
+      e1 = eng with { budget = b1 };
+      match builder_emit_lambda(
+        e1.builder,
+        l.dst_region,
+        l.new_body,
+        l.param_count,
+        l.result_count,
+        l.new_caps,
+        l.out_fact,
+        l.span,
+      ) {
+        #err(ze) -> eng_latch_zir(e1, ze),
+        (b2, _, out) -> eng_bind_entry(e1 with { builder = b2 }, l.old_out, out, #none),
+      }
+    },
+    #thetaFin(t) -> {
+      (b1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
+      e1 = eng with { budget = b1 };
+      match builder_emit_theta(e1.builder, t.dst_region, t.new_body, t.new_carried, t.out_facts, t.span) {
+        #err(ze) -> eng_latch_zir(e1, ze),
+        (b2, _, outs) -> eng_bind_node_outs(e1 with { builder = b2 }, t.old_outs, outs),
+      }
+    },
+    #thetaUnrollFin(st) -> eng_finish_theta_unroll(eng, st),
+    #elseFin(ef) -> {
+      (b1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
+      e1 = eng with { budget = b1 };
+      match builder_emit_else_handle(
+        e1.builder,
+        ef.dst_region,
+        ef.new_body,
+        ef.new_arms,
+        ef.new_default,
+        ef.new_fwd,
+        ef.out_facts,
+        ef.span,
+      ) {
+        #err(ze) -> eng_latch_zir(e1, ze),
+        (b2, _, outs) -> eng_bind_node_outs(e1 with { builder = b2 }, ef.old_outs, outs),
+      }
+    },
+    #parBoolFin(p) -> eng_finish_par_bool(eng, p),
+    #parForkFin(p) -> eng_finish_par_fork(eng, p),
+    #dagScheduleFin(d) -> eng_finish_dag_schedule(eng, d),
+    #finishRegionOuts(dst_region, old_outs, sp) -> {
+      (e1, mapped) = eng_materialize_vals(eng, old_outs, dst_region, sp);
+      match builder_set_region_results(e1.builder, dst_region, mapped) {
+        #err(ze) -> eng_latch_zir(e1, ze),
+        b2 -> e1 with { builder = b2 },
+      }
+    },
+  }
+}
+
+/// Evaluates a `Gamma` node: static splicing, static hint guard check, Jones's Trick, or residual `Gamma`.
+local step_gamma(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  nid: NodeId,
+  branches: IdSpan,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> MixEngine {
+  br_ids: [int] = match zir_region_pool_slice(eng.src, branches) { #none -> [], #some(xs) -> xs };
+  old_pred = if old_ins.len > 0 then (old_ins[0] else #outOfBounds -> -1) else -1;
+  old_fwd = if old_ins.len > 1 then old_ins.slice(1, old_ins.len) else [];
+  isolated = eng_is_node_security_isolated(eng, nid, old_ins);
+  taken_idx = if !isolated {
+    match eng_get_const(eng, old_pred) { #none -> -1, sel -> static_gamma_branch_index(sel, br_ids.len) }
+  } else { -1 };
+  if taken_idx >= 0 {
+    e1 = if eng.hint_guard_set.contains(nid) {
+      eng with { stats = eng.stats with { resolved_hint_guards = eng.stats.resolved_hint_guards + 1 } }
+    } else { eng };
+    eng_splice_gamma_arm(e1, rw, br_ids, taken_idx, old_fwd, old_outs, span)
+  } else if eng.hint_guard_set.contains(nid) {
+    eng_latch_err(eng, #unresolvedHintGuard(nid, rw.func_id))
+  } else if !isolated && !eng.budget.limit_hit && eng.config.enable_jones_trick {
+    match bta_summary_trick_for_consumer(eng.bta, nid) {
+      #none -> eng_emit_residual_gamma(eng, rw, br_ids, old_pred, old_fwd, old_outs, out_facts, span),
+      trick -> match eng_get_const(eng, trick.value) {
+        #none -> {
+          (e1, started) = eng_start_gamma_trick(eng, rw, branches, old_ins, old_outs, out_facts, span, trick);
+          if started { e1 } else {
+            eng_emit_residual_gamma(e1, rw, br_ids, old_pred, old_fwd, old_outs, out_facts, span)
+          }
+        },
+        _ -> eng_emit_residual_gamma(eng, rw, br_ids, old_pred, old_fwd, old_outs, out_facts, span),
+      },
+    }
+  } else { eng_emit_residual_gamma(eng, rw, br_ids, old_pred, old_fwd, old_outs, out_facts, span) }
+}
+
+/// Splices the statically taken `Gamma` arm directly into `rw.dst_region` and marks dead arms `#prunedTag`.
+eng_splice_gamma_arm(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  br_ids: [RegionId],
+  taken_idx: int,
+  old_fwd: [ValueId],
+  old_outs: [ValueId],
+  span: Span,
+) -> MixEngine {
+  taken_rid = br_ids[taken_idx] else #outOfBounds -> 0;
+  pruned = loop i {
+    initial .st = eng0.side_table;
+    initial .cnt = eng0.stats.pruned_branches;
+    while i < br_ids.len;
+    if i != taken_idx {
+      cnt' = cnt + 1;
+      st' = mark_dead_region_subtree_pruned(eng0.src, br_ids[i] else #outOfBounds -> -1, st);
+    };
+  };
+  e1 = eng0 with { side_table = pruned.st, stats = eng0.stats with { pruned_branches = pruned.cnt } };
+  def_reg: Region = Region(kind: #gammaBranch, params: [], nodes: [], results: []);
+  taken_params: [int] = if taken_rid >= 0 && taken_rid < e1.src.regions.len {
+    (e1.src.regions[taken_rid] else #outOfBounds -> def_reg).params
+  } else { [] };
+  bound = loop idx {
+    initial .e = e1;
+    initial .sp: [int] = [];
+    while idx < old_fwd.len;
+    of = old_fwd[idx] else #outOfBounds -> -1;
+    c: ConstVal | #none = if !eng_is_security_isolated(e, of) then eng_get_const(e, of) else #none;
+    (e2, v) = match c { #none -> eng_materialize_val(e, of, rw.dst_region, span), _ -> (e, -1) };
+    sp' = sp.push(v);
+    e' = if idx < taken_params.len {
+      eng_bind_entry(e2, taken_params[idx] else #outOfBounds -> -1, v, c)
+    } else { e2 };
+  };
+  nodes = eng_topo_nodes(bound.e, taken_rid);
+  spliced_work = MixRegionWork(
+    src_region: taken_rid,
+    dst_region: rw.dst_region,
+    func_id: rw.func_id,
+    nodes:,
+    cursor: 0,
+    spliced: true,
+    spliced_params: bound.sp,
+    splice_outputs: old_outs,
+    is_fn_root: false,
+    param_remap: #none,
+    return_span: #none,
+    pure_cse: Map(),
+  );
+  bound.e with { stack = bound.e.stack.push(#regionItem(rw)).push(#regionItem(spliced_work)) }
+}
+
+/// Emits a residual multi-branch `Gamma` node when predicate is dynamic.
+eng_emit_residual_gamma(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  br_ids: [RegionId],
+  old_pred: ValueId,
+  old_fwd: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> MixEngine {
+  (e1, new_pred) = eng_materialize_val(eng0, old_pred, rw.dst_region, span);
+  (e2, new_fwd) = eng_materialize_vals(e1, old_fwd, rw.dst_region, span);
+  (e3, new_branches, frames) = eng_map_branch_work(e2, #gammaBranch, br_ids, old_fwd, rw.func_id);
+  fin = GammaFinish(
+    dst_region: rw.dst_region,
+    new_pred:,
+    new_fwd:,
+    new_branches:,
+    old_outs:,
+    out_facts:,
+    span:,
+  );
+  e4 = e3 with { stack = e3.stack.push(#regionItem(rw)).push(#finishItem(#gammaFin(fin))) };
+  eng_push_frames_rev(e4, frames)
+}
+
+/// Enters a `#lambda` closure body pushing `LambdaFinish`.
+local step_lambda(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  body: RegionId,
+  param_count: int,
+  result_count: int,
+  old_caps: [ValueId],
+  old_out: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+) -> MixEngine {
+  (e1, new_caps) = eng_materialize_vals(eng0, old_caps, rw.dst_region, span);
+  (e2, new_body) = eng_create_mapped_region(e1, #lambda, body, [], false);
+  fin = LambdaFinish(
+    dst_region: rw.dst_region,
+    new_body:,
+    param_count:,
+    result_count:,
+    new_caps:,
+    old_out:,
+    out_fact:,
+    span:,
+  );
+  nodes = eng_topo_nodes(e2, body);
+  e2 with {
+    stack = e2.stack
+      .push(#regionItem(rw))
+      .push(#finishItem(#lambdaFin(fin)))
+      .push(#regionItem(mix_region_work_normal(body, new_body, rw.func_id, nodes))),
+  }
+}
+
+/// Enters an `#elseHandle` node pushing body, handler arms, optional default arm, and `ElseFinish`.
+local step_else_handle(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  body: RegionId,
+  arms: IdSpan,
+  def_arm: OptRegionId,
+  old_fwd: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> MixEngine {
+  (e1, new_fwd) = eng_materialize_vals(eng0, old_fwd, rw.dst_region, span);
+  old_arms: [ElseArm] = match zir_else_arms(e1.src, arms) { #none -> [], #some(xs) -> xs };
+  (e2, new_body) = eng_create_mapped_region(e1, #elseBody, body, old_fwd, true);
+  arm_st = loop i {
+    initial .e = e2;
+    initial .narms: [ElseArm] = [];
+    initial .cframes: [(RegionId, RegionId)] = [(body, new_body)];
+    while i < old_arms.len;
+    arm = old_arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+    (ea, new_hr) = eng_create_mapped_region(e, #elseHandler, arm.handler, [], false);
+    e' = ea;
+    narms' = narms.push(ElseArm(atom: arm.atom, handler: new_hr));
+    cframes' = cframes.push((arm.handler, new_hr));
+  };
+  (e3, new_default, cframes) = match def_arm {
+    #none -> (arm_st.e, #none, arm_st.cframes),
+    #some(d) -> {
+      (ea, nd) = eng_create_mapped_region(arm_st.e, #elseHandler, d, [], false);
+      (ea, #some(nd), arm_st.cframes.push((d, nd)))
+    },
+  };
+  fin = ElseFinish(
+    dst_region: rw.dst_region,
+    new_body:,
+    new_arms: arm_st.narms,
+    new_default:,
+    new_fwd:,
+    old_outs:,
+    out_facts:,
+    span:,
+  );
+  stk1 = e3.stack.push(#regionItem(rw)).push(#finishItem(#elseFin(fin)));
+  stk2 = loop i {
+    initial .s = stk1;
+    while i < cframes.len;
+    (src_r, dst_r) = cframes[cframes.len - 1 - i] else #outOfBounds -> (0, 0);
+    nodes = eng_topo_nodes(e3, src_r);
+    s' = s.push(#regionItem(mix_region_work_normal(src_r, dst_r, rw.func_id, nodes)));
+  }.s;
+  e3 with { stack = stk2 }
+}

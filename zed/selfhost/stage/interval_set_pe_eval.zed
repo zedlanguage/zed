@@ -1,0 +1,331 @@
+//! Static interval-set evaluation rules (`RangeMake`, `ArrayMake`, `SetMake`, set algebra, membership,
+//! cardinality, and rewritten equality) for `interval_set_pe` (`stage/interval_set_pe_eval.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/interval_set_pe.rs (primitive static evaluation split for `<= 500` LOC).
+
+import ds.id.{set_bool};
+
+import stage.core_const.{const_to_edge_fact};
+
+import stage.interval_set_pe_rewrite.{IntervalSetRewrite};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.interval_set.{
+  TestIntervalSetSpec,
+  decode_test_interval_set_value,
+  is_interval_set_make_value,
+  test_interval_set_eval_i64,
+  test_interval_set_new,
+  test_interval_set_total_len,
+};
+
+import zir.interval_set_ops.{
+  ZirInterval,
+  normalize_zir_intervals,
+  zir_interval_from_half_open,
+  zir_interval_new,
+  zir_interval_singleton,
+  zir_intervals_diff,
+  zir_intervals_intersect,
+  zir_intervals_union,
+};
+
+import zir.ir.{ValueDef, ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Static compile-time value tracked for interval-set folding.
+type StaticVal = #sUnit
+  | #sInt(int)
+  | #sRange(ZirInterval | #none)
+  | #sArray([StaticVal])
+  | #sIntervalSet([ZirInterval]);
+
+/// Mutable interval-set partial-evaluation state.
+struct FoldState {
+  fn_sets: Map(int, [ZirInterval]),
+  vals: Map(int, StaticVal),
+  tests: Map(int, (TestIntervalSetSpec, ValueId)),
+  rewrites: Map(int, IntervalSetRewrite),
+  eliminable: [bool],
+}
+
+/// Records a constant rewrite for [nid].
+st_rewrite_const(st: FoldState, nid: NodeId, cv: ConstVal) -> FoldState = st with {
+  rewrites = st.rewrites.set(nid, #constRewrite(cv, const_to_edge_fact(cv))),
+};
+
+/// Handles `RangeMake`, `ArrayMake`, `SetMake`, set algebra, membership, `Not`, `Len`, and `Eq`.
+eval_prim_interval(
+  m: ZirModule,
+  st: FoldState,
+  nid: NodeId,
+  op: PrimOp,
+  ins: [ValueId],
+  out0: ValueId,
+) -> FoldState {
+  match op {
+    #rangeMake(inc) -> if ins.len == 2 then eval_range_make(st, nid, inc, ins, out0) else st,
+    #arrayMake -> eval_array_make(st, nid, ins, out0),
+    #setMake -> if ins.len >= 2 && is_interval_set_make_value(m, ins[0] else #outOfBounds -> -1) {
+      eval_interval_set_make(st, nid, ins, out0)
+    } else { st },
+    #setUnion -> if ins.len == 2 then eval_interval_set_algebra(st, nid, op, ins, out0) else st,
+    #setInter -> if ins.len == 2 then eval_interval_set_algebra(st, nid, op, ins, out0) else st,
+    #setDiff -> if ins.len == 2 then eval_interval_set_algebra(st, nid, op, ins, out0) else st,
+    #setContains -> if ins.len == 2 then eval_interval_set_contains(m, st, nid, ins, out0, false) else st,
+    #rangeContains -> if ins.len == 2 then eval_range_contains(m, st, nid, ins, out0) else st,
+    #not -> if ins.len == 1 {
+      match st.tests.get(ins[0] else #outOfBounds -> -1) {
+        #notFound -> st,
+        (spec, scrut) -> {
+          nspec = spec with { negated = !spec.negated };
+          st with {
+            tests = st.tests.set(out0, (nspec, scrut)),
+            rewrites = st.rewrites.set(nid, #testRewrite(nspec, scrut)),
+          }
+        },
+      }
+    } else { st },
+    #setLen -> if ins.len == 1 {
+      eval_interval_set_size(st, nid, op, ins[0] else #outOfBounds -> -1, out0)
+    } else { st },
+    #rangeLen -> if ins.len == 1 {
+      eval_interval_set_size(st, nid, op, ins[0] else #outOfBounds -> -1, out0)
+    } else { st },
+    #eq -> if ins.len == 2 then eval_interval_set_eq(m, st, nid, ins) else st,
+    _ -> st,
+  }
+}
+
+/// Folds `#rangeMake(inc)` over constant integer endpoints.
+local eval_range_make(st: FoldState, nid: NodeId, inc: bool, ins: [ValueId], out0: ValueId) -> FoldState {
+  a = st.vals.get(ins[0] else #outOfBounds -> -1);
+  b = st.vals.get(ins[1] else #outOfBounds -> -1);
+  match (a, b) {
+    (#sInt(lo), #sInt(hi)) -> {
+      iv = if inc then zir_interval_new(lo, hi) else zir_interval_from_half_open(lo, hi);
+      st with { vals = st.vals.set(out0, #sRange(iv)), eliminable = set_bool(st.eliminable, nid, true) }
+    },
+    _ -> st,
+  }
+}
+
+/// Folds `#arrayMake` when all elements are known static values.
+local eval_array_make(st: FoldState, nid: NodeId, ins: [ValueId], out0: ValueId) -> FoldState {
+  res = loop i {
+    initial .items: [StaticVal] = [];
+    initial .ok = true;
+    while i < ins.len && ok;
+    match st.vals.get(ins[i] else #outOfBounds -> -1) {
+      #notFound -> {
+        ok' = false;
+      },
+      sv -> {
+        items' = items.push(sv);
+      },
+    };
+  };
+  if res.ok {
+    st with { vals = st.vals.set(out0, #sArray(res.items)), eliminable = set_bool(st.eliminable, nid, true) }
+  } else { st }
+}
+
+/// Folds `IntervalSet(...)` construction into normalized canonical intervals.
+local eval_interval_set_make(st: FoldState, nid: NodeId, ins: [ValueId], out0: ValueId) -> FoldState {
+  res = loop i {
+    initial .ivs: [ZirInterval] = [];
+    initial .ok = true;
+    while i + 1 < ins.len && ok;
+    match st.vals.get(ins[i + 1] else #outOfBounds -> -1) {
+      #notFound -> {
+        ok' = false;
+      },
+      sv -> {
+        ivs' = collect_static_intervals(sv, ivs);
+      },
+    };
+  };
+  if res.ok {
+    st with {
+      vals = st.vals.set(out0, #sIntervalSet(normalize_zir_intervals(res.ivs))),
+      eliminable = set_bool(st.eliminable, nid, true),
+    }
+  } else { st }
+}
+
+/// Folds `.union`, `.intersect`, and `.diff` over compile-time `IntervalSet` / `Range` values.
+local eval_interval_set_algebra(
+  st: FoldState,
+  nid: NodeId,
+  op: PrimOp,
+  ins: [ValueId],
+  out0: ValueId,
+) -> FoldState {
+  a_opt = st.vals.get(ins[0] else #outOfBounds -> -1);
+  b_opt = st.vals.get(ins[1] else #outOfBounds -> -1);
+  is_ir = (v: StaticVal) -> match v { #sIntervalSet(_) -> true, #sRange(_) -> true, _ -> false };
+  match a_opt {
+    #notFound -> st,
+    a_sv -> match b_opt {
+      #notFound -> st,
+      b_sv -> if !is_ir(a_sv) && !is_ir(b_sv) { st } else {
+        a = normalize_zir_intervals(collect_static_intervals(a_sv, []));
+        b = normalize_zir_intervals(collect_static_intervals(b_sv, []));
+        res = match op {
+          #setUnion -> zir_intervals_union(a, b),
+          #setInter -> zir_intervals_intersect(a, b),
+          _ -> zir_intervals_diff(a, b),
+        };
+        st with {
+          vals = st.vals.set(out0, #sIntervalSet(res)),
+          eliminable = set_bool(st.eliminable, nid, true),
+        }
+      },
+    },
+  }
+}
+
+/// Rewrites `s.contains(x)` to constant `bool` (when `x` is static) or `TestIntervalSet` (when `x: int`).
+local eval_interval_set_contains(
+  m: ZirModule,
+  st: FoldState,
+  nid: NodeId,
+  ins: [ValueId],
+  out0: ValueId,
+  constant_time: bool,
+) -> FoldState {
+  match st.vals.get(ins[0] else #outOfBounds -> -1) {
+    #sIntervalSet(ivs) -> {
+      spec = TestIntervalSetSpec(intervals: ivs, negated: false, constant_time:);
+      scrut = ins[1] else #outOfBounds -> -1;
+      match st.vals.get(scrut) {
+        #sInt(x) -> st_rewrite_const(
+          st with { tests = st.tests.remove(out0) },
+          nid,
+          #bool(test_interval_set_eval_i64(spec, x)),
+        ),
+        _ -> {
+          is_int = match zir_edge_fact(m, scrut) {
+            #some(f) -> match f.ty { #int -> true, _ -> false },
+            #none -> false,
+          };
+          if is_int {
+            st with {
+              tests = st.tests.set(out0, (spec, scrut)),
+              rewrites = st.rewrites.set(nid, #testRewrite(spec, scrut)),
+              eliminable = set_bool(st.eliminable, nid, true),
+            }
+          } else { st }
+        },
+      }
+    },
+    _ -> st,
+  }
+}
+
+/// Handles `#rangeContains` against an already-encoded `TestIntervalSetSpec` or compile-time `IntervalSet`.
+local eval_range_contains(
+  m: ZirModule,
+  st: FoldState,
+  nid: NodeId,
+  ins: [ValueId],
+  out0: ValueId,
+) -> FoldState {
+  match decode_test_interval_set_value(m, ins[0] else #outOfBounds -> -1) {
+    #none -> eval_interval_set_contains(m, st, nid, ins, out0, true),
+    spec -> {
+      scrut = ins[1] else #outOfBounds -> -1;
+      match st.vals.get(scrut) {
+        #sInt(x) -> st_rewrite_const(
+          st with { tests = st.tests.remove(out0) },
+          nid,
+          #bool(test_interval_set_eval_i64(spec, x)),
+        ),
+        _ -> st with { tests = st.tests.set(out0, (spec, scrut)) },
+      }
+    },
+  }
+}
+
+/// Folds `#setLen` (total integer cardinality) and `#rangeLen` (interval count) on a static `IntervalSet`.
+local eval_interval_set_size(
+  st: FoldState,
+  nid: NodeId,
+  op: PrimOp,
+  arg: ValueId,
+  out0: ValueId,
+) -> FoldState {
+  match st.vals.get(arg) {
+    #sIntervalSet(ivs) -> {
+      n = match op {
+        #setLen -> test_interval_set_total_len(test_interval_set_new(ivs, false)),
+        _ -> ivs.len,
+      };
+      st1 = if int_fits_i64(n) then st with { vals = st.vals.set(out0, #sInt(n)) } else st;
+      st_rewrite_const(st1 with { eliminable = set_bool(st1.eliminable, nid, true) }, nid, #int(n))
+    },
+    _ -> st,
+  }
+}
+
+/// Folds `a == b` when both are static ints and at least one came from a rewritten interval-set query.
+local eval_interval_set_eq(m: ZirModule, st: FoldState, nid: NodeId, ins: [ValueId]) -> FoldState {
+  v0 = ins[0] else #outOfBounds -> -1;
+  v1 = ins[1] else #outOfBounds -> -1;
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  match (st.vals.get(v0), st.vals.get(v1)) {
+    (#sInt(a), #sInt(b)) -> {
+      from_rw = (v: ValueId) -> if v >= 0 && v < m.values.len {
+        match (m.values[v] else #outOfBounds -> def_v).origin {
+          #nodeOutput(node, _) -> st.rewrites.contains(node),
+          #regionParam(_, _) -> false,
+        }
+      } else { false };
+      if from_rw(v0) || from_rw(v1) then st_rewrite_const(st, nid, #bool(a == b)) else st
+    },
+    _ -> st,
+  }
+}
+
+/// Iteratively flattens nested [StaticVal] containers into `[ZirInterval]`.
+local collect_static_intervals(sv0: StaticVal, out0: [ZirInterval]) -> [ZirInterval] {
+  loop {
+    initial stk: [StaticVal] = [sv0];
+    initial .out = out0;
+    while stk.len > 0;
+    cur = stk[stk.len - 1] else #outOfBounds -> #sUnit;
+    rest = stk.slice(0, stk.len - 1);
+    match cur {
+      #sUnit -> {
+        stk' = rest;
+      },
+      #sInt(x) -> {
+        out' = out.push(zir_interval_singleton(x));
+        stk' = rest;
+      },
+      #sRange(opt) -> {
+        out' = match opt { #none -> out, iv -> out.push(iv) };
+        stk' = rest;
+      },
+      #sIntervalSet(ivs) -> {
+        out' = loop i {
+          initial .o = out;
+          while i < ivs.len;
+          o' = o.push(ivs[i] else #outOfBounds -> zir_interval_singleton(0));
+        }.o;
+        stk' = rest;
+      },
+      #sArray(items) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < items.len;
+          s' = s.push(items[i] else #outOfBounds -> #sUnit);
+        }.s;
+      },
+    };
+  }.out
+}

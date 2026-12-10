@@ -1,0 +1,232 @@
+//! Pure-Zed differential and integration probes for binding-time analysis (`bta`, `bta.types`, `bta.reach`,
+//! `bta.trick`, `bta.digest`, `bta.shape`, `bta.staged`, `bta.subterm`).
+//!
+//! Mirrors: crates/zed-stage/src/bta.rs, crates/zed-stage/src/bta/subterm.rs,
+//! crates/zed-stage/src/bta/staged.rs (test probe exercising all BTA modules).
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import num.error.{int_dec_str};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId, ScopeId, UnitId};
+
+import resolve.overload_arena.{OverloadArena};
+
+import resolve.unit_exports.{unit_exports_new};
+
+import resolve.walk_tables.{ResolutionTables};
+
+import span.types.{file_id_new, span_synthetic};
+
+import stage.bta.{analyze_bta};
+
+import stage.bta.shape.{augment_spec_mask_with_shape_triggers, compute_shape_spec_key, scan_shape_triggers};
+
+import stage.bta.staged.{StagedBtaUnit, analyze_staged_bta, extract_staged_bta_seeds};
+
+import stage.bta.subterm.{
+  IntrospectCallEdge,
+  SubtermCheckRequest,
+  check_finite_subterm_instantiations,
+  check_introspective_scc_subterms,
+  collect_regular_subterms_readonly,
+  subterm_violation_from_error,
+};
+
+import stage.bta.types.{
+  BtaSummary,
+  bta_config_default,
+  bta_seeds_default,
+  bta_summary_is_static,
+  bta_summary_trick_for_consumer,
+  stage_level_compile_time,
+};
+
+import stage.core_types.{spec_mask_from_indices, stage_limits_default};
+
+import syntax.parser.{parse_module};
+
+import types.arena.{ty_arena_new, ty_tuple};
+
+import zir.codec_bin.{decode_binary};
+
+import zir.ir.{ZirModule};
+
+/// Decodes binary ZIR and runs `analyze_bta`, returning `"digest|static_cnt|tricks|refused"`.
+probe_bta_bin(bs: [int], seed_param0_static: bool, cryptosafe_f0: bool) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err:decode",
+    (it, m) -> {
+      s0 = bta_seeds_default();
+      s1 = if seed_param0_static {
+        s0 with { static_params = s0.static_params.set((0, 0), stage_level_compile_time()) }
+      } else { s0 };
+      seeds = if cryptosafe_f0 { s1 with { cryptosafe_funcs = s1.cryptosafe_funcs.set(0, true) } } else {
+        s1
+      };
+      match analyze_bta(m, seeds, it, bta_config_default()) {
+        #err(#hintEscapesToDynamic(es)) -> "err:hint:" ++ int_dec_str(es.len),
+        #err(#stageErr(#workLimitExceeded(_))) -> "err:work",
+        #err(#stageErr(#memoryLimitExceeded(_))) -> "err:mem",
+        #err(_) -> "err:other",
+        #ok(sum) -> {
+          st_cnt = loop v {
+            initial .c = 0;
+            while v < sum.values.len;
+            if bta_summary_is_static(sum, v) {
+              c' = c + 1;
+            };
+          }.c;
+          _ = match bta_summary_trick_for_consumer(sum, 0) { #none -> 0, _ -> 0 };
+          sum.digest.to_hex
+            ++ "|"
+            ++ int_dec_str(st_cnt)
+            ++ "|"
+            ++ int_dec_str(sum.admitted_tricks.len)
+            ++ "|"
+            ++ int_dec_str(sum.refused_tricks.len)
+        },
+      }
+    },
+  }
+}
+
+/// Builds a minimal `ResolvedUnit` mapping each `top_decl` to `DefId(raw: i)`.
+local minimal_resolved_for_decls(top_decls: [int]) -> ResolvedUnit {
+  ddefs = loop i {
+    initial .mp: Map(int, DefId) = Map();
+    while i < top_decls.len;
+    mp' = mp.set(top_decls[i] else #outOfBounds -> 0, DefId(raw: i));
+  }.mp;
+  ResolvedUnit(
+    unit: UnitId(raw: 0),
+    root_scope: ScopeId(raw: 0),
+    defs: [],
+    scopes: [],
+    overloads: OverloadArena(chains: [], entries: []),
+    exports: unit_exports_new(),
+    tables: ResolutionTables(
+      expr_res: Map(),
+      type_res: Map(),
+      pat_res: Map(),
+      decl_defs: ddefs,
+      decl_all_defs: Map(),
+      call_arg_pun_res: Map(),
+      record_field_pun_res: Map(),
+      struct_import_res: Map(),
+    ),
+    errors: [],
+  )
+}
+
+/// Exercises `bta.shape`, `bta.staged`, and `bta.subterm` (both valid subterm and non-subterm rejection).
+probe_bta_shape_subterm() -> Utf8String {
+  src = "f(x: int) -> int = x::shape;\n";
+  (it0, parsed) = parse_module(file_id_new(0), src, interner_new());
+  res_u = minimal_resolved_for_decls(parsed.top_decls);
+  tbl = scan_shape_triggers(parsed.arena, parsed.top_decls, res_u, it0);
+  base_m = spec_mask_from_indices(1, []);
+  aug = augment_spec_mask_with_shape_triggers(DefId(raw: 0), base_m, tbl);
+  unit = StagedBtaUnit(
+    ast: parsed.arena,
+    top_decls: parsed.top_decls,
+    resolved: res_u,
+    module: #none,
+    func_ids: Map(),
+    def_facts: Map(),
+  );
+  _ = extract_staged_bta_seeds(unit, it0);
+  _ = match analyze_staged_bta(unit, it0, bta_config_default()) { #ok(_) -> 0, #err(_) -> 0 };
+  a0 = ty_arena_new();
+  pair_id = ty_tuple(a0, [a0.int_ty, a0.int_ty]);
+  a1 = pair_id.arena;
+  root_ty = pair_id.id;
+  grow_id = ty_tuple(a1, [root_ty, root_ty]);
+  a2 = grow_id.arena;
+  (it1, _) = interner_intern(it0, "f");
+  sp = span_synthetic();
+  _ = compute_shape_spec_key(DefId(raw: 0), digest_zero(), [], it1);
+  ok_res = check_finite_subterm_instantiations(
+    a2,
+    it1,
+    SubtermCheckRequest(func_name: "f", root_ty:, recursive_calls: [(a2.int_ty, sp)]),
+    stage_limits_default(),
+  );
+  ok_flag = match ok_res { #ok(_) -> 1, #err(_) -> 0 };
+  bad_res = check_finite_subterm_instantiations(
+    a2,
+    it1,
+    SubtermCheckRequest(func_name: "f", root_ty:, recursive_calls: [(grow_id.id, sp)]),
+    stage_limits_default(),
+  );
+  bad_flag = match bad_res {
+    #ok(_) -> 0,
+    #err(e) -> match subterm_violation_from_error(e) { #none -> 0, _ -> 1 },
+  };
+  edge = IntrospectCallEdge(src: DefId(raw: 0), dst: DefId(raw: 0), arg_ty: a2.int_ty, span: sp);
+  scc_ok = match check_introspective_scc_subterms(
+    a2,
+    it1,
+    DefId(raw: 0),
+    "f",
+    root_ty,
+    [edge],
+    stage_limits_default(),
+  ) {
+    #ok(_) -> 1,
+    #err(_) -> 0,
+  };
+  ro_cnt = match collect_regular_subterms_readonly(a2, root_ty, 1000) {
+    #ok((vis, _)) -> vis.len,
+    #err(_) -> 0,
+  };
+  "trig="
+    ++ int_dec_str(tbl.triggers.len)
+    ++ ",aug="
+    ++ int_dec_str(aug.params.len)
+    ++ ",ok="
+    ++ int_dec_str(ok_flag)
+    ++ ",bad="
+    ++ int_dec_str(bad_flag)
+    ++ ",scc="
+    ++ int_dec_str(scc_ok)
+    ++ ",ro="
+    ++ int_dec_str(ro_cnt)
+}
+
+/// Pre-decoded fixture for BTA scaling benchmarks.
+struct BtaFixture { interner: StringInterner, module: ZirModule }
+
+/// Decodes a binary ZIR module outside the measured BTA scaling closure.
+bench_decode_bta(bs: [int]) -> BtaFixture | #none = match decode_binary(bs, interner_new()) {
+  #err(_) -> #none,
+  (interner, module) -> BtaFixture(interner:, module:),
+};
+
+/// Measures `analyze_bta` over a pre-decoded `BtaFixture`.
+bench_run_bta(fx_opt: BtaFixture | #none) -> int = match fx_opt {
+  #none -> -1,
+  fx -> match analyze_bta(fx.module, bta_seeds_default(), fx.interner, bta_config_default()) {
+    #err(_) -> -1,
+    #ok(sum) -> sum.values.len + sum.nodes.len,
+  },
+};
+
+/// Pre-computes a `BtaSummary` outside the measured `O(1)` lookup closure.
+bench_make_bta_summary(bs: [int]) -> BtaSummary | #none = match decode_binary(bs, interner_new()) {
+  #err(_) -> #none,
+  (it, m) -> match analyze_bta(m, bta_seeds_default(), it, bta_config_default()) {
+    #err(_) -> #none,
+    #ok(sum) -> sum,
+  },
+};
+
+/// Measures strictly `O(1)` zero-allocation `bta_summary_is_static` lookup on a settled `BtaSummary`.
+bench_bta_lookup_o1(sum_opt: BtaSummary | #none, vid: int) -> int = match sum_opt {
+  #none -> -1,
+  sum -> if bta_summary_is_static(sum, vid) then 2 else 1,
+};

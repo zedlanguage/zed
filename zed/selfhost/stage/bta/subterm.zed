@@ -1,0 +1,369 @@
+//! Strictly iterative Finite Subterm Instantiation Checker enforcing Rule 3 of `design/04-06 §8.3` for
+//! monomorphic introspective generics (`zed/selfhost/stage/bta/subterm.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/subterm.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import stage.bta.types.{BtaError, NonSubtermErrorInfo};
+
+import stage.core_arr.{sat_add_u64};
+
+import stage.core_types.{StageLimits};
+
+import types.arena_node.{TypeArena, TypeId, TypeNode, arena_get, arena_unfolded_mu};
+
+import types.mu.unfold.{unfold_head};
+
+import types.print.{format_type};
+
+/// Diagnostic code emitted for growing recursive introspective generic instantiations.
+e_introspect_non_subterm_rec() -> Utf8String = "E_INTROSPECT_NON_SUBTERM_REC";
+
+/// Request to verify Rule 3 of `design/04-06 §8.3` for one introspective generic instantiation.
+struct SubtermCheckRequest { func_name: Utf8String, root_ty: TypeId, recursive_calls: [(TypeId, Span)] }
+
+/// Record of one rejected growing recursive instantiation with diagnostic witness.
+struct SubtermViolation { root_ty: TypeId, offending_ty: TypeId, call_span: Span, diag: DiagDoc }
+
+/// Outcome of a successful Finite Subterm Instantiation check.
+struct SubtermCheckReport { root_ty: TypeId, regular_subterm_count: int, checked_calls: int, work_used: int }
+
+/// Strictly iterative $O(|\text{subterms}|)$ collection of every `TypeId` reachable in the regular unfolding
+/// of [root_ty], unfolding `#mu` lazily into [arena0] and enforcing [work_limit].
+collect_regular_subterms_iterative(arena0: TypeArena, root_ty: TypeId, work_limit: int) -> #ok(
+  (TypeArena, Set(int), int),
+)
+  | #err(BtaError) {
+  res = loop {
+    initial .arena = arena0;
+    initial .visited: Set(int) = Set();
+    initial worklist: [TypeId] = [root_ty];
+    initial .work = 0;
+    initial .exceeded = false;
+    while worklist.len > 0 && !exceeded;
+    cur = worklist[worklist.len - 1] else #outOfBounds -> TypeId(raw: -1);
+    rest = worklist.slice(0, worklist.len - 1);
+    if visited.contains(cur.raw) {
+      worklist' = rest;
+    } else {
+      visited' = visited.insert(cur.raw);
+      next_w = sat_add_u64(work, 1);
+      if next_w > work_limit {
+        exceeded' = true;
+      } else {
+        work' = next_w;
+        match arena_get(arena, cur) {
+          #none -> {
+            worklist' = rest;
+          },
+          #mu(_, body) -> match arena_unfolded_mu(arena, cur) {
+            #none -> match unfold_head(arena, cur.raw) {
+              #refusal(_) -> {
+                worklist' = rest.push(body);
+              },
+              unfolded -> {
+                arena' = unfolded.arena;
+                worklist' = rest.push(TypeId(raw: unfolded.id));
+              },
+            },
+            cached -> {
+              worklist' = rest.push(cached);
+            },
+          },
+          node -> {
+            worklist' = push_type_children(node, rest);
+          },
+        };
+      };
+    };
+  };
+  if res.exceeded { #err(#stageErr(#workLimitExceeded(work_limit))) } else {
+    #ok((res.arena, res.visited, res.work))
+  }
+}
+
+/// Read-only iterative $O(|\text{subterms}|)$ regular-subterm collector over an immutable `TypeArena`.
+collect_regular_subterms_readonly(arena: TypeArena, root_ty: TypeId, work_limit: int) -> #ok((Set(int), int))
+  | #err(BtaError) {
+  res = loop {
+    initial .visited: Set(int) = Set();
+    initial worklist: [TypeId] = [root_ty];
+    initial .work = 0;
+    initial .exceeded = false;
+    while worklist.len > 0 && !exceeded;
+    cur = worklist[worklist.len - 1] else #outOfBounds -> TypeId(raw: -1);
+    rest = worklist.slice(0, worklist.len - 1);
+    if visited.contains(cur.raw) {
+      worklist' = rest;
+    } else {
+      visited' = visited.insert(cur.raw);
+      next_w = sat_add_u64(work, 1);
+      if next_w > work_limit {
+        exceeded' = true;
+      } else {
+        work' = next_w;
+        match arena_get(arena, cur) {
+          #none -> {
+            worklist' = rest;
+          },
+          #mu(_, body) -> match arena_unfolded_mu(arena, cur) {
+            #none -> {
+              worklist' = rest.push(body);
+            },
+            cached -> {
+              worklist' = rest.push(cached);
+            },
+          },
+          node -> {
+            worklist' = push_type_children(node, rest);
+          },
+        };
+      };
+    };
+  };
+  if res.exceeded { #err(#stageErr(#workLimitExceeded(work_limit))) } else { #ok((res.visited, res.work)) }
+}
+
+/// Pushes direct child `TypeId`s of [node] onto [out].
+local push_type_children(node: TypeNode, out: [TypeId]) -> [TypeId] {
+  push_list = (xs: [TypeId]) -> loop i {
+    initial .acc = out;
+    while i < xs.len;
+    acc' = acc.push(xs[i] else #outOfBounds -> TypeId(raw: 0));
+  }.acc;
+  match node {
+    #atomPayload(_, payload) -> out.push(payload),
+    #tuple(items) -> push_list(items),
+    #union(items) -> push_list(items),
+    #inter(items) -> push_list(items),
+    #record(rec) -> loop i {
+      initial .acc = out;
+      while i < rec.fields.len;
+      acc' = match rec.fields[i] { #outOfBounds -> acc, f -> acc.push(f.ty) };
+    }.acc,
+    #neg(inner) -> out.push(inner),
+    #array(elem, _) -> out.push(elem),
+    #set(inner) -> out.push(inner),
+    #range(elem, _) -> out.push(elem),
+    #diff(lhs, rhs) -> out.push(lhs).push(rhs),
+    #morphism(g, p, v, _) -> out.push(g).push(p).push(v),
+    #fnTy(params, ret) -> push_list(params).push(ret),
+    _ -> out,
+  }
+}
+
+/// Verifies Rule 3 of `design/04-06 §8.3`: every recursive introspective call in [req] must instantiate at
+/// `req.root_ty` or a regular subterm of `req.root_ty`.
+check_finite_subterm_instantiations(
+  arena0: TypeArena,
+  interner: StringInterner,
+  req: SubtermCheckRequest,
+  limits: StageLimits,
+) -> #ok((TypeArena, SubtermCheckReport)) | #err(BtaError) {
+  match collect_regular_subterms_iterative(arena0, req.root_ty, limits.work_limit) {
+    #err(e) -> #err(e),
+    #ok((arena, allowed, work0)) -> {
+      res = loop i {
+        initial .work = work0;
+        initial .err: BtaError | #none = #none;
+        while i < req.recursive_calls.len && match err { #none -> true, _ -> false };
+        (rec_ty, call_span) = req.recursive_calls[i] else #outOfBounds -> (TypeId(raw: 0), span_synthetic());
+        next_w = sat_add_u64(work, 1);
+        if next_w > limits.work_limit {
+          err' = #stageErr(#workLimitExceeded(limits.work_limit));
+        } else {
+          work' = next_w;
+          if !allowed.contains(rec_ty.raw) {
+            info = NonSubtermErrorInfo(
+              func_name: req.func_name,
+              root_ty: req.root_ty,
+              offending_ty: rec_ty,
+              root_display: format_type(arena, interner, req.root_ty.raw),
+              offending_display: format_type(arena, interner, rec_ty.raw),
+              call_span:,
+            );
+            err' = #nonSubtermRecursiveInstantiation(info);
+          };
+        };
+      };
+      match res.err {
+        #none -> #ok(
+          (
+            arena,
+            SubtermCheckReport(
+              root_ty: req.root_ty,
+              regular_subterm_count: allowed.len,
+              checked_calls: req.recursive_calls.len,
+              work_used: res.work,
+            ),
+          ),
+        ),
+        e -> #err(e),
+      }
+    },
+  }
+}
+
+/// Edge `(caller, callee, arg_ty, call_span)` in an introspective generic SCC.
+struct IntrospectCallEdge { src: DefId, dst: DefId, arg_ty: TypeId, span: Span }
+
+/// Checks outgoing introspective call edges from one SCC node against [allowed] regular subterms.
+local check_scc_node_edges(
+  arena: TypeArena,
+  interner: StringInterner,
+  entry_name: Utf8String,
+  entry_ty: TypeId,
+  allowed: Set(int),
+  outs: [IntrospectCallEdge],
+  stack0: [int],
+  checked0: int,
+  work0: int,
+  limits: StageLimits,
+) -> ([int], int, int, BtaError | #none) {
+  def_e = IntrospectCallEdge(
+    src: DefId(raw: 0),
+    dst: DefId(raw: 0),
+    arg_ty: TypeId(raw: 0),
+    span: span_synthetic(),
+  );
+  step = loop j {
+    initial .s2 = stack0;
+    initial .ch2 = checked0;
+    initial .w2 = work0;
+    initial .e2: BtaError | #none = #none;
+    while j < outs.len && match e2 { #none -> true, _ -> false };
+    edge = outs[j] else #outOfBounds -> def_e;
+    nw = sat_add_u64(w2, 1);
+    if nw > limits.work_limit {
+      e2' = #stageErr(#workLimitExceeded(limits.work_limit));
+    } else {
+      w2' = nw;
+      ch2' = ch2 + 1;
+      if !allowed.contains(edge.arg_ty.raw) {
+        info = NonSubtermErrorInfo(
+          func_name: entry_name,
+          root_ty: entry_ty,
+          offending_ty: edge.arg_ty,
+          root_display: format_type(arena, interner, entry_ty.raw),
+          offending_display: format_type(arena, interner, edge.arg_ty.raw),
+          call_span: edge.span,
+        );
+        e2' = #nonSubtermRecursiveInstantiation(info);
+      } else {
+        s2' = s2.push(edge.dst.raw);
+      };
+    };
+  };
+  (step.s2, step.ch2, step.w2, step.e2)
+}
+
+/// Verifies finite subterm instantiation across a mutually recursive cluster of introspective generics.
+check_introspective_scc_subterms(
+  arena0: TypeArena,
+  interner: StringInterner,
+  entry_def: DefId,
+  entry_name: Utf8String,
+  entry_ty: TypeId,
+  edges: [IntrospectCallEdge],
+  limits: StageLimits,
+) -> #ok((TypeArena, SubtermCheckReport)) | #err(BtaError) {
+  match collect_regular_subterms_iterative(arena0, entry_ty, limits.work_limit) {
+    #err(e) -> #err(e),
+    #ok((arena, allowed, work0)) -> {
+      def_e = IntrospectCallEdge(
+        src: DefId(raw: 0),
+        dst: DefId(raw: 0),
+        arg_ty: TypeId(raw: 0),
+        span: span_synthetic(),
+      );
+      adj = loop i {
+        initial .mp: Map(int, [IntrospectCallEdge]) = Map();
+        while i < edges.len;
+        e = edges[i] else #outOfBounds -> def_e;
+        empty_es: [IntrospectCallEdge] = [];
+        prev = mp.get(e.src.raw) else #notFound -> empty_es;
+        mp' = mp.set(e.src.raw, prev.push(e));
+      }.mp;
+      res = loop {
+        initial vis: Set(int) = Set();
+        initial stack: [int] = [entry_def.raw];
+        initial .checked = 0;
+        initial .work = work0;
+        initial .err: BtaError | #none = #none;
+        while stack.len > 0 && match err { #none -> true, _ -> false };
+        cur = stack[stack.len - 1] else #outOfBounds -> -1;
+        rest = stack.slice(0, stack.len - 1);
+        if vis.contains(cur) {
+          stack' = rest;
+        } else {
+          vis' = vis.insert(cur);
+          empty_es: [IntrospectCallEdge] = [];
+          outs = adj.get(cur) else #notFound -> empty_es;
+          (s2, ch2, w2, e2) = check_scc_node_edges(
+            arena,
+            interner,
+            entry_name,
+            entry_ty,
+            allowed,
+            outs,
+            rest,
+            checked,
+            work,
+            limits,
+          );
+          stack' = s2;
+          checked' = ch2;
+          work' = w2;
+          err' = e2;
+        };
+      };
+      match res.err {
+        #none -> #ok(
+          (
+            arena,
+            SubtermCheckReport(
+              root_ty: entry_ty,
+              regular_subterm_count: allowed.len,
+              checked_calls: res.checked,
+              work_used: res.work,
+            ),
+          ),
+        ),
+        e -> #err(e),
+      }
+    },
+  }
+}
+
+/// Converts `#nonSubtermRecursiveInstantiation` into a structured `DiagDoc` carrying
+/// `E_INTROSPECT_NON_SUBTERM_REC`.
+subterm_violation_from_error(err: BtaError) -> SubtermViolation | #none {
+  match err {
+    #nonSubtermRecursiveInstantiation(info) -> {
+      headline = "introspective generic `"
+        ++ info.func_name
+        ++ "` instantiated recursively at non-subterm `"
+        ++ info.offending_display
+        ++ "` while checking `"
+        ++ info.root_display
+        ++ "`";
+      d0 = diag_error(e_introspect_non_subterm_rec(), info.call_span, headline);
+      note = "recursive introspective calls may only pass `T` or a type strictly reachable in the regular "
+        ++ "unfolding of `T`";
+      SubtermViolation(
+        root_ty: info.root_ty,
+        offending_ty: info.offending_ty,
+        call_span: info.call_span,
+        diag: diag_with_note(d0, note),
+      )
+    },
+    _ -> #none,
+  }
+}

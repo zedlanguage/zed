@@ -1,0 +1,272 @@
+//! Construction of a fact-level `CompileDag` and `PureFnTable` from a parsed and resolved compilation unit
+//! (`zed/selfhost/stage/dag_build.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/dag_build.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_resolve, sym_id};
+
+import num.error.{int_dec_str};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_decl_def};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import stage.ast_walk.{unwrap_decl_id};
+
+import stage.dag.{CompileDag, CompileNodeId, compile_dag_add_edge, compile_dag_add_node, compile_dag_new};
+
+import stage.dag_build_if.{
+  DagBuilderState,
+  ExprNodeEntry,
+  IfJoinInfo,
+  NodeRole,
+  add_if_chain_nodes,
+  collect_if_chain,
+};
+
+import stage.dag_build_wire.{wire_dependencies};
+
+import stage.purity.{PureFnTable, pure_fn_table_finalize, pure_fn_table_new, pure_fn_table_register_decl};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Result produced by [build_unit_compile_dag].
+struct BuiltUnitDag {
+  dag: CompileDag,
+  pure_fns: PureFnTable,
+  bind_defs: [(DefId, CompileNodeId)],
+  def_sig_nodes: Map(int, CompileNodeId),
+  arm_parent_if: Map(int, ExprId),
+  if_join_nodes: Map(int, IfJoinInfo),
+  guard_prune_subtrees: Map(int, [CompileNodeId]),
+}
+
+/// Builds a fact-level `CompileDag` and transitive `PureFnTable` from parsed/resolved unit data.
+build_unit_compile_dag(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+) -> BuiltUnitDag {
+  binder_index = build_binder_index(resolved);
+  st0 = DagBuilderState(
+    dag: compile_dag_new(),
+    def_sig_node: Map(),
+    fn_body_done: Map(),
+    fn_idx_by_def: Map(),
+    fn_defs: [],
+    fn_has_ret_ann: [],
+    bind_def_node: Map(),
+    bind_defs: [],
+    alias_def_node: Map(),
+    arm_parent_if: Map(),
+    if_join_nodes: Map(),
+    guard_prune_subtrees: Map(),
+    expr_nodes: [],
+  );
+  reg_st = loop i {
+    initial .pf = pure_fn_table_new();
+    initial .st = st0;
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> 0;
+    pf' = pure_fn_table_register_decl(pf, ast, resolved, did);
+    st' = add_decl_to_dag(st, ast, resolved, interner, binder_index, unwrap_decl_id(ast, did));
+  };
+  pure_fns = pure_fn_table_finalize(reg_st.pf, ast, resolved, interner);
+  wired = wire_dependencies(reg_st.st, ast, resolved, interner);
+  BuiltUnitDag(
+    dag: wired.dag,
+    pure_fns:,
+    bind_defs: wired.bind_defs,
+    def_sig_nodes: wired.def_sig_node,
+    arm_parent_if: wired.arm_parent_if,
+    if_join_nodes: wired.if_join_nodes,
+    guard_prune_subtrees: wired.guard_prune_subtrees,
+  )
+}
+
+/// Indexes value/local/param definitions by `(sym_raw, span_start, span_end)` for destructured binds.
+local build_binder_index(resolved: ResolvedUnit) -> Map((int, int, int), DefId) {
+  loop i {
+    initial .mp: Map((int, int, int), DefId) = Map();
+    while i < resolved.defs.len;
+    mp' = match resolved.defs[i] {
+      #outOfBounds -> mp,
+      info -> {
+        ok = match info.kind { #dkValue -> true, #dkLocal -> true, #dkParam -> true, _ -> false };
+        if ok {
+          key = (info.name.raw, info.span.start.raw, info.span.end.raw);
+          mp.set(key, DefId(raw: i))
+        } else { mp }
+      },
+    };
+  }.mp
+}
+
+/// Lowers one unwrapped top-level declaration into `CompileDag` nodes.
+local add_decl_to_dag(
+  st: DagBuilderState,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  binder_index: Map((int, int, int), DefId),
+  inner: DeclId,
+) -> DagBuilderState {
+  sp = match arena_decl_span(ast, inner) { #none -> span_synthetic(), s -> s };
+  def_opt = lookup_decl_def(resolved.tables, inner);
+  def_p = Param(name: sym_id(0), ty: #none, default: #none, span: span_synthetic());
+  match arena_decl(ast, inner) {
+    #function(f) -> {
+      label = match interner_resolve(interner, f.name) { #none -> "fn", s -> s };
+      defaults = collect_param_defaults(f.params, def_p);
+      has_ret = match f.ret_ty { #none -> false, _ -> true };
+      add_callable_decl(st, ast, inner, def_opt, label, has_ret, defaults, f.body, sp)
+    },
+    #method(m) -> {
+      label = match interner_resolve(interner, m.name) { #none -> "fn", s -> s };
+      defaults = collect_param_defaults(m.params, def_p);
+      has_ret = match m.ret_ty { #none -> false, _ -> true };
+      add_callable_decl(st, ast, inner, def_opt, label, has_ret, defaults, m.body, sp)
+    },
+    #bind(b) -> {
+      (dag1, nid) = compile_dag_add_node(
+        st.dag,
+        #checkDecl(inner, def_opt),
+        "bind#" ++ int_dec_str(inner),
+        sp,
+      );
+      st1 = register_bind_defs(st with { dag = dag1 }, b.targets, def_opt, nid, sp, binder_index);
+      en = ExprNodeEntry(role: #topBind, node_id: nid, expr_id: b.value);
+      st1 with { expr_nodes = st1.expr_nodes.push(en) }
+    },
+    #expr(e) -> {
+      (dag1, nid) = compile_dag_add_node(st.dag, #checkDecl(inner, #none), "expr#" ++ int_dec_str(inner), sp);
+      st with {
+        dag = dag1,
+        expr_nodes = st.expr_nodes.push(ExprNodeEntry(role: #topExpr, node_id: nid, expr_id: e)),
+      }
+    },
+    #push(p) -> {
+      (dag1, nid) = compile_dag_add_node(st.dag, #checkDecl(inner, #none), "expr#" ++ int_dec_str(inner), sp);
+      st with {
+        dag = dag1,
+        expr_nodes = st.expr_nodes.push(ExprNodeEntry(role: #topExpr, node_id: nid, expr_id: p.value)),
+      }
+    },
+    #struct(s) -> {
+      label = match interner_resolve(interner, s.name) { #none -> "struct", nm -> nm };
+      (dag1, _) = compile_dag_add_node(st.dag, #checkDecl(inner, def_opt), "struct:" ++ label, sp);
+      st with { dag = dag1 }
+    },
+    #typeAlias(_) -> match def_opt {
+      #none -> st,
+      d -> {
+        (dag1, nid) = compile_dag_add_node(st.dag, #sig(d), "type#" ++ int_dec_str(d.raw), sp);
+        st with { dag = dag1, alias_def_node = st.alias_def_node.set(d.raw, nid) }
+      },
+    },
+    _ -> st,
+  }
+}
+
+/// Extracts optional default expressions from callable parameter list [params].
+local collect_param_defaults(params: [Param], def_p: Param) -> [ExprId] {
+  loop i {
+    initial .out: [ExprId] = [];
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    out' = match p.default { #none -> out, d -> out.push(d) };
+  }.out
+}
+
+/// Registers single or destructured top-level binding targets onto [nid].
+local register_bind_defs(
+  st: DagBuilderState,
+  targets: [BindTarget],
+  def_opt: DefId | #none,
+  nid: CompileNodeId,
+  span: Span,
+  binder_index: Map((int, int, int), DefId),
+) -> DagBuilderState {
+  if targets.len == 1 {
+    match def_opt {
+      #none -> st,
+      d -> st with {
+        bind_def_node = st.bind_def_node.set(d.raw, nid),
+        bind_defs = st.bind_defs.push((d, nid)),
+      },
+    }
+  } else {
+    loop i {
+      initial .cur = st;
+      while i < targets.len;
+      t = targets[i] else #outOfBounds -> #wild;
+      cur' = match t {
+        #name(sym) -> match binder_index.get((sym.raw, span.start.raw, span.end.raw)) {
+          #notFound -> cur,
+          d -> cur with {
+            bind_def_node = cur.bind_def_node.set(d.raw, nid),
+            bind_defs = cur.bind_defs.push((d, nid)),
+          },
+        },
+        #wild -> cur,
+      };
+    }.cur
+  }
+}
+
+/// Emits signature and body (or `if`-chain) nodes for one callable declaration.
+local add_callable_decl(
+  st0: DagBuilderState,
+  ast: AstArena,
+  inner: DeclId,
+  def_opt: DefId | #none,
+  label: Utf8String,
+  has_ret_ann: bool,
+  param_defaults: [ExprId],
+  body: ExprId,
+  span: Span,
+) -> DagBuilderState {
+  (st1, sig_id) = match def_opt {
+    #none -> (st0, #none),
+    d -> {
+      (dag1, sid) = compile_dag_add_node(st0.dag, #sig(d), label ++ "::sig", span);
+      idx = st0.fn_defs.len;
+      s1 = st0 with {
+        dag = dag1,
+        def_sig_node = st0.def_sig_node.set(d.raw, sid),
+        fn_idx_by_def = st0.fn_idx_by_def.set(d.raw, idx),
+        fn_defs = st0.fn_defs.push(d),
+        fn_has_ret_ann = st0.fn_has_ret_ann.push(has_ret_ann),
+      };
+      (s1, sid)
+    },
+  };
+  levels = collect_if_chain(ast, body, span);
+  (st2, done_id) = if levels.len > 0 {
+    add_if_chain_nodes(st1, ast, inner, def_opt, sig_id, label, param_defaults, levels)
+  } else {
+    (dag1, nid) = compile_dag_add_node(st1.dag, #checkDecl(inner, def_opt), label, span);
+    dag2 = match sig_id { #none -> dag1, sid -> compile_dag_add_edge(dag1, sid, nid, #hardDep) };
+    role: NodeRole = match def_opt { #none -> #topExpr, d -> #fnBody(d) };
+    en1 = loop i {
+      initial .acc = st1.expr_nodes;
+      while i < param_defaults.len;
+      e_def = param_defaults[i] else #outOfBounds -> 0;
+      acc' = acc.push(ExprNodeEntry(role:, node_id: nid, expr_id: e_def));
+    }.acc;
+    en2 = en1.push(ExprNodeEntry(role:, node_id: nid, expr_id: body));
+    (st1 with { dag = dag2, expr_nodes = en2 }, nid)
+  };
+  match def_opt { #none -> st2, d -> st2 with { fn_body_done = st2.fn_body_done.set(d.raw, done_id) } }
+}

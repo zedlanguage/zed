@@ -1,0 +1,408 @@
+//! Flattened RVSDG value-dependency graph builder and initial BTA seed application for `bta.reach`
+//! (`O(V + E)`, `zed/selfhost/stage/bta/reach_wire.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/reach_wire.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.graph.{DiGraph, digraph_builder_build};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.bta.hints.{RegionTreeMeta, rmeta_is_inside};
+
+import stage.bta.reach_par.{
+  ValueWireState,
+  WireData,
+  set_value_bta,
+  value_wire_state_new,
+  wire_add_all_deps,
+  wire_add_dep,
+  wire_direct_apply,
+  wire_is_clean_settled,
+  wire_mark_closures_impure,
+  wire_par_or_dag,
+  wire_seed_if_unsettled,
+  wire_seed_val,
+  wire_set_indirect_callee,
+};
+
+import stage.bta.reach_wire_ctrl.{wire_branch_list, wire_else, wire_gamma, wire_lambda, wire_theta};
+
+import stage.bta.types.{
+  BtaConfig,
+  BtaError,
+  BtaSeeds,
+  FuncBtaSummary,
+  stage_level_compile_time,
+  stage_level_join,
+  value_bta_at_stage,
+  value_bta_dynamic,
+  value_bta_eq,
+  value_bta_join,
+  value_bta_normalized,
+  value_bta_static,
+};
+
+import stage.core_arr.{sat_add_u64};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Builds the full flattened RVSDG value-dependency graph and initial seed arrays in $O(V + E)$.
+build_value_wire_graph(
+  m: ZirModule,
+  rmeta: RegionTreeMeta,
+  funcs: [FuncBtaSummary],
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  work0: int,
+  mem0: int,
+) -> #ok((DiGraph, WireData, int, int)) | #err(BtaError) {
+  st0 = seed_regions_and_values(value_wire_state_new(m.values.len), m, seeds);
+  match wire_all_nodes(st0, m, rmeta, funcs, seeds, config, work0, mem0) {
+    #err(e) -> #err(e),
+    #ok((st1, w1, m1)) -> #ok((digraph_builder_build(st1.gb), st1.data, w1, m1)),
+  }
+}
+
+/// Applies function parameter seeds, settled value seeds, taint seeds, and impurity/state floors.
+local seed_regions_and_values(st0: ValueWireState, m: ZirModule, seeds: BtaSeeds) -> ValueWireState {
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  st1 = loop fid {
+    initial .st = st0;
+    while fid < m.funcs.len;
+    body = (m.funcs[fid] else #outOfBounds -> def_f).body;
+    if body >= 0 && body < m.regions.len {
+      reg = m.regions[body] else #outOfBounds -> def_reg;
+      st' = loop pi {
+        initial .s2 = st;
+        while pi < reg.params.len;
+        pv = reg.params[pi] else #outOfBounds -> -1;
+        base = match seeds.static_params.get((fid, pi)) {
+          #notFound -> value_bta_dynamic(),
+          lvl -> value_bta_at_stage(lvl),
+        };
+        vb = value_bta_normalized(
+          base with {
+            is_untrusted = seeds.untrusted_params.contains((fid, pi)),
+            is_secret = seeds.secret_params.contains((fid, pi)),
+          },
+        );
+        s3 = wire_seed_val(s2, pv, vb);
+        s2' = wire_mark_closures_impure(s3, m, [pv], true);
+      }.s2;
+    };
+  }.st;
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop vid {
+    initial .st = st1;
+    while vid < m.values.len;
+    if wire_is_clean_settled(seeds, vid) {
+      lvl = seeds.settled_values.get(vid) else #notFound -> stage_level_compile_time();
+      vb = value_bta_normalized(
+        value_bta_at_stage(lvl) with {
+          is_hint = seeds.hint_values.contains(vid),
+          is_proof = seeds.proof_values.contains(vid),
+        },
+      );
+      st' = st with { data = st.data with { val_seeds = set_value_bta(st.data.val_seeds, vid, vb) } };
+    } else {
+      vdef = m.values[vid] else #outOfBounds -> def_v;
+      vb0 = value_bta_static() with {
+        is_untrusted = seeds.untrusted_values.contains(vid),
+        is_secret = seeds.secret_values.contains(vid),
+        is_hint = seeds.hint_values.contains(vid),
+        is_proof = seeds.proof_values.contains(vid),
+      };
+      from_pinned = match vdef.origin {
+        #nodeOutput(nid, _) -> if nid >= 0 && nid < m.nodes.len {
+          match (m.nodes[nid] else #outOfBounds -> def_n).kind {
+            #portCall(port, #read) -> seeds.pinned_ports.contains(port.raw),
+            _ -> false,
+          }
+        } else { false },
+        #regionParam(_, _) -> false,
+      };
+      make_dyn = match zir_edge_fact(m, vid) {
+        #none -> false,
+        #some(ef) -> {
+          unp_st = match ef.ty { #state(p) -> !seeds.pinned_ports.contains(p.raw), _ -> false };
+          ef.purity == #impure && !from_pinned || unp_st
+        },
+      };
+      vb1 = if make_dyn then value_bta_join(vb0, value_bta_dynamic()) else vb0;
+      st' = wire_seed_val(st, vid, value_bta_normalized(vb1));
+    };
+  }.st
+}
+
+/// Wires captured free-variable dependencies from [ins] into the enclosing lambda value.
+local wire_enclosing_lambda_captures(
+  st0: ValueWireState,
+  m: ZirModule,
+  rmeta: RegionTreeMeta,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  region: RegionId,
+  ins: [ValueId],
+  w0: int,
+  m0: int,
+) -> (ValueWireState, int, int) {
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  enc_lam = if region >= 0 && region < rmeta.enclosing_lambda.len {
+    rmeta.enclosing_lambda[region] else #outOfBounds -> #none
+  } else { #none };
+  match enc_lam {
+    #none -> (st0, w0, m0),
+    el -> {
+      cap = loop i {
+        initial .s2 = st0;
+        initial .w2 = w0;
+        initial .m2 = m0;
+        while i < ins.len;
+        iv = ins[i] else #outOfBounds -> -1;
+        if iv >= 0 && iv < m.values.len {
+          vdef = m.values[iv] else #outOfBounds -> def_v;
+          if !rmeta_is_inside(rmeta, vdef.region, el.body) {
+            (s3, w3, m3) = wire_add_dep(s2, seeds, config, el.lam_val, iv, w2, m2);
+            s2' = s3;
+            w2' = w3;
+            m2' = m3;
+          };
+        };
+      };
+      (cap.s2, cap.w2, cap.m2)
+    },
+  }
+}
+
+/// Wires every node in [m] into [st0] under `config.limits(W, M)`.
+local wire_all_nodes(
+  st0: ValueWireState,
+  m: ZirModule,
+  rmeta: RegionTreeMeta,
+  funcs: [FuncBtaSummary],
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  work0: int,
+  mem0: int,
+) -> #ok((ValueWireState, int, int)) | #err(BtaError) {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  res = loop nid {
+    initial .st = st0;
+    initial .w = work0;
+    initial .mem = mem0;
+    initial .err: BtaError | #none = #none;
+    while nid < m.nodes.len && match err { #none -> true, _ -> false };
+    w1 = sat_add_u64(w, 1);
+    if w1 > config.limits.work_limit {
+      err' = #stageErr(#workLimitExceeded(config.limits.work_limit));
+    } else {
+      nd = m.nodes[nid] else #outOfBounds -> def_n;
+      ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+      outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+      (st_c, w_c, m_c) = wire_enclosing_lambda_captures(st, m, rmeta, seeds, config, nd.region, ins, w1, mem);
+      (st_n, w_n, m_n) = wire_node(
+        st_c,
+        m,
+        rmeta,
+        funcs,
+        seeds,
+        config,
+        nd.region,
+        nd.kind,
+        ins,
+        outs,
+        w_c,
+        m_c,
+      );
+      match st_n.limit_err {
+        #none -> {
+          st' = apply_node_seeds(st_n, seeds, nid, outs);
+          w' = w_n;
+          mem' = m_n;
+        },
+        se -> {
+          err' = #stageErr(se);
+        },
+      };
+    };
+  };
+  match res.err { #none -> #ok((res.st, res.w, res.mem)), e -> #err(e) }
+}
+
+/// Applies node-level hint, proof, and stage-lift seeds onto [outs].
+local apply_node_seeds(st0: ValueWireState, seeds: BtaSeeds, nid: NodeId, outs: [ValueId]) -> ValueWireState {
+  e0 = value_bta_static() with {
+    is_hint = seeds.hint_nodes.contains(nid),
+    is_proof = seeds.proof_nodes.contains(nid),
+  };
+  e1 = match seeds.stage_lifts.get(nid) {
+    #notFound -> e0,
+    lvl -> e0 with { stage = stage_level_join(e0.stage, lvl) },
+  };
+  extra = value_bta_normalized(e1);
+  if value_bta_eq(extra, value_bta_static()) { st0 } else {
+    loop i {
+      initial .st = st0;
+      while i < outs.len;
+      st' = wire_seed_val(st, outs[i] else #outOfBounds -> -1, extra);
+    }.st
+  }
+}
+
+/// Dispatches indirect `#apply` dependency and closure callee wiring.
+local wire_indirect_apply(
+  st0: ValueWireState,
+  m: ZirModule,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  ins: [ValueId],
+  outs: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  (st1, w1, m1) = wire_add_all_deps(st0, seeds, config, ins, outs, work0, mem0);
+  st2 = wire_mark_closures_impure(st1, m, outs, false);
+  st3 = loop i {
+    initial .s = st2;
+    while i < outs.len;
+    ov = outs[i] else #outOfBounds -> -1;
+    if !wire_is_clean_settled(seeds, ov) {
+      s' = if ins.len > 0 { wire_set_indirect_callee(s, ov, ins[0] else #outOfBounds -> -1) } else {
+        wire_seed_val(s, ov, value_bta_dynamic())
+      };
+    };
+  }.s;
+  (st3, w1, m1)
+}
+
+/// Dispatches value-dependency wiring for one RVSDG node.
+local wire_node(
+  st: ValueWireState,
+  m: ZirModule,
+  rmeta: RegionTreeMeta,
+  funcs: [FuncBtaSummary],
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  rid: RegionId,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+  work: int,
+  mem: int,
+) -> (ValueWireState, int, int) {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  match kind {
+    #constVal(_) -> (st, work, mem),
+    #returnNode -> (st, work, mem),
+    #loadParam(index) -> if rid >= 0 && rid < m.regions.len && outs.len > 0 {
+      reg = m.regions[rid] else #outOfBounds -> def_reg;
+      if index >= 0 && index < reg.params.len {
+        ov = outs[0] else #outOfBounds -> -1;
+        pv = reg.params[index] else #outOfBounds -> -1;
+        wire_add_dep(st, seeds, config, ov, pv, work, mem)
+      } else { (st, work, mem) }
+    } else { (st, work, mem) },
+    #prim(op) -> wire_leaf_deps(
+      st,
+      seeds,
+      config,
+      ins,
+      outs,
+      match op { (#boxAllocZeroed | #writeHoleSlot) -> true, _ -> false },
+      work,
+      mem,
+    ),
+    #portCall(port, op) -> {
+      pinned = op == #read && seeds.pinned_ports.contains(port.raw);
+      (st1, w1, m1) = wire_leaf_deps(st, seeds, config, ins, outs, !pinned, work, mem);
+      (wire_mark_closures_impure(st1, m, outs, false), w1, m1)
+    },
+    #apply(#direct(callee)) -> wire_direct_apply(st, m, funcs, seeds, config, callee, ins, outs, work, mem),
+    #apply(#indirect) -> wire_indirect_apply(st, m, seeds, config, ins, outs, work, mem),
+    #lambda(body, pcnt, _) -> wire_lambda(st, m, rmeta, seeds, config, body, pcnt, ins, outs, work, mem),
+    #gamma(brs) -> wire_gamma(st, m, rmeta, seeds, config, brs, ins, outs, work, mem),
+    #parBool(_, _, brs) -> {
+      bs: [int] = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
+      wire_branch_list(st, m, rmeta, seeds, config, bs, ins, outs, work, mem)
+    },
+    #parFork(_, _, _, brs) -> wire_par_or_dag(st, m, rmeta, seeds, config, kind, brs, ins, outs, work, mem),
+    #dagSchedule(_, chunks, _) -> wire_par_or_dag(
+      st,
+      m,
+      rmeta,
+      seeds,
+      config,
+      kind,
+      chunks,
+      ins,
+      outs,
+      work,
+      mem,
+    ),
+    #theta(body) -> wire_theta(st, m, rmeta, seeds, config, body, ins, outs, work, mem),
+    #elseHandle(body, arms, def_arm) -> wire_else(
+      st,
+      m,
+      rmeta,
+      seeds,
+      config,
+      body,
+      arms,
+      def_arm,
+      ins,
+      outs,
+      work,
+      mem,
+    ),
+  }
+}
+
+/// Wires leaf node dependencies and optionally marks outputs `#dynamicBt`.
+local wire_leaf_deps(
+  st0: ValueWireState,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  ins: [ValueId],
+  outs: [ValueId],
+  make_dyn: bool,
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  (st1, w1, m1) = wire_add_all_deps(st0, seeds, config, ins, outs, work0, mem0);
+  if !make_dyn { (st1, w1, m1) } else {
+    st2 = loop i {
+      initial .s = st1;
+      while i < outs.len;
+      s' = wire_seed_if_unsettled(s, seeds, outs[i] else #outOfBounds -> -1, value_bta_dynamic());
+    }.s;
+    (st2, w1, m1)
+  }
+}

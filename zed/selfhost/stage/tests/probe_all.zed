@@ -1,0 +1,127 @@
+//! Unified pure-Zed self-check entry transitively reaching 100% of `zed/selfhost/stage/` Part-1 modules and
+//! returning a deterministic checksum suitable for 4-way (`kernel == pre-PE == post-PE == stripped AOT ELF`)
+//! verification (`zed/selfhost/stage/tests/probe_all.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix.rs (unified Part-1 self-hosting smoke entry).
+
+import intern.interner.{interner_intern, interner_new};
+
+import num.error.{int_dec_str};
+
+import span.types.{span_synthetic};
+
+import stage.tests.probe_bta.{probe_bta_bin, probe_bta_shape_subterm};
+
+import stage.tests.probe_core.{
+  probe_ast_dag_build,
+  probe_dag_and_cycles,
+  probe_dag_chain_count,
+  probe_interval_set_pe_bin,
+  probe_tree_shake_bin,
+};
+
+import stage.tests.probe_grammar_mix.{probe_grammar_mix_cache, probe_grammar_mix_source};
+
+import stage.tests.probe_mix.{
+  probe_ast_rewrite,
+  probe_memo_cache_hit,
+  probe_mix_equiv_bin,
+  probe_mix_function_bin,
+  probe_mix_module_bin,
+};
+
+import stage.tests.probe_reactive.{probe_reactive_bin, probe_reactive_effects_test};
+
+import stage.tests.probe_rt_compile.{probe_rt_compile_futamura_bin, probe_rt_compile_refusals_bin};
+
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_load_param, builder_emit_prim};
+
+import zir.codec_bin.{encode_binary};
+
+import zir.facts.{edge_fact_typed};
+
+/// Builds a compact canonical binary ZIR module (`f(a: int, b: int) = a + b + 3`) for 4-way checks.
+local build_sample_zir_bytes() -> [int] {
+  sp = span_synthetic();
+  int_f = edge_fact_typed(#int);
+  (it1, fname) = interner_intern(interner_new(), "sample");
+  b0 = builder_new();
+  match builder_begin_function(b0, fname, [param_spec_new(int_f), param_spec_new(int_f)], true, sp) {
+    #err(_) -> [],
+    (b1, fid, rid, _) -> match builder_emit_load_param(b1, rid, 0, int_f, sp) {
+      #err(_) -> [],
+      (b2, _, p0) -> match builder_emit_load_param(b2, rid, 1, int_f, sp) {
+        #err(_) -> [],
+        (b3, _, p1) -> match builder_emit_const(b3, rid, #int(3), int_f, sp) {
+          #err(_) -> [],
+          (b4, _, c3) -> match builder_emit_prim(b4, rid, #add, [p0, p1], int_f, sp) {
+            #err(_) -> [],
+            (b5, _, s1) -> match builder_emit_prim(b5, rid, #add, [s1, c3], int_f, sp) {
+              #err(_) -> [],
+              (b6, _, s2) -> match builder_set_region_results(b6, rid, [s2]) {
+                #err(_) -> [],
+                b7 -> {
+                  m = builder_finish(builder_set_entry(b7, fid));
+                  match encode_binary(m, it1) { #err(_) -> [], bs -> bs }
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Runs every Part-1 subsystem probe end-to-end and returns a concise deterministic summary string.
+run_stage_p1_selfcheck() -> Utf8String {
+  bs = build_sample_zir_bytes();
+  g_src = "type Word = Utf8String matching grammar { alpha+ };\n";
+  d_str = probe_dag_and_cycles();
+  a_str = probe_ast_dag_build();
+  b_str = probe_bta_shape_subterm();
+  r_ok = probe_reactive_effects_test();
+  mc = probe_memo_cache_hit();
+  rw = probe_ast_rewrite();
+  gm = probe_grammar_mix_source(g_src);
+  gmc = probe_grammar_mix_cache(g_src);
+  _ = probe_bta_bin(bs, true, false);
+  _ = probe_mix_module_bin(bs, 100_000, false);
+  _ = probe_mix_function_bin(bs, 5);
+  _ = probe_mix_equiv_bin(bs, bs);
+  _ = probe_reactive_bin(bs, 1, -1, -1, false);
+  _ = probe_interval_set_pe_bin(bs);
+  _ = probe_tree_shake_bin(bs);
+  _ = probe_rt_compile_futamura_bin(bs, 5);
+  _ = probe_rt_compile_refusals_bin(bs);
+  ch = probe_dag_chain_count(4);
+  d_str
+    ++ ";"
+    ++ a_str
+    ++ ";"
+    ++ b_str
+    ++ ";re="
+    ++ int_dec_str(r_ok)
+    ++ ";mc="
+    ++ int_dec_str(mc)
+    ++ ";ch="
+    ++ int_dec_str(ch)
+    ++ ";rw="
+    ++ int_dec_str(rw.byte_len)
+    ++ ";gm="
+    ++ int_dec_str(gm.byte_len)
+    ++ ";gmc="
+    ++ int_dec_str(gmc.byte_len)
+}
+
+/// Entry point for 4-way differential & standalone stripped AOT ELF verification.
+main() -> Utf8String = run_stage_p1_selfcheck();

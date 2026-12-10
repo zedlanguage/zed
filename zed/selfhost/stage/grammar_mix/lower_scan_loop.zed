@@ -1,0 +1,445 @@
+//! Unbounded repeat-loop (`*`/`+`/`sep`), joint SCC left-recursion rule-ref lowering, and sequence / choice /
+//! tagged advance steps for `grammar_mix.lower_scan` (`zed/selfhost/stage/grammar_mix/lower_scan_loop.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix/lower_scan_loop.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import stage.grammar_mix.digest.{
+  emit_check_at_offset,
+  emit_direct_rule_call,
+  emit_lr_apply,
+  env_facts,
+  env_from_params,
+  env_params_and_ins,
+  finish_leaf_far,
+  push_env_ins,
+};
+
+import stage.grammar_mix.lower_scan_bin.{
+  GuardClose,
+  captured_bin_int_spec,
+  close_guard,
+  emit_read_bin_int,
+  maybe_skip_ws,
+  open_choice_step,
+  open_guard,
+  open_guard_plain,
+  open_tag_step,
+  referenced_field_of_item,
+};
+
+import stage.grammar_mix.lower_scan_leaf.{
+  emit_advance_fixed_bytes,
+  emit_select_int,
+  gm_bool_fact,
+  gm_emit_i,
+  gm_int_fact,
+  gm_nth_or,
+};
+
+import stage.grammar_mix.types.{
+  ScanCtx,
+  ScanEnv,
+  ZirEmitter,
+  bytes_per_zir_node,
+  em_charge,
+  em_create_region,
+  em_emit_gamma,
+  em_emit_prim,
+  em_emit_theta,
+  em_set_results,
+};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_item_facets, spec_sym_str};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Deferred `Theta` completion frame for unbounded repetition (`*` / `+`).
+struct RepeatClose {
+  parent_rid: RegionId,
+  tbody: RegionId,
+  t_env: ScanEnv,
+  cur_pos: ValueId,
+  cur_far: ValueId,
+  cur_cnt: ValueId,
+  init_ins: [ValueId],
+  env_arity: int,
+}
+
+/// Deferred `Gamma` completion frame for separator-step lowering inside a repeat loop.
+struct SepStepClose { is_phrase: bool, br_sep: RegionId, s_env: ScanEnv, guard: GuardClose }
+
+/// Iterative state for `GExpr::Choice` lowering.
+struct ChoiceState { rid: RegionId, env: ScanEnv, orig_pos: ValueId, alts: [GExprId], next_idx: int }
+
+/// Iterative state for `with tagged(...)` union dispatch lowering.
+struct TaggedState {
+  rid: RegionId,
+  env: ScanEnv,
+  orig_pos: ValueId,
+  tag_val: ValueId,
+  alts: [GExprId],
+  tags: [int],
+  next_idx: int,
+}
+
+/// Iterative state for `GExpr::Seq` lowering.
+struct SeqState {
+  rid: RegionId,
+  env: ScanEnv,
+  kids: [GExprId],
+  next_idx: int,
+  pending_bits: int,
+  ref_fields: Set(Utf8String),
+  captured: Map(Utf8String, ValueId),
+}
+
+/// Next step descriptor yielded by `step_seq_advance`, `step_choice_advance`, or `step_tagged_advance`.
+struct AdvanceOut {
+  guard: GuardClose,
+  rid: RegionId,
+  env: ScanEnv,
+  pos: ValueId,
+  far: ValueId,
+  eid: GExprId,
+  bound_val: ValueId | #none,
+}
+
+/// Opens a `Theta` loop for unbounded repetition (`*` / `+`).
+open_repeat_loop(
+  em0: ZirEmitter,
+  rid: RegionId,
+  env: ScanEnv,
+  init_pos: ValueId,
+  init_far: ValueId,
+  init_count: int,
+) -> (ZirEmitter, RepeatClose) {
+  (e1, count0) = gm_emit_i(em0, rid, init_count);
+  (t_ps, init_ins) = env_params_and_ins(env, [init_pos, init_far, count0]);
+  (e2, tbody, tp) = em_create_region(e1, #thetaBody, t_ps);
+  (t_env, off) = env_from_params(env, tp);
+  rc = RepeatClose(
+    parent_rid: rid,
+    tbody:,
+    t_env:,
+    cur_pos: gm_nth_or(tp, off, init_pos),
+    cur_far: gm_nth_or(tp, off + 1, init_far),
+    cur_cnt: gm_nth_or(tp, off + 2, count0),
+    init_ins:,
+    env_arity: off,
+  );
+  (e2, rc)
+}
+
+/// Closes a repeat loop `Theta` requiring strict progress (`tried_pos > cur_pos`).
+close_repeat_loop(em0: ZirEmitter, rc: RepeatClose, tried_pos: ValueId, tried_far: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+  ValueId,
+) {
+  sp = span_synthetic();
+  (e1, one) = gm_emit_i(em0, rc.tbody, 1);
+  (e2, progressed) = em_emit_prim(e1, rc.tbody, #gt, [tried_pos, rc.cur_pos], gm_bool_fact(), sp);
+  (e3, next_pos) = emit_select_int(e2, rc.tbody, progressed, rc.cur_pos, tried_pos);
+  (e4, next_cnt) = em_emit_prim(e3, rc.tbody, #add, [rc.cur_cnt, one], gm_int_fact(), sp);
+  res = push_env_ins(rc.t_env, [progressed]).push(next_pos).push(tried_far).push(next_cnt);
+  e5 = em_charge(em_set_results(e4, rc.tbody, res), 4, bytes_per_zir_node() * 4);
+  facts = env_facts(rc.t_env, 3);
+  (e6, outs) = em_emit_theta(e5, rc.parent_rid, rc.tbody, rc.init_ins, facts, sp);
+  (
+    e6,
+    gm_nth_or(outs, rc.env_arity, gm_nth_or(rc.init_ins, rc.env_arity, 0)),
+    gm_nth_or(outs, rc.env_arity + 1, gm_nth_or(rc.init_ins, rc.env_arity + 1, 0)),
+  )
+}
+
+/// Opens separator scanning step executed when `cur_cnt > 0`.
+open_sep_step(em0: ZirEmitter, is_phrase: bool, rc: RepeatClose) -> (
+  ZirEmitter,
+  RegionId,
+  ScanEnv,
+  ValueId,
+  ValueId,
+  SepStepClose,
+) {
+  sp = span_synthetic();
+  (e1, zero) = gm_emit_i(em0, rc.tbody, 0);
+  (e2, has_prev) = em_emit_prim(e1, rc.tbody, #gt, [rc.cur_cnt, zero], gm_bool_fact(), sp);
+  (ps, ins) = env_params_and_ins(rc.t_env, [rc.cur_pos, rc.cur_far]);
+  (e3, br_first, bp_f) = em_create_region(e2, #gammaBranch, ps);
+  (_, off_f) = env_from_params(rc.t_env, bp_f);
+  e4 = em_set_results(
+    e3,
+    br_first,
+    [gm_nth_or(bp_f, off_f, rc.cur_pos), gm_nth_or(bp_f, off_f + 1, rc.cur_far)],
+  );
+  (e5, br_sep, bp_s) = em_create_region(e4, #gammaBranch, ps);
+  (s_env, off) = env_from_params(rc.t_env, bp_s);
+  (e6, p0) = maybe_skip_ws(e5, is_phrase, br_sep, s_env, gm_nth_or(bp_s, off, rc.cur_pos));
+  f0 = gm_nth_or(bp_s, off + 1, rc.cur_far);
+  guard = GuardClose(
+    parent_rid: rc.tbody,
+    pred: has_prev,
+    ins:,
+    br_fail: br_first,
+    br_ok: br_sep,
+    fb_pos: rc.cur_pos,
+    fb_far: rc.cur_far,
+  );
+  (e6, br_sep, s_env, p0, f0, SepStepClose(is_phrase:, br_sep:, s_env:, guard:))
+}
+
+/// Closes separator scanning step, skipping trailing phrase whitespace on match.
+close_sep_step(em0: ZirEmitter, sc: SepStepClose, p1: ValueId, f1: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+  ValueId,
+) {
+  (e1, b3, e3_env, p3, f3, g_ws) = open_guard_plain(em0, sc.br_sep, sc.s_env, p1, f1);
+  (e2, p_ws) = maybe_skip_ws(e1, sc.is_phrase, b3, e3_env, p3);
+  (e3, p2, f2) = close_guard(e2, g_ws, p_ws, f3);
+  close_guard(e3, sc.guard, p2, f2)
+}
+
+/// Emits a left-recursive SCC rule reference dispatching between recursive start and same-position seed.
+emit_scc_rule_ref(
+  em0: ZirEmitter,
+  rid: RegionId,
+  env: ScanEnv,
+  pos: ValueId,
+  far: ValueId,
+  spos: ValueId,
+  slot_opt: int | #none,
+  target_fid: FuncId,
+  lr_fid: FuncId,
+) -> (ZirEmitter, ValueId, ValueId) {
+  sp = span_synthetic();
+  (e1, at_start) = em_emit_prim(em0, rid, #eq, [pos, spos], gm_bool_fact(), sp);
+  (ps, ins) = env_params_and_ins(env, [pos, far]);
+  (e2, br_rec, bp_r) = em_create_region(e1, #gammaBranch, ps);
+  (r_env, roff) = env_from_params(env, bp_r);
+  (e3, rp, rf) = emit_direct_rule_call(
+    e2,
+    br_rec,
+    r_env.input,
+    r_env.depth,
+    gm_nth_or(bp_r, roff, pos),
+    gm_nth_or(bp_r, roff + 1, far),
+    target_fid,
+  );
+  e4 = em_set_results(e3, br_rec, [rp, rf]);
+  (e5, br_same, bp_s) = em_create_region(e4, #gammaBranch, ps);
+  (s_env, soff) = env_from_params(env, bp_s);
+  s_far = gm_nth_or(bp_s, soff + 1, far);
+  e6 = match slot_opt {
+    #none -> {
+      (ea, lp, lf) = emit_lr_apply(e5, br_same, s_env, spos, s_far, lr_fid);
+      em_set_results(ea, br_same, [lp, lf])
+    },
+    slot -> {
+      s_best = gm_nth_or(s_env.scc_bests, slot, spos);
+      (ea, neg2) = gm_emit_i(e5, br_same, -2);
+      (eb, is_active) = em_emit_prim(ea, br_same, #gt, [s_best, neg2], gm_bool_fact(), sp);
+      (ips, iins) = env_params_and_ins(s_env, [s_far]);
+      (ec, br_lr, bp_l) = em_create_region(eb, #gammaBranch, ips);
+      (l_env, loff) = env_from_params(s_env, bp_l);
+      (ed, lp, lf) = emit_lr_apply(ec, br_lr, l_env, spos, gm_nth_or(bp_l, loff, s_far), lr_fid);
+      ee = em_set_results(ed, br_lr, [lp, lf]);
+      (ef, br_hit, bp_h) = em_create_region(ee, #gammaBranch, ips);
+      (h_env, hoff) = env_from_params(s_env, bp_h);
+      h_best = gm_nth_or(h_env.scc_bests, slot, s_best);
+      eg = em_set_results(ef, br_hit, [h_best, gm_nth_or(bp_h, hoff, s_far)]);
+      (eh, inner) = em_emit_gamma(
+        eg,
+        br_same,
+        is_active,
+        iins,
+        [br_lr, br_hit],
+        [gm_int_fact(), gm_int_fact()],
+        sp,
+      );
+      em_set_results(eh, br_same, inner)
+    },
+  };
+  (e7, outs) = em_emit_gamma(e6, rid, at_start, ins, [br_rec, br_same], [gm_int_fact(), gm_int_fact()], sp);
+  (e7, gm_nth_or(outs, 0, pos), gm_nth_or(outs, 1, far))
+}
+
+/// Advances one element of `GExpr::Seq`, flushing bitfields and decoding referenced binary integer fields.
+step_seq_advance(em0: ZirEmitter, ctx: ScanCtx, st0: SeqState, cur_pos0: ValueId, cur_far0: ValueId) -> (
+  ZirEmitter,
+  #nextSeq(SeqState, AdvanceOut) | #doneSeq(ValueId, ValueId),
+) {
+  res = loop {
+    initial .e = em0;
+    initial .st = st0;
+    initial .cp = cur_pos0;
+    initial .cf = cur_far0;
+    initial .out: AdvanceOut | #none = #none;
+    while st.next_idx < st.kids.len && match out { #none -> true, _ -> false };
+    child = st.kids[st.next_idx] else #outOfBounds -> 0;
+    match item_bit_width(ctx.spec, child) {
+      #none -> {
+        (e1, p1, f1, rem1) = flush_pending_bits(e, st.rid, st.env, cp, cf, st.pending_bits);
+        (e2, cap2) = match captured_bin_int_spec(ctx.spec, child, st.ref_fields) {
+          #none -> (e1, st.captured),
+          cap -> {
+            (ea, read_p) = match cap.at_offset {
+              #none -> (e1, p1),
+              off -> emit_check_at_offset(e1, st.rid, p1, off),
+            };
+            (eb, v) = emit_read_bin_int(ea, st.rid, st.env, read_p, cap);
+            (eb, st.captured.set(cap.name, v))
+          },
+        };
+        extra: ValueId | #none = match referenced_field_of_item(ctx.spec, child) {
+          #none -> #none,
+          nm -> match cap2.get(nm) { #notFound -> #none, v -> v },
+        };
+        need_ws = ctx.is_phrase && st.next_idx > 0;
+        (e3, br, b_env, b_pos, b_far, b_extra, g) = open_guard(e2, st.rid, st.env, p1, f1, extra);
+        (e4, start_p) = maybe_skip_ws(e3, need_ws, br, b_env, b_pos);
+        e' = e4;
+        st' = st with { next_idx = st.next_idx + 1, pending_bits = rem1, captured = cap2 };
+        cp' = p1;
+        cf' = f1;
+        out' = AdvanceOut(
+          guard: g,
+          rid: br,
+          env: b_env,
+          pos: start_p,
+          far: b_far,
+          eid: child,
+          bound_val: b_extra,
+        );
+      },
+      bits -> {
+        (e1, p1, f1, rem1) = flush_pending_bits(e, st.rid, st.env, cp, cf, st.pending_bits + bits);
+        e' = e1;
+        st' = st with { next_idx = st.next_idx + 1, pending_bits = rem1 };
+        cp' = p1;
+        cf' = f1;
+      },
+    };
+  };
+  match res.out {
+    #none -> {
+      (ef, pf, ff, _) = flush_pending_bits(
+        res.e,
+        res.st.rid,
+        res.st.env,
+        res.cp,
+        res.cf,
+        res.st.pending_bits,
+      );
+      (ef, #doneSeq(pf, ff))
+    },
+    adv -> (res.e, #nextSeq(res.st, adv)),
+  }
+}
+
+/// Advances one alternative of `GExpr::Choice`.
+step_choice_advance(em0: ZirEmitter, st: ChoiceState, cur_pos: ValueId, cur_far: ValueId) -> (
+  ZirEmitter,
+  #nextChoice(ChoiceState, AdvanceOut) | #doneChoice(ValueId, ValueId),
+) {
+  if st.next_idx < st.alts.len {
+    (e1, br, b_env, saved, far, g) = open_choice_step(em0, st.rid, st.env, cur_pos, cur_far, st.orig_pos);
+    eid = st.alts[st.next_idx] else #outOfBounds -> 0;
+    next_st = st with { next_idx = st.next_idx + 1 };
+    adv = AdvanceOut(guard: g, rid: br, env: b_env, pos: saved, far:, eid:, bound_val: #none);
+    (e1, #nextChoice(next_st, adv))
+  } else { (em0, #doneChoice(cur_pos, cur_far)) }
+}
+
+/// Advances one arm of a `with tagged(...)` union dispatch.
+step_tagged_advance(em0: ZirEmitter, st: TaggedState, cur_pos: ValueId, cur_far: ValueId) -> (
+  ZirEmitter,
+  #nextTagged(TaggedState, AdvanceOut) | #doneTagged(ValueId, ValueId),
+) {
+  lim = if st.alts.len < st.tags.len then st.alts.len else st.tags.len;
+  if st.next_idx < lim {
+    t_const = st.tags[st.next_idx] else #outOfBounds -> 0;
+    (e1, br, b_env, bp, bf, g) = open_tag_step(
+      em0,
+      st.rid,
+      st.env,
+      st.orig_pos,
+      st.tag_val,
+      t_const,
+      cur_pos,
+      cur_far,
+    );
+    eid = st.alts[st.next_idx] else #outOfBounds -> 0;
+    next_st = st with { next_idx = st.next_idx + 1 };
+    adv = AdvanceOut(guard: g, rid: br, env: b_env, pos: bp, far: bf, eid:, bound_val: #none);
+    (e1, #nextTagged(next_st, adv))
+  } else { (em0, #doneTagged(cur_pos, cur_far)) }
+}
+
+/// Flushes full accumulated bytes from [pending_bits] into [cur].
+local flush_pending_bits(
+  em0: ZirEmitter,
+  rid: RegionId,
+  env: ScanEnv,
+  cur: ValueId,
+  far: ValueId,
+  pending_bits: int,
+) -> (ZirEmitter, ValueId, ValueId, int) {
+  if pending_bits < 8 { (em0, cur, far, pending_bits) } else {
+    bytes = pending_bits div 8;
+    rem = pending_bits mod 8;
+    (e1, br, b_env, b_pos, b_far, g) = open_guard_plain(em0, rid, env, cur, far);
+    (e2, next) = emit_advance_fixed_bytes(e1, br, b_env, b_pos, bytes);
+    (e3, r_p, r_f) = finish_leaf_far(e2, br, b_pos, b_far, next);
+    (e4, out_p, out_f) = close_guard(e3, g, r_p, r_f);
+    (e4, out_p, out_f, rem)
+  }
+}
+
+/// Returns explicit `with bits(n)` width on [eid], or `#none`.
+local item_bit_width(spec: UserGrammarSpec, eid: GExprId) -> int | #none {
+  match spec.exprs[eid] else #outOfBounds -> #literal("") {
+    #item(it) -> {
+      facets = spec_item_facets(spec, it.facets_start, it.facets_len);
+      loop i {
+        initial .found: int | #none = #none;
+        while i < facets.len && match found { #none -> true, _ -> false };
+        found' = match facets[i] else #outOfBounds -> #at(0) { #bits(b) -> b, _ -> found };
+      }.found
+    },
+    _ -> #none,
+  }
+}
+
+/// Emits one rule reference (dispatching to intra-SCC LR helper when inside an LR SCC).
+emit_rule_ref_scan(
+  em0: ZirEmitter,
+  ctx: ScanCtx,
+  rid: RegionId,
+  env: ScanEnv,
+  pos: ValueId,
+  far: ValueId,
+  sym: SymId,
+) -> (ZirEmitter, ValueId, ValueId) {
+  tname = spec_sym_str(ctx.spec, sym);
+  match ctx.scan_fids.get(tname) {
+    #notFound -> {
+      (e1, neg1) = gm_emit_i(em0, rid, -1);
+      finish_leaf_far(e1, rid, pos, far, neg1)
+    },
+    target_fid -> match env.scc_start {
+      #none -> emit_direct_rule_call(em0, rid, env.input, env.depth, pos, far, target_fid),
+      spos -> match ctx.scc_slots {
+        #none -> emit_direct_rule_call(em0, rid, env.input, env.depth, pos, far, target_fid),
+        slots -> match slots.get(tname) {
+          #notFound -> emit_direct_rule_call(em0, rid, env.input, env.depth, pos, far, target_fid),
+          info -> emit_scc_rule_ref(em0, rid, env, pos, far, spos, info.slot, target_fid, info.lr_fid),
+        },
+      },
+    },
+  }
+}

@@ -1,0 +1,249 @@
+//! `ParBool`, `ParFork`, and `DagSchedule` payload descriptors and emitters for post-`mix` pure-leaf DCE
+//! compaction (`zed/selfhost/stage/mix/dce_par.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/dce_par.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import span.types.{Span};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.builder_emit.{
+  builder_emit_dag_schedule,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_par_bool,
+  builder_emit_par_fork,
+  builder_emit_theta,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_dag_schedule_plan, zir_par_fork_plan_for, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, ForkMode, IdSpan, JoinMode, NodeKind, OptRegionId, ParBoolOp};
+
+import zir.par_fork.{
+  DagChunkEdge,
+  DagChunkMeta,
+  DagOutputSource,
+  DagScheduleEmitSpec,
+  ParForkEmitSpec,
+  WorkQuantum,
+};
+
+/// Payload of `#parBoolDce` in [ParDcePayload].
+struct ParBoolDceInfo { op: ParBoolOp, full_scan: bool, fwd: [ValueId], branches: [RegionId] }
+
+/// Payload of `#parForkDce` in [ParDcePayload].
+struct ParForkDceInfo {
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  guard: #none | #some(ValueId),
+  fwd: [ValueId],
+  branches: [RegionId],
+  branch_quanta: [WorkQuantum],
+  spec_mem_headroom_pct: int,
+  cryptosafe: bool,
+}
+
+/// Payload of `#dagScheduleDce` in [ParDcePayload].
+struct DagScheduleDceInfo {
+  fork_mode: ForkMode,
+  guard: #none | #some(ValueId),
+  outer: [ValueId],
+  chunks: [DagChunkMeta],
+  edges: [DagChunkEdge],
+  output_sources: [DagOutputSource],
+}
+
+/// Deferred parallel/DAG emission payload carried across child-region compaction.
+type ParDcePayload = #parBoolDce(ParBoolDceInfo)
+  | #parForkDce(ParForkDceInfo)
+  | #dagScheduleDce(DagScheduleDceInfo);
+
+/// Builds a [ParDcePayload] from pre-mapped child regions `new_brs` and mapped inputs `ins`.
+build_par_dce_payload(
+  src: ZirModule,
+  orig_nid: NodeId,
+  kind: NodeKind,
+  ins: [ValueId],
+  new_brs: [RegionId],
+) -> ParDcePayload | #none {
+  match kind {
+    #parBool(op, full_scan, _) -> #parBoolDce(ParBoolDceInfo(op:, full_scan:, fwd: ins, branches: new_brs)),
+    #parFork(join_mode, fork_mode, spec_arm_mask, _) -> {
+      (guard, fwd) = split_guard_ins(fork_mode, ins);
+      (quanta, headroom, cs) = match zir_par_fork_plan_for(src, orig_nid) {
+        #none -> ([], 0, false),
+        #some(p) -> (p.branch_quanta, p.spec_mem_headroom_pct, p.cryptosafe),
+      };
+      #parForkDce(
+        ParForkDceInfo(
+          join_mode:,
+          fork_mode:,
+          spec_arm_mask:,
+          guard:,
+          fwd:,
+          branches: new_brs,
+          branch_quanta: quanta,
+          spec_mem_headroom_pct: headroom,
+          cryptosafe: cs,
+        ),
+      )
+    },
+    #dagSchedule(fork_mode, _, schedule_idx) -> match zir_dag_schedule_plan(src, schedule_idx) {
+      #none -> #none,
+      #some(plan) -> {
+        (guard, outer) = split_guard_ins(fork_mode, ins);
+        new_chunks = loop i {
+          initial .out: [DagChunkMeta] = [];
+          while i < plan.chunks.len && i < new_brs.len;
+          out' = match plan.chunks[i] {
+            #outOfBounds -> out,
+            c -> {
+              nr = new_brs[i] else #outOfBounds -> 0;
+              out.push(c with { region = nr })
+            },
+          };
+        }.out;
+        #dagScheduleDce(
+          DagScheduleDceInfo(
+            fork_mode:,
+            guard:,
+            outer:,
+            chunks: new_chunks,
+            edges: plan.edges,
+            output_sources: plan.output_sources,
+          ),
+        )
+      },
+    },
+    _ -> #none,
+  }
+}
+
+/// Splits optional `#guarded` predicate from forwarded inputs.
+local split_guard_ins(fm: ForkMode, ins: [ValueId]) -> (#none | #some(ValueId), [ValueId]) {
+  if fm == #guarded && ins.len > 0 { (#some(ins[0] else #outOfBounds -> 0), ins.slice(1, ins.len)) } else {
+    (#none, ins)
+  }
+}
+
+/// Returns the branch/chunk `RegionId` list for a parallel or DAG node [kind].
+par_node_old_branches(src: ZirModule, kind: NodeKind) -> [RegionId] {
+  sp: IdSpan = match kind {
+    #parBool(_, _, brs) -> brs,
+    #parFork(_, _, _, brs) -> brs,
+    #dagSchedule(_, chunks, _) -> chunks,
+    _ -> IdSpan(start: 0, len: 0),
+  };
+  match zir_region_pool_slice(src, sp) { #none -> [], #some(xs) -> xs }
+}
+
+/// Emits a finished [ParDcePayload] onto [builder], returning `(builder, out_vals)` or `#err`.
+emit_par_dce_payload(
+  builder: ModuleBuilder,
+  dst: RegionId,
+  payload: ParDcePayload,
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ModuleBuilder, [ValueId]) | #err(ZirError) {
+  match payload {
+    #parBoolDce(p) -> {
+      f0 = if out_facts.len > 0 { out_facts[0] else #outOfBounds -> edge_fact_unknown() } else {
+        edge_fact_unknown()
+      };
+      match builder_emit_par_bool(builder, dst, p.op, p.full_scan, p.fwd, p.branches, f0, span) {
+        #err(e) -> #err(e),
+        (b2, _, out_v) -> (b2, [out_v]),
+      }
+    },
+    #parForkDce(p) -> {
+      spec = ParForkEmitSpec(
+        join_mode: p.join_mode,
+        fork_mode: p.fork_mode,
+        spec_arm_mask: p.spec_arm_mask,
+        guard: p.guard,
+        forwarded_inputs: p.fwd,
+        branches: p.branches,
+        branch_quanta: p.branch_quanta,
+        out_facts:,
+        spec_mem_headroom_pct: p.spec_mem_headroom_pct,
+        cryptosafe: p.cryptosafe,
+      );
+      match builder_emit_par_fork(builder, dst, spec, span) {
+        #err(e) -> #err(e),
+        (b2, _, outs) -> (b2, outs),
+      }
+    },
+    #dagScheduleDce(d) -> {
+      spec = DagScheduleEmitSpec(
+        fork_mode: d.fork_mode,
+        guard: d.guard,
+        outer_inputs: d.outer,
+        chunks: d.chunks,
+        edges: d.edges,
+        output_sources: d.output_sources,
+        out_facts:,
+      );
+      match builder_emit_dag_schedule(builder, dst, spec, span) {
+        #err(e) -> #err(e),
+        (b2, _, outs) -> (b2, outs),
+      }
+    },
+  }
+}
+
+/// Deferred structured-node payload emitted after all child regions finish compacting.
+type StructuredDcePayload = #gammaP(ValueId, [ValueId], [RegionId])
+  | #thetaP(RegionId, [ValueId])
+  | #lambdaP(RegionId, int, int, [ValueId])
+  | #elseP(RegionId, [ElseArm], OptRegionId, [ValueId])
+  | #parP(ParDcePayload);
+
+/// Emits a deferred [StructuredDcePayload] into [dst].
+emit_structured_dce_payload(
+  builder: ModuleBuilder,
+  dst: RegionId,
+  payload: StructuredDcePayload,
+  out_facts: [EdgeFact],
+  sp: Span,
+) -> (ModuleBuilder, [ValueId]) | #err(ZirError) {
+  f0 = if out_facts.len > 0 { out_facts[0] else #outOfBounds -> edge_fact_unknown() } else {
+    edge_fact_unknown()
+  };
+  match payload {
+    #gammaP(cond, fwd, brs) -> match builder_emit_gamma(builder, dst, cond, fwd, brs, out_facts, sp) {
+      #err(e) -> #err(e),
+      (b2, _, outs) -> (b2, outs),
+    },
+    #thetaP(body, init) -> match builder_emit_theta(builder, dst, body, init, out_facts, sp) {
+      #err(e) -> #err(e),
+      (b2, _, outs) -> (b2, outs),
+    },
+    #lambdaP(body, pc, rc, caps) -> match builder_emit_lambda(builder, dst, body, pc, rc, caps, f0, sp) {
+      #err(e) -> #err(e),
+      (b2, _, ov) -> (b2, [ov]),
+    },
+    #elseP(body, arms, def_arm, fwd) -> match builder_emit_else_handle(
+      builder,
+      dst,
+      body,
+      arms,
+      def_arm,
+      fwd,
+      out_facts,
+      sp,
+    ) {
+      #err(e) -> #err(e),
+      (b2, _, outs) -> (b2, outs),
+    },
+    #parP(p) -> emit_par_dce_payload(builder, dst, p, out_facts, sp),
+  }
+}

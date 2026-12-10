@@ -1,0 +1,244 @@
+//! Strictly iterative `O(V + E)` variability stratum lattice propagation and taint/impurity tracking over
+//! canonical RVSDG `ZirModule` (`zed/selfhost/stage/reactive/lattice.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive/lattice.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{fill_bools, set_bool};
+
+import stage.core_arr.{get_bool_or};
+
+import stage.reactive.cost.{
+  compute_downstream_costs,
+  compute_region_meta,
+  compute_region_topo_orders,
+  estimate_node_eval_cost,
+};
+
+import stage.reactive.lattice_ctrl.{RegionWorklist, propagate_node_outputs, wl_enqueue};
+
+import stage.reactive.model.{ChangeStratum, ReactivePlanError, WaveRootSpec, stratum_join};
+
+import stage.reactive.seed.{
+  ValueState,
+  build_value_consumers,
+  get_stratum,
+  seed_initial_facts,
+  set_stratum,
+  validate_root_spec,
+};
+
+import zir.ir.{Node, Region, ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.validate.{validate_module};
+
+/// Derived structural, stratum, taint, and downstream-cost tables for a `ZirModule`.
+struct LatticeAnalysis {
+  region_loop_depth: [int],
+  region_in_cond: [bool],
+  region_enclosing_theta: [int],
+  region_parent: [int],
+  node_strata: [ChangeStratum],
+  value_strata: [ChangeStratum],
+  node_secret: [bool],
+  node_untrusted: [bool],
+  node_impure: [bool],
+  node_costs: [int],
+  downstream_costs: [int],
+}
+
+/// Builds a `[ChangeStratum]` array of length [n] filled with `#staticStratum`.
+local fill_strata(n: int) -> [ChangeStratum] {
+  loop i {
+    initial .out: [ChangeStratum] = [];
+    while i < n;
+    out' = out.push(#staticStratum);
+  }.out
+}
+
+/// Validates [m] and [spec], then runs iterative $O(V + E)$ stratum & taint propagation.
+analyze_lattice(m: ZirModule, spec: WaveRootSpec) -> #ok(LatticeAnalysis) | #err(ReactivePlanError) {
+  match validate_module(m) {
+    #err(e) -> #err(#invalidModule(e)),
+    #ok -> match validate_root_spec(m, spec) {
+      #err(e) -> #err(e),
+      #ok -> {
+        n_len = m.nodes.len;
+        v_len = m.values.len;
+        meta = compute_region_meta(m);
+        topo_orders = compute_region_topo_orders(m);
+        vals0 = ValueState(
+          strata: fill_strata(v_len),
+          secret: fill_bools(v_len, spec.in_cryptosafe),
+          untrusted: fill_bools(v_len, false),
+        );
+        seeded = seed_initial_facts(
+          m,
+          spec,
+          meta.loop_depth,
+          meta.in_crypto,
+          vals0,
+          fill_strata(n_len),
+          fill_bools(n_len, spec.in_cryptosafe),
+          fill_bools(n_len, false),
+          fill_bools(n_len, false),
+        );
+        consumers = build_value_consumers(m);
+        (vals_f, ns_f, nsec_f, nunt_f) = propagate_monotone(
+          m,
+          consumers,
+          seeded.vals,
+          seeded.node_strata,
+          seeded.node_secret,
+          seeded.node_untrusted,
+          seeded.node_impure,
+        );
+        node_costs = loop nid {
+          initial .cs: [int] = [];
+          while nid < n_len;
+          cs' = cs.push(estimate_node_eval_cost(m, nid, spec));
+        }.cs;
+        downstream_costs = compute_downstream_costs(m, topo_orders, node_costs);
+        #ok(
+          LatticeAnalysis(
+            region_loop_depth: meta.loop_depth,
+            region_in_cond: meta.in_cond,
+            region_enclosing_theta: meta.enclosing_theta,
+            region_parent: meta.parent_region,
+            node_strata: ns_f,
+            value_strata: vals_f.strata,
+            node_secret: nsec_f,
+            node_untrusted: nunt_f,
+            node_impure: seeded.node_impure,
+            node_costs:,
+            downstream_costs:,
+          ),
+        )
+      },
+    },
+  }
+}
+
+/// Evaluates joined `(stratum, secret, untrusted)` across inputs and `#loadParam` for [nd].
+local eval_node_input_floor(
+  m: ZirModule,
+  nid: NodeId,
+  nd: Node,
+  vals: ValueState,
+  s0: ChangeStratum,
+  sec0: bool,
+  unt0: bool,
+) -> (ChangeStratum, bool, bool) {
+  ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+  joined = loop i {
+    initial .s = s0;
+    initial .sec = sec0;
+    initial .unt = unt0;
+    while i < ins.len;
+    iv = ins[i] else #outOfBounds -> -1;
+    s' = stratum_join(s, get_stratum(vals.strata, iv));
+    sec' = sec || get_bool_or(vals.secret, iv, false);
+    unt' = unt || get_bool_or(vals.untrusted, iv, false);
+  };
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  match nd.kind {
+    #loadParam(index) -> if nd.region >= 0 && nd.region < m.regions.len {
+      reg = m.regions[nd.region] else #outOfBounds -> def_reg;
+      if index >= 0 && index < reg.params.len {
+        pvid = reg.params[index] else #outOfBounds -> -1;
+        (
+          stratum_join(joined.s, get_stratum(vals.strata, pvid)),
+          joined.sec || get_bool_or(vals.secret, pvid, false),
+          joined.unt || get_bool_or(vals.untrusted, pvid, false),
+        )
+      } else { (joined.s, joined.sec, joined.unt) }
+    } else { (joined.s, joined.sec, joined.unt) },
+    _ -> (joined.s, joined.sec, joined.unt),
+  }
+}
+
+/// Fixed-point worklist propagating strata and taints monotonically over [m].
+local propagate_monotone(
+  m: ZirModule,
+  consumers: [[NodeId]],
+  vals0: ValueState,
+  ns0: [ChangeStratum],
+  nsec0: [bool],
+  nunt0: [bool],
+  nimp: [bool],
+) -> (ValueState, [ChangeStratum], [bool], [bool]) {
+  n_len = m.nodes.len;
+  r_len = m.regions.len;
+  q0 = loop i {
+    initial .q: [NodeId] = [];
+    while i < n_len;
+    q' = q.push(i);
+  }.q;
+  wl0 = RegionWorklist(
+    ctrl_strata: fill_strata(r_len),
+    ctrl_secret: fill_bools(r_len, false),
+    ctrl_untrusted: fill_bools(r_len, false),
+    in_queue: fill_bools(n_len, true),
+    queue: q0,
+    head: 0,
+  );
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  res = loop {
+    initial wl = wl0;
+    initial .vals = vals0;
+    initial .ns = ns0;
+    initial .nsec = nsec0;
+    initial .nunt = nunt0;
+    while wl.head < wl.queue.len;
+    nid = wl.queue[wl.head] else #outOfBounds -> -1;
+    wl1 = wl with { head = wl.head + 1, in_queue = set_bool(wl.in_queue, nid, false) };
+    if nid < 0 || nid >= n_len {
+      wl' = wl1;
+    } else {
+      nd = m.nodes[nid] else #outOfBounds -> def_n;
+      ctrl_s = get_stratum(wl1.ctrl_strata, nd.region);
+      s0 = stratum_join(get_stratum(ns, nid), ctrl_s);
+      sec0 = get_bool_or(nsec, nid, false) || get_bool_or(wl1.ctrl_secret, nd.region, false);
+      unt0 = get_bool_or(nunt, nid, false) || get_bool_or(wl1.ctrl_untrusted, nd.region, false);
+      (ls, lsec, lunt) = eval_node_input_floor(m, nid, nd, vals, s0, sec0, unt0);
+      final_s: ChangeStratum = if lsec || get_bool_or(nimp, nid, false) then #hotTransient else ls;
+      ns' = set_stratum(ns, nid, final_s);
+      nsec' = set_bool(nsec, nid, lsec);
+      nunt' = set_bool(nunt, nid, lunt);
+      (vals2, wl2, changed) = propagate_node_outputs(m, nid, nd.kind, ctrl_s, final_s, lsec, lunt, vals, wl1);
+      vals' = vals2;
+      wl' = enqueue_changed_consumers(wl2, consumers, changed);
+    };
+  };
+  (res.vals, res.ns, res.nsec, res.nunt)
+}
+
+/// Re-enqueues all consumer nodes of [changed] SSA values onto [wl0].
+local enqueue_changed_consumers(
+  wl0: RegionWorklist,
+  consumers: [[NodeId]],
+  changed: [int],
+) -> RegionWorklist {
+  empty_c: [NodeId] = [];
+  loop i {
+    initial .w = wl0;
+    while i < changed.len;
+    vid = changed[i] else #outOfBounds -> -1;
+    dsts = if vid >= 0 && vid < consumers.len { consumers[vid] else #outOfBounds -> empty_c } else {
+      empty_c
+    };
+    w' = loop j {
+      initial .w2 = w;
+      while j < dsts.len;
+      w2' = wl_enqueue(w2, dsts[j] else #outOfBounds -> -1);
+    }.w2;
+  }.w
+}

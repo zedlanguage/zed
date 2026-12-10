@@ -1,0 +1,411 @@
+//! Leaf node rewriting, `LoadParam` dead-parameter remapping, single-semantic kernel constant folding,
+//! region-local pure CSE, and sound integer/boolean algebraic identity simplifications for `MixEngine`
+//! (`zed/selfhost/stage/mix/prim_fold.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/prim_fold.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.hasher.{hasher_new};
+
+import num.error.{int_dec_str};
+
+import span.types.{Span};
+
+import stage.bta.types.{bta_summary_trick_for_consumer};
+
+import stage.core_arr.{get_int_or, sat_add_u64};
+
+import stage.mix.env.{
+  eng_bind_entry,
+  eng_bind_node_outs,
+  eng_get_const,
+  eng_get_val,
+  eng_is_node_security_isolated,
+  eng_is_security_isolated,
+  eng_latch_zir,
+  eng_materialize_val,
+  eng_materialize_vals,
+  eng_record_const_val,
+};
+
+import stage.mix.eval_kernel.{eval_static_prim_via_kernel, is_const_int};
+
+import stage.mix.spec_call.{eng_step_apply};
+
+import stage.mix.structured_par.{eng_is_definitely_total_non_atom};
+
+import stage.mix.trick_emit.{eng_start_prim_trick};
+
+import stage.mix.types.{
+  MixEngine,
+  MixRegionWork,
+  mix_budget_charge_mem,
+  mix_budget_charge_work,
+  mix_budget_remaining_mem,
+  mix_budget_remaining_work,
+  node_arena_bytes,
+};
+
+import zir.builder_emit.{builder_emit_load_param, builder_emit_port_call, builder_emit_prim};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.hash_facts.{hash_prim_op};
+
+import zir.hash_facts_core.{hash_const};
+
+import zir.ir.{Region, zir_const_val, zir_edge_fact};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp};
+
+/// Rewrites one leaf RVSDG node (`Const`, `LoadParam`, `Return`, `Prim`, `Apply`, `PortCall`). Returns
+/// `(updated_eng, updated_rw, pushed_parent)`.
+eng_step_leaf_node(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  nid: NodeId,
+  kind: NodeKind,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (MixEngine, MixRegionWork, bool) {
+  out0 = if old_outs.len > 0 then (old_outs[0] else #outOfBounds -> -1) else -1;
+  f0 = if out_facts.len > 0 { out_facts[0] else #outOfBounds -> edge_fact_unknown() } else {
+    edge_fact_unknown()
+  };
+  match kind {
+    #constVal(cid) -> match zir_const_val(eng.src, cid) {
+      #none -> (eng_latch_zir(eng, #constOutOfBounds(cid, eng.src.consts.len)), rw, false),
+      #some(cval) -> (eng_record_const_val(eng, out0, cval), rw, false),
+    },
+    #loadParam(index) -> (step_load_param(eng, rw, index, out0, f0, span), rw, false),
+    #returnNode -> (eng, if !rw.spliced then rw with { return_span = span } else rw, false),
+    #prim(op) -> step_prim(eng, rw, nid, op, old_ins, out0, f0, span),
+    #apply(target) -> {
+      (e1, pushed) = eng_step_apply(eng, rw, nid, target, old_ins, old_outs, out_facts, span);
+      (e1, rw, pushed)
+    },
+    #portCall(port, op) -> {
+      (e1, new_ins) = eng_materialize_vals(eng, old_ins, rw.dst_region, span);
+      (bdg1, _) = mix_budget_charge_mem(e1.budget, node_arena_bytes());
+      e2 = e1 with { budget = bdg1 };
+      e3 = match builder_emit_port_call(e2.builder, rw.dst_region, port, op, new_ins, out_facts, span) {
+        #err(ze) -> eng_latch_zir(e2, ze),
+        (b2, _, outs) -> eng_bind_node_outs(e2 with { builder = b2 }, old_outs, outs),
+      };
+      (e3, rw, false)
+    },
+    _ -> (eng, rw, false),
+  }
+}
+
+/// Rewrites `#loadParam(index)` with constant propagation, spliced-arm lookup, or dead-param remapping.
+local step_load_param(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  index: int,
+  out0: ValueId,
+  f0: EdgeFact,
+  span: Span,
+) -> MixEngine {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  pv = if rw.src_region >= 0 && rw.src_region < eng.src.regions.len {
+    reg = eng.src.regions[rw.src_region] else #outOfBounds -> def_reg;
+    if index >= 0 && index < reg.params.len then (reg.params[index] else #outOfBounds -> -1) else -1
+  } else { -1 };
+  const_hit: ConstVal | #none = if pv >= 0 && !eng_is_security_isolated(eng, pv) {
+    eng_get_const(eng, pv)
+  } else { #none };
+  match const_hit {
+    #none -> if rw.spliced {
+      p_val = if pv >= 0 then eng_get_val(eng, pv) else -1;
+      mapped = if p_val >= 0 then p_val else get_int_or(rw.spliced_params, index, -1);
+      if mapped >= 0 then eng_bind_entry(eng, out0, mapped, #none) else eng
+    } else {
+      mapped_idx = if rw.is_fn_root {
+        match rw.param_remap { #none -> index, rm -> get_int_or(rm, index, -1) }
+      } else { index };
+      if mapped_idx < 0 { eng } else {
+        (bdg1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
+        e1 = eng with { budget = bdg1 };
+        match builder_emit_load_param(e1.builder, rw.dst_region, mapped_idx, f0, span) {
+          #err(ze) -> eng_latch_zir(e1, ze),
+          (b2, _, nv) -> eng_bind_entry(e1 with { builder = b2 }, out0, nv, #none),
+        }
+      }
+    },
+    cval -> eng_record_const_val(eng, out0, cval),
+  }
+}
+
+/// Rewrites `#prim(op)`: Jones's Trick, constant fold via kernel, algebraic identities, CSE, or emit.
+local step_prim(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  nid: NodeId,
+  op: PrimOp,
+  old_ins: [ValueId],
+  out0: ValueId,
+  f0: EdgeFact,
+  span: Span,
+) -> (MixEngine, MixRegionWork, bool) {
+  isolated = eng_is_node_security_isolated(eng, nid, old_ins);
+  if !isolated && !eng.budget.limit_hit {
+    trick_res = if eng.config.enable_jones_trick {
+      match bta_summary_trick_for_consumer(eng.bta, nid) {
+        #none -> (eng, false),
+        trick -> match eng_get_const(eng, trick.value) {
+          #none -> eng_start_prim_trick(eng, rw, op, old_ins, [out0], [f0], span, trick),
+          _ -> (eng, false),
+        },
+      }
+    } else { (eng, false) };
+    if trick_res[1] { (trick_res[0], rw, true) } else {
+      e1 = trick_res[0];
+      (e2, folded_opt) = try_fold_prim_all_const(e1, op, old_ins);
+      match folded_opt {
+        #none -> {
+          (e3, alg_ok) = try_fold_prim_algebraic(e2, rw, op, old_ins, out0, span);
+          if alg_ok { (e3, rw, false) } else {
+            emit_or_cse_prim(e3, rw, op, old_ins, out0, f0, span, isolated)
+          }
+        },
+        folded -> {
+          e3 = e2 with { stats = e2.stats with { folded_values = e2.stats.folded_values + 1 } };
+          (eng_record_const_val(e3, out0, folded), rw, false)
+        },
+      }
+    }
+  } else { emit_or_cse_prim(eng, rw, op, old_ins, out0, f0, span, isolated) }
+}
+
+/// Checks region-local pure CSE cache and otherwise emits residual `#prim(op)`.
+local emit_or_cse_prim(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  op: PrimOp,
+  old_ins: [ValueId],
+  out0: ValueId,
+  f0: EdgeFact,
+  span: Span,
+  isolated: bool,
+) -> (MixEngine, MixRegionWork, bool) {
+  cse_key: Utf8String | #none = if !isolated && f0.purity == #pure {
+    build_pure_cse_key(eng, op, old_ins)
+  } else { #none };
+  cse_hit = match cse_key { #none -> -1, k -> rw.pure_cse.get(k) else #notFound -> -1 };
+  if cse_hit >= 0 {
+    e1 = eng_bind_entry(eng, out0, cse_hit, #none);
+    (e1 with { stats = e1.stats with { folded_values = e1.stats.folded_values + 1 } }, rw, false)
+  } else {
+    (e1, new_ins) = eng_materialize_vals(eng, old_ins, rw.dst_region, span);
+    (bdg1, _) = mix_budget_charge_mem(e1.budget, node_arena_bytes());
+    e2 = e1 with { budget = bdg1 };
+    match builder_emit_prim(e2.builder, rw.dst_region, op, new_ins, f0, span) {
+      #err(ze) -> (eng_latch_zir(e2, ze), rw, false),
+      (b2, _, new_out) -> {
+        rw2 = match cse_key { #none -> rw, k -> rw with { pure_cse = rw.pure_cse.set(k, new_out) } };
+        (eng_bind_entry(e2 with { builder = b2 }, out0, new_out, #none), rw2, false)
+      },
+    }
+  }
+}
+
+/// Builds a canonical string CSE key for pure scalar ops, or `#none` when ineligible.
+local build_pure_cse_key(eng: MixEngine, op: PrimOp, old_ins: [ValueId]) -> Utf8String | #none {
+  elig = match op {
+    #add -> true,
+    #sub -> true,
+    #mul -> true,
+    #neg -> true,
+    #and -> true,
+    #or -> true,
+    #not -> true,
+    #eq -> true,
+    #ne -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    _ -> false,
+  };
+  if !elig { #none } else {
+    op_h = hash_prim_op(hasher_new(#zir), op, eng.interner).finish.to_hex;
+    res = loop i {
+      initial .acc = op_h;
+      initial .ok = true;
+      while i < old_ins.len && ok;
+      v = old_ins[i] else #outOfBounds -> -1;
+      match eng_get_const(eng, v) {
+        #none -> {
+          nv = eng_get_val(eng, v);
+          if nv < 0 {
+            ok' = false;
+          } else {
+            acc' = acc ++ "|v:" ++ int_dec_str(nv);
+          };
+        },
+        cv -> {
+          ch = hash_const(hasher_new(#zir), cv, eng.interner).finish.to_hex;
+          acc' = acc ++ "|c:" ++ ch;
+        },
+      };
+    };
+    if res.ok then res.acc else #none
+  }
+}
+
+/// Attempts constant folding when all operands of [op] are settled constants.
+local try_fold_prim_all_const(eng: MixEngine, op: PrimOp, old_ins: [ValueId]) -> (
+  MixEngine,
+  ConstVal | #none,
+) {
+  gathered = loop i {
+    initial .cvals: [ConstVal] = [];
+    initial .ok = true;
+    while i < old_ins.len && ok;
+    match eng_get_const(eng, old_ins[i] else #outOfBounds -> -1) {
+      #none -> {
+        ok' = false;
+      },
+      cv -> {
+        cvals' = cvals.push(cv);
+      },
+    };
+  };
+  if !gathered.ok { (eng, #none) } else {
+    (it2, outcome) = eval_static_prim_via_kernel(
+      op,
+      gathered.cvals,
+      eng.interner,
+      mix_budget_remaining_work(eng.budget),
+      mix_budget_remaining_mem(eng.budget),
+    );
+    e1 = eng with { interner = it2 };
+    match outcome {
+      #evaluated(val, work, bytes) -> {
+        (b1, _) = mix_budget_charge_work(e1.budget, work);
+        (b2, _) = mix_budget_charge_mem(b1, bytes);
+        e2 = e1 with { budget = b2 };
+        (e2, if !e2.budget.limit_hit then val else #none)
+      },
+      #workLimitExceeded -> {
+        (b1, _) = mix_budget_charge_work(e1.budget, sat_add_u64(mix_budget_remaining_work(e1.budget), 1));
+        (e1 with { budget = b1 }, #none)
+      },
+      #memoryLimitExceeded -> {
+        (b1, _) = mix_budget_charge_mem(e1.budget, sat_add_u64(mix_budget_remaining_mem(e1.budget), 1));
+        (e1 with { budget = b1 }, #none)
+      },
+      #residualize -> (e1, #none),
+    }
+  }
+}
+
+/// Attempts sound integer and boolean algebraic identities (`x + 0`, `x * 1`, `x * 0`, `x - x`, etc.).
+local try_fold_prim_algebraic(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  op: PrimOp,
+  old_ins: [ValueId],
+  out0: ValueId,
+  span: Span,
+) -> (MixEngine, bool) {
+  if old_ins.len != 2 { (eng, false) } else {
+    a = old_ins[0] else #outOfBounds -> -1;
+    b = old_ins[1] else #outOfBounds -> -1;
+    is_int_ab = match (zir_edge_fact(eng.src, a), zir_edge_fact(eng.src, b)) {
+      (#some(fa), #some(fb)) -> match (fa.ty, fb.ty) { (#int, #int) -> true, _ -> false },
+      _ -> false,
+    };
+    is_bool_ab = match (zir_edge_fact(eng.src, a), zir_edge_fact(eng.src, b)) {
+      (#some(fa), #some(fb)) -> match (fa.ty, fb.ty) { (#bool, #bool) -> true, _ -> false },
+      _ -> false,
+    };
+    ca = eng_get_const(eng, a);
+    cb = eng_get_const(eng, b);
+    if is_int_ab { fold_int_identity(eng, rw, op, a, b, ca, cb, out0, span) } else if is_bool_ab {
+      fold_bool_identity(eng, rw, op, a, b, ca, cb, out0, span)
+    } else { (eng, false) }
+  }
+}
+
+/// Applies sound integer algebraic identities.
+local fold_int_identity(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  op: PrimOp,
+  a: ValueId,
+  b: ValueId,
+  ca: ConstVal | #none,
+  cb: ConstVal | #none,
+  out0: ValueId,
+  span: Span,
+) -> (MixEngine, bool) {
+  is_c = (opt: ConstVal | #none, k: int) -> match opt { #none -> false, cv -> is_const_int(cv, k) };
+  va = eng_get_val(eng, a);
+  same_ssa = a == b || va >= 0 && va == eng_get_val(eng, b);
+  match op {
+    #add -> if is_c(cb, 0) { forward_identity_val(eng, rw, a, out0, span) } else if is_c(ca, 0) {
+      forward_identity_val(eng, rw, b, out0, span)
+    } else { (eng, false) },
+    #sub -> if is_c(cb, 0) { forward_identity_val(eng, rw, a, out0, span) } else if same_ssa
+      && eng_is_definitely_total_non_atom(eng, a) {
+      e1 = eng_record_const_val(eng, out0, #int(0));
+      (e1 with { stats = e1.stats with { folded_values = e1.stats.folded_values + 1 } }, true)
+    } else { (eng, false) },
+    #mul -> if is_c(cb, 1) { forward_identity_val(eng, rw, a, out0, span) } else if is_c(ca, 1) {
+      forward_identity_val(eng, rw, b, out0, span)
+    } else if is_c(ca, 0) && eng_is_definitely_total_non_atom(eng, b)
+      || is_c(cb, 0) && eng_is_definitely_total_non_atom(eng, a) {
+      e1 = eng_record_const_val(eng, out0, #int(0));
+      (e1 with { stats = e1.stats with { folded_values = e1.stats.folded_values + 1 } }, true)
+    } else { (eng, false) },
+    #div -> if is_c(cb, 1) then forward_identity_val(eng, rw, a, out0, span) else (eng, false),
+    _ -> (eng, false),
+  }
+}
+
+/// Applies sound boolean algebraic identities.
+local fold_bool_identity(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  op: PrimOp,
+  a: ValueId,
+  b: ValueId,
+  ca: ConstVal | #none,
+  cb: ConstVal | #none,
+  out0: ValueId,
+  span: Span,
+) -> (MixEngine, bool) {
+  is_b = (opt: ConstVal | #none, exp: bool) -> match opt { #bool(v) -> v == exp, _ -> false };
+  match op {
+    #and -> if is_b(cb, true) { forward_identity_val(eng, rw, a, out0, span) } else if is_b(ca, true) {
+      forward_identity_val(eng, rw, b, out0, span)
+    } else if is_b(ca, false) && eng_is_definitely_total_non_atom(eng, b)
+      || is_b(cb, false) && eng_is_definitely_total_non_atom(eng, a) {
+      e1 = eng_record_const_val(eng, out0, #bool(false));
+      (e1 with { stats = e1.stats with { folded_values = e1.stats.folded_values + 1 } }, true)
+    } else { (eng, false) },
+    #or -> if is_b(cb, false) { forward_identity_val(eng, rw, a, out0, span) } else if is_b(ca, false) {
+      forward_identity_val(eng, rw, b, out0, span)
+    } else if is_b(ca, true) && eng_is_definitely_total_non_atom(eng, b)
+      || is_b(cb, true) && eng_is_definitely_total_non_atom(eng, a) {
+      e1 = eng_record_const_val(eng, out0, #bool(true));
+      (e1 with { stats = e1.stats with { folded_values = e1.stats.folded_values + 1 } }, true)
+    } else { (eng, false) },
+    _ -> (eng, false),
+  }
+}
+
+/// Forwards operand [src] directly into [out0] for an algebraic identity rewrite.
+local forward_identity_val(eng: MixEngine, rw: MixRegionWork, src: ValueId, out0: ValueId, span: Span) -> (
+  MixEngine,
+  bool,
+) {
+  (e1, v) = eng_materialize_val(eng, src, rw.dst_region, span);
+  e2 = eng_bind_entry(e1, out0, v, #none);
+  (e2 with { stats = e2.stats with { folded_values = e2.stats.folded_values + 1 } }, true)
+}

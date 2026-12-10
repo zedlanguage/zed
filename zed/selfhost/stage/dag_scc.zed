@@ -1,0 +1,322 @@
+//! Linear-time shortest-cycle witness extraction for bottom waiting `#once` SCCs in `CompileDag`
+//! (`zed/selfhost/stage/dag_scc.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/dag.rs (`CompileDag::extract_once_cycle_witnesses`, backed by Tarjan SCC
+//! condensation and deterministic BFS shortest-cycle recovery).
+
+import ds.graph.{
+  DiGraph,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_node_count,
+  digraph_successors,
+};
+
+import ds.id.{NodeId, fill_ints, node_id, reverse_ints, set_int};
+
+import ds.scc.{tarjan_scc};
+
+import stage.core_arr.{get_bool_or, get_int_or, min_int};
+
+import stage.dag.{
+  CompileDag,
+  CompileNodeId,
+  CycleWitness,
+  DagEdge,
+  compile_dag_incoming,
+  compile_dag_node,
+  compile_dag_outgoing,
+  compile_node_kind_class,
+};
+
+/// Isolates every bottom waiting SCC containing at least one `#once` node (or internal PE edge) via
+/// `tarjan_scc` and extracts shortest-cycle BFS witnesses anchored at the smallest `#once` node.
+extract_once_cycle_witnesses(dag: CompileDag, waiting: [bool]) -> [CycleWitness] {
+  (wait_nodes, to_local, g) = build_waiting_subgraph(dag, waiting);
+  if wait_nodes.len == 0 { [] } else {
+    scc = tarjan_scc(g);
+    n_loc = digraph_node_count(g);
+    raw = loop ci {
+      initial .ws: [CycleWitness] = [];
+      initial .vgen = fill_ints(n_loc, 0);
+      initial .epoch = 0;
+      while ci < scc.components.len;
+      empty_c: [NodeId] = [];
+      comp = scc.components[ci] else #outOfBounds -> empty_c;
+      if comp.len > 0 {
+        first = (comp[0] else #outOfBounds -> node_id(0)).raw;
+        cid = get_int_or(scc.component_of, first, 0);
+        if !has_external_wait_pred(dag, comp, wait_nodes, to_local, scc.component_of, cid) {
+          anchor = pick_anchor_loc(dag, comp, wait_nodes, to_local, scc.component_of, cid);
+          if anchor >= 0 {
+            next_ep = epoch + 1;
+            (path, vgen2) = shortest_cycle_bfs(g, anchor, cid, scc.component_of, wait_nodes, vgen, next_ep);
+            epoch' = next_ep;
+            vgen' = vgen2;
+            if path.len > 0 {
+              once_node = get_int_or(wait_nodes, anchor, 0);
+              ws' = ws.push(CycleWitness(once_node:, cycle_nodes: path));
+            };
+          };
+        };
+      };
+    }.ws;
+    sort_witnesses(raw)
+  }
+}
+
+/// Builds the induced subgraph over nodes with `waiting[i] == true`.
+local build_waiting_subgraph(dag: CompileDag, waiting: [bool]) -> ([CompileNodeId], [int], DiGraph) {
+  mapped = loop i {
+    initial .wn: [CompileNodeId] = [];
+    initial .tl = fill_ints(dag.nodes.len, -1);
+    while i < waiting.len && i < dag.nodes.len;
+    if get_bool_or(waiting, i, false) {
+      tl' = set_int(tl, i, wn.len);
+      wn' = wn.push(i);
+    };
+  };
+  b_end = loop u_loc {
+    initial .b = digraph_builder_with_nodes(mapped.wn.len);
+    while u_loc < mapped.wn.len;
+    u_glob = get_int_or(mapped.wn, u_loc, 0);
+    outs = compile_dag_outgoing(dag, u_glob);
+    b' = loop j {
+      initial .b2 = b;
+      while j < outs.len;
+      v_glob = (outs[j] else #outOfBounds -> DagEdge(target: -1, kind: #hardDep)).target;
+      v_loc = get_int_or(mapped.tl, v_glob, -1);
+      if v_loc >= 0 {
+        b2' = digraph_builder_add_edge(b2, node_id(u_loc), node_id(v_loc));
+      };
+    }.b2;
+  }.b;
+  (mapped.wn, mapped.tl, digraph_builder_build(b_end))
+}
+
+/// Returns `true` if any node in [comp] has a waiting predecessor outside [cid].
+local has_external_wait_pred(
+  dag: CompileDag,
+  comp: [NodeId],
+  wait_nodes: [CompileNodeId],
+  to_local: [int],
+  component_of: [int],
+  cid: int,
+) -> bool {
+  loop i {
+    initial .found = false;
+    while i < comp.len && !found;
+    u_loc = (comp[i] else #outOfBounds -> node_id(0)).raw;
+    u_glob = get_int_or(wait_nodes, u_loc, -1);
+    ins = compile_dag_incoming(dag, u_glob);
+    hit = loop j {
+      initial .f2 = false;
+      while j < ins.len && !f2;
+      p_glob = (ins[j] else #outOfBounds -> DagEdge(target: -1, kind: #hardDep)).target;
+      p_loc = get_int_or(to_local, p_glob, -1);
+      if p_loc >= 0 && get_int_or(component_of, p_loc, -1) != cid {
+        f2' = true;
+      };
+    }.f2;
+    if hit {
+      found' = true;
+    };
+  }.found
+}
+
+/// Picks the smallest local index in [comp] that is `#once`, falling back to smallest internal PE source.
+local pick_anchor_loc(
+  dag: CompileDag,
+  comp: [NodeId],
+  wait_nodes: [CompileNodeId],
+  to_local: [int],
+  component_of: [int],
+  cid: int,
+) -> int {
+  best_once = loop i {
+    initial .best = -1;
+    while i < comp.len;
+    loc = (comp[i] else #outOfBounds -> node_id(0)).raw;
+    glob = get_int_or(wait_nodes, loc, -1);
+    is_once = match compile_dag_node(dag, glob) {
+      #none -> false,
+      nd -> compile_node_kind_class(nd.kind) == #once,
+    };
+    if is_once && (best < 0 || loc < best) {
+      best' = loc;
+    };
+  }.best;
+  if best_once >= 0 { best_once } else {
+    loop i {
+      initial .best = -1;
+      while i < comp.len;
+      loc = (comp[i] else #outOfBounds -> node_id(0)).raw;
+      glob = get_int_or(wait_nodes, loc, -1);
+      outs = compile_dag_outgoing(dag, glob);
+      has_pe = loop j {
+        initial .hit = false;
+        while j < outs.len && !hit;
+        e = outs[j] else #outOfBounds -> DagEdge(target: -1, kind: #hardDep);
+        v_loc = get_int_or(to_local, e.target, -1);
+        is_pe = match e.kind { #pePrecondition -> true, #peOutcome -> true, _ -> false };
+        if is_pe && v_loc >= 0 && get_int_or(component_of, v_loc, -1) == cid {
+          hit' = true;
+        };
+      }.hit;
+      if has_pe && (best < 0 || loc < best) {
+        best' = loc;
+      };
+    }.best
+  }
+}
+
+/// Runs shortest-cycle BFS from [start] inside SCC [comp_id] in $O(|V_{scc}| + |E_{scc}|)$.
+local shortest_cycle_bfs(
+  g: DiGraph,
+  start: int,
+  comp_id: int,
+  component_of: [int],
+  wait_nodes: [CompileNodeId],
+  vgen0: [int],
+  epoch: int,
+) -> ([CompileNodeId], [int]) {
+  n = digraph_node_count(g);
+  succ0 = digraph_successors(g, node_id(start));
+  seed = loop i {
+    initial .vgen = vgen0;
+    initial .par = fill_ints(n, -1);
+    initial .q: [int] = [];
+    initial .self_hit = false;
+    while i < succ0.len && !self_hit;
+    s = (succ0[i] else #outOfBounds -> node_id(0)).raw;
+    if get_int_or(component_of, s, -1) == comp_id {
+      if s == start {
+        self_hit' = true;
+      } else if get_int_or(vgen, s, 0) != epoch {
+        vgen' = set_int(vgen, s, epoch);
+        par' = set_int(par, s, start);
+        q' = q.push(s);
+      };
+    };
+  };
+  if seed.self_hit {
+    sg = get_int_or(wait_nodes, start, 0);
+    ([sg, sg], seed.vgen)
+  } else {
+    bfs = loop {
+      initial head = 0;
+      initial q = seed.q;
+      initial .vgen = seed.vgen;
+      initial .par = seed.par;
+      initial .end_u = -1;
+      while head < q.len && end_u < 0;
+      u = get_int_or(q, head, 0);
+      head' = head + 1;
+      succs = digraph_successors(g, node_id(u));
+      step = loop j {
+        initial .q2 = q;
+        initial .v2 = vgen;
+        initial .p2 = par;
+        initial .hit_u = -1;
+        while j < succs.len && hit_u < 0;
+        v = (succs[j] else #outOfBounds -> node_id(0)).raw;
+        if get_int_or(component_of, v, -1) == comp_id {
+          if v == start {
+            hit_u' = u;
+          } else if get_int_or(v2, v, 0) != epoch {
+            v2' = set_int(v2, v, epoch);
+            p2' = set_int(p2, v, u);
+            q2' = q2.push(v);
+          };
+        };
+      };
+      q' = step.q2;
+      vgen' = step.v2;
+      par' = step.p2;
+      end_u' = step.hit_u;
+    };
+    if bfs.end_u < 0 { ([], bfs.vgen) } else {
+      (reconstruct_cycle(start, bfs.end_u, bfs.par, wait_nodes), bfs.vgen)
+    }
+  }
+}
+
+/// Reconstructs `[start, ..., end, start]` from parent pointers.
+local reconstruct_cycle(start: int, end_u: int, par: [int], wait_nodes: [CompileNodeId]) -> [CompileNodeId] {
+  rev = loop {
+    initial cur = end_u;
+    initial .acc: [int] = [get_int_or(wait_nodes, start, 0), get_int_or(wait_nodes, end_u, 0)];
+    initial done = false;
+    while !done;
+    p = get_int_or(par, cur, -1);
+    if p < 0 {
+      done' = true;
+    } else {
+      acc' = acc.push(get_int_or(wait_nodes, p, 0));
+      if p == start {
+        done' = true;
+      } else {
+        cur' = p;
+      };
+    };
+  }.acc;
+  reverse_ints(rev)
+}
+
+/// Merges two ascending `CycleWitness` slices by `once_node`.
+local merge_witness_runs(
+  cur: [CycleWitness],
+  acc: [CycleWitness],
+  lo: int,
+  mid: int,
+  hi: int,
+) -> [CycleWitness] {
+  def_w = CycleWitness(once_node: 0, cycle_nodes: []);
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < hi;
+    if i < mid && j < hi {
+      a = cur[i] else #outOfBounds -> def_w;
+      b = cur[j] else #outOfBounds -> def_w;
+      if a.once_node <= b.once_node {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    } else if i < mid {
+      out' = out.push(cur[i] else #outOfBounds -> def_w);
+      i' = i + 1;
+    } else {
+      out' = out.push(cur[j] else #outOfBounds -> def_w);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Deterministically sorts `[CycleWitness]` by ascending `once_node` in $O(n \log n)$.
+local sort_witnesses(ws: [CycleWitness]) -> [CycleWitness] {
+  n = ws.len;
+  if n <= 1 { ws } else {
+    loop {
+      initial .cur = ws;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [CycleWitness] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = merge_witness_runs(cur, acc, pos, mid, hi);
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}

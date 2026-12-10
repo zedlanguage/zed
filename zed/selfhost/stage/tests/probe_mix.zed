@@ -1,0 +1,190 @@
+//! Pure-Zed differential and integration probes for direct memoized partial evaluation (`memo`, `mix`,
+//! `mix.*` including DCE, kernel folding, metered ZIR eval, equivalence verification, and structural AST
+//! rewrites).
+//!
+//! Mirrors: crates/zed-stage/src/mix.rs, crates/zed-stage/src/memo.rs, crates/zed-stage/src/mix/equiv.rs
+//! (test probe reaching 100% of `memo` and `mix/*` modules).
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner, interner_new};
+
+import num.error.{int_dec_str};
+
+import stage.bta.types.{bta_seeds_default};
+
+import stage.core_types.{SpecArg, StageLimits, stage_limits_default};
+
+import stage.memo.{
+  mix_cache_default,
+  mix_cache_lookup_l1,
+  mix_cache_new,
+  mix_cache_peek_l1,
+  mix_l1_key_compute,
+};
+
+import stage.mix.{mix_function, mix_module};
+
+import stage.mix.equiv.{verify_mix_equivalence};
+
+import stage.mix.equiv_domain.{equiv_config_default, format_const_witness};
+
+import stage.mix.eval_zir.{eval_zir_func_metered};
+
+import stage.mix.rewrite.{apply_structural_rewrite};
+
+import stage.mix.types.{mix_config_default, mix_config_with_budget_policy, mix_config_with_limits};
+
+import zir.codec_bin.{decode_binary};
+
+import zir.ir.{ZirModule};
+
+/// Decodes binary ZIR, runs `mix_module`, and returns `"residual_hex|folded|pruned|unrolled|spec_fns"`.
+probe_mix_module_bin(bs: [int], work_limit: int, residualize_on_limit: bool) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err:decode",
+    (it, m) -> {
+      lim = StageLimits(work_limit:, mem_limit_bytes: stage_limits_default().mem_limit_bytes);
+      cfg0 = mix_config_with_limits(mix_config_default(), lim);
+      cfg = if residualize_on_limit { mix_config_with_budget_policy(cfg0, #residualizeOnLimit) } else {
+        cfg0
+      };
+      (_, _, res) = mix_module(m, bta_seeds_default(), it, cfg, mix_cache_default());
+      match res {
+        #err(#stageErr(#workLimitExceeded(_))) -> "err:work",
+        #err(#stageErr(#memoryLimitExceeded(_))) -> "err:mem",
+        #err(#btaErr(#stageErr(#workLimitExceeded(_)))) -> "err:work",
+        #err(#btaErr(#hintEscapesToDynamic(_))) -> "err:hint",
+        #err(_) -> "err:mix",
+        #ok(out) -> out.residual_hash.to_hex
+          ++ "|"
+          ++ int_dec_str(out.stats.folded_values)
+          ++ "|"
+          ++ int_dec_str(out.stats.pruned_branches)
+          ++ "|"
+          ++ int_dec_str(out.stats.loops_unrolled)
+          ++ "|"
+          ++ int_dec_str(out.stats.specialized_funcs)
+          ++ "|"
+          ++ (if out.stats.residualized_on_limit then "1" else "0"),
+      }
+    },
+  }
+}
+
+/// Decodes binary ZIR, specializes function `0` with `[#constArg(#int(arg0)), #dynamicArg]`, and returns
+/// `"residual_hex|folded|pruned|unrolled"`.
+probe_mix_function_bin(bs: [int], arg0: int) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err:decode",
+    (it, m) -> {
+      args: [SpecArg] = [#constArg(#int(arg0)), #dynamicArg];
+      (it2, _, res) = mix_function(
+        m,
+        0,
+        args,
+        bta_seeds_default(),
+        it,
+        mix_config_default(),
+        mix_cache_default(),
+      );
+      match res {
+        #err(_) -> "err:mix_fn",
+        #ok(out) -> {
+          ev_str = match eval_zir_func_metered(
+            out.residual.residual_module,
+            0,
+            [#int(10)],
+            it2,
+            stage_limits_default(),
+          )[1] {
+            #err(_) -> "dyn",
+            #ok(v) -> format_const_witness(v, it2),
+          };
+          out.residual_hash.to_hex
+            ++ "|"
+            ++ int_dec_str(out.stats.folded_values)
+            ++ "|"
+            ++ int_dec_str(out.stats.pruned_branches)
+            ++ "|"
+            ++ int_dec_str(out.stats.loops_unrolled)
+            ++ "|"
+            ++ ev_str
+        },
+      }
+    },
+  }
+}
+
+/// Runs `verify_mix_equivalence` on two binary ZIR modules, returning `"ok:<cert_hex>"` or `"err:<kind>"`.
+probe_mix_equiv_bin(before_bs: [int], after_bs: [int]) -> Utf8String {
+  match decode_binary(before_bs, interner_new()) {
+    #err(_) -> "err:dec_b",
+    (it1, mb) -> match decode_binary(after_bs, it1) {
+      #err(_) -> "err:dec_a",
+      (it2, ma) -> match verify_mix_equivalence(mb, ma, #none, it2, equiv_config_default())[1] {
+        #err(#valueDivergence(_, _, _, _)) -> "err:div",
+        #err(#signatureMismatch(_, _)) -> "err:sig",
+        #err(#missingFunction(_, _)) -> "err:missing",
+        #err(#uncertifiableDivergence(_, _, _, _)) -> "err:uncert",
+        #err(#compilationFailed(_, _)) -> "err:comp",
+        #ok(cert) -> "ok:" ++ cert.cert_digest.to_hex,
+      },
+    },
+  }
+}
+
+/// Exercises `$A..$Z` structural AST rewrite on a sample Zed snippet.
+probe_ast_rewrite() -> Utf8String {
+  src = "f(x: int) -> int = x + 0;\n";
+  (_, res) = apply_structural_rewrite(src, "$A + 0", "$A", #none, interner_new());
+  match res {
+    #err(msg) -> "err:" ++ msg,
+    #ok(plan) -> int_dec_str(plan.match_count) ++ "|" ++ plan.rewritten_source,
+  }
+}
+
+/// Pre-decoded `mix` fixture for linear PMU scaling tests.
+struct MixFixture { interner: StringInterner, module: ZirModule }
+
+/// Decodes a binary ZIR module outside the measured `mix` scaling closure.
+bench_decode_mix(bs: [int]) -> MixFixture | #none = match decode_binary(bs, interner_new()) {
+  #err(_) -> #none,
+  (interner, module) -> MixFixture(interner:, module:),
+};
+
+/// Measures `mix_module` over a pre-decoded `MixFixture`.
+bench_run_mix(fx_opt: MixFixture | #none) -> int = match fx_opt {
+  #none -> -1,
+  fx -> {
+    (_, _, res) = mix_module(
+      fx.module,
+      bta_seeds_default(),
+      fx.interner,
+      mix_config_default(),
+      mix_cache_default(),
+    );
+    match res {
+      #err(_) -> -1,
+      #ok(out) -> out.residual.residual_module.nodes.len + out.stats.folded_values + 1,
+    }
+  },
+};
+
+/// Exercises `MixResidualCache` L1 lookup fast path.
+probe_memo_cache_hit() -> int {
+  c0 = mix_cache_new(1_048_576);
+  k = mix_l1_key_compute(
+    0,
+    #none,
+    #none,
+    [#constArg(#int(7))],
+    digest_zero(),
+    stage_limits_default(),
+    interner_new(),
+  );
+  _ = match mix_cache_peek_l1(c0, k) { #none -> 0, _ -> 0 };
+  (c1, hit_opt) = mix_cache_lookup_l1(c0, k);
+  _ = match hit_opt { #none -> 0, _ -> 0 };
+  c1.telemetry.misses
+}

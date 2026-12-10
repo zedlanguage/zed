@@ -1,0 +1,149 @@
+//! Canonical domain-separated BLAKE3 plan hashing and `--remarks=reactive` formatter
+//! (`zed/selfhost/stage/reactive/hash.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive/hash.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import num.error.{int_dec_str};
+
+import stage.reactive.model.{
+  ChangeStratum,
+  ReactiveAction,
+  ReactiveRemark,
+  ReactivityPlan,
+  ReactivityProfile,
+  profile_kind_as_str,
+  reactive_action_label,
+  reactive_reason_name,
+  reactive_reason_tag,
+  stratum_label,
+  stratum_order_key,
+};
+
+/// Domain tag for canonical reactivity plan digests (`"zed.stage.reactive.plan.v1"`).
+dom_reactive_plan_v1() -> Utf8String = "zed.stage.reactive.plan.v1";
+
+/// Computes a deterministic BLAKE3 digest over profile, strata, actions, remarks, and budgets matching Rust
+/// `reactive::hash::compute_plan_digest` bit-for-bit.
+compute_plan_digest(
+  profile: ReactivityProfile,
+  strata: [ChangeStratum],
+  actions: [ReactiveAction],
+  remarks: [ReactiveRemark],
+  compile_work_used: int,
+  lut_bytes_used: int,
+  memo_bytes_used: int,
+) -> Digest {
+  h0 = hasher_new(#cert)
+    .write_str(dom_reactive_plan_v1())
+    .write_str(profile_kind_as_str(profile.kind))
+    .write_u64(profile.compile_work_budget)
+    .write_u64(profile.compile_weight)
+    .write_u64(profile.lut_code_budget_bytes)
+    .write_u64(profile.code_size_weight)
+    .write_u64(profile.memo_budget_bytes)
+    .write_u64(profile.mem_weight)
+    .write_u64(profile.max_untrusted_entries)
+    .write_tag(if profile.reactive_enabled then 1 else 0)
+    .write_u64(profile.expected_runs)
+    .write_u64(profile.expected_waves)
+    .write_u64(compile_work_used)
+    .write_u64(lut_bytes_used)
+    .write_u64(memo_bytes_used);
+  h1 = loop i {
+    initial .h = h0.write_u64(strata.len);
+    while i < strata.len;
+    s = strata[i] else #outOfBounds -> #staticStratum;
+    (tier, depth) = stratum_order_key(s);
+    h' = h.write_tag(tier).write_u64(depth);
+  }.h;
+  h2 = loop i {
+    initial .h = h1.write_u64(actions.len);
+    while i < actions.len;
+    a = actions[i] else #outOfBounds -> #inlineRecompute;
+    h' = hash_action(h, a);
+  }.h;
+  def_r = ReactiveRemark(
+    node: 0,
+    stratum: #staticStratum,
+    action: #inlineRecompute,
+    est_cycles_saved: 0,
+    bytes_spent: 0,
+    reason: #structuralControlNode,
+  );
+  h3 = loop i {
+    initial .h = h2.write_u64(remarks.len);
+    while i < remarks.len;
+    r = remarks[i] else #outOfBounds -> def_r;
+    h' = h
+      .write_u64(r.node)
+      .write_u64(r.est_cycles_saved)
+      .write_u64(r.bytes_spent)
+      .write_tag(reactive_reason_tag(r.reason));
+  }.h;
+  h3.finish
+}
+
+/// Encodes one [ReactiveAction] variant into [h].
+local hash_action(h: FramedHasher, action: ReactiveAction) -> FramedHasher {
+  match action {
+    #foldStatic -> h.write_tag(0),
+    #emitStaticLut(entries, table_bytes) -> h.write_tag(1).write_u64(entries).write_u64(table_bytes),
+    #hoistInitOnce -> h.write_tag(2),
+    #hoistLoopInvariant(target_depth, lazy_guarded) -> h
+      .write_tag(3)
+      .write_u64(target_depth)
+      .write_tag(if lazy_guarded then 1 else 0),
+    #memoCheckpoint(entry_bytes, density_score, max_entries) -> h
+      .write_tag(4)
+      .write_u64(entry_bytes)
+      .write_u64(density_score)
+      .write_u64(max_entries),
+    #inlineRecompute -> h.write_tag(5),
+  }
+}
+
+/// Renders a deterministic human-readable `--remarks=reactive` explanation table.
+format_remarks_table(plan: ReactivityPlan) -> Utf8String {
+  hdr = "reactive-plan profile=#"
+    ++ profile_kind_as_str(plan.profile.kind)
+    ++ " compile_work="
+    ++ int_dec_str(plan.compile_work_used)
+    ++ " lut_bytes="
+    ++ int_dec_str(plan.lut_bytes_used)
+    ++ " memo_bytes="
+    ++ int_dec_str(plan.memo_bytes_used)
+    ++ " hot_path="
+    ++ int_dec_str(plan.hot_path_nodes.len)
+    ++ "\n";
+  def_r = ReactiveRemark(
+    node: 0,
+    stratum: #staticStratum,
+    action: #inlineRecompute,
+    est_cycles_saved: 0,
+    bytes_spent: 0,
+    reason: #structuralControlNode,
+  );
+  loop i {
+    initial .out = hdr;
+    while i < plan.remarks.len;
+    r = plan.remarks[i] else #outOfBounds -> def_r;
+    line = "  n"
+      ++ int_dec_str(r.node)
+      ++ " stratum="
+      ++ stratum_label(r.stratum)
+      ++ " action="
+      ++ reactive_action_label(r.action)
+      ++ " saved="
+      ++ int_dec_str(r.est_cycles_saved)
+      ++ " bytes_spent="
+      ++ int_dec_str(r.bytes_spent)
+      ++ " reason="
+      ++ reactive_reason_name(r.reason)
+      ++ "\n";
+    out' = out ++ line;
+  }.out
+}

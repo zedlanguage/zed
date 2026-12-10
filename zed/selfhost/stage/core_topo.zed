@@ -1,0 +1,460 @@
+//! Region topological ordering, child-region traversal, `ParamSpec` projection, and defining-region
+//! dead-branch pruning helpers shared across BTA, `mix`, `rt_compile`, and DCE
+//! (`zed/selfhost/stage/core_topo.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/env.rs, crates/zed-stage/src/bta/reach.rs,
+//! crates/zed-stage/src/mix/structured.rs (iterative `O(V + E)` region topology and dead-branch pruning).
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{sym_id};
+
+import span.types.{Span, span_synthetic};
+
+import stage.core_arr.{fill_int_buckets, get_int_or, push_int_bucket};
+
+import stage.core_topo_kahn.{kahn_topo_order_region_nodes};
+
+import stage.core_types.{StageSideTable};
+
+import zir.builder.{ParamSpec};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_node_span,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath};
+
+/// Precomputed $O(V + E)$ inter-region capture and keypath producer dependencies for a `ZirModule`.
+struct ModuleTopoDeps { extra_preds: [[NodeId]] }
+
+/// Topologically orders `region.nodes` using precomputed [deps].
+topo_order_region_nodes_with_deps(
+  m: ZirModule,
+  rid: RegionId,
+  deps: ModuleTopoDeps,
+) -> [NodeId] = kahn_topo_order_region_nodes(m, rid, deps.extra_preds);
+
+/// Builds `[ParamSpec]` descriptors for each `ValueId` in [params] from [m].
+param_specs_for(m: ZirModule, params: [ValueId]) -> [ParamSpec] {
+  def_v = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+  loop i {
+    initial .out: [ParamSpec] = [];
+    while i < params.len;
+    p = params[i] else #outOfBounds -> -1;
+    name = if p >= 0 && p < m.values.len { (m.values[p] else #outOfBounds -> def_v).name } else { #none };
+    fact = match zir_edge_fact(m, p) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    out' = out.push(ParamSpec(name:, fact:));
+  }.out
+}
+
+/// Finds the source span of the first `#returnNode` in [reg], if any.
+find_region_return_span(m: ZirModule, reg: Region) -> Span | #none {
+  def_n = Node(
+    region: 0,
+    kind: #constVal(0),
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop i {
+    initial .found: Span | #none = #none;
+    while i < reg.nodes.len && match found { #none -> true, _ -> false };
+    nid = reg.nodes[i] else #outOfBounds -> -1;
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> def_n;
+      found' = match nd.kind {
+        #returnNode -> match zir_node_span(m, nid) { #none -> #none, #some(sp) -> sp },
+        _ -> found,
+      };
+    };
+  }.found
+}
+
+/// Appends every direct child `RegionId` owned by [kind] onto [out].
+push_child_regions(m: ZirModule, kind: NodeKind, out: [RegionId]) -> [RegionId] {
+  match kind {
+    #gamma(brs) -> push_region_span(m, brs, out),
+    #parBool(_, _, brs) -> push_region_span(m, brs, out),
+    #parFork(_, _, _, brs) -> push_region_span(m, brs, out),
+    #dagSchedule(_, chunks, _) -> push_region_span(m, chunks, out),
+    #lambda(body, _, _) -> out.push(body),
+    #theta(body) -> out.push(body),
+    #elseHandle(body, arms, def_arm) -> {
+      with_b = out.push(body);
+      with_arms = match zir_else_arms(m, arms) {
+        #none -> with_b,
+        #some(xs) -> loop i {
+          initial .acc = with_b;
+          while i < xs.len;
+          h = (xs[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0)).handler;
+          acc' = acc.push(h);
+        }.acc,
+      };
+      match def_arm { #none -> with_arms, #some(d) -> with_arms.push(d) }
+    },
+    _ -> out,
+  }
+}
+
+/// Helper appending a region-pool slice onto [out].
+local push_region_span(m: ZirModule, sp: IdSpan, out: [RegionId]) -> [RegionId] {
+  match zir_region_pool_slice(m, sp) {
+    #none -> out,
+    #some(rs) -> loop i {
+      initial .acc = out;
+      while i < rs.len;
+      acc' = acc.push(rs[i] else #outOfBounds -> 0);
+    }.acc,
+  }
+}
+
+/// Marks every `ValueId` defined inside [dead_root] (or its nested child regions) as `#prunedTag`.
+mark_dead_region_subtree_pruned(
+  m: ZirModule,
+  dead_root: RegionId,
+  side_table: StageSideTable,
+) -> StageSideTable {
+  def_reg: Region = Region(kind: #gammaBranch, params: [], nodes: [], results: []);
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop {
+    initial rstack: [RegionId] = [dead_root];
+    initial .st = side_table;
+    while rstack.len > 0;
+    rid = rstack[rstack.len - 1] else #outOfBounds -> -1;
+    popped = rstack.slice(0, rstack.len - 1);
+    if rid < 0 || rid >= m.regions.len {
+      rstack' = popped;
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> def_reg;
+      st1 = loop i {
+        initial .t = st;
+        while i < reg.params.len;
+        pvid = reg.params[i] else #outOfBounds -> -1;
+        if pvid >= 0 && pvid < m.values.len && (m.values[pvid] else #outOfBounds -> def_v).region == rid {
+          t' = t.set(pvid, #prunedTag);
+        };
+      }.t;
+      step = loop i {
+        initial .t = st1;
+        initial .stk = popped;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(os) -> os };
+        t' = loop j {
+          initial .t2 = t;
+          while j < outs.len;
+          ov = outs[j] else #outOfBounds -> -1;
+          if ov >= 0 && ov < m.values.len && (m.values[ov] else #outOfBounds -> def_v).region == rid {
+            t2' = t2.set(ov, #prunedTag);
+          };
+        }.t2;
+        if nid >= 0 && nid < m.nodes.len {
+          nd = m.nodes[nid] else #outOfBounds -> def_n;
+          stk' = push_child_regions(m, nd.kind, stk);
+        };
+      };
+      st' = step.t;
+      rstack' = step.stk;
+    };
+  }.st
+}
+
+/// Appends producer [prod] into `extra_preds[cons]` when distinct from [cons] and previous tail.
+local push_topo_dep(deps: [[NodeId]], cons: NodeId, prod: NodeId) -> [[NodeId]] {
+  if cons == prod || cons < 0 || cons >= deps.len { deps } else {
+    empty_l: [NodeId] = [];
+    cur = deps[cons] else #outOfBounds -> empty_l;
+    if cur.len > 0 && (cur[cur.len - 1] else #outOfBounds -> -1) == prod { deps } else {
+      push_int_bucket(deps, cons, prod)
+    }
+  }
+}
+
+/// Collects keypath dependencies into per-region value buckets and intra-region node deps.
+local collect_kp_deps(m: ZirModule, extra_preds: [[NodeId]]) -> ([[NodeId]], [[ValueId]]) {
+  rdeps0 = fill_int_buckets(m.regions.len);
+  if m.keypaths.len == 0 { (extra_preds, rdeps0) } else {
+    def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+    def_kp: ValueKeyPath = ValueKeyPath(
+      value: -1,
+      source: #none,
+      transform: #root,
+      keypath: KeyPath(steps: []),
+      origin: OriginDescriptor(label: #none, span: span_synthetic()),
+    );
+    res = loop i {
+      initial .ep = extra_preds;
+      initial .rd = rdeps0;
+      while i < m.keypaths.len;
+      kp = m.keypaths[i] else #outOfBounds -> def_kp;
+      if kp.value >= 0 && kp.value < m.values.len {
+        owner = m.values[kp.value] else #outOfBounds -> def_v;
+        orid = owner.region;
+        onid = match owner.origin { #nodeOutput(n, _) -> n, #regionParam(_, _) -> -1 };
+        dvals0: [ValueId] = match kp.source { #none -> [], #some(s) -> [s] };
+        dvals = loop j {
+          initial .acc = dvals0;
+          while j < kp.keypath.steps.len;
+          st = kp.keypath.steps[j] else #outOfBounds -> #field(sym_id(0));
+          acc' = match st { #dynamicKey(dv) -> acc.push(dv), _ -> acc };
+        }.acc;
+        upd = loop j {
+          initial .ep2 = ep;
+          initial .rd2 = rd;
+          while j < dvals.len;
+          dv = dvals[j] else #outOfBounds -> -1;
+          rd2' = push_int_bucket(rd2, orid, dv);
+          if onid >= 0 && dv >= 0 && dv < m.values.len {
+            ddef = m.values[dv] else #outOfBounds -> def_v;
+            if ddef.region == orid {
+              ep2' = match ddef.origin {
+                #nodeOutput(dn, _) -> push_topo_dep(ep2, onid, dn),
+                #regionParam(_, _) -> ep2,
+              };
+            };
+          };
+        };
+        ep' = upd.ep2;
+        rd' = upd.rd2;
+      };
+    };
+    (res.ep, res.rd)
+  }
+}
+
+/// Scans region [rid] for captured outer node-output values and links them to active enclosing owners.
+local scan_region_cap(
+  m: ZirModule,
+  rid: RegionId,
+  r_kp_deps: [[ValueId]],
+  active_owner: [int],
+  extra_preds: [[NodeId]],
+) -> [[NodeId]] {
+  if rid < 0 || rid >= m.regions.len { extra_preds } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    refs0 = loop i {
+      initial .acc = reg.results;
+      while i < reg.nodes.len;
+      nid = reg.nodes[i] else #outOfBounds -> -1;
+      ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+      acc' = loop j {
+        initial .a2 = acc;
+        while j < ins.len;
+        a2' = a2.push(ins[j] else #outOfBounds -> -1);
+      }.a2;
+    }.acc;
+    empty_vs: [ValueId] = [];
+    kds = r_kp_deps[rid] else #outOfBounds -> empty_vs;
+    refs = loop i {
+      initial .acc = refs0;
+      while i < kds.len;
+      acc' = acc.push(kds[i] else #outOfBounds -> -1);
+    }.acc;
+    loop i {
+      initial .ep = extra_preds;
+      while i < refs.len;
+      vid = refs[i] else #outOfBounds -> -1;
+      if vid >= 0 && vid < m.values.len {
+        vdef = m.values[vid] else #outOfBounds -> def_v;
+        if vdef.region != rid && vdef.region >= 0 && vdef.region < active_owner.len {
+          owner_raw = get_int_or(active_owner, vdef.region, -1);
+          if owner_raw >= 0 {
+            ep' = match vdef.origin {
+              #nodeOutput(dn, _) -> push_topo_dep(ep, owner_raw, dn),
+              #regionParam(_, _) -> ep,
+            };
+          };
+        };
+      };
+    }.ep
+  }
+}
+
+/// Precomputes intra-region capture and keypath dependencies across [m] in one $O(V + E)$ pass.
+module_topo_deps_build(m: ZirModule) -> ModuleTopoDeps {
+  ep0 = fill_int_buckets(m.nodes.len);
+  (ep1, r_kp_deps) = collect_kp_deps(m, ep0);
+  r_cnt = m.regions.len;
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  links = loop rid {
+    initial .c_nodes = fill_int_buckets(r_cnt);
+    initial .c_rids = fill_int_buckets(r_cnt);
+    initial .has_par = bitset_with_capacity(r_cnt);
+    initial .any_child = false;
+    while rid < r_cnt;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    step = loop i {
+      initial .cn = c_nodes;
+      initial .cr = c_rids;
+      initial .hp = has_par;
+      initial .ac = any_child;
+      while i < reg.nodes.len;
+      nid = reg.nodes[i] else #outOfBounds -> -1;
+      if nid >= 0 && nid < m.nodes.len {
+        nd = m.nodes[nid] else #outOfBounds -> def_n;
+        kids = push_child_regions(m, nd.kind, []);
+        inner = loop j {
+          initial .cn2 = cn;
+          initial .cr2 = cr;
+          initial .hp2 = hp;
+          initial .ac2 = ac;
+          while j < kids.len;
+          ch = kids[j] else #outOfBounds -> -1;
+          if ch >= 0 && ch < r_cnt {
+            cn2' = push_int_bucket(cn2, rid, nid);
+            cr2' = push_int_bucket(cr2, rid, ch);
+            hp2' = bitset_insert(hp2, ch)[0];
+            ac2' = true;
+          };
+        };
+        cn' = inner.cn2;
+        cr' = inner.cr2;
+        hp' = inner.hp2;
+        ac' = inner.ac2;
+      };
+    };
+    c_nodes' = step.cn;
+    c_rids' = step.cr;
+    has_par' = step.hp;
+    any_child' = step.ac;
+  };
+  if !links.any_child { ModuleTopoDeps(extra_preds: ep1) } else {
+    ep2 = walk_capture_deps(m, links.c_nodes, links.c_rids, links.has_par, r_kp_deps, ep1);
+    ModuleTopoDeps(extra_preds: ep2)
+  }
+}
+
+/// Collects function-body roots followed by parentless regions for capture traversal.
+local collect_capture_roots(m: ZirModule, has_par: BitSet) -> [int] {
+  r_cnt = m.regions.len;
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  st0 = loop i {
+    initial .rs: [int] = [];
+    initial .q = bitset_with_capacity(r_cnt);
+    while i < m.funcs.len;
+    body = (m.funcs[i] else #outOfBounds -> def_f).body;
+    if body >= 0 && body < r_cnt && !bitset_contains(q, body) {
+      q' = bitset_insert(q, body)[0];
+      rs' = rs.push(body);
+    };
+  };
+  loop rid {
+    initial .rs = st0.rs;
+    initial .q = st0.q;
+    while rid < r_cnt;
+    if !bitset_contains(has_par, rid) && !bitset_contains(q, rid) {
+      q' = bitset_insert(q, rid)[0];
+      rs' = rs.push(rid);
+    };
+  }.rs
+}
+
+/// Iterative DFS walking the region tree to attribute captured outer values to enclosing nodes.
+local walk_capture_deps(
+  m: ZirModule,
+  c_nodes: [[int]],
+  c_rids: [[int]],
+  has_par: BitSet,
+  r_kp_deps: [[ValueId]],
+  ep0: [[NodeId]],
+) -> [[NodeId]] {
+  r_cnt = m.regions.len;
+  roots = collect_capture_roots(m, has_par);
+  loop ri {
+    initial .vis = bitset_with_capacity(r_cnt);
+    initial .act = fill_ints(r_cnt, -1);
+    initial .ep = ep0;
+    while ri < roots.len;
+    root = roots[ri] else #outOfBounds -> -1;
+    if root >= 0 && !bitset_contains(vis, root) {
+      vis1 = bitset_insert(vis, root)[0];
+      dfs = loop {
+        initial stk: [(bool, int, int, int)] = [(false, root, -1, -1)];
+        initial .v2 = vis1;
+        initial .a2 = act;
+        initial .e2 = ep;
+        while stk.len > 0;
+        (is_exit, rid, prid, onid) = stk[stk.len - 1] else #outOfBounds -> (true, -1, -1, -1);
+        rest = stk.slice(0, stk.len - 1);
+        if is_exit {
+          if prid >= 0 {
+            a2' = set_int(a2, prid, -1);
+          };
+          stk' = rest;
+        } else {
+          a3 = if prid >= 0 then set_int(a2, prid, onid) else a2;
+          e2' = scan_region_cap(m, rid, r_kp_deps, a3, e2);
+          empty_l: [int] = [];
+          cn = c_nodes[rid] else #outOfBounds -> empty_l;
+          cr = c_rids[rid] else #outOfBounds -> empty_l;
+          pushed = loop j {
+            initial .s3 = rest.push((true, -1, prid, -1));
+            initial .v3 = v2;
+            while j < cr.len;
+            idx = cr.len - 1 - j;
+            ch = cr[idx] else #outOfBounds -> -1;
+            ow = cn[idx] else #outOfBounds -> -1;
+            if ch >= 0 && !bitset_contains(v3, ch) {
+              v3' = bitset_insert(v3, ch)[0];
+              s3' = s3.push((false, ch, rid, ow));
+            };
+          };
+          a2' = a3;
+          v2' = pushed.v3;
+          stk' = pushed.s3;
+        };
+      };
+      vis' = dfs.v2;
+      act' = dfs.a2;
+      ep' = dfs.e2;
+    };
+  }.ep
+}
+
+/// Returns `true` iff any node in [m] directly calls [target].
+has_direct_calls_to(m: ZirModule, target: int) -> bool {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop nid {
+    initial .hit = false;
+    while nid < m.nodes.len && !hit;
+    nd = m.nodes[nid] else #outOfBounds -> def_n;
+    hit' = match nd.kind { #apply(#direct(c)) -> c == target, _ -> hit };
+  }.hit
+}

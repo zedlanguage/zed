@@ -1,0 +1,165 @@
+//! Canonical constant hashing, deterministic byte-footprint accounting, and singleton `EdgeFact` construction
+//! shared across BTA, memoization, `mix`, `interval_set_pe`, and `rt_compile`.
+//!
+//! Mirrors: crates/zed-stage/src/bta/trick.rs, crates/zed-stage/src/memo.rs,
+//! crates/zed-stage/src/interval_set_pe.rs (canonical `hash_const_val`, `const_val_mem_bytes`, and
+//! `const_to_edge_fact` matching Rust byte-for-byte).
+
+import ds.id.{reverse_ints};
+
+import hash.hasher.{FramedHasher};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import num.float.{canon_f64_to_bits};
+
+import num.float32.{canon_f32_to_bits};
+
+import num.int.{int_bit_len, int_from_zed, int_is_negative, int_to_zed};
+
+import num.rat.{rat_den, rat_num};
+
+import zir.bytes.{int_fits_i64, int_to_signed_bytes_be};
+
+import zir.facts.{
+  EdgeFact,
+  domain_summary_from_interval,
+  edge_fact_typed,
+  edge_fact_with_domain,
+  int_interval_closed,
+};
+
+import zir.interval_set.{is_interval_set_make_marker, is_interval_set_spec_bytes};
+
+import zir.ir_ops.{ConstVal};
+
+/// Optional interner handle passed into [hash_const_val].
+type OptStageInterner = #none | #some(StringInterner);
+
+/// Hashes exact integer [n] canonically matching Rust `eval_cache::hash_int_canonical`.
+hash_int_canonical(h: FramedHasher, n: int) -> FramedHasher {
+  if int_fits_i64(n) { h.write_tag(0).write_i64(n) } else {
+    bs_le = reverse_ints(int_to_signed_bytes_be(n));
+    h.write_tag(1).write_bytes(bs_le)
+  }
+}
+
+/// Hashes [val] into [h] matching Rust `eval_cache::hash_const_val` byte-for-byte.
+///
+/// ## Params
+/// - [h]: Active framed BLAKE3 hasher.
+/// - [val]: ZIR constant value.
+/// - [interner_opt]: Optional interner for interning-order-independent atom hashing.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+hash_const_val(h: FramedHasher, val: ConstVal, interner_opt: OptStageInterner) -> FramedHasher {
+  match val {
+    #unit -> h.write_tag(0),
+    #bool(b) -> h.write_tag(1).write_bool(b),
+    #int(n) -> hash_int_canonical(h.write_tag(2), n),
+    #rat(r) -> {
+      h1 = hash_int_canonical(h.write_tag(3), int_to_zed(rat_num(r)));
+      hash_int_canonical(h1, int_to_zed(rat_den(r)))
+    },
+    #f64(f) -> h.write_tag(4).write_u64(canon_f64_to_bits(f)),
+    #f32(f) -> h.write_tag(5).write_u32(canon_f32_to_bits(f)),
+    #str(s) -> h.write_tag(6).write_str(s),
+    #bytes(bs) -> h.write_tag(7).write_bytes(bs),
+    #atom(sym) -> {
+      h1 = h.write_tag(8);
+      match interner_opt {
+        #none -> h1.write_tag(0).write_u32(sym.raw),
+        #some(it) -> match interner_resolve(it, sym) {
+          #none -> h1.write_tag(0).write_u32(sym.raw),
+          text -> h1.write_tag(1).write_str(text),
+        },
+      }
+    },
+  }
+}
+
+/// Estimates payload byte size of arbitrary-precision integer [n] matching Rust `int_payload_bytes`.
+local int_payload_bytes(n: int) -> int {
+  ni = int_from_zed(n);
+  bits = int_bit_len(ni);
+  neg_add = if int_is_negative(ni) then 1 else 0;
+  bytes = (bits + 7) div 8 + neg_add;
+  if int_fits_i64(n) then bytes else 24 + bytes
+}
+
+/// Estimates heap/word footprint of [val] in bytes in `O(1)` time for `StageLimits::mem_limit_bytes`.
+///
+/// Mirrors `eval_ops::const_val_mem_bytes`.
+///
+/// ## Params
+/// - [val]: Constant value to measure.
+///
+/// ## Returns
+/// Deterministic byte estimate matching Rust.
+const_val_mem_bytes(val: ConstVal) -> int {
+  match val {
+    #unit -> 16,
+    #bool(_) -> 16,
+    #f64(_) -> 16,
+    #f32(_) -> 16,
+    #atom(_) -> 16,
+    #int(n) -> 16 + int_payload_bytes(n),
+    #rat(r) -> 32 + int_payload_bytes(int_to_zed(rat_num(r))) + int_payload_bytes(int_to_zed(rat_den(r))),
+    #str(s) -> 24 + s.byte_len,
+    #bytes(bs) -> 24 + bs.len,
+  }
+}
+
+/// Builds a tight singleton `EdgeFact` from a settled compile-time constant [val].
+///
+/// Mirrors `residual::const_to_edge_fact`.
+///
+/// ## Params
+/// - [val]: Settled compile-time constant.
+///
+/// ## Returns
+/// Tightly typed `EdgeFact` (`UnboxedScalar` for scalars, `#unit` for interval-set markers).
+const_to_edge_fact(val: ConstVal) -> EdgeFact {
+  match val {
+    #unit -> edge_fact_typed(#unit),
+    #bool(_) -> edge_fact_typed(#bool),
+    #int(n) -> edge_fact_with_domain(
+      edge_fact_typed(#int),
+      domain_summary_from_interval(int_interval_closed(n, n)),
+    ),
+    #rat(_) -> edge_fact_typed(#rat),
+    #f64(_) -> edge_fact_typed(#f64),
+    #f32(_) -> edge_fact_typed(#f32),
+    #str(_) -> edge_fact_typed(#str),
+    #bytes(bs) -> if is_interval_set_spec_bytes(bs) || is_interval_set_make_marker(bs) {
+      edge_fact_typed(#unit)
+    } else { edge_fact_typed(#bytes) },
+    #atom(sym) -> edge_fact_typed(#atomSym(sym)),
+  }
+}
+
+/// Returns `true` when [a] and [b] are structurally equal `ConstVal` values.
+const_val_eq(a: ConstVal, b: ConstVal) -> bool {
+  match (a, b) {
+    (#unit, #unit) -> true,
+    (#bool(x), #bool(y)) -> x == y,
+    (#int(x), #int(y)) -> x == y,
+    (#rat(x), #rat(y)) -> int_to_zed(rat_num(x)) == int_to_zed(rat_num(y))
+      && int_to_zed(rat_den(x)) == int_to_zed(rat_den(y)),
+    (#f64(x), #f64(y)) -> canon_f64_to_bits(x) == canon_f64_to_bits(y),
+    (#f32(x), #f32(y)) -> canon_f32_to_bits(x) == canon_f32_to_bits(y),
+    (#str(x), #str(y)) -> x == y,
+    (#bytes(x), #bytes(y)) -> if x.len != y.len { false } else {
+      loop i {
+        initial .eq = true;
+        while i < x.len && eq;
+        if (x[i] else #outOfBounds -> 0) != (y[i] else #outOfBounds -> 0) {
+          eq' = false;
+        };
+      }.eq
+    },
+    (#atom(x), #atom(y)) -> x.raw == y.raw,
+    _ -> false,
+  }
+}

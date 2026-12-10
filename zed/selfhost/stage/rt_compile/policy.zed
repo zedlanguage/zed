@@ -1,0 +1,303 @@
+//! Capability grants, taint tags, target specifications, fallback policies, fail-closed refusal types, and
+//! configuration hashing for runtime `compile` (`zed/selfhost/stage/rt_compile/policy.zed`,
+//! `design/05-02 §3.2, §3.6, §3.7`).
+//!
+//! Mirrors: crates/zed-stage/src/rt_compile/policy.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import stage.core_arr.{str_utf8_bytes};
+
+import stage.core_types.{SpecArg, StageError, StageLimits, stage_limits_default};
+
+import stage.mix.equiv_domain.{equiv_config_default};
+
+import stage.mix.equiv_sig.{EquivConfig, EquivalenceMismatch};
+
+import stage.mix.types.{MixConfig, MixError, mix_config_default, mix_config_with_limits};
+
+import zir.bytes.{int_to_le_bytes};
+
+/// Explicit BLAKE3 domain tag for `CompileTargetSpec::digest`.
+dom_rt_compile_target_bytes() -> [int] = str_utf8_bytes("zed.stage.rt_compile.target.v1");
+
+/// Explicit BLAKE3 domain tag for `RtCompileConfig::opt_policy_digest`.
+dom_rt_compile_opt_policy_bytes() -> [int] = str_utf8_bytes("zed.stage.rt_compile.opt_policy.v1");
+
+/// Fail-closed admission refusals for runtime `compile` (never silently fallback).
+type RtCompileRefusal = #missingCompilerCapability
+  | #revokedCompilerCapability(int)
+  | #capabilityLimitsExceeded(int, int, int, int)
+  | #selfApplicationNotGranted
+  | #taintedStaticInput(int | #none)
+  | #secretInputForbidden(int | #none)
+  | #invalidTarget(Utf8String)
+  | #invalidLimits(int, int)
+  | #staticArgArityMismatch(int, int)
+  | #invalidCacheBounds(int, int);
+
+/// Top-level fail-closed error returned by runtime `compile` projection APIs.
+type RtCompileError = #refused(RtCompileRefusal)
+  | #stageErr(StageError)
+  | #mixErr(MixError)
+  | #equivalenceFailed(EquivalenceMismatch);
+
+/// Security taint classification on a runtime `compile` input or ZIR source.
+type InputTaint = #clean | #untrusted | #secret;
+
+/// Static specialization input paired with its security taint classification.
+struct StaticInput { arg: SpecArg, taint: InputTaint }
+
+/// Constructs a clean static input (`#clean`).
+static_input_clean(arg: SpecArg) -> StaticInput = StaticInput(arg:, taint: #clean);
+
+/// Constructs a dynamic (unspecialized runtime) parameter slot.
+static_input_dynamic() -> StaticInput = StaticInput(arg: #dynamicArg, taint: #clean);
+
+/// Constructs an untrusted static input (`#untrusted`, refused until sanitized).
+static_input_untrusted(arg: SpecArg) -> StaticInput = StaticInput(arg:, taint: #untrusted);
+
+/// Constructs a secret static input (`#secret`, unconditionally forbidden).
+static_input_secret(arg: SpecArg) -> StaticInput = StaticInput(arg:, taint: #secret);
+
+/// Sanitized `#clean` static input carrying an explicit non-empty sanitizer witness.
+struct SanitizedInput { input: StaticInput, sanitizer_tag: Utf8String }
+
+/// Returns `true` when [s] contains any ASCII control byte (`0..32` or `127`).
+local has_ascii_control(s: Utf8String) -> bool {
+  n = s.byte_len;
+  loop i {
+    initial .hit = false;
+    while i < n && !hit;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if b < 32 || b == 127 {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Explicitly sanitizes a `#clean` or `#untrusted` input into `#clean`. `#secret` inputs and
+/// empty/control-char sanitizer tags are refused fail-closed.
+sanitized_input_sanitize(input: StaticInput, sanitizer_tag: Utf8String) -> #ok(SanitizedInput)
+  | #err(RtCompileError) {
+  if sanitizer_tag.trim().byte_len == 0 || has_ascii_control(sanitizer_tag) {
+    #err(#refused(#taintedStaticInput(#none)))
+  } else if input.taint == #secret { #err(#refused(#secretInputForbidden(#none))) } else {
+    #ok(SanitizedInput(input: StaticInput(arg: input.arg, taint: #clean), sanitizer_tag:))
+  }
+}
+
+/// Explicit runtime compiler capability token required by `design/05-02 §3.6(3)`.
+struct CompileCapabilityGrant {
+  grant_id: int,
+  issuer: Utf8String,
+  max_limits: StageLimits,
+  allow_futamura_self_app: bool,
+  revoked: bool,
+}
+
+/// Creates an active compiler capability grant bounded by [max_limits].
+capability_grant_new(
+  grant_id: int,
+  issuer: Utf8String,
+  max_limits: StageLimits,
+) -> CompileCapabilityGrant = CompileCapabilityGrant(
+  grant_id:,
+  issuer:,
+  max_limits:,
+  allow_futamura_self_app: true,
+  revoked: false,
+);
+
+/// Configures whether 2nd/3rd Futamura self-application projections are allowed on [g].
+capability_grant_with_self_app(g: CompileCapabilityGrant, allow: bool) -> CompileCapabilityGrant = g with {
+  allow_futamura_self_app = allow,
+};
+
+/// Permanently revokes capability grant [g].
+capability_grant_revoke(g: CompileCapabilityGrant) -> CompileCapabilityGrant = g with { revoked = true };
+
+/// Validates [g] against requested [limits] and [needs_self_app].
+capability_grant_validate_for(g: CompileCapabilityGrant, limits: StageLimits, needs_self_app: bool) -> #ok
+  | #err(RtCompileError) {
+  if g.revoked { #err(#refused(#revokedCompilerCapability(g.grant_id))) } else if g.issuer.trim().byte_len
+    == 0
+    || has_ascii_control(g.issuer) { #err(#refused(#missingCompilerCapability)) } else if limits.work_limit
+    > g.max_limits.work_limit
+    || limits.mem_limit_bytes > g.max_limits.mem_limit_bytes {
+    #err(
+      #refused(
+        #capabilityLimitsExceeded(
+          limits.work_limit,
+          g.max_limits.work_limit,
+          limits.mem_limit_bytes,
+          g.max_limits.mem_limit_bytes,
+        ),
+      ),
+    )
+  } else if needs_self_app && !g.allow_futamura_self_app { #err(#refused(#selfApplicationNotGranted)) } else {
+    #ok
+  }
+}
+
+/// Target ISA selector included in content-addressed `RtCompileKey`.
+type TargetArch = #x86_64 | #aarch64 | #riscv64 | #wasm32;
+
+/// Numeric discriminant matching Rust `TargetArch as u8`.
+target_arch_tag(a: TargetArch) -> int = match a { #x86_64 -> 0, #aarch64 -> 1, #riscv64 -> 2, #wasm32 -> 3 };
+
+/// Canonical lowercase architecture string tag.
+target_arch_str(a: TargetArch) -> Utf8String = match a {
+  #x86_64 -> "x86_64",
+  #aarch64 -> "aarch64",
+  #riscv64 -> "riscv64",
+  #wasm32 -> "wasm32",
+};
+
+/// Target OS selector included in content-addressed `RtCompileKey`.
+type TargetOs = #linux | #macos | #windows | #freestanding;
+
+/// Numeric discriminant matching Rust `TargetOs as u8`.
+target_os_tag(o: TargetOs) -> int = match o { #linux -> 0, #macos -> 1, #windows -> 2, #freestanding -> 3 };
+
+/// Canonical lowercase operating-system string tag.
+target_os_str(o: TargetOs) -> Utf8String = match o {
+  #linux -> "linux",
+  #macos -> "macos",
+  #windows -> "windows",
+  #freestanding -> "freestanding",
+};
+
+/// Backend optimization tier hashed into `RtCompileKey`.
+type RtOptLevel = #fast | #speed;
+
+/// Target descriptor governing runtime `compile` specialization & cache keys.
+struct CompileTargetSpec {
+  arch: TargetArch,
+  os: TargetOs,
+  opt_level: RtOptLevel,
+  enable_proof_opts: bool,
+  target_id: Utf8String,
+}
+
+/// Returns the canonical default host target descriptor (`x86_64-linux-native`).
+compile_target_host_default() -> CompileTargetSpec = CompileTargetSpec(
+  arch: #x86_64,
+  os: #linux,
+  opt_level: #speed,
+  enable_proof_opts: true,
+  target_id: "x86_64-linux-native",
+);
+
+/// Validates [spec] fail-closed (`1..=128` printable non-whitespace ASCII bytes).
+compile_target_validate(spec: CompileTargetSpec) -> #ok | #err(RtCompileError) {
+  n = spec.target_id.byte_len;
+  bad = n == 0
+    || n > 128
+    || loop i {
+      initial .b_bad = false;
+      while i < n && !b_bad;
+      b = spec.target_id.byte_at(i) else #outOfBounds -> 0;
+      if b <= 32 || b >= 127 {
+        b_bad' = true;
+      };
+    }.b_bad;
+  if bad {
+    #err(#refused(#invalidTarget("target_id must be 1..=128 printable non-whitespace ASCII bytes")))
+  } else { #ok }
+}
+
+/// Computes canonical domain-separated BLAKE3 digest over [spec] matching Rust `CompileTargetSpec::digest`.
+compile_target_digest(spec: CompileTargetSpec) -> Digest {
+  tid_bytes = str_utf8_bytes(spec.target_id);
+  hasher_new(#zir)
+    .write_bytes(dom_rt_compile_target_bytes())
+    .write_u8(target_arch_tag(spec.arch))
+    .write_u8(target_os_tag(spec.os))
+    .write_u8(match spec.opt_level { #fast -> 0, #speed -> 1 })
+    .write_u8(if spec.enable_proof_opts then 1 else 0)
+    .write_u64(tid_bytes.len)
+    .write_bytes(tid_bytes).finish
+}
+
+/// Policy on non-security specialization budget exhaustion or zero-progress staging.
+type FallbackPolicy = #failClosed | #allowInterpreterFallback;
+
+/// Deterministic reason why runtime `compile` returned `#fallback`.
+type FallbackReason = #workLimitExceeded(int) | #memoryLimitExceeded(int) | #noSpecializationProgress;
+
+/// Deterministic configuration governing runtime `compile` Futamura projections.
+struct RtCompileConfig {
+  limits: StageLimits,
+  target: CompileTargetSpec,
+  mix_config: MixConfig,
+  fallback_policy: FallbackPolicy,
+  require_specialization_progress: bool,
+  verify_equivalence: bool,
+  equiv_config: EquivConfig,
+}
+
+/// Default [RtCompileConfig].
+rt_compile_config_default() -> RtCompileConfig {
+  limits = stage_limits_default();
+  RtCompileConfig(
+    limits:,
+    target: compile_target_host_default(),
+    mix_config: mix_config_with_limits(mix_config_default(), limits),
+    fallback_policy: #allowInterpreterFallback,
+    require_specialization_progress: false,
+    verify_equivalence: false,
+    equiv_config: equiv_config_default() with { limits = limits },
+  )
+}
+
+/// Synchronizes [limits] across `limits`, `mix_config`, `mix_config.bta`, and `equiv_config`.
+rt_compile_config_with_limits(cfg: RtCompileConfig, limits: StageLimits) -> RtCompileConfig = cfg with {
+  limits = limits,
+  mix_config = mix_config_with_limits(cfg.mix_config, limits),
+  equiv_config = cfg.equiv_config with { limits = limits },
+};
+
+/// Returns a `MixConfig` strictly synchronized with `cfg.limits`.
+rt_compile_config_synced_mix(cfg: RtCompileConfig) -> MixConfig = mix_config_with_limits(
+  cfg.mix_config,
+  cfg.limits,
+);
+
+/// Validates explicit `StageLimits(W, M)` and target specification fail-closed.
+rt_compile_config_validate(cfg: RtCompileConfig) -> #ok | #err(RtCompileError) {
+  if cfg.limits.work_limit <= 0 || cfg.limits.mem_limit_bytes <= 0 {
+    #err(#refused(#invalidLimits(cfg.limits.work_limit, cfg.limits.mem_limit_bytes)))
+  } else { compile_target_validate(cfg.target) }
+}
+
+/// Computes canonical BLAKE3 digest over optimization & staging policy matching Rust
+/// `RtCompileConfig::opt_policy_digest` bit-for-bit.
+rt_compile_config_opt_policy_digest(cfg: RtCompileConfig) -> Digest {
+  mc = rt_compile_config_synced_mix(cfg);
+  h0 = hasher_new(#zir)
+    .write_bytes(dom_rt_compile_opt_policy_bytes())
+    .write_u8(match mc.budget_policy { #abortOnLimit -> 0, #residualizeOnLimit -> 1 })
+    .write_u64(mc.max_spec_depth)
+    .write_u64(mc.max_spec_clones)
+    .write_u8(if mc.enable_jones_trick then 1 else 0)
+    .write_u8(if mc.enable_theta_unroll then 1 else 0)
+    .write_u8(if mc.erase_proofs then 1 else 0)
+    .write_u64(mc.bta.max_finite_domain_cardinality)
+    .write_u32(mc.bta.target_stage.raw)
+    .write_u8(if mc.bta.reject_exported_proof_return then 1 else 0)
+    .write_u8(match cfg.fallback_policy { #failClosed -> 0, #allowInterpreterFallback -> 1 })
+    .write_u8(if cfg.verify_equivalence then 1 else 0);
+  h1 = if cfg.verify_equivalence {
+    ha = h0.write_u64(cfg.equiv_config.max_exhaustive_domain).write_u64(cfg.equiv_config.probe_ints.len);
+    loop i {
+      initial .h = ha;
+      while i < cfg.equiv_config.probe_ints.len;
+      probe = cfg.equiv_config.probe_ints[i] else #outOfBounds -> 0;
+      h' = h.write_bytes(int_to_le_bytes(probe, 8));
+    }.h
+  } else { h0 };
+  h1.write_u8(if cfg.require_specialization_progress then 1 else 0).finish
+}

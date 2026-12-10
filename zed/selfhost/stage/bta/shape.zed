@@ -1,0 +1,205 @@
+//! `T::shape` / `T::fields` / `T::members` / `T::values` introspective generic trigger discovery,
+//! compile-time hint facet scanning, and `SpecMask`/`SpecKey` wiring (`zed/selfhost/stage/bta/shape.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/shape.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId, interner_resolve, sym_id};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import stage.ast_walk.{push_expr_children, unwrap_decl_id};
+
+import stage.bta.types.{
+  HintFacetKind,
+  HintFacetRead,
+  ShapeReadKind,
+  ShapeTrigger,
+  ShapeTriggerTable,
+  shape_trigger_table_indices,
+  shape_trigger_table_new,
+  shape_trigger_table_push,
+};
+
+import stage.core_types.{SpecArg, SpecKey, SpecMask, compute_spec_key, spec_mask_from_indices};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Classifies an interned facet name into a `ShapeReadKind`, if any.
+shape_read_kind_from_name(name: Utf8String) -> ShapeReadKind | #none = match name {
+  "shape" -> #shape,
+  "fields" -> #fields,
+  "members" -> #members,
+  "values" -> #values,
+  _ -> #none,
+};
+
+/// Classifies an interned facet name into a `HintFacetKind`, if any.
+hint_facet_kind_from_name(name: Utf8String) -> HintFacetKind | #none = match name {
+  "cost" -> #cost,
+  "costWithMultipliers" -> #cost,
+  "depth" -> #depth,
+  "depthWithMultipliers" -> #depth,
+  "plan" -> #plan,
+  "zir" -> #zir,
+  "residual" -> #residual,
+  _ -> #none,
+};
+
+/// Strictly iterative $O(|AST|)$ scan discovering all shape triggers and compile-time hint reads across
+/// [top_decls].
+scan_shape_triggers(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+) -> ShapeTriggerTable {
+  binders = loop i {
+    initial .mp: Map((int, int, int), DefId) = Map();
+    while i < resolved.defs.len;
+    mp' = match resolved.defs[i] {
+      #outOfBounds -> mp,
+      info -> mp.set((info.name.raw, info.span.start.raw, info.span.end.raw), DefId(raw: i)),
+    };
+  }.mp;
+  def_p = Param(name: sym_id(0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .tbl = shape_trigger_table_new();
+    while i < top_decls.len;
+    inner = unwrap_decl_id(ast, top_decls[i] else #outOfBounds -> 0);
+    tbl' = match lookup_decl_def(resolved.tables, inner) {
+      #none -> tbl,
+      func_def -> match arena_decl(ast, inner) {
+        #function(f) -> {
+          pslots = build_param_slots(f.params, 0, binders, def_p);
+          scan_body_triggers(ast, resolved, interner, func_def, false, pslots, f.body, tbl)
+        },
+        #method(m) -> {
+          pslots = build_param_slots(m.params, 1, binders, def_p);
+          scan_body_triggers(ast, resolved, interner, func_def, true, pslots, m.body, tbl)
+        },
+        _ -> tbl,
+      },
+    };
+  }.tbl
+}
+
+/// Builds `DefId.raw -> param_slot` lookup map for one callable's formal parameters.
+local build_param_slots(
+  params: [Param],
+  offset: int,
+  binders: Map((int, int, int), DefId),
+  def_p: Param,
+) -> Map(int, int) {
+  loop i {
+    initial .mp: Map(int, int) = Map();
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    mp' = match binders.get((p.name.raw, p.span.start.raw, p.span.end.raw)) {
+      #notFound -> mp,
+      pdef -> mp.set(pdef.raw, i + offset),
+    };
+  }.mp
+}
+
+/// Scans one callable body iteratively for `Expr::ReadFacet` shape and hint triggers.
+local scan_body_triggers(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  func_def: DefId,
+  is_method: bool,
+  param_slots: Map(int, int),
+  body: ExprId,
+  tbl0: ShapeTriggerTable,
+) -> ShapeTriggerTable {
+  loop {
+    initial stack: [ExprId] = [body];
+    initial .tbl = tbl0;
+    while stack.len > 0;
+    eid = stack[stack.len - 1] else #outOfBounds -> 0;
+    rest = stack.slice(0, stack.len - 1);
+    tbl' = match arena_expr(ast, eid) {
+      #readFacet(rf) -> {
+        fname = match interner_resolve(interner, rf.facet) { #none -> "", s -> s };
+        sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+        match shape_read_kind_from_name(fname) {
+          #none -> match hint_facet_kind_from_name(fname) {
+            #none -> tbl,
+            hkind -> {
+              hr = HintFacetRead(func_def:, expr_id: eid, kind: hkind, span: sp);
+              tbl with { hint_reads = tbl.hint_reads.push(hr) }
+            },
+          },
+          skind -> {
+            tsym: SymId | #none = match arena_expr(ast, rf.receiver) { #name(s) -> s, _ -> #none };
+            pslot: int | #none = match arena_expr(ast, rf.receiver) {
+              #this -> if is_method then 0 else #none,
+              _ -> match lookup_expr_resolution(resolved.tables, rf.receiver) {
+                #resSingle(d) -> match param_slots.get(d.raw) { #notFound -> #none, sl -> sl },
+                _ -> #none,
+              },
+            };
+            tr = ShapeTrigger(
+              func_def:,
+              expr_id: eid,
+              kind: skind,
+              target_sym: tsym,
+              param_slot: pslot,
+              span: sp,
+            );
+            shape_trigger_table_push(tbl, tr)
+          },
+        }
+      },
+      _ -> tbl,
+    };
+    stack' = push_expr_children(ast, eid, rest);
+  }.tbl
+}
+
+/// Extends [base_mask] with every parameter slot referenced by a shape trigger in [def].
+augment_spec_mask_with_shape_triggers(def: DefId, base_mask: SpecMask, table: ShapeTriggerTable) -> SpecMask {
+  idxs = shape_trigger_table_indices(table, def);
+  indices = loop i {
+    initial .acc = base_mask.params;
+    while i < idxs.len;
+    idx = idxs[i] else #outOfBounds -> -1;
+    if idx >= 0 && idx < table.triggers.len {
+      acc' = match table.triggers[idx] {
+        #outOfBounds -> acc,
+        tr -> match tr.param_slot {
+          #none -> acc,
+          slot -> if slot < base_mask.arity then acc.push(slot) else acc,
+        },
+      };
+    };
+  }.acc;
+  spec_mask_from_indices(base_mask.arity, indices)
+}
+
+/// Computes a deterministic `SpecKey` combining an instantiated type-shape digest with [base_args].
+compute_shape_spec_key(
+  def: DefId,
+  type_arg_digest: Digest,
+  base_args: [SpecArg],
+  interner: StringInterner,
+) -> SpecKey {
+  full = loop i {
+    initial .out: [SpecArg] = [#refinedArg(type_arg_digest)];
+    while i < base_args.len;
+    out' = out.push(base_args[i] else #outOfBounds -> #dynamicArg);
+  }.out;
+  compute_spec_key(def, full, interner)
+}

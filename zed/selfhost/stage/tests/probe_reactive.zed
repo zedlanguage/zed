@@ -1,0 +1,97 @@
+//! Pure-Zed differential and integration probes for unified reactivity staging (`reactive`, `reactive.*`, and
+//! `reactive.tests_effects`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive.rs, crates/zed-stage/src/reactive/planner.rs (test probe reaching
+//! 100% of `reactive/*` modules).
+
+import intern.interner.{interner_new};
+
+import num.error.{int_dec_str};
+
+import stage.reactive.{
+  reactive_format_remarks,
+  reactive_plan_domain,
+  reactive_plan_module,
+  reactive_profile_balanced,
+  reactive_profile_playground,
+  reactive_profile_throughput,
+  reactive_profile_tiny,
+  reactive_wave_root_spec,
+};
+
+import stage.reactive.model.{ReactivityProfile, WaveRootSpec};
+
+import stage.reactive.tests_effects.{test_compute_func_impurity_orphan_and_revisited};
+
+import zir.codec_bin.{decode_binary};
+
+import zir.ir.{ZirModule};
+
+/// Selects built-in `ReactivityProfile` by tag (`0=tiny`, `1=balanced`, `2=throughput`, `3=playground`).
+local pick_profile(tag: int) -> ReactivityProfile = match tag {
+  0 -> reactive_profile_tiny(),
+  2 -> reactive_profile_throughput(),
+  3 -> reactive_profile_playground(),
+  _ -> reactive_profile_balanced(),
+};
+
+/// Runs `plan_reactivity` on binary-encoded ZIR bytes under profile [prof_tag] and optional wave/secret value
+/// seeds, returning `"plan_digest|compile_w|lut_b|memo_b|hot_cnt"`.
+probe_reactive_bin(
+  bs: [int],
+  prof_tag: int,
+  wave_val: int,
+  secret_val: int,
+  in_cryptosafe: bool,
+) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err:decode",
+    (_, m) -> {
+      s0 = reactive_wave_root_spec() with { in_cryptosafe = in_cryptosafe };
+      s1 = if wave_val >= 0 { s0 with { wave_values = s0.wave_values.set(wave_val, true) } } else { s0 };
+      spec = if secret_val >= 0 { s1 with { secret_values = s1.secret_values.set(secret_val, true) } } else {
+        s1
+      };
+      prof = pick_profile(prof_tag);
+      match reactive_plan_module(m, spec, prof) {
+        #err(#invalidModule(_)) -> "err:mod",
+        #err(#invalidRootId(k, _, _)) -> "err:root:" ++ k,
+        #err(#invalidLoopDepth(_)) -> "err:depth",
+        #ok(plan) -> {
+          _ = reactive_plan_domain();
+          _ = reactive_format_remarks(plan);
+          plan.plan_digest.to_hex
+            ++ "|"
+            ++ int_dec_str(plan.compile_work_used)
+            ++ "|"
+            ++ int_dec_str(plan.lut_bytes_used)
+            ++ "|"
+            ++ int_dec_str(plan.memo_bytes_used)
+            ++ "|"
+            ++ int_dec_str(plan.hot_path_nodes.len)
+        },
+      }
+    },
+  }
+}
+
+/// Runs the `reactive.tests_effects` orphan/revisited region regression test (`1` on pass, `0` on fail).
+probe_reactive_effects_test() -> int = if test_compute_func_impurity_orphan_and_revisited() then 1 else 0;
+
+/// Decodes a binary ZIR module for reactive PMU scaling benchmarks.
+bench_decode_reactive(bs: [int]) -> ZirModule | #none = match decode_binary(bs, interner_new()) {
+  #err(_) -> #none,
+  (_, m) -> m,
+};
+
+/// Measures `plan_reactivity` over a pre-decoded `ZirModule`.
+bench_run_reactive(m_opt: ZirModule | #none, prof_tag: int) -> int = match m_opt {
+  #none -> -1,
+  m -> {
+    spec: WaveRootSpec = reactive_wave_root_spec();
+    match reactive_plan_module(m, spec, pick_profile(prof_tag)) {
+      #err(_) -> -1,
+      #ok(plan) -> plan.remarks.len + plan.hot_path_nodes.len + 1,
+    }
+  },
+};

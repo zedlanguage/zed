@@ -1,0 +1,399 @@
+//! Canonical, α-invariant and interning-order-invariant BLAKE3 `BtaSummary` content addressing for `mix`
+//! caching (`zed/selfhost/stage/bta/digest.zed`, `design/05-02 §3.1, §3.5`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/digest.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import intern.interner.{StringInterner, sym_id};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import stage.bta.types.{
+  BtaConfig,
+  FiniteDomainTrick,
+  FuncBtaSummary,
+  NodeBta,
+  ShapeTriggerTable,
+  ValueBta,
+  dom_bta_summary,
+  func_bta_summary_default,
+  node_bta_default,
+  shape_read_kind_tag,
+  shape_trigger_table_for,
+  value_bta_static,
+};
+
+import stage.core_arr.{get_bool_or, min_int, sort_digests, sort_ints};
+
+import stage.core_const.{hash_const_val};
+
+import stage.core_topo.{push_child_regions};
+
+import zir.hash_facts.{hash_prim_op};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{IdSpan};
+
+/// Computes a deterministic, α- and interning-order-invariant BLAKE3 digest of settled BTA classifications,
+/// static hint guards, shape triggers, admitted Jones's Trick entries, and config in $O(V + E)$.
+compute_bta_summary_digest(
+  m: ZirModule,
+  values: [ValueBta],
+  nodes: [NodeBta],
+  funcs: [FuncBtaSummary],
+  static_hint_guards: [NodeId],
+  triggers: ShapeTriggerTable,
+  func_defs: Map(int, DefId),
+  tricks: [FiniteDomainTrick],
+  interner: StringInterner,
+  config: BtaConfig,
+) -> Digest {
+  h0 = hasher_new(#zir)
+    .write_tag(dom_bta_summary())
+    .write_u64(config.limits.work_limit)
+    .write_u64(config.limits.mem_limit_bytes)
+    .write_u64(config.max_finite_domain_cardinality)
+    .write_u32(config.target_stage.raw)
+    .write_bool(config.reject_exported_proof_return)
+    .write_u64(static_hint_guards.len);
+  is_guard = loop i {
+    initial .g = fill_bools(m.nodes.len, false);
+    while i < static_hint_guards.len;
+    g' = set_bool(g, static_hint_guards[i] else #outOfBounds -> -1, true);
+  }.g;
+  hint_reads_by_def = group_hint_reads(triggers);
+  def_f = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  fn_step = loop fid {
+    initial .digs: [Digest] = [];
+    initial .bound: Set(int) = Set();
+    while fid < m.funcs.len;
+    f = m.funcs[fid] else #outOfBounds -> def_f;
+    def_fs = func_bta_summary_default();
+    fsum = if fid < funcs.len then (funcs[fid] else #outOfBounds -> def_fs) else def_fs;
+    def_opt: DefId | #none = match func_defs.get(fid) { #notFound -> #none, d -> d };
+    bound' = match def_opt { #none -> bound, d -> bound.insert(d.raw) };
+    digs' = digs.push(
+      hash_function_bta(
+        m,
+        values,
+        nodes,
+        is_guard,
+        triggers,
+        hint_reads_by_def,
+        f.body,
+        f.exported,
+        fsum,
+        def_opt,
+      ),
+    );
+  };
+  sorted_fds = sort_digests(fn_step.digs);
+  h1 = loop i {
+    initial .h = h0.write_u64(sorted_fds.len);
+    while i < sorted_fds.len;
+    h' = h.write_digest(sorted_fds[i] else #outOfBounds -> digest_zero());
+  }.h;
+  h2 = hash_unbound_triggers(h1, triggers, hint_reads_by_def, fn_step.bound);
+  tdigs = loop i {
+    initial .ds: [Digest] = [];
+    while i < tricks.len;
+    ds' = match tricks[i] { #outOfBounds -> ds, tr -> ds.push(hash_trick_canonical(tr, interner)) };
+  }.ds;
+  sorted_tds = sort_digests(tdigs);
+  h3 = loop i {
+    initial .h = h2.write_u64(sorted_tds.len);
+    while i < sorted_tds.len;
+    h' = h.write_digest(sorted_tds[i] else #outOfBounds -> digest_zero());
+  }.h;
+  h3.finish
+}
+
+/// Computes canonical per-function BTA digest over all regions reachable from [body].
+local hash_function_bta(
+  m: ZirModule,
+  values: [ValueBta],
+  nodes: [NodeBta],
+  is_guard: [bool],
+  triggers: ShapeTriggerTable,
+  hint_reads_by_def: Map(int, [int]),
+  body: RegionId,
+  exported: bool,
+  fsum: FuncBtaSummary,
+  def_opt: DefId | #none,
+) -> Digest {
+  fh0 = hash_func_summary(hasher_new(#zir).write_tag(0x01).write_bool(exported), fsum);
+  fh1 = match def_opt {
+    #none -> fh0,
+    def -> hash_def_triggers_and_hints(fh0, def, triggers, hint_reads_by_def),
+  };
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_vb = value_bta_static();
+  def_nb = node_bta_default();
+  fh_end = loop {
+    initial rstack: [RegionId] = [body];
+    initial .fh = fh1;
+    while rstack.len > 0;
+    rid = rstack[rstack.len - 1] else #outOfBounds -> -1;
+    rest = rstack.slice(0, rstack.len - 1);
+    if rid < 0 || rid >= m.regions.len {
+      rstack' = rest;
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> def_reg;
+      h_p = loop i {
+        initial .h = fh.write_tag(0x02).write_u64(reg.params.len);
+        while i < reg.params.len;
+        pv = reg.params[i] else #outOfBounds -> -1;
+        vb = if pv >= 0 && pv < values.len then (values[pv] else #outOfBounds -> def_vb) else def_vb;
+        h' = hash_value_bta(h, vb);
+      }.h;
+      n_step = loop i {
+        initial .h = h_p.write_u64(reg.nodes.len);
+        initial .stk = rest;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        nb = if nid >= 0 && nid < nodes.len then (nodes[nid] else #outOfBounds -> def_nb) else def_nb;
+        h_n = hash_node_bta(h, nb).write_bool(get_bool_or(is_guard, nid, false));
+        outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+        h' = loop j {
+          initial .ho = h_n.write_u64(outs.len);
+          while j < outs.len;
+          ov = outs[j] else #outOfBounds -> -1;
+          vb = if ov >= 0 && ov < values.len then (values[ov] else #outOfBounds -> def_vb) else def_vb;
+          ho' = hash_value_bta(ho, vb);
+        }.ho;
+        if nid >= 0 && nid < m.nodes.len {
+          nd = m.nodes[nid] else #outOfBounds -> def_n;
+          kids = push_child_regions(m, nd.kind, []);
+          stk' = loop j {
+            initial .s2 = stk;
+            while j < kids.len;
+            s2' = s2.push(kids[kids.len - 1 - j] else #outOfBounds -> -1);
+          }.s2;
+        };
+      };
+      fh' = loop i {
+        initial .h = n_step.h.write_u64(reg.results.len);
+        while i < reg.results.len;
+        rv = reg.results[i] else #outOfBounds -> -1;
+        vb = if rv >= 0 && rv < values.len then (values[rv] else #outOfBounds -> def_vb) else def_vb;
+        h' = hash_value_bta(h, vb);
+      }.h;
+      rstack' = n_step.stk;
+    };
+  }.fh;
+  fh_end.finish
+}
+
+/// Groups hint-read kind tags (`1..=5`) by `func_def.raw`, sorted ascending per definition.
+local group_hint_reads(triggers: ShapeTriggerTable) -> Map(int, [int]) {
+  raw = loop i {
+    initial .mp: Map(int, [int]) = Map();
+    while i < triggers.hint_reads.len;
+    mp' = match triggers.hint_reads[i] {
+      #outOfBounds -> mp,
+      hr -> {
+        tag = match hr.kind { #cost -> 1, #depth -> 2, #plan -> 3, #zir -> 4, #residual -> 5 };
+        empty_ts: [int] = [];
+        prev = mp.get(hr.func_def.raw) else #notFound -> empty_ts;
+        mp.set(hr.func_def.raw, prev.push(tag))
+      },
+    };
+  }.mp;
+  ks = raw.keys();
+  loop i {
+    initial .mp = raw;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    empty_ts: [int] = [];
+    ts = mp.get(k) else #notFound -> empty_ts;
+    mp' = mp.set(k, sort_ints(ts));
+  }.mp
+}
+
+/// Sorts trigger key pairs `(tag, slot_or_neg1)` in ascending order matching Rust `(u8, Option<u64>)`.
+local sort_trigger_keys(xs: [(int, int)]) -> [(int, int)] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [(int, int)] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = loop {
+          initial i = pos;
+          initial j = mid;
+          initial .o = acc;
+          while i < mid || j < hi;
+          if i < mid && j < hi {
+            (at, aslot) = cur[i] else #outOfBounds -> (0, -1);
+            (bt, bslot) = cur[j] else #outOfBounds -> (0, -1);
+            if at < bt || at == bt && aslot <= bslot {
+              o' = o.push((at, aslot));
+              i' = i + 1;
+            } else {
+              o' = o.push((bt, bslot));
+              j' = j + 1;
+            };
+          } else if i < mid {
+            o' = o.push(cur[i] else #outOfBounds -> (0, -1));
+            i' = i + 1;
+          } else {
+            o' = o.push(cur[j] else #outOfBounds -> (0, -1));
+            j' = j + 1;
+          };
+        }.o;
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Hashes sorted shape triggers and hint-read tags for [def] into [h0].
+local hash_def_triggers_and_hints(
+  h0: FramedHasher,
+  def: DefId,
+  triggers: ShapeTriggerTable,
+  hint_reads_by_def: Map(int, [int]),
+) -> FramedHasher {
+  trs = shape_trigger_table_for(triggers, def);
+  tkeys0 = loop i {
+    initial .out: [(int, int)] = [];
+    while i < trs.len;
+    out' = match trs[i] {
+      #outOfBounds -> out,
+      tr -> {
+        slot = match tr.param_slot { #none -> -1, s -> s };
+        out.push((shape_read_kind_tag(tr.kind), slot))
+      },
+    };
+  }.out;
+  tkeys = sort_trigger_keys(tkeys0);
+  h1 = loop i {
+    initial .h = h0.write_tag(0x03).write_u64(tkeys.len);
+    while i < tkeys.len;
+    (tag, slot) = tkeys[i] else #outOfBounds -> (0, -1);
+    h' = h.write_u8(tag).write_option(slot >= 0, h2 -> h2.write_u64(slot));
+  }.h;
+  empty_ts: [int] = [];
+  hrs = hint_reads_by_def.get(def.raw) else #notFound -> empty_ts;
+  loop i {
+    initial .h = h1.write_u64(hrs.len);
+    while i < hrs.len;
+    h' = h.write_u8(hrs[i] else #outOfBounds -> 0);
+  }.h
+}
+
+/// Hashes triggers/hint reads whose `func_def` was not bound to any ZIR function.
+local hash_unbound_triggers(
+  h0: FramedHasher,
+  triggers: ShapeTriggerTable,
+  hint_reads_by_def: Map(int, [int]),
+  bound_defs: Set(int),
+) -> FramedHasher {
+  ub1 = loop i {
+    initial .mp: Map(int, bool) = Map();
+    while i < triggers.triggers.len;
+    mp' = match triggers.triggers[i] {
+      #outOfBounds -> mp,
+      t -> if !bound_defs.contains(t.func_def.raw) then mp.set(t.func_def.raw, true) else mp,
+    };
+  }.mp;
+  hr_keys = hint_reads_by_def.keys();
+  ub2 = loop i {
+    initial .mp = ub1;
+    while i < hr_keys.len;
+    d = hr_keys[i] else #outOfBounds -> -1;
+    if !bound_defs.contains(d) {
+      mp' = mp.set(d, true);
+    };
+  }.mp;
+  ukeys = ub2.keys();
+  bags = loop i {
+    initial .ds: [Digest] = [];
+    while i < ukeys.len;
+    d = ukeys[i] else #outOfBounds -> -1;
+    bh = hash_def_triggers_and_hints(hasher_new(#zir), DefId(raw: d), triggers, hint_reads_by_def);
+    ds' = ds.push(bh.finish);
+  }.ds;
+  sorted = sort_digests(bags);
+  loop i {
+    initial .h = h0.write_u64(sorted.len);
+    while i < sorted.len;
+    h' = h.write_digest(sorted[i] else #outOfBounds -> digest_zero());
+  }.h
+}
+
+/// Hashes one `FuncBtaSummary` bitfield and `min_stage` into [h].
+local hash_func_summary(h: FramedHasher, f: FuncBtaSummary) -> FramedHasher {
+  bits = (if f.is_pure_static_callable then 1 else 0)
+    + (if f.is_recursive then 2 else 0)
+    + (if f.introduces_untrusted then 4 else 0)
+    + (if f.introduces_secret then 8 else 0)
+    + (if f.introduces_hint then 16 else 0);
+  h.write_u8(bits).write_u32(f.min_stage.raw)
+}
+
+/// Computes canonical digest of one admitted `FiniteDomainTrick`.
+local hash_trick_canonical(tr: FiniteDomainTrick, interner: StringInterner) -> Digest {
+  h0 = hasher_new(#zir).write_tag(0x04);
+  h1 = match tr.consumer {
+    #gammaScrutinee(_, bcnt) -> h0.write_u8(1).write_u64(bcnt),
+    #applyStaticParam(_, callee, pidx) -> {
+      has_c = match callee { #none -> false, #some(_) -> true };
+      h0.write_u8(2).write_bool(has_c).write_u32(pidx)
+    },
+    #primDispatch(_, op) -> hash_prim_op(h0.write_u8(3), op, interner),
+  };
+  h2 = h1.write_u64(tr.estimated_work).write_u64(tr.estimated_bytes).write_u64(tr.domain_values.len);
+  h3 = loop i {
+    initial .h = h2;
+    while i < tr.domain_values.len;
+    cv = tr.domain_values[i] else #outOfBounds -> #unit;
+    h' = hash_const_val(h, cv, #some(interner));
+  }.h;
+  h3.finish
+}
+
+/// Hashes one `ValueBta` into [h].
+local hash_value_bta(h: FramedHasher, vb: ValueBta) -> FramedHasher {
+  bt = if vb.bt == #staticBt then 0 else 1;
+  flags = (if vb.is_untrusted then 1 else 0)
+    + (if vb.is_secret then 2 else 0)
+    + (if vb.is_hint then 4 else 0)
+    + (if vb.is_proof then 8 else 0);
+  h.write_u8(bt).write_u32(vb.stage.raw).write_u8(flags)
+}
+
+/// Hashes one `NodeBta` into [h].
+local hash_node_bta(h: FramedHasher, nb: NodeBta) -> FramedHasher {
+  bt = if nb.bt == #staticBt then 0 else 1;
+  flags = (if nb.is_pure then 1 else 0)
+    + (if nb.is_untrusted then 2 else 0)
+    + (if nb.is_secret then 4 else 0)
+    + (if nb.is_hint then 8 else 0)
+    + (if nb.is_proof then 16 else 0);
+  h.write_u8(bt).write_u32(nb.stage.raw).write_u8(flags)
+}

@@ -1,0 +1,389 @@
+//! Strictly iterative `O(V + E)` worklist engine for direct memoized partial evaluation (`mix`), exact
+//! `StageLimits(W, M)` metering, Jones's Trick arm stepping, and Proof Erasure
+//! (`zed/selfhost/stage/mix/engine.zed`, `design/05-02 §3`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/engine.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{fill_ints};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import span.types.{span_synthetic};
+
+import stage.bta.types.{BtaSeeds, BtaSummary, bta_summary_node_bta};
+
+import stage.core_topo.{find_region_return_span, module_topo_deps_build};
+
+import stage.core_types.{SpecArg, StageSideTable};
+
+import stage.memo.{MixResidualCache, mix_l1_key_hex};
+
+import stage.mix.env.{
+  eng_bind_const,
+  eng_bind_entry,
+  eng_bind_root_params,
+  eng_get_const,
+  eng_get_val,
+  eng_latch_zir,
+  eng_materialize_vals,
+  eng_prepare_root_tasks,
+  eng_rewind_to,
+  eng_take_error,
+  eng_topo_nodes,
+  eng_undo_mark,
+};
+
+import stage.mix.prim_fold.{eng_step_leaf_node};
+
+import stage.mix.spec_call.{eng_finish_spec_func, eng_step_apply};
+
+import stage.mix.structured.{
+  eng_emit_residual_gamma,
+  eng_finish_structured_item,
+  eng_splice_gamma_arm,
+  eng_step_structured_node,
+  static_gamma_branch_index,
+};
+
+import stage.mix.trick_emit.{eng_emit_trick_prim_arm};
+
+import stage.mix.types.{
+  LocalSpecEntry,
+  MixConfig,
+  MixEngine,
+  MixError,
+  MixRegionWork,
+  MixRunRaw,
+  RootRegionTask,
+  TrickChainState,
+  mix_budget_charge_work,
+  mix_budget_new,
+  mix_region_work_normal,
+  mix_stats_zero,
+};
+
+import zir.builder.{builder_finish, builder_new, builder_set_region_results};
+
+import zir.builder_emit.{builder_emit_return};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{
+  Node,
+  Region,
+  ZirModule,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_node_span,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId};
+
+import zir.ir_ops.{ConstVal, IdSpan};
+
+/// Runs one top-level root function region task on [e0] and rewinds its scoped undo log.
+local run_one_root_task(e0: MixEngine, task: RootRegionTask) -> (MixEngine, MixError | #none) {
+  mark = eng_undo_mark(e0);
+  ea = eng_bind_root_params(e0, task.old_body, task.new_params, task.param_remap, task.static_binds);
+  eb = match task.seeded_frame { #none -> ea, fr -> ea with { active_specs = ea.active_specs.push(fr) } };
+  nodes = eng_topo_nodes(eb, task.old_body);
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  ret_sp = if task.old_body >= 0 && task.old_body < eb.src.regions.len {
+    find_region_return_span(eb.src, eb.src.regions[task.old_body] else #outOfBounds -> def_reg)
+  } else { #none };
+  work = mix_region_work_normal(task.old_body, task.new_body, task.fid, nodes) with {
+    is_fn_root = true,
+    param_remap = task.param_remap,
+    return_span = ret_sp,
+  };
+  ec = drain_work_stack(eb with { stack = eb.stack.push(#regionItem(work)) });
+  ed = match task.seeded_frame {
+    #none -> ec,
+    fr -> {
+      popped = if ec.active_specs.len > 0 { ec.active_specs.slice(0, ec.active_specs.len - 1) } else { [] };
+      ent = LocalSpecEntry(
+        emitted_fid: fr.emitted_fid,
+        surviving_params: fr.surviving_params,
+        folded_const: #none,
+      );
+      ec with { active_specs = popped, local_specs = ec.local_specs.set(mix_l1_key_hex(fr.l1_key), ent) }
+    },
+  };
+  eng_take_error(eng_rewind_to(ed, mark))
+}
+
+/// Runs the direct memoized partial-evaluation worklist over [src] and returns raw unfinalized output.
+run_mix_pass(
+  src: ZirModule,
+  bta: BtaSummary,
+  seeds: BtaSeeds,
+  l1_context_digest: Digest,
+  target_func: #none | #some(FuncId),
+  target_args: [SpecArg],
+  interner: StringInterner,
+  config: MixConfig,
+  cache: MixResidualCache,
+) -> #ok(MixRunRaw) | #err(MixError) {
+  eng0 = mix_engine_new(src, bta, seeds, l1_context_digest, interner, config, cache);
+  match eng_prepare_root_tasks(eng0, target_func, target_args) {
+    #err(e) -> #err(e),
+    #ok((eng1, root_tasks)) -> {
+      run_res = loop ti {
+        initial .e = eng1;
+        initial .err: MixError | #none = #none;
+        while ti < root_tasks.len && match err { #none -> true, _ -> false };
+        (ef, taken_err) = match root_tasks[ti] {
+          #outOfBounds -> (e, err),
+          task -> run_one_root_task(e, task),
+        };
+        e' = ef;
+        err' = taken_err;
+      };
+      match run_res.err {
+        #none -> {
+          ef = run_res.e;
+          stats = ef.stats with {
+            work_used = ef.budget.work_used,
+            mem_used = ef.budget.mem_used,
+            residualized_on_limit = ef.budget.limit_hit,
+          };
+          #ok(
+            MixRunRaw(
+              module: builder_finish(ef.builder),
+              side_table: ef.side_table,
+              stats:,
+              interner: ef.interner,
+              cache: ef.cache,
+            ),
+          )
+        },
+        err -> #err(err),
+      }
+    },
+  }
+}
+
+/// Initializes a fresh [MixEngine] over [src].
+local mix_engine_new(
+  src: ZirModule,
+  bta: BtaSummary,
+  seeds: BtaSeeds,
+  l1_context_digest: Digest,
+  interner: StringInterner,
+  config: MixConfig,
+  cache: MixResidualCache,
+) -> MixEngine {
+  v_count = src.values.len;
+  side_table = loop vid {
+    initial .st: StageSideTable = Map();
+    while vid < v_count;
+    st' = st.set(vid, #dynamicTag);
+  }.st;
+  hint_guard_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < bta.static_hint_guards.len;
+    s' = s.insert(bta.static_hint_guards[i] else #outOfBounds -> -1);
+  }.s;
+  val_consts = loop i {
+    initial .out: [ConstVal | #none] = [];
+    while i < v_count;
+    out' = out.push(#none);
+  }.out;
+  MixEngine(
+    src:,
+    bta:,
+    seeds:,
+    l1_context_digest:,
+    interner:,
+    config:,
+    cache:,
+    builder: builder_new(),
+    topo_deps: module_topo_deps_build(src),
+    side_table:,
+    stats: mix_stats_zero(),
+    budget: mix_budget_new(config.limits, config.budget_policy),
+    base_fids: [],
+    hint_guard_set:,
+    val_map: fill_ints(v_count, -1),
+    val_consts:,
+    undo_log: [],
+    stack: [],
+    active_specs: [],
+    local_specs: Map(),
+    local_l2: Map(),
+    clone_counts: fill_ints(src.funcs.len, 0),
+    first_err: #none,
+  )
+}
+
+/// Drains `eng.stack` iteratively until empty or an error/budget-abort latches.
+local drain_work_stack(eng0: MixEngine) -> MixEngine {
+  loop {
+    initial .e = eng0;
+    while e.stack.len > 0
+      && match e.first_err { #none -> true, _ -> false }
+      && match e.budget.abort_err { #none -> true, _ -> false };
+    top_idx = e.stack.len - 1;
+    match e.stack[top_idx] {
+      #outOfBounds -> {
+        e' = e with { stack = [] };
+      },
+      item -> {
+        e1 = e with { stack = e.stack.slice(0, top_idx) };
+        e' = match item {
+          #regionItem(rw) -> if rw.cursor < rw.nodes.len {
+            nid = rw.nodes[rw.cursor] else #outOfBounds -> -1;
+            step_node(e1, rw with { cursor = rw.cursor + 1 }, nid)
+          } else { finish_region(e1, rw) },
+          #finishItem(fin) -> eng_finish_structured_item(e1, fin),
+          #trickItem(st) -> step_trick_chain(e1, st),
+          #finishSpecFuncItem(fin) -> eng_finish_spec_func(e1, fin),
+          #rewindScopeItem(mark) -> eng_rewind_to(e1, mark),
+        };
+      },
+    };
+  }.e
+}
+
+/// Finalizes a finished region frame (`spliced` binds outputs back; normal sets destination results/return).
+local finish_region(eng: MixEngine, rw: MixRegionWork) -> MixEngine {
+  if rw.src_region < 0 || rw.src_region >= eng.src.regions.len { eng } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    old_results = (eng.src.regions[rw.src_region] else #outOfBounds -> def_reg).results;
+    if rw.spliced {
+      match rw.splice_outputs {
+        #none -> eng,
+        outs -> loop i {
+          initial .e = eng;
+          while i < outs.len && i < old_results.len;
+          oo = outs[i] else #outOfBounds -> -1;
+          tr = old_results[i] else #outOfBounds -> -1;
+          v = eng_get_val(e, tr);
+          c = eng_get_const(e, tr);
+          e1 = eng_bind_entry(e, oo, v, c);
+          e' = match c {
+            #none -> e1,
+            cv -> e1 with { side_table = e1.side_table.set(oo, #staticConst(cv)) },
+          };
+        }.e,
+      }
+    } else {
+      sp = match rw.return_span { #none -> span_synthetic(), s -> s };
+      (e1, mapped) = eng_materialize_vals(eng, old_results, rw.dst_region, sp);
+      e2 = match builder_set_region_results(e1.builder, rw.dst_region, mapped) {
+        #err(ze) -> eng_latch_zir(e1, ze),
+        b2 -> e1 with { builder = b2 },
+      };
+      match rw.return_span {
+        #none -> e2,
+        ret_sp -> match builder_emit_return(e2.builder, rw.dst_region, mapped, ret_sp) {
+          #err(ze) -> eng_latch_zir(e2, ze),
+          (b2, _) -> e2 with { builder = b2 },
+        },
+      }
+    }
+  }
+}
+
+/// Processes a single RVSDG node [nid] inside region cursor [rw].
+local step_node(eng0: MixEngine, rw: MixRegionWork, nid: NodeId) -> MixEngine {
+  (b1, _) = mix_budget_charge_work(eng0.budget, 1);
+  e1 = eng0 with { budget = b1 };
+  match e1.budget.abort_err {
+    #none -> if nid < 0 || nid >= e1.src.nodes.len {
+      eng_latch_zir(e1, #nodeOutOfBounds(nid, e1.src.nodes.len))
+    } else {
+      def_n = Node(
+        region: 0,
+        kind: #returnNode,
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 0),
+      );
+      nd = e1.src.nodes[nid] else #outOfBounds -> def_n;
+      sp = match zir_node_span(e1.src, nid) { #none -> span_synthetic(), #some(s) -> s };
+      old_ins: [int] = match zir_node_inputs(e1.src, nid) { #none -> [], #some(xs) -> xs };
+      old_outs: [int] = match zir_node_outputs(e1.src, nid) { #none -> [], #some(xs) -> xs };
+      out_facts = loop i {
+        initial .fs: [EdgeFact] = [];
+        while i < old_outs.len;
+        f = match zir_edge_fact(e1.src, old_outs[i] else #outOfBounds -> -1) {
+          #none -> edge_fact_unknown(),
+          #some(ef) -> ef,
+        };
+        fs' = fs.push(f);
+      }.fs;
+      (e2, erased) = try_erase_proof_node(e1, nid, old_outs);
+      if erased { e2 with { stack = e2.stack.push(#regionItem(rw)) } } else {
+        (e3, handled_s) = eng_step_structured_node(e2, rw, nid, nd.kind, old_ins, old_outs, out_facts, sp);
+        if handled_s { e3 } else {
+          (e4, rw2, pushed) = eng_step_leaf_node(e3, rw, nid, nd.kind, old_ins, old_outs, out_facts, sp);
+          if pushed { e4 } else { e4 with { stack = e4.stack.push(#regionItem(rw2)) } }
+        }
+      }
+    },
+    _ -> e1,
+  }
+}
+
+/// Erases a compile-time `#proof` node completely when `config.erase_proofs == true`.
+local try_erase_proof_node(eng: MixEngine, nid: NodeId, old_outs: [int]) -> (MixEngine, bool) {
+  is_proof = eng.config.erase_proofs
+    && match bta_summary_node_bta(eng.bta, nid) { #none -> false, nb -> nb.is_proof };
+  if !is_proof { (eng, false) } else {
+    e1 = eng with { stats = eng.stats with { erased_proof_nodes = eng.stats.erased_proof_nodes + 1 } };
+    e2 = loop i {
+      initial .e = e1;
+      while i < old_outs.len;
+      ov = old_outs[i] else #outOfBounds -> -1;
+      ea = eng_bind_entry(e, ov, -1, #unit);
+      e' = ea with { side_table = ea.side_table.set(ov, #prunedTag) };
+    }.e;
+    (e2, true)
+  }
+}
+
+/// Specializes one promoted finite-domain arm of a Jones's Trick dispatch chain.
+local step_trick_chain(eng0: MixEngine, st: TrickChainState) -> MixEngine {
+  mark = eng_undo_mark(eng0);
+  e1 = eng_bind_const(eng0, st.promoted_val, st.domain_const);
+  e2 = if st.set_region_results { e1 with { stack = e1.stack.push(#rewindScopeItem(mark)) } } else { e1 };
+  match st.target {
+    #trickGamma(branches, old_ins, old_outs, out_facts) -> {
+      e3 = if st.set_region_results {
+        e2 with { stack = e2.stack.push(#finishItem(#finishRegionOuts(st.arm_region, old_outs, st.span))) }
+      } else { e2 };
+      br_ids: [int] = match zir_region_pool_slice(e3.src, branches) { #none -> [], #some(xs) -> xs };
+      arm_rw = mix_region_work_normal(st.arm_region, st.arm_region, st.func_id, []) with { spliced = true };
+      pred0 = if old_ins.len > 0 then (old_ins[0] else #outOfBounds -> -1) else -1;
+      fwd = if old_ins.len > 1 then old_ins.slice(1, old_ins.len) else [];
+      taken = match eng_get_const(e3, pred0) {
+        #none -> -1,
+        sel -> static_gamma_branch_index(sel, br_ids.len),
+      };
+      if taken >= 0 { eng_splice_gamma_arm(e3, arm_rw, br_ids, taken, fwd, old_outs, st.span) } else {
+        eng_emit_residual_gamma(e3, arm_rw, br_ids, pred0, fwd, old_outs, out_facts, st.span)
+      }
+    },
+    #trickApply(old_nid, callee, old_ins, old_outs, out_facts) -> {
+      e3 = if st.set_region_results {
+        e2 with { stack = e2.stack.push(#finishItem(#finishRegionOuts(st.arm_region, old_outs, st.span))) }
+      } else { e2 };
+      arm_rw = mix_region_work_normal(st.arm_region, st.arm_region, st.func_id, []) with { spliced = true };
+      eng_step_apply(e3, arm_rw, old_nid, #direct(callee), old_ins, old_outs, out_facts, st.span)[0]
+    },
+    #trickPrim(op, old_ins, old_outs, out_facts) -> eng_emit_trick_prim_arm(
+      e2,
+      st.arm_region,
+      op,
+      old_ins,
+      old_outs,
+      out_facts,
+      st.set_region_results,
+      st.span,
+    ),
+  }
+}

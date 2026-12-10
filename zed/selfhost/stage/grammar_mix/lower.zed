@@ -1,0 +1,439 @@
+//! Metered `StageLimits(W, M)` lowering orchestration and rule metadata extraction for `stage_user_grammar`
+//! (`zed/selfhost/stage/grammar_mix/lower.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix/lower.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import stage.core_arr.{min_int};
+
+import stage.core_types.{StageLimits};
+
+import stage.grammar_mix.digest.{emit_pack_pos_far};
+
+import stage.grammar_mix.lower_emit.{emit_parser_func, emit_printer_func};
+
+import stage.grammar_mix.lower_lr.{
+  LrSccGroup,
+  ScanDecl,
+  bytes_plus_ints,
+  collect_rule_fields,
+  collect_rule_literals,
+  declare_lr_sccs,
+  emit_lr_entry_wrapper,
+};
+
+import stage.grammar_mix.lower_scan.{emit_expr};
+
+import stage.grammar_mix.lower_scan_leaf.{gm_bool_fact, gm_emit_i, gm_int_fact, gm_nth_or};
+
+import stage.grammar_mix.lower_scan_lr.{emit_lr_member_body};
+
+import stage.grammar_mix.types.{
+  GrammarMixError,
+  GrammarStageBudget,
+  LrSlotInfo,
+  RuleStagePlan,
+  ScanCtx,
+  ZirEmitter,
+  bytes_per_zir_func,
+  bytes_per_zir_node,
+  em_charge,
+  em_create_region,
+  em_emit_gamma,
+  em_emit_prim,
+  em_finish,
+  em_set_results,
+  grammar_budget_charge_mem,
+  grammar_budget_charge_work,
+  scan_env_plain,
+  zir_emitter_new,
+};
+
+import syntax.user_grammar.charset.{charset_ascii_count};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_sym_str};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport};
+
+import zir.builder.{ModuleBuilder, builder_begin_function, builder_finish, builder_new};
+
+import zir.hash_facts_core.{utf8_cmp};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Lowers one rule's parser & printer functions into `(pb, prb, it, bud, plan)`.
+local lower_single_rule_plan(
+  pb: ModuleBuilder,
+  prb: ModuleBuilder,
+  it: StringInterner,
+  syntax_err_sym: SymId,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  ri: int,
+  sfid: FuncId,
+  limits: StageLimits,
+  bud: GrammarStageBudget,
+) -> #ok((ModuleBuilder, ModuleBuilder, StringInterner, GrammarStageBudget, RuleStagePlan))
+  | #err(GrammarMixError) {
+  match grammar_budget_charge_work(bud, 4, limits) {
+    #err(e) -> #err(e),
+    #ok(b_w) -> match grammar_budget_charge_mem(b_w, bytes_per_zir_func() * 2, limits) {
+      #err(e) -> #err(e),
+      #ok(b_m) -> match spec.rules[ri] {
+        #outOfBounds -> #err(#workLimitExceeded(limits.work_limit, 0)),
+        rule -> match report.rules[ri] {
+          #outOfBounds -> #err(#workLimitExceeded(limits.work_limit, 0)),
+          info -> {
+            rname = spec_sym_str(spec, rule.name);
+            fields = collect_rule_fields(spec, rule.body);
+            literals = collect_rule_literals(spec, rule.body);
+            match emit_parser_func(
+              pb,
+              it,
+              syntax_err_sym,
+              rname,
+              sfid,
+              spec.rules.len,
+              info.kind,
+              report.mode,
+              fields,
+              info.fixed_bit_width,
+              limits,
+              b_m,
+            ) {
+              #err(e) -> #err(e),
+              #ok((pb2, it2, bud2, parse_func)) -> match emit_printer_func(
+                prb,
+                it2,
+                rname,
+                info.kind,
+                report.mode,
+                fields,
+                literals,
+                limits,
+                bud2,
+              ) {
+                #err(e) -> #err(e),
+                #ok((prb2, it3, bud3, serialize_func)) -> {
+                  plan = RuleStagePlan(
+                    rule_name: rname,
+                    kind: info.kind,
+                    mode: report.mode,
+                    parse_func:,
+                    serialize_func:,
+                    is_left_recursive: info.left_recursive,
+                    fixed_bit_width: info.fixed_bit_width,
+                    first_byte_count: charset_ascii_count(info.first_set),
+                  );
+                  #ok((pb2, prb2, it3, bud3, plan))
+                },
+              },
+            }
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Lowers every rule of [spec] in canonical sorted rule-name order into validated parser and printer
+/// `ZirModule` plans while enforcing `StageLimits(W, M)`.
+lower_grammar_zir_plans(
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  limits: StageLimits,
+  budget0: GrammarStageBudget,
+) -> #ok((StringInterner, ZirModule, ZirModule, [RuleStagePlan], GrammarStageBudget))
+  | #err(GrammarMixError) {
+  order = sort_rule_order(spec);
+  (it0, syntax_err_sym) = interner_intern(interner_new(), "syntaxError");
+  match emit_all_rule_scanners(builder_new(), it0, spec, report, order, limits, budget0) {
+    #err(e) -> #err(e),
+    #ok((parser_b0, it1, bud1, scan_fids)) -> {
+      res = loop i {
+        initial .pb = parser_b0;
+        initial .prb = builder_new();
+        initial .it = it1;
+        initial .bud = bud1;
+        initial .plans: [RuleStagePlan] = [];
+        initial .err: GrammarMixError | #none = #none;
+        while i < scan_fids.len && match err { #none -> true, _ -> false };
+        (ri, sfid) = scan_fids[i] else #outOfBounds -> (0, 0);
+        match lower_single_rule_plan(pb, prb, it, syntax_err_sym, spec, report, ri, sfid, limits, bud) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok((pb2, prb2, it2, bud2, plan)) -> {
+            pb' = pb2;
+            prb' = prb2;
+            it' = it2;
+            bud' = bud2;
+            plans' = plans.push(plan);
+          },
+        };
+      };
+      match res.err {
+        #none -> #ok((res.it, builder_finish(res.pb), builder_finish(res.prb), res.plans, res.bud)),
+        e -> #err(e),
+      }
+    },
+  }
+}
+
+/// Sorts rule indices `0..<spec.rules.len` by ascending rule name spelling.
+local sort_rule_order(spec: UserGrammarSpec) -> [int] {
+  n = spec.rules.len;
+  init = loop i {
+    initial .xs: [int] = [];
+    while i < n;
+    xs' = xs.push(i);
+  }.xs;
+  name_of = (idx: int) -> match spec.rules[idx] { #outOfBounds -> "", r -> spec_sym_str(spec, r.name) };
+  if n <= 1 { init } else {
+    loop {
+      initial .cur = init;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [int] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = loop {
+          initial i = pos;
+          initial j = mid;
+          initial .o = acc;
+          while i < mid || j < hi;
+          if i < mid && j < hi {
+            a = cur[i] else #outOfBounds -> 0;
+            b = cur[j] else #outOfBounds -> 0;
+            if utf8_cmp(name_of(a), name_of(b)) <= 0 {
+              o' = o.push(a);
+              i' = i + 1;
+            } else {
+              o' = o.push(b);
+              j' = j + 1;
+            };
+          } else if i < mid {
+            o' = o.push(cur[i] else #outOfBounds -> 0);
+            i' = i + 1;
+          } else {
+            o' = o.push(cur[j] else #outOfBounds -> 0);
+            j' = j + 1;
+          };
+        }.o;
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Emits all `<rule>__lr` bodies across all LR SCC groups.
+local emit_lr_group_bodies(
+  b0: ModuleBuilder,
+  bud0: GrammarStageBudget,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  scan_fids: Map(Utf8String, FuncId),
+  lr_groups: [LrSccGroup],
+  lr_maps: [Map(Utf8String, LrSlotInfo)],
+  limits: StageLimits,
+) -> #ok((ModuleBuilder, GrammarStageBudget)) | #err(GrammarMixError) {
+  res = loop si {
+    initial .b = b0;
+    initial .bud = bud0;
+    initial .err: GrammarMixError | #none = #none;
+    while si < lr_groups.len && match err { #none -> true, _ -> false };
+    (nb, nbud, nerr) = match lr_groups[si] {
+      #outOfBounds -> (b, bud, err),
+      grp -> match lr_maps[si] {
+        #outOfBounds -> (b, bud, err),
+        smap -> {
+          step = loop j {
+            initial .b2 = b;
+            initial .bu2 = bud;
+            initial .e2: GrammarMixError | #none = #none;
+            while j < grp.decls.len && match e2 { #none -> true, _ -> false };
+            (b3, bu3, e3) = match grp.decls[j] {
+              #outOfBounds -> (b2, bu2, e2),
+              d -> {
+                is_ph = match report.rules[d.ri] {
+                  #outOfBounds -> false,
+                  info -> info.kind == #structPhrase,
+                };
+                body = match spec.rules[d.ri] { #outOfBounds -> 0, r -> r.body };
+                ctx = ScanCtx(spec:, scan_fids:, scc_slots: smap, mode: report.mode, is_phrase: is_ph);
+                em0 = zir_emitter_new(b2, limits, bu2);
+                em = emit_lr_member_body(em0, ctx, d.rid, d.params, d.slot_opt, body);
+                match em_finish(em) { #err(e) -> (b2, bu2, e), #ok((bx, bux)) -> (bx, bux, e2) }
+              },
+            };
+            b2' = b3;
+            bu2' = bu3;
+            e2' = e3;
+          };
+          (step.b2, step.bu2, step.e2)
+        },
+      },
+    };
+    b' = nb;
+    bud' = nbud;
+    err' = nerr;
+  };
+  match res.err { #none -> #ok((res.b, res.bud)), e -> #err(e) }
+}
+
+/// Declares and emits all `<rule>__scan` and `<rule>__lr` scanner functions.
+local emit_all_rule_scanners(
+  b0: ModuleBuilder,
+  it0: StringInterner,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  order: [int],
+  limits: StageLimits,
+  budget0: GrammarStageBudget,
+) -> #ok((ModuleBuilder, StringInterner, GrammarStageBudget, [(int, FuncId)])) | #err(GrammarMixError) {
+  sp = span_synthetic();
+  scan_ps = bytes_plus_ints(3);
+  decl_st = loop i {
+    initial .b = b0;
+    initial .it = it0;
+    initial .scan_fids: Map(Utf8String, FuncId) = Map();
+    initial .decls: [ScanDecl] = [];
+    initial .err: GrammarMixError | #none = #none;
+    while i < order.len && match err { #none -> true, _ -> false };
+    ri = order[i] else #outOfBounds -> 0;
+    rname = match spec.rules[ri] { #outOfBounds -> "", r -> spec_sym_str(spec, r.name) };
+    (it2, ssym) = interner_intern(it, rname ++ "__scan");
+    match builder_begin_function(b, ssym, scan_ps, false, sp) {
+      #err(ze) -> {
+        err' = #zirErr(ze);
+      },
+      (b2, sfid, srid, sparams) -> {
+        b' = b2;
+        it' = it2;
+        scan_fids' = scan_fids.set(rname, sfid);
+        decls' = decls.push(ScanDecl(ri:, sfid:, srid:, sparams:));
+      },
+    };
+  };
+  match decl_st.err {
+    #none -> match declare_lr_sccs(decl_st.b, decl_st.it, spec, report, order) {
+      #err(e) -> #err(e),
+      #ok((b1, it1, lr_groups, lr_maps)) -> match emit_lr_group_bodies(
+        b1,
+        budget0,
+        spec,
+        report,
+        decl_st.scan_fids,
+        lr_groups,
+        lr_maps,
+        limits,
+      ) {
+        #err(e) -> #err(e),
+        #ok((b2, bud2)) -> emit_scan_bodies(
+          b2,
+          it1,
+          bud2,
+          spec,
+          report,
+          decl_st.scan_fids,
+          decl_st.decls,
+          lr_groups,
+          lr_maps,
+          limits,
+        ),
+      },
+    },
+    e -> #err(e),
+  }
+}
+
+/// Emits every `<rule>__scan` body (either plain scanner or LR wrapper).
+local emit_scan_bodies(
+  b0: ModuleBuilder,
+  it1: StringInterner,
+  bud0: GrammarStageBudget,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  scan_fids: Map(Utf8String, FuncId),
+  decls: [ScanDecl],
+  lr_groups: [LrSccGroup],
+  lr_maps: [Map(Utf8String, LrSlotInfo)],
+  limits: StageLimits,
+) -> #ok((ModuleBuilder, StringInterner, GrammarStageBudget, [(int, FuncId)])) | #err(GrammarMixError) {
+  res = loop i {
+    initial .b = b0;
+    initial .bud = bud0;
+    initial .out_fids: [(int, FuncId)] = [];
+    initial .err: GrammarMixError | #none = #none;
+    while i < decls.len && match err { #none -> true, _ -> false };
+    (nb, nbud, nof, nerr) = match decls[i] {
+      #outOfBounds -> (b, bud, out_fids, err),
+      sd -> {
+        em0 = zir_emitter_new(b, limits, bud);
+        em_fin = match report.lr_scc_of_rule[sd.ri] else #outOfBounds -> #none {
+          #none -> {
+            is_ph = match report.rules[sd.ri] { #outOfBounds -> false, info -> info.kind == #structPhrase };
+            body = match spec.rules[sd.ri] { #outOfBounds -> 0, r -> r.body };
+            ctx = ScanCtx(spec:, scan_fids:, scc_slots: #none, mode: report.mode, is_phrase: is_ph);
+            emit_scanner_body(em0, ctx, sd.srid, sd.sparams, body)
+          },
+          si -> emit_lr_entry_wrapper(em0, spec, lr_groups, lr_maps, si, sd),
+        };
+        match em_finish(em_fin) {
+          #err(e) -> (b, bud, out_fids, e),
+          #ok((b2, bud2)) -> (b2, bud2, out_fids.push((sd.ri, sd.sfid)), err),
+        }
+      },
+    };
+    b' = nb;
+    bud' = nbud;
+    out_fids' = nof;
+    err' = nerr;
+  };
+  match res.err { #none -> #ok((res.b, it1, res.bud, res.out_fids)), e -> #err(e) }
+}
+
+/// Emits one non-LR `<rule>__scan` function body with depth/pos guard.
+local emit_scanner_body(
+  em0: ZirEmitter,
+  ctx: ScanCtx,
+  rid: RegionId,
+  params: [ValueId],
+  root: GExprId,
+) -> ZirEmitter {
+  sp = span_synthetic();
+  input = gm_nth_or(params, 0, 0);
+  pos = gm_nth_or(params, 1, 0);
+  depth = gm_nth_or(params, 2, 0);
+  far = gm_nth_or(params, 3, 0);
+  (e1, zero) = gm_emit_i(em0, rid, 0);
+  (e2, d_ok) = em_emit_prim(e1, rid, #gt, [depth, zero], gm_bool_fact(), sp);
+  (e3, p_ok) = em_emit_prim(e2, rid, #ge, [pos, zero], gm_bool_fact(), sp);
+  (e4, ok) = em_emit_prim(e3, rid, #and, [d_ok, p_ok], gm_bool_fact(), sp);
+  e5 = em_charge(e4, 4, bytes_per_zir_node() * 4);
+  f_ps = bytes_plus_ints(3);
+  (e6, br_fail, bp_f) = em_create_region(e5, #gammaBranch, f_ps);
+  e7 = em_set_results(e6, br_fail, [gm_nth_or(bp_f, 3, far)]);
+  (e8, br_ok, bp_ok) = em_create_region(e7, #gammaBranch, f_ps);
+  b_in = gm_nth_or(bp_ok, 0, input);
+  b_pos = gm_nth_or(bp_ok, 1, pos);
+  b_dep = gm_nth_or(bp_ok, 2, depth);
+  b_far = gm_nth_or(bp_ok, 3, far);
+  (e9, len_v) = em_emit_prim(e8, br_ok, #bytesLen, [b_in], gm_int_fact(), sp);
+  env = scan_env_plain(b_in, len_v, b_dep);
+  (e10, next_pos, next_far) = emit_expr(e9, ctx, br_ok, env, b_pos, b_far, root);
+  (e11, packed) = emit_pack_pos_far(e10, br_ok, next_pos, next_far);
+  e12 = em_set_results(e11, br_ok, [packed]);
+  (e13, outs) = em_emit_gamma(e12, rid, ok, [input, pos, depth, far], [br_fail, br_ok], [gm_int_fact()], sp);
+  em_set_results(e13, rid, outs)
+}

@@ -1,0 +1,469 @@
+//! Syntactic and transitive purity analysis (`O(V + E)` reverse BFS) for compile-time R1 partial evaluation
+//! (`zed/selfhost/stage/purity.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/purity.rs 1-to-1 in pure `SyntaxMode::DotAssign`, together with the
+//! `PureFnTable` registration and finalization state consumed by `dag_build.zed`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve, sym_id};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_def, resolved_unit_overload_candidates};
+
+import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
+
+import resolve.model.{DefId, Resolution};
+
+import resolve.overload_slice.{candidate_view_to_vec};
+
+import span.types.{span_synthetic};
+
+import stage.ast_walk.{push_expr_children, unwrap_decl_id};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import syntax.ast.ty_pat.{TypeField};
+
+import zir.facts.{Purity};
+
+/// Pure callable entry recorded in [PureFnTable].
+///
+/// ## Fields
+/// - [decl]: Underlying `DeclId` of the function or method.
+/// - [params]: Parameter names in declaration order.
+/// - [body]: Body expression `ExprId`.
+struct PureFnEntry { decl: DeclId, params: [SymId], body: ExprId }
+
+/// Registered pure functions and settled purity table for a compilation unit.
+///
+/// ## Fields
+/// - [funcs]: Pure callable entries keyed by `DefId.raw`.
+/// - [purity]: Settled `Purity` classification keyed by `DefId.raw`.
+struct PureFnTable { funcs: Map(int, PureFnEntry), purity: Map(int, Purity) }
+
+/// Creates an empty [PureFnTable].
+pure_fn_table_new() -> PureFnTable = PureFnTable(funcs: Map(), purity: Map());
+
+/// Registers top-level callable declaration [raw_decl] into [tbl] when syntactically pure.
+pure_fn_table_register_decl(
+  tbl: PureFnTable,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  raw_decl: DeclId,
+) -> PureFnTable {
+  inner = unwrap_decl_id(ast, raw_decl);
+  match lookup_decl_def(resolved.tables, inner) {
+    #none -> tbl,
+    def_id -> {
+      def_p = Param(name: sym_id(0), ty: #none, default: #none, span: span_synthetic());
+      match arena_decl(ast, inner) {
+        #function(f) -> {
+          pnames = loop i {
+            initial .out: [SymId] = [];
+            while i < f.params.len;
+            out' = out.push((f.params[i] else #outOfBounds -> def_p).name);
+          }.out;
+          if is_expr_syntactically_pure(ast, f.body) {
+            PureFnTable(
+              funcs: tbl.funcs.set(def_id.raw, PureFnEntry(decl: inner, params: pnames, body: f.body)),
+              purity: tbl.purity.set(def_id.raw, #pure),
+            )
+          } else { tbl with { purity = tbl.purity.set(def_id.raw, #impure) } }
+        },
+        #method(m) -> {
+          pnames = loop i {
+            initial .out: [SymId] = [];
+            while i < m.params.len;
+            out' = out.push((m.params[i] else #outOfBounds -> def_p).name);
+          }.out;
+          if is_expr_syntactically_pure(ast, m.body) {
+            PureFnTable(
+              funcs: tbl.funcs.set(def_id.raw, PureFnEntry(decl: inner, params: pnames, body: m.body)),
+              purity: tbl.purity.set(def_id.raw, #pure),
+            )
+          } else { tbl with { purity = tbl.purity.set(def_id.raw, #impure) } }
+        },
+        _ -> tbl,
+      }
+    },
+  }
+}
+
+/// Runs transitive reverse-BFS impurity propagation over [tbl] in $O(V + E)$.
+pure_fn_table_finalize(
+  tbl: PureFnTable,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+) -> PureFnTable {
+  (funcs2, purity2) = propagate_transitive_impurity(ast, resolved, interner, tbl.funcs, tbl.purity);
+  PureFnTable(funcs: funcs2, purity: purity2)
+}
+
+/// Pushes children of a pure block expression onto [rest], returning `(next_stack, is_pure)`.
+local push_pure_block_children(ast: AstArena, stmts: [int], tail: ExprId | #none, rest: [ExprId]) -> (
+  [ExprId],
+  bool,
+) {
+  s0 = match tail { #none -> rest, t -> rest.push(t) };
+  step = loop i {
+    initial .s = s0;
+    initial .ok = true;
+    while i < stmts.len && ok;
+    sid = stmts[i] else #outOfBounds -> 0;
+    match arena_stmt(ast, sid) {
+      #bind(b) -> {
+        s' = s.push(b.value);
+      },
+      #expr(v) -> {
+        s' = s.push(v);
+      },
+      #return(es) -> {
+        s' = loop j {
+          initial .s2 = s;
+          while j < es.len;
+          s2' = s2.push(es[j] else #outOfBounds -> 0);
+        }.s2;
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  (step.s, step.ok)
+}
+
+/// Returns `true` when [root] uses only pure R1 syntactic constructs.
+is_expr_syntactically_pure(ast: AstArena, root: ExprId) -> bool {
+  def_arg = CallArg(label: #none, value: #none, span: span_synthetic());
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .pure = true;
+    while stack.len > 0 && pure;
+    eid = stack[stack.len - 1] else #outOfBounds -> 0;
+    rest = stack.slice(0, stack.len - 1);
+    match arena_expr(ast, eid) {
+      #none -> {
+        pure' = false;
+      },
+      #int(_) -> {
+        stack' = rest;
+      },
+      #float(_) -> {
+        stack' = rest;
+      },
+      #rat(_) -> {
+        stack' = rest;
+      },
+      #string(_) -> {
+        stack' = rest;
+      },
+      #bool(_) -> {
+        stack' = rest;
+      },
+      #atom(_) -> {
+        stack' = rest;
+      },
+      #name(_) -> {
+        stack' = rest;
+      },
+      #unary(u) -> {
+        stack' = rest.push(u.operand);
+      },
+      #is(ix) -> {
+        stack' = rest.push(ix.expr);
+      },
+      #binary(b) -> {
+        stack' = rest.push(b.lhs).push(b.rhs);
+      },
+      #stringInterp(si) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < si.parts.len;
+          p = si.parts[i] else #outOfBounds -> #literal(sym_id(0));
+          s' = match p { #hole(h) -> s.push(h), #literal(_) -> s };
+        }.s;
+      },
+      #if(ix) -> {
+        s1 = rest.push(ix.cond).push(ix.then_branch);
+        stack' = match ix.else_branch { #none -> s1, eb -> s1.push(eb) };
+      },
+      #call(c) -> {
+        stack' = loop i {
+          initial .s = rest.push(c.callee);
+          while i < c.args.len;
+          a = c.args[i] else #outOfBounds -> def_arg;
+          s' = match a.value { #none -> s, v -> s.push(v) };
+        }.s;
+      },
+      #block(bl) -> {
+        (next_s, ok) = push_pure_block_children(ast, bl.stmts, bl.tail, rest);
+        if !ok {
+          pure' = false;
+        } else {
+          stack' = next_s;
+        };
+      },
+      _ -> {
+        pure' = false;
+      },
+    };
+  }.pure
+}
+
+/// Propagates impurity transitively across call edges in $O(V + E)$ via reverse BFS.
+propagate_transitive_impurity(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  funcs0: Map(int, PureFnEntry),
+  purity0: Map(int, Purity),
+) -> (Map(int, PureFnEntry), Map(int, Purity)) {
+  keys = funcs0.keys();
+  def_ent = PureFnEntry(decl: 0, params: [], body: 0);
+  scan = loop ki {
+    initial .callers: Map(int, [int]) = Map();
+    initial .wl: [int] = [];
+    initial .vis: Set(int) = Set();
+    while ki < keys.len;
+    fn_raw = keys[ki] else #outOfBounds -> -1;
+    ent = funcs0.get(fn_raw) else #notFound -> def_ent;
+    (is_imp, next_callers) = scan_fn_purity_edges(ast, resolved, interner, fn_raw, ent, funcs0, callers);
+    callers' = next_callers;
+    if is_imp && !vis.contains(fn_raw) {
+      vis' = vis.insert(fn_raw);
+      wl' = wl.push(fn_raw);
+    };
+  };
+  bfs = loop {
+    initial head = 0;
+    initial wl = scan.wl;
+    initial vis = scan.vis;
+    initial .funcs = funcs0;
+    initial .purity = purity0;
+    while head < wl.len;
+    bad = wl[head] else #outOfBounds -> -1;
+    head' = head + 1;
+    purity' = purity.set(bad, #impure);
+    funcs' = funcs.remove(bad);
+    empty_cs: [int] = [];
+    cs = scan.callers.get(bad) else #notFound -> empty_cs;
+    step = loop j {
+      initial .w2 = wl;
+      initial .v2 = vis;
+      while j < cs.len;
+      caller = cs[j] else #outOfBounds -> -1;
+      if !v2.contains(caller) {
+        v2' = v2.insert(caller);
+        w2' = w2.push(caller);
+      };
+    };
+    wl' = step.w2;
+    vis' = step.v2;
+  };
+  (bfs.funcs, bfs.purity)
+}
+
+/// Scans one candidate function body and defaults for direct impurity or reverse call edges.
+local scan_fn_purity_edges(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  fn_raw: int,
+  ent: PureFnEntry,
+  funcs: Map(int, PureFnEntry),
+  callers0: Map(int, [int]),
+) -> (bool, Map(int, [int])) {
+  def_p = Param(name: sym_id(0), ty: #none, default: #none, span: span_synthetic());
+  init_state = match arena_decl(ast, ent.decl) {
+    #function(f) -> {
+      stk0 = loop i {
+        initial .s: [ExprId] = [ent.body];
+        while i < f.params.len;
+        p = f.params[i] else #outOfBounds -> def_p;
+        s' = match p.default { #none -> s, d -> s.push(d) };
+      }.s;
+      imp0 = match f.ret_ty {
+        #none -> false,
+        rt -> ast_type_contains_atom(ast, rt, interner, "stackOverflow"),
+      };
+      (stk0, imp0)
+    },
+    #method(m) -> {
+      stk0 = loop i {
+        initial .s: [ExprId] = [ent.body];
+        while i < m.params.len;
+        p = m.params[i] else #outOfBounds -> def_p;
+        s' = match p.default { #none -> s, d -> s.push(d) };
+      }.s;
+      imp0 = match m.ret_ty {
+        #none -> false,
+        rt -> ast_type_contains_atom(ast, rt, interner, "stackOverflow"),
+      };
+      (stk0, imp0)
+    },
+    _ -> ([ent.body], false),
+  };
+  res = loop {
+    initial stack: [ExprId] = init_state[0];
+    initial .is_impure = init_state[1];
+    initial .callers = callers0;
+    while stack.len > 0;
+    eid = stack[stack.len - 1] else #outOfBounds -> 0;
+    rest = stack.slice(0, stack.len - 1);
+    step = match arena_expr(ast, eid) {
+      #call(c) -> {
+        r_opt = match lookup_expr_resolution(resolved.tables, eid) {
+          #none -> lookup_expr_resolution(resolved.tables, c.callee),
+          r -> r,
+        };
+        record_call_purity_edges(fn_raw, r_opt, resolved, interner, funcs, callers)
+      },
+      #stringInterp(_) -> record_call_purity_edges(
+        fn_raw,
+        lookup_expr_resolution(resolved.tables, eid),
+        resolved,
+        interner,
+        funcs,
+        callers,
+      ),
+      _ -> (true, callers),
+    };
+    callers' = step[1];
+    if !step[0] {
+      is_impure' = true;
+    };
+    stack' = push_expr_children(ast, eid, rest);
+  };
+  (res.is_impure, res.callers)
+}
+
+/// Checks whether a call target resolution stays within pure functions/prelude and records callers.
+local record_call_purity_edges(
+  caller: int,
+  res_opt: Resolution | #none,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  funcs: Map(int, PureFnEntry),
+  callers0: Map(int, [int]),
+) -> (bool, Map(int, [int])) {
+  match res_opt {
+    #none -> (false, callers0),
+    #resSingle(d) -> check_single_target(caller, d, resolved, interner, funcs, callers0),
+    #resOverload(oid) -> {
+      cands = candidate_view_to_vec(resolved_unit_overload_candidates(resolved, oid));
+      if cands.len == 0 { (false, callers0) } else {
+        st = loop i {
+          initial .ok = true;
+          initial .cs = callers0;
+          while i < cands.len && ok;
+          d = cands[i] else #outOfBounds -> DefId(raw: -1);
+          (tok, cs2) = check_single_target(caller, d, resolved, interner, funcs, cs);
+          ok' = tok;
+          cs' = cs2;
+        };
+        (st.ok, st.cs)
+      }
+    },
+    _ -> (false, callers0),
+  }
+}
+
+/// Checks one resolved callee [callee] against [funcs] or whitelisted pure prelude helpers.
+local check_single_target(
+  caller: int,
+  callee: DefId,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  funcs: Map(int, PureFnEntry),
+  callers0: Map(int, [int]),
+) -> (bool, Map(int, [int])) {
+  if funcs.contains(callee.raw) {
+    empty_l: [int] = [];
+    prev = callers0.get(callee.raw) else #notFound -> empty_l;
+    (true, callers0.set(callee.raw, prev.push(caller)))
+  } else { (is_pure_prelude_def(resolved, interner, callee), callers0) }
+}
+
+/// Returns `true` when [def_id] is one of the pure R1 prelude functions.
+local is_pure_prelude_def(resolved: ResolvedUnit, interner: StringInterner, def_id: DefId) -> bool {
+  match resolved_unit_def(resolved, def_id) {
+    #none -> false,
+    info -> match info.kind {
+      #dkPrelude(true) -> match interner_resolve(interner, sym_id(info.name.raw)) {
+        "abs" -> true,
+        "min" -> true,
+        "max" -> true,
+        "len" -> true,
+        "Utf8String" -> true,
+        _ -> false,
+      },
+      _ -> false,
+    },
+  }
+}
+
+/// Returns `true` if AST type [root] mentions atom [atom_name].
+local ast_type_contains_atom(
+  ast: AstArena,
+  root: TypeId,
+  interner: StringInterner,
+  atom_name: Utf8String,
+) -> bool {
+  def_tf = TypeField(name: sym_id(0), ty: 0, span: span_synthetic());
+  loop {
+    initial stack: [TypeId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    tid = stack[stack.len - 1] else #outOfBounds -> 0;
+    rest = stack.slice(0, stack.len - 1);
+    match arena_ty(ast, tid) {
+      #atom(sym) -> if interner_resolve(interner, sym) == atom_name {
+        found' = true;
+      } else {
+        stack' = rest;
+      },
+      #atomApply(aa) -> if interner_resolve(interner, aa.name) == atom_name {
+        found' = true;
+      } else {
+        stack' = rest;
+      },
+      #or(xs) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < xs.len;
+          s' = s.push(xs[i] else #outOfBounds -> 0);
+        }.s;
+      },
+      #and(xs) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < xs.len;
+          s' = s.push(xs[i] else #outOfBounds -> 0);
+        }.s;
+      },
+      #tuple(xs) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < xs.len;
+          s' = s.push(xs[i] else #outOfBounds -> 0);
+        }.s;
+      },
+      #record(fs) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < fs.len;
+          s' = s.push((fs[i] else #outOfBounds -> def_tf).ty);
+        }.s;
+      },
+      #diff(d) -> {
+        stack' = rest.push(d.base);
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.found
+}

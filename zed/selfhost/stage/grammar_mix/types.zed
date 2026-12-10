@@ -1,0 +1,302 @@
+//! Core types, budget accounting, cache, and stateful fail-closed `ZirEmitter` for staged user-grammar
+//! specialization (`zed/selfhost/stage/grammar_mix/types.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix.rs, crates/zed-stage/src/grammar_mix/lower_emit.rs (shared types
+//! and `ZirEmitter` builder wrapper split acyclically for `grammar_mix/*`).
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import stage.core_arr.{sat_add_u64};
+
+import stage.core_types.{StageLimits};
+
+import syntax.user_grammar.compile_types.{CompiledUserGrammar};
+
+import syntax.user_grammar.error.{GrammarExecError, GrammarParseError, GrammarVerifyError};
+
+import syntax.user_grammar.ir.{GrammarMode, RelationalConstraint, RuleKind, UserGrammarSpec};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport};
+
+import zir.builder.{ModuleBuilder, ParamSpec, builder_create_region, builder_set_region_results};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_gamma,
+  builder_emit_prim,
+  builder_emit_theta,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.ir.{RegionKind, ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, PrimOp};
+
+/// Domain separation tag for staged user-grammar plan BLAKE3 digests (`0x7A`).
+dom_user_grammar_plan() -> int = 0x7A;
+
+/// Byte footprint charged per generated grammar ZIR function (`256`).
+bytes_per_zir_func() -> int = 256;
+
+/// Byte footprint charged per generated grammar ZIR node (`64`).
+bytes_per_zir_node() -> int = 64;
+
+/// Bit-shift packing base `2^28` for `(pos + 1) * base + far` scanner results.
+scan_pack_base() -> int = 268_435_456;
+
+/// Errors produced when staging a user grammar into specialized parser/printer ZIR plans.
+type GrammarMixError = #parseErr(GrammarParseError)
+  | #verifyErr(GrammarVerifyError)
+  | #execErr(GrammarExecError)
+  | #zirErr(ZirError)
+  | #workLimitExceeded(int, int)
+  | #memoryLimitExceeded(int, int);
+
+/// Resource accounting recorded while staging a user grammar under `StageLimits`.
+struct GrammarStageBudget { work_used: int, mem_used_bytes: int }
+
+/// Zero-initialized [GrammarStageBudget].
+grammar_budget_zero() -> GrammarStageBudget = GrammarStageBudget(work_used: 0, mem_used_bytes: 0);
+
+/// Charges [steps] of work against [limits], returning updated budget or `#err`.
+grammar_budget_charge_work(b: GrammarStageBudget, steps: int, limits: StageLimits) -> #ok(GrammarStageBudget)
+  | #err(GrammarMixError) {
+  next = sat_add_u64(b.work_used, steps);
+  if next > limits.work_limit { #err(#workLimitExceeded(limits.work_limit, next)) } else {
+    #ok(b with { work_used = next })
+  }
+}
+
+/// Charges [bytes] of memory against [limits], returning updated budget or `#err`.
+grammar_budget_charge_mem(b: GrammarStageBudget, bytes: int, limits: StageLimits) -> #ok(GrammarStageBudget)
+  | #err(GrammarMixError) {
+  next = sat_add_u64(b.mem_used_bytes, bytes);
+  if next > limits.mem_limit_bytes { #err(#memoryLimitExceeded(limits.mem_limit_bytes, next)) } else {
+    #ok(b with { mem_used_bytes = next })
+  }
+}
+
+/// Per-rule specialized staging metadata inside [StagedGrammarPlan].
+struct RuleStagePlan {
+  rule_name: Utf8String,
+  kind: RuleKind,
+  mode: GrammarMode,
+  parse_func: FuncId,
+  serialize_func: FuncId,
+  is_left_recursive: bool,
+  fixed_bit_width: int | #none,
+  first_byte_count: int,
+}
+
+/// Lightweight cacheable digest & plan summary stored in [GrammarMixCache].
+struct StagedGrammarSummary {
+  mode: GrammarMode,
+  spec_digest: Digest,
+  parser_zir_digest: Digest,
+  printer_zir_digest: Digest,
+  combined_digest: Digest,
+  rule_count: int,
+  parser_node_count: int,
+  printer_node_count: int,
+  budget: GrammarStageBudget,
+}
+
+/// Full output of `stage_user_grammar`.
+struct StagedGrammarPlan {
+  mode: GrammarMode,
+  compiled: CompiledUserGrammar,
+  report: GrammarVerifyReport,
+  zir_interner: StringInterner,
+  parser_zir: ZirModule,
+  printer_zir: ZirModule,
+  rule_plans: [RuleStagePlan],
+  constraints: [RelationalConstraint],
+  summary: StagedGrammarSummary,
+}
+
+/// Content-addressed `O(1)` staging cache keyed by canonical `spec_digest.to_hex`.
+struct GrammarMixCache { entries: Map(Utf8String, StagedGrammarSummary), hits: int, misses: int }
+
+/// Creates an empty [GrammarMixCache].
+grammar_mix_cache_new() -> GrammarMixCache = GrammarMixCache(entries: Map(), hits: 0, misses: 0);
+
+/// Looks up a previously staged summary by [spec_digest] in `O(1)`.
+grammar_mix_cache_get(cache: GrammarMixCache, spec_digest: Digest) -> StagedGrammarSummary | #none {
+  match cache.entries.get(spec_digest.to_hex) { #notFound -> #none, s -> s }
+}
+
+/// Inserts [summary] into [cache].
+grammar_mix_cache_insert(
+  cache: GrammarMixCache,
+  summary: StagedGrammarSummary,
+) -> GrammarMixCache = cache with { entries = cache.entries.set(summary.spec_digest.to_hex, summary) };
+
+/// Captured field descriptor extracted from a grammar rule body.
+struct FieldDesc { name: Utf8String, zir_type: ZirType, is_list: bool }
+
+/// Literal descriptor extracted from a grammar rule body.
+type LitDesc = #litText(Utf8String) | #litBytes([int]);
+
+/// LR SCC slot descriptor `(head_slot_opt, lr_func_id)` keyed by rule name.
+struct LrSlotInfo { slot: int | #none, lr_fid: FuncId }
+
+/// Active byte-scanner SSA environment threaded through lowered grammar regions.
+struct ScanEnv {
+  input: ValueId,
+  len: ValueId,
+  depth: ValueId,
+  scc_start: ValueId | #none,
+  scc_bests: [ValueId],
+}
+
+/// Constructs a non-LR [ScanEnv].
+scan_env_plain(input: ValueId, len: ValueId, depth: ValueId) -> ScanEnv = ScanEnv(
+  input:,
+  len:,
+  depth:,
+  scc_start: #none,
+  scc_bests: [],
+);
+
+/// Context shared while lowering one rule's byte scanner body.
+struct ScanCtx {
+  spec: UserGrammarSpec,
+  scan_fids: Map(Utf8String, FuncId),
+  scc_slots: Map(Utf8String, LrSlotInfo) | #none,
+  mode: GrammarMode,
+  is_phrase: bool,
+}
+
+/// Stateful fail-closed ZIR builder wrapper recording the first budget or ZIR error.
+struct ZirEmitter {
+  builder: ModuleBuilder,
+  limits: StageLimits,
+  budget: GrammarStageBudget,
+  err: GrammarMixError | #none,
+}
+
+/// Creates a [ZirEmitter] wrapping [builder], [limits], and [budget].
+zir_emitter_new(
+  builder: ModuleBuilder,
+  limits: StageLimits,
+  budget: GrammarStageBudget,
+) -> ZirEmitter = ZirEmitter(builder:, limits:, budget:, err: #none);
+
+/// Charges `(work, mem)` against `em.budget` under `em.limits`, latching the first error.
+em_charge(em: ZirEmitter, work: int, mem: int) -> ZirEmitter {
+  match em.err {
+    #none -> match grammar_budget_charge_work(em.budget, work, em.limits) {
+      #err(e) -> em with { err = e },
+      #ok(b1) -> match grammar_budget_charge_mem(b1, mem, em.limits) {
+        #err(e) -> em with { budget = b1, err = e },
+        #ok(b2) -> em with { budget = b2 },
+      },
+    },
+    _ -> em,
+  }
+}
+
+/// Latches a `ZirError` onto [em] if no error is latched yet.
+local em_latch_zir(em: ZirEmitter, e: ZirError) -> ZirEmitter = match em.err {
+  #none -> em with { err = #zirErr(e) },
+  _ -> em,
+};
+
+/// Emits `#constVal` through [em].
+em_emit_const(em: ZirEmitter, rid: RegionId, cv: ConstVal, fact: EdgeFact, sp: Span) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  match builder_emit_const(em.builder, rid, cv, fact, sp) {
+    #err(e) -> (em_latch_zir(em, e), 0),
+    (b2, _, v) -> (em with { builder = b2 }, v),
+  }
+}
+
+/// Emits `#prim` through [em].
+em_emit_prim(em: ZirEmitter, rid: RegionId, op: PrimOp, ins: [ValueId], fact: EdgeFact, sp: Span) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  match builder_emit_prim(em.builder, rid, op, ins, fact, sp) {
+    #err(e) -> (em_latch_zir(em, e), 0),
+    (b2, _, v) -> (em with { builder = b2 }, v),
+  }
+}
+
+/// Emits `#apply` through [em].
+em_emit_apply(
+  em: ZirEmitter,
+  rid: RegionId,
+  target: ApplyTarget,
+  ins: [ValueId],
+  out_facts: [EdgeFact],
+  sp: Span,
+) -> (ZirEmitter, [ValueId]) {
+  match builder_emit_apply(em.builder, rid, target, ins, out_facts, sp) {
+    #err(e) -> (em_latch_zir(em, e), []),
+    (b2, _, outs) -> (em with { builder = b2 }, outs),
+  }
+}
+
+/// Emits `#theta` through [em].
+em_emit_theta(
+  em: ZirEmitter,
+  rid: RegionId,
+  body: RegionId,
+  carried: [ValueId],
+  out_facts: [EdgeFact],
+  sp: Span,
+) -> (ZirEmitter, [ValueId]) {
+  match builder_emit_theta(em.builder, rid, body, carried, out_facts, sp) {
+    #err(e) -> (em_latch_zir(em, e), []),
+    (b2, _, outs) -> (em with { builder = b2 }, outs),
+  }
+}
+
+/// Creates a region through [em].
+em_create_region(em: ZirEmitter, kind: RegionKind, params: [ParamSpec]) -> (ZirEmitter, RegionId, [ValueId]) {
+  match builder_create_region(em.builder, kind, params) {
+    #err(e) -> (em_latch_zir(em, e), 0, []),
+    (b2, rid, pvals) -> (em with { builder = b2 }, rid, pvals),
+  }
+}
+
+/// Sets region results through [em].
+em_set_results(em: ZirEmitter, rid: RegionId, outs: [ValueId]) -> ZirEmitter {
+  match builder_set_region_results(em.builder, rid, outs) {
+    #err(e) -> em_latch_zir(em, e),
+    b2 -> em with { builder = b2 },
+  }
+}
+
+/// Emits `#gamma` through [em].
+em_emit_gamma(
+  em: ZirEmitter,
+  rid: RegionId,
+  cond: ValueId,
+  ins: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  sp: Span,
+) -> (ZirEmitter, [ValueId]) {
+  match builder_emit_gamma(em.builder, rid, cond, ins, branches, out_facts, sp) {
+    #err(e) -> (em_latch_zir(em, e), []),
+    (b2, _, outs) -> (em with { builder = b2 }, outs),
+  }
+}
+
+/// Finalizes [em], returning `(builder, budget)` or the first latched error.
+em_finish(em: ZirEmitter) -> #ok((ModuleBuilder, GrammarStageBudget)) | #err(GrammarMixError) {
+  match em.err { #none -> #ok((em.builder, em.budget)), e -> #err(e) }
+}

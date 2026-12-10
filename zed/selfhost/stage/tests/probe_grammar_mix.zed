@@ -1,0 +1,72 @@
+//! Pure-Zed differential and integration probes for staged user-grammar specialization (`grammar_mix`,
+//! `grammar_mix.*`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix.rs (test probe reaching 100% of `grammar_mix/*` modules).
+
+import num.error.{int_dec_str};
+
+import stage.core_types.{stage_limits_default};
+
+import stage.grammar_mix.{stage_user_grammar_cached, stage_user_grammar_source};
+
+import stage.grammar_mix.types.{grammar_mix_cache_new};
+
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+/// Stages user grammar source text under default `StageLimits`, returning
+/// `"spec_hex|parser_hex|printer_hex|combined_hex|rules|pnodes|prnodes"`.
+probe_grammar_mix_source(src: Utf8String) -> Utf8String {
+  match stage_user_grammar_source(src, stage_limits_default()) {
+    #err(#parseErr(_)) -> "err:parse",
+    #err(#verifyErr(_)) -> "err:verify",
+    #err(#execErr(_)) -> "err:exec",
+    #err(#zirErr(_)) -> "err:zir",
+    #err(#workLimitExceeded(_, _)) -> "err:work",
+    #err(#memoryLimitExceeded(_, _)) -> "err:mem",
+    #ok(plan) -> {
+      s = plan.summary;
+      s.spec_digest.to_hex
+        ++ "|"
+        ++ s.parser_zir_digest.to_hex
+        ++ "|"
+        ++ s.printer_zir_digest.to_hex
+        ++ "|"
+        ++ s.combined_digest.to_hex
+        ++ "|"
+        ++ int_dec_str(s.rule_count)
+        ++ "|"
+        ++ int_dec_str(s.parser_node_count)
+        ++ "|"
+        ++ int_dec_str(s.printer_node_count)
+    },
+  }
+}
+
+/// Exercises `stage_user_grammar_cached` twice on the same spec, returning `"hits,misses,combined_hex"`.
+probe_grammar_mix_cache(src: Utf8String) -> Utf8String {
+  match parse_user_grammar_spec(src) {
+    #lex(_) -> "err:parse",
+    #unexpectedToken(_) -> "err:parse",
+    #invalidString(_) -> "err:parse",
+    #invalidFacet(_) -> "err:parse",
+    #emptySpec -> "err:parse",
+    spec -> {
+      c0 = grammar_mix_cache_new();
+      (c1, r1) = stage_user_grammar_cached(spec, stage_limits_default(), c0);
+      match r1 {
+        #err(_) -> "err:stage1",
+        #ok(_) -> {
+          (c2, r2) = stage_user_grammar_cached(spec, stage_limits_default(), c1);
+          match r2 {
+            #err(_) -> "err:stage2",
+            #ok(sum) -> int_dec_str(c2.hits)
+              ++ ","
+              ++ int_dec_str(c2.misses)
+              ++ ","
+              ++ sum.combined_digest.to_hex,
+          }
+        },
+      }
+    },
+  }
+}

@@ -1,0 +1,189 @@
+//! Fail-closed admission validation for runtime `compile` Futamura projections
+//! (`zed/selfhost/stage/rt_compile/admit.zed`, `design/05-02 §3.2, §3.6, §3.7`).
+//!
+//! Mirrors: crates/zed-stage/src/rt_compile/admit.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.bta.types.{BtaSeeds};
+
+import stage.core_types.{SpecArg, spec_arg_is_dynamic};
+
+import stage.rt_compile.admit_hash.{hash_bta_seeds_impl};
+
+import stage.rt_compile.policy.{
+  CompileCapabilityGrant,
+  InputTaint,
+  RtCompileConfig,
+  RtCompileError,
+  StaticInput,
+  capability_grant_validate_for,
+  rt_compile_config_validate,
+};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_outputs};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{IdSpan};
+
+/// Perceus `RC=1` replacement on `[InputTaint]`.
+local set_taint(xs: [InputTaint], idx: int, val: InputTaint) -> [InputTaint] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Resolves per-parameter effective security taint for [fid] in [pre_spec] (`Secret` dominates `Untrusted`).
+collect_target_param_taints(pre_spec: ZirModule, fid: FuncId, seeds: BtaSeeds) -> #ok([InputTaint])
+  | #err(RtCompileError) {
+  if fid < 0 || fid >= pre_spec.funcs.len {
+    #err(#mixErr(#targetFuncOutOfBounds(fid, pre_spec.funcs.len)))
+  } else {
+    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    def_n = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    body = (pre_spec.funcs[fid] else #outOfBounds -> def_f).body;
+    if body < 0 || body >= pre_spec.regions.len { #ok([]) } else {
+      reg = pre_spec.regions[body] else #outOfBounds -> def_reg;
+      t0 = loop idx {
+        initial .ts: [InputTaint] = [];
+        while idx < reg.params.len;
+        pvid = reg.params[idx] else #outOfBounds -> -1;
+        t: InputTaint = if seeds.secret_params.contains((fid, idx)) || seeds.secret_values.contains(pvid) {
+          #secret
+        } else if seeds.untrusted_params.contains((fid, idx)) || seeds.untrusted_values.contains(pvid) {
+          #untrusted
+        } else { #clean };
+        ts' = ts.push(t);
+      }.ts;
+      t1 = loop i {
+        initial .ts = t0;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        if nid >= 0 && nid < pre_spec.nodes.len {
+          nd = pre_spec.nodes[nid] else #outOfBounds -> def_n;
+          ts' = match nd.kind {
+            #loadParam(slot) -> if slot >= 0 && slot < ts.len {
+              outs: [int] = match zir_node_outputs(pre_spec, nid) { #none -> [], #some(xs) -> xs };
+              loop j {
+                initial .t2 = ts;
+                while j < outs.len;
+                ov = outs[j] else #outOfBounds -> -1;
+                cur = t2[slot] else #outOfBounds -> #clean;
+                if seeds.secret_values.contains(ov) {
+                  t2' = set_taint(t2, slot, #secret);
+                } else if seeds.untrusted_values.contains(ov) && cur == #clean {
+                  t2' = set_taint(t2, slot, #untrusted);
+                };
+              }.t2
+            } else { ts },
+            _ -> ts,
+          };
+        };
+      }.ts;
+      #ok(t1)
+    }
+  }
+}
+
+/// Refuses `#untrusted` and `#secret` taint fail-closed.
+check_taint(taint: InputTaint, index: int | #none) -> #ok | #err(RtCompileError) {
+  match taint {
+    #clean -> #ok,
+    #untrusted -> #err(#refused(#taintedStaticInput(index))),
+    #secret -> #err(#refused(#secretInputForbidden(index))),
+  }
+}
+
+/// Validates capability, limits, target, source taint, static input taints, `BtaSeeds` security annotations,
+/// and target arity fail-closed.
+validate_admission(
+  capability: CompileCapabilityGrant | #none,
+  source_taint: InputTaint,
+  target: (FuncId, [InputTaint]) | #none,
+  static_inputs: [StaticInput],
+  seeds: BtaSeeds,
+  config: RtCompileConfig,
+  needs_self_app: bool,
+) -> #ok([SpecArg]) | #err(RtCompileError) {
+  match capability {
+    #none -> #err(#refused(#missingCompilerCapability)),
+    cap -> match rt_compile_config_validate(config) {
+      #err(e) -> #err(e),
+      #ok -> match capability_grant_validate_for(cap, config.limits, needs_self_app) {
+        #err(e) -> #err(e),
+        #ok -> match check_taint(source_taint, #none) {
+          #err(e) -> #err(e),
+          #ok -> {
+            si_err = loop idx {
+              initial .res: #ok | #err(RtCompileError) = #ok;
+              while idx < static_inputs.len && match res { #ok -> true, #err(_) -> false };
+              si = static_inputs[idx] else #outOfBounds -> StaticInput(arg: #dynamicArg, taint: #clean);
+              res' = check_taint(si.taint, idx);
+            }.res;
+            match si_err { #err(e) -> #err(e), #ok -> validate_target_args(target, static_inputs, seeds) }
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Validates target arity, `@cryptosafe` isolation, and per-parameter taints for [static_inputs].
+local validate_target_args(
+  target: (FuncId, [InputTaint]) | #none,
+  static_inputs: [StaticInput],
+  seeds: BtaSeeds,
+) -> #ok([SpecArg]) | #err(RtCompileError) {
+  match target {
+    #none -> if static_inputs.len > 0 { #err(#refused(#staticArgArityMismatch(0, static_inputs.len))) } else {
+      #ok([])
+    },
+    (fid, param_taints) -> if static_inputs.len > param_taints.len {
+      #err(#refused(#staticArgArityMismatch(param_taints.len, static_inputs.len)))
+    } else {
+      any_static = loop i {
+        initial .h = false;
+        while i < static_inputs.len && !h;
+        si = static_inputs[i] else #outOfBounds -> StaticInput(arg: #dynamicArg, taint: #clean);
+        if !spec_arg_is_dynamic(si.arg) {
+          h' = true;
+        };
+      }.h;
+      if seeds.cryptosafe_funcs.contains(fid) && any_static {
+        #err(#refused(#secretInputForbidden(#none)))
+      } else {
+        res = loop idx {
+          initial .args: [SpecArg] = [];
+          initial .err: RtCompileError | #none = #none;
+          while idx < static_inputs.len && match err { #none -> true, _ -> false };
+          si = static_inputs[idx] else #outOfBounds -> StaticInput(arg: #dynamicArg, taint: #clean);
+          if !spec_arg_is_dynamic(si.arg) && idx < param_taints.len {
+            match check_taint(param_taints[idx] else #outOfBounds -> #clean, idx) {
+              #err(e) -> {
+                err' = e;
+              },
+              #ok -> {
+                args' = args.push(si.arg);
+              },
+            };
+          } else {
+            args' = args.push(si.arg);
+          };
+        };
+        match res.err { #none -> #ok(res.args), e -> #err(e) }
+      }
+    },
+  }
+}
+
+/// Computes canonical, interning-order-independent BLAKE3 digest over `BtaSeeds`.
+hash_bta_seeds(seeds: BtaSeeds, interner: StringInterner) -> Digest = hash_bta_seeds_impl(seeds, interner);

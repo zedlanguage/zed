@@ -1,0 +1,319 @@
+//! Core staging bounds, binding-time enum, specialization argument/mask/key types, canonical spec handles,
+//! residual ZIR carrier, and RC verification helper shared across Part-1 staging modules.
+//!
+//! Mirrors: crates/zed-stage/src/bta.rs, crates/zed-stage/src/memo.rs, crates/zed-stage/src/mix.rs,
+//! crates/zed-stage/src/tree_shake.rs (shared `StageLimits`, `BindingTime`, `StageError`, `SpecArg`,
+//! `SpecMask`, `SpecKey`, `CanonicalSpecId`, `CanonicalSpecHash`, `StageTag`, and `ResidualZir` carriers).
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import stage.core_arr.{binary_search_int, sort_dedup_ints, str_utf8_bytes};
+
+import stage.core_const.{const_val_eq, hash_const_val};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.tree_shake.types.{TreeShakeStats};
+
+/// Default work limit `W = 10^8` steps for partial evaluation.
+default_work_limit() -> int = 100_000_000;
+
+/// Default memory limit `M = 64 MiB` for partial evaluation.
+default_mem_limit_bytes() -> int = 67_108_864;
+
+/// Default per-function specialization clone cap `K_spec`.
+default_k_spec() -> int = 16;
+
+/// Domain-separation prefix for `CanonicalSpecHash` (`"zed.spec.residual.v1"`).
+dom_spec_residual_bytes() -> [int] = str_utf8_bytes("zed.spec.residual.v1");
+
+/// Domain tag separating `SpecKey` hashes from expression/call value hashes (`0x5B`).
+dom_spec_key_tag() -> int = 0x5B;
+
+/// Explicit resource bounds governing partial evaluation (`design/05-02 §3.2`).
+///
+/// ## Fields
+/// - [work_limit]: Maximum abstract evaluation steps (`W`).
+/// - [mem_limit_bytes]: Maximum specialized-graph bytes (`M`).
+struct StageLimits { work_limit: int, mem_limit_bytes: int }
+
+/// Returns the specification default [StageLimits] (`W = 10^8`, `M = 64 MiB`).
+stage_limits_default() -> StageLimits = StageLimits(
+  work_limit: default_work_limit(),
+  mem_limit_bytes: default_mem_limit_bytes(),
+);
+
+/// Exact equality of two [StageLimits].
+stage_limits_eq(a: StageLimits, b: StageLimits) -> bool = a.work_limit == b.work_limit
+  && a.mem_limit_bytes == b.mem_limit_bytes;
+
+/// Coarse binding-time classification of a ZIR node or value.
+///
+/// ## Variants
+/// - [#staticBt]: Known completely at compile time and eligible for folding.
+/// - [#dynamicBt]: Depends on runtime inputs and must remain residualized.
+type BindingTime = #staticBt | #dynamicBt;
+
+/// Errors produced during binding-time analysis, DAG scheduling, or residualization.
+///
+/// ## Variants
+/// - [#specialization]: Specialization or fact-wave invariant failed.
+/// - [#invalidZir]: Input ZIR failed structural validation.
+/// - [#workLimitExceeded]: Partial evaluation exceeded configured work bound `W`.
+/// - [#memoryLimitExceeded]: Partial evaluation exceeded configured memory bound `M`.
+/// - [#rcPlan]: Residual ZIR failed Perceus RC planning or verification.
+type StageError = #specialization(Utf8String)
+  | #invalidZir(ZirError)
+  | #workLimitExceeded(int)
+  | #memoryLimitExceeded(int)
+  | #rcPlan(RcPlanError);
+
+/// Static argument summary attached to a single call-site argument position (`design/05-02 §2.10(1)`).
+///
+/// ## Variants
+/// - [#constArg]: Exact compile-time constant.
+/// - [#refinedArg]: Refined static domain, type, or facet digest.
+/// - [#closureArg]: Statically known callable/closure target `DefId`.
+/// - [#dynamicArg]: No specialization information beyond declared signature.
+type SpecArg = #constArg(ConstVal) | #refinedArg(Digest) | #closureArg(DefId) | #dynamicArg;
+
+/// Returns `true` iff [arg] carries no static specialization info (`#dynamicArg`).
+spec_arg_is_dynamic(arg: SpecArg) -> bool = match arg { #dynamicArg -> true, _ -> false };
+
+/// Exact equality of two [SpecArg] values.
+spec_arg_eq(a: SpecArg, b: SpecArg) -> bool {
+  match (a, b) {
+    (#dynamicArg, #dynamicArg) -> true,
+    (#constArg(x), #constArg(y)) -> const_val_eq(x, y),
+    (#refinedArg(x), #refinedArg(y)) -> digest_eq(x, y),
+    (#closureArg(x), #closureArg(y)) -> x.raw == y.raw,
+    _ -> false,
+  }
+}
+
+/// Exact element-wise equality of two `[SpecArg]` arrays.
+spec_args_eq(a: [SpecArg], b: [SpecArg]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      ax = a[i] else #outOfBounds -> #dynamicArg;
+      bx = b[i] else #outOfBounds -> #dynamicArg;
+      if !spec_arg_eq(ax, bx) {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Level-1 pre-specialization memoization key `(DefId, H(pi_f(args)))`.
+///
+/// ## Fields
+/// - [def]: Target function definition.
+/// - [args_hash]: Domain-separated BLAKE3 digest of `SpecMask`-projected arguments.
+struct SpecKey { def: DefId, args_hash: Digest }
+
+/// Backward-demanded specialization relevance mask `SpecMask(f)` (`design/05-02 §2.10(1)`).
+///
+/// ## Fields
+/// - [params]: Sorted deduplicated relevant parameter indices (`0..<arity`).
+/// - [low_bits]: Compact inline bitmask for parameter indices `< 62`.
+/// - [arity]: Total declared parameter count of the function.
+struct SpecMask { params: [int], low_bits: int, arity: int }
+
+/// Builds a canonical sorted [SpecMask] from raw relevant parameter indices.
+spec_mask_from_indices(arity: int, raw_params: [int]) -> SpecMask {
+  filtered = loop i {
+    initial .out: [int] = [];
+    while i < raw_params.len;
+    v = raw_params[i] else #outOfBounds -> -1;
+    if v >= 0 && v < arity {
+      out' = out.push(v);
+    };
+  }.out;
+  params = sort_dedup_ints(filtered);
+  low_bits = loop i {
+    initial .bits = 0;
+    while i < params.len;
+    idx = params[i] else #outOfBounds -> 64;
+    if idx >= 0 && idx < 62 {
+      bits' = bitOr(bits, shl(1, idx));
+    };
+  }.bits;
+  SpecMask(params:, low_bits:, arity:)
+}
+
+/// Returns `true` when [mask] has zero relevant parameters.
+spec_mask_is_empty(mask: SpecMask) -> bool = mask.params.len == 0;
+
+/// Returns `true` iff parameter [idx] belongs to [mask] in `O(1)` for `idx < 62`, else `O(log n)`.
+spec_mask_is_relevant(mask: SpecMask, idx: int) -> bool {
+  if idx < 0 || idx >= mask.arity { false } else if idx < 62 {
+    bitAnd(mask.low_bits, shl(1, idx)) != 0
+  } else { binary_search_int(mask.params, idx) }
+}
+
+/// Projects raw call-site [args] onto [mask], replacing irrelevant slots with `#dynamicArg`.
+spec_mask_project(mask: SpecMask, args: [SpecArg]) -> [SpecArg] {
+  loop i {
+    initial .out: [SpecArg] = [];
+    while i < mask.arity;
+    if spec_mask_is_relevant(mask, i) {
+      out' = out.push(args[i] else #outOfBounds -> #dynamicArg);
+    } else {
+      out' = out.push(#dynamicArg);
+    };
+  }.out
+}
+
+/// Computes canonical Level-1 BLAKE3 [SpecKey] for `(def, projected_args)` matching Rust `compute_spec_key`.
+compute_spec_key(def: DefId, projected_args: [SpecArg], interner: StringInterner) -> SpecKey {
+  h0 = hasher_new(#value).write_tag(dom_spec_key_tag()).write_u32(def.raw).write_u64(projected_args.len);
+  h_end = loop i {
+    initial .h = h0;
+    while i < projected_args.len;
+    arg = projected_args[i] else #outOfBounds -> #dynamicArg;
+    h' = match arg {
+      #dynamicArg -> h.write_tag(0),
+      #constArg(cv) -> hash_const_val(h.write_tag(1), cv, #some(interner)),
+      #refinedArg(d) -> h.write_tag(2).write_bytes(d.as_bytes),
+      #closureArg(g) -> h.write_tag(3).write_u32(g.raw),
+    };
+  }.h;
+  SpecKey(def:, args_hash: h_end.finish)
+}
+
+/// Post-deduplication canonical specialization handle (`design/05-02 §2.10(4)`).
+///
+/// ## Variants
+/// - [#base]: Canonical unspecialized top-level function definition.
+/// - [#shared]: Deduplicated shared specialized function (`0..shared_count`).
+type CanonicalSpecId = #base(DefId) | #shared(int);
+
+/// α-invariant BLAKE3-256 content hash of a folded residual specialization.
+///
+/// ## Fields
+/// - [digest]: Underlying 32-byte BLAKE3 digest.
+struct CanonicalSpecHash { digest: Digest }
+
+/// Exact equality of two [CanonicalSpecHash] values.
+canon_spec_hash_eq(a: CanonicalSpecHash, b: CanonicalSpecHash) -> bool = digest_eq(a.digest, b.digest);
+
+/// Three-way comparison of two [CanonicalSpecHash] values.
+canon_spec_hash_cmp(a: CanonicalSpecHash, b: CanonicalSpecHash) -> int = digest_cmp(a.digest, b.digest);
+
+/// Canonical zero [CanonicalSpecHash].
+canon_spec_hash_zero() -> CanonicalSpecHash = CanonicalSpecHash(digest: digest_zero());
+
+/// Per-value staging classification stored in `ResidualZir.side_table`.
+///
+/// ## Variants
+/// - [#dynamicTag]: Value remains dynamic at runtime.
+/// - [#staticConst]: Value folded deterministically to a compile-time constant.
+/// - [#prunedTag]: Value belongs to a dead branch pruned before runtime execution.
+type StageTag = #dynamicTag | #staticConst(ConstVal) | #prunedTag;
+
+/// Parallel side-table mapping `PreSpecZir` `ValueId`s to [StageTag]s.
+type StageSideTable = Map(int, StageTag);
+
+/// Minimal settled metadata entry for a canonical specialization inside [SpecDedupTable].
+///
+/// ## Fields
+/// - [id]: Canonical handle (`#base` or `#shared`).
+/// - [hash]: Post-fold `CanonicalSpecHash`.
+/// - [fact_digest]: Canonical fact summary digest.
+/// - [source_def]: Representative source function `DefId`.
+/// - [zir_func]: Emitted `FuncId` in `ResidualZir.residual_module`, if any.
+/// - [surviving_params]: Original parameter indices preserved on the representative.
+/// - [merged_keys]: All Level-1 [SpecKey]s unified onto this entry.
+struct SpecDedupEntry {
+  id: CanonicalSpecId,
+  hash: CanonicalSpecHash,
+  fact_digest: Digest,
+  source_def: DefId,
+  zir_func: #none | #some(FuncId),
+  surviving_params: [int],
+  merged_keys: [SpecKey],
+}
+
+/// Two-level content-addressed specialization deduplication table.
+///
+/// ## Fields
+/// - [shared_entries]: Deduplicated `#shared(i)` specialization entries.
+/// - [base_entries]: Canonical `#base(def)` entries keyed by `DefId.raw`.
+struct SpecDedupTable { shared_entries: [SpecDedupEntry], base_entries: Map(int, SpecDedupEntry) }
+
+/// Creates an empty [SpecDedupTable].
+spec_dedup_table_new() -> SpecDedupTable = SpecDedupTable(shared_entries: [], base_entries: Map());
+
+/// Post-fold deduplicated specialization unit paired with `canonical_to_func` mapping.
+///
+/// ## Fields
+/// - [table]: Underlying [SpecDedupTable].
+/// - [canonical_to_func]: Map from `"base:<id>"` / `"shared:<id>"` keys to emitted `FuncId`.
+struct DeduplicatedSpecUnit { table: SpecDedupTable, canonical_to_func: Map(Utf8String, FuncId) }
+
+/// Creates an empty [DeduplicatedSpecUnit].
+dedup_spec_unit_new() -> DeduplicatedSpecUnit = DeduplicatedSpecUnit(
+  table: spec_dedup_table_new(),
+  canonical_to_func: Map(),
+);
+
+/// Specialized residual ZIR artifact paired with its immutable `PreSpecZir` hash and side-table.
+///
+/// ## Fields
+/// - [pre_spec_hash]: Canonical α-invariant BLAKE3 hash of unmodified `PreSpecZir`.
+/// - [residual_module]: Specialized ZIR module.
+/// - [residual_rc_plan]: Verified Perceus RC plan for [residual_module].
+/// - [side_table]: Per-`PreSpecZir` `ValueId` staging classification table.
+/// - [folded_values]: Number of value edges folded to compile-time constants.
+/// - [pruned_branches]: Number of `Gamma` branch regions pruned statically.
+/// - [tree_shake_stats]: Post-specialization IR tree-shaking statistics and dense `FuncId` remap.
+struct ResidualZir {
+  pre_spec_hash: Digest,
+  residual_module: ZirModule,
+  residual_rc_plan: ModuleRcPlan,
+  side_table: StageSideTable,
+  folded_values: int,
+  pruned_branches: int,
+  tree_shake_stats: TreeShakeStats,
+}
+
+/// Plans Perceus RC, applies alias facts, and verifies RC balance on [m].
+///
+/// Mirrors `residual::plan_and_verify_rc`.
+///
+/// ## Params
+/// - [m]: Validated `ZirModule`.
+///
+/// ## Returns
+/// `#ok((updated_module, plan))` or `#err(RcPlanError)`.
+plan_and_verify_rc(m: ZirModule) -> #ok((ZirModule, ModuleRcPlan)) | #err(RcPlanError) {
+  match plan_module_rc(m) {
+    #err(e) -> #err(e),
+    #ok(rc_plan) -> {
+      m2 = apply_alias_facts(m, rc_plan);
+      match verify_rc_balance(m2, rc_plan) { #err(e) -> #err(e), #ok -> #ok((m2, rc_plan)) }
+    },
+  }
+}

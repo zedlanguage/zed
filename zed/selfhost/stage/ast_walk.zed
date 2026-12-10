@@ -1,0 +1,379 @@
+//! Complete iterative AST expression, statement, and declaration walker for dependency discovery and
+//! transitive purity analysis (`zed/selfhost/stage/ast_walk.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/ast_walk.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{sym_id};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
+
+import resolve.lookup_tables.{
+  lookup_call_arg_pun_resolution,
+  lookup_expr_resolution,
+  lookup_record_field_pun_resolution,
+};
+
+import resolve.model.{DefId, Resolution};
+
+import resolve.overload_slice.{candidate_view_to_vec};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{
+  CallArg,
+  DisplayExpr,
+  ElseArm,
+  FieldUpdate,
+  MatchArm,
+  Param,
+  RecordField,
+  StringPart,
+};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Unwraps outer `#annotated` declaration wrappers to reach the inner declaration.
+unwrap_decl_id(ast: AstArena, id: DeclId) -> DeclId {
+  loop {
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur
+}
+
+/// Appends optional `CallArg.value` expression handles from [args] onto [stack].
+local push_call_args(args: [CallArg], stack: [ExprId]) -> [ExprId] {
+  loop i {
+    initial .out = stack;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    out' = match a.value { #none -> out, v -> out.push(v) };
+  }.out
+}
+
+/// Appends all `[ExprId]` items from [xs] onto [stack].
+local push_expr_list(xs: [ExprId], stack: [ExprId]) -> [ExprId] {
+  loop i {
+    initial .out = stack;
+    while i < xs.len;
+    out' = out.push(xs[i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Appends `#hole` expressions from interpolated string [parts] onto [stack].
+local push_interp_children(parts: [StringPart], stack: [ExprId]) -> [ExprId] {
+  loop i {
+    initial .out = stack;
+    while i < parts.len;
+    p = parts[i] else #outOfBounds -> #hole(0);
+    out' = match p { #hole(h) -> out.push(h), #literal(_) -> out };
+  }.out
+}
+
+/// Appends child expressions from collection [display] onto [stack].
+local push_display_children(display: DisplayExpr, stack: [ExprId]) -> [ExprId] {
+  match display {
+    #empty -> stack,
+    #set(xs) -> push_expr_list(xs, stack),
+    #map(es) -> loop i {
+      initial .out = stack;
+      while i < es.len;
+      (k, v) = es[i] else #outOfBounds -> (0, 0);
+      out' = out.push(k).push(v);
+    }.out,
+  }
+}
+
+/// Appends index key expressions from [keys] onto [stack].
+local push_index_keys(keys: [IndexKey], stack: [ExprId]) -> [ExprId] {
+  loop i {
+    initial .out = stack;
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> #expr(IndexKeyExpr(expr: 0, span: span_synthetic()));
+    out' = match k { #bound(b) -> out.push(b.iter), #expr(e) -> out.push(e.expr) };
+  }.out
+}
+
+/// Appends keys, value, and boundary expressions for an indexed definition onto [stack].
+local push_indexed_def_exprs(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  stack: [ExprId],
+) -> [ExprId] {
+  s1 = push_index_keys(keys, stack).push(value);
+  loop i {
+    initial .out = s1;
+    while i < boundaries.len;
+    b = boundaries[i]
+      else #outOfBounds -> BoundaryItem(name: sym_id(0), keys: [], value: 0, span: span_synthetic());
+    out' = push_index_keys(b.keys, out).push(b.value);
+  }.out
+}
+
+/// Pushes every direct child `ExprId` of declaration [decl_id] onto [stack].
+push_decl_exprs(ast: AstArena, decl_id: DeclId, stack: [ExprId]) -> [ExprId] {
+  inner = unwrap_decl_id(ast, decl_id);
+  match arena_decl(ast, inner) {
+    #function(f) -> {
+      s1 = loop i {
+        initial .out = stack;
+        while i < f.params.len;
+        p = f.params[i]
+          else #outOfBounds -> Param(name: sym_id(0), ty: #none, default: #none, span: span_synthetic());
+        out' = match p.default { #none -> out, d -> out.push(d) };
+      }.out;
+      s1.push(f.body)
+    },
+    #method(m) -> {
+      s1 = loop i {
+        initial .out = stack;
+        while i < m.params.len;
+        p = m.params[i]
+          else #outOfBounds -> Param(name: sym_id(0), ty: #none, default: #none, span: span_synthetic());
+        out' = match p.default { #none -> out, d -> out.push(d) };
+      }.out;
+      s1.push(m.body)
+    },
+    #bind(b) -> stack.push(b.value),
+    #expr(e) -> stack.push(e),
+    #push(p) -> push_expr_list(p.target.keys, stack).push(p.value),
+    #indexedDef(d) -> push_indexed_def_exprs(d.keys, d.value, d.boundaries, stack),
+    _ -> stack,
+  }
+}
+
+/// Pushes every direct child `ExprId` of statement [sid] onto [stack].
+push_stmt_children(ast: AstArena, sid: StmtId, stack: [ExprId]) -> [ExprId] {
+  match arena_stmt(ast, sid) {
+    #bind(b) -> stack.push(b.value),
+    #while(v) -> stack.push(v),
+    #until(v) -> stack.push(v),
+    #expr(v) -> stack.push(v),
+    #initial(ini) -> {
+      s1 = match ini.target {
+        #frameBoundary(fb) -> push_index_keys(fb.keys, stack),
+        #indexed(ix) -> push_index_keys(ix.keys, stack),
+        _ -> stack,
+      };
+      s1.push(ini.value)
+    },
+    #indexedDef(d) -> push_indexed_def_exprs(d.keys, d.value, d.boundaries, stack),
+    #push(p) -> push_expr_list(p.target.keys, stack).push(p.value),
+    #emit(em) -> {
+      s1 = match em.target { #none -> stack, t -> push_expr_list(t.keys, stack) };
+      s1.push(em.value)
+    },
+    #return(es) -> push_expr_list(es, stack),
+    #decl(did) -> push_decl_exprs(ast, did, stack),
+    _ -> stack,
+  }
+}
+
+/// Pushes child `ExprId`s for structured control-flow / container expressions.
+local push_expr_structured_children(ast: AstArena, e: Expr, stack: [ExprId]) -> [ExprId] {
+  match e {
+    #record(fs) -> loop i {
+      initial .out = stack;
+      while i < fs.len;
+      f = fs[i] else #outOfBounds -> RecordField(name: sym_id(0), value: #none, span: span_synthetic());
+      out' = match f.value { #none -> out, v -> out.push(v) };
+    }.out,
+    #lambda(lm) -> {
+      s1 = loop i {
+        initial .out = stack;
+        while i < lm.params.len;
+        p = lm.params[i]
+          else #outOfBounds -> Param(name: sym_id(0), ty: #none, default: #none, span: span_synthetic());
+        out' = match p.default { #none -> out, d -> out.push(d) };
+      }.out;
+      s1.push(lm.body)
+    },
+    #if(ix) -> match ix.else_branch {
+      #none -> stack.push(ix.cond).push(ix.then_branch),
+      eb -> stack.push(ix.cond).push(ix.then_branch).push(eb),
+    },
+    #else(el) -> loop i {
+      initial .out = stack.push(el.expr);
+      while i < el.arms.len;
+      arm = el.arms[i] else #outOfBounds -> ElseArm(pat: #none, body: 0, span: span_synthetic());
+      out' = out.push(arm.body);
+    }.out,
+    #match(m) -> loop i {
+      initial .out = stack.push(m.scrutinee);
+      while i < m.arms.len;
+      arm = m.arms[i] else #outOfBounds -> MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+      s1 = match arm.guard { #none -> out, g -> out.push(g) };
+      out' = s1.push(arm.body);
+    }.out,
+    #with(w) -> loop i {
+      initial .out = stack.push(w.base);
+      while i < w.updates.len;
+      u = w.updates[i] else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
+      out' = out.push(u.value);
+    }.out,
+    #for(fr) -> {
+      s1 = loop i {
+        initial .out = stack;
+        while i < fr.gens.len;
+        g = fr.gens[i] else #outOfBounds -> ForGen(binders: [], iter: 0, span: span_synthetic());
+        out' = out.push(g.iter);
+      }.out;
+      s2 = match fr.guard { #none -> s1, g -> s1.push(g) };
+      s2.push(fr.body)
+    },
+    #loop(lp) -> stack.push(lp.body),
+    #block(bl) -> {
+      s1 = match bl.tail { #none -> stack, t -> stack.push(t) };
+      loop i {
+        initial .out = s1;
+        while i < bl.stmts.len;
+        out' = push_stmt_children(ast, bl.stmts[i] else #outOfBounds -> 0, out);
+      }.out
+    },
+    _ -> stack,
+  }
+}
+
+/// Pushes every direct child `ExprId` of expression [eid] onto [stack], covering every AST form iteratively.
+push_expr_children(ast: AstArena, eid: ExprId, stack: [ExprId]) -> [ExprId] {
+  match arena_expr(ast, eid) {
+    #none -> stack,
+    e -> match e {
+      #unary(u) -> stack.push(u.operand),
+      #is(ix) -> stack.push(ix.expr),
+      #field(f) -> stack.push(f.receiver),
+      #safeField(f) -> stack.push(f.receiver),
+      #readFacet(f) -> stack.push(f.receiver),
+      #binary(b) -> stack.push(b.lhs).push(b.rhs),
+      #infixCall(ic) -> stack.push(ic.lhs).push(ic.rhs),
+      #index(ix) -> stack.push(ix.receiver).push(ix.index),
+      #range(r) -> match r.end { #none -> stack.push(r.start), end -> stack.push(r.start).push(end) },
+      #call(c) -> push_call_args(c.args, stack.push(c.callee)),
+      #methodCall(mc) -> push_call_args(mc.args, stack.push(mc.receiver)),
+      #mutMethodCall(mc) -> push_call_args(mc.args, stack.push(mc.receiver)),
+      #withFacet(wf) -> push_call_args(wf.args, stack.push(wf.base)),
+      #without(wo) -> match wo.args {
+        #none -> stack.push(wo.base),
+        args -> push_call_args(args, stack.push(wo.base)),
+      },
+      #tuple(xs) -> push_expr_list(xs, stack),
+      #array(xs) -> push_expr_list(xs, stack),
+      #parBool(pb) -> push_expr_list(pb.operands, stack),
+      #annotated(an) -> loop i {
+        initial .out = stack.push(an.expr);
+        while i < an.annots.len;
+        a = an.annots[i]
+          else #outOfBounds -> Annot(name: sym_id(0), args: [], has_parens: false, span: span_synthetic());
+        out' = push_call_args(a.args, out);
+      }.out,
+      #stringInterp(si) -> push_interp_children(si.parts, stack),
+      #display(d) -> push_display_children(d, stack),
+      _ -> push_expr_structured_children(ast, e, stack),
+    },
+  }
+}
+
+/// Appends resolved `DefId`s from [res] onto [out].
+local push_res_defs(resolved: ResolvedUnit, res: Resolution, out: [DefId]) -> [DefId] {
+  match res {
+    #resSingle(d) -> out.push(d),
+    #resOverload(oid) -> {
+      cands = candidate_view_to_vec(resolved_unit_overload_candidates(resolved, oid));
+      loop i {
+        initial .acc = out;
+        while i < cands.len;
+        acc' = acc.push(cands[i] else #outOfBounds -> DefId(raw: 0));
+      }.acc
+    },
+    #resUfcs(u) -> {
+      cands = candidate_view_to_vec(resolved_unit_overload_candidates(resolved, u.candidates));
+      loop i {
+        initial .acc = out;
+        while i < cands.len;
+        acc' = acc.push(cands[i] else #outOfBounds -> DefId(raw: 0));
+      }.acc
+    },
+    _ -> out,
+  }
+}
+
+/// Appends every resolved `DefId` attached to expression [eid].
+collect_resolution_defs(resolved: ResolvedUnit, eid: ExprId, out: [DefId]) -> [DefId] {
+  match lookup_expr_resolution(resolved.tables, eid) {
+    #none -> out,
+    res -> push_res_defs(resolved, res, out),
+  }
+}
+
+/// Appends resolved shorthand call arguments and record fields for expression [eid].
+collect_pun_defs(ast: AstArena, resolved: ResolvedUnit, eid: ExprId, out: [DefId]) -> [DefId] {
+  call_args: [CallArg] | #none = match arena_expr(ast, eid) {
+    #call(c) -> c.args,
+    #methodCall(mc) -> mc.args,
+    #mutMethodCall(mc) -> mc.args,
+    #withFacet(wf) -> wf.args,
+    #without(wo) -> wo.args,
+    _ -> #none,
+  };
+  after_calls = match call_args {
+    #none -> out,
+    args -> loop i {
+      initial .acc = out;
+      while i < args.len;
+      a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+      acc' = match a.value {
+        #none -> match lookup_call_arg_pun_resolution(resolved.tables, eid, i) {
+          #none -> acc,
+          r -> push_res_defs(resolved, r, acc),
+        },
+        _ -> acc,
+      };
+    }.acc,
+  };
+  match arena_expr(ast, eid) {
+    #record(fields) -> loop i {
+      initial .acc = after_calls;
+      while i < fields.len;
+      f = fields[i] else #outOfBounds -> RecordField(name: sym_id(0), value: #none, span: span_synthetic());
+      acc' = match f.value {
+        #none -> match lookup_record_field_pun_resolution(resolved.tables, eid, i) {
+          #none -> acc,
+          r -> push_res_defs(resolved, r, acc),
+        },
+        _ -> acc,
+      };
+    }.acc,
+    _ -> after_calls,
+  }
+}
+
+/// Collects every resolved `DefId` referenced anywhere inside [root] iteratively.
+collect_expr_def_refs(ast: AstArena, resolved: ResolvedUnit, root: ExprId, out: [DefId]) -> [DefId] {
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .acc = out;
+    while stack.len > 0;
+    eid = stack[stack.len - 1] else #outOfBounds -> 0;
+    rest = stack.slice(0, stack.len - 1);
+    acc1 = collect_resolution_defs(resolved, eid, acc);
+    acc' = collect_pun_defs(ast, resolved, eid, acc1);
+    stack' = push_expr_children(ast, eid, rest);
+  }.acc
+}

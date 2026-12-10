@@ -1,0 +1,410 @@
+//! Strictly iterative `O(V + E)` RVSDG binding-time reachability, region-tree Euler tour, and Tarjan-SCC
+//! monotone value fixpoint solver (`zed/selfhost/stage/bta/reach.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/reach.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.graph.{DiGraph, digraph_successors};
+
+import ds.id.{NodeId, fill_ints, node_id, set_int};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.bta.hints.{
+  EnclosingLambda,
+  RegionSubtreeSummary,
+  RegionTreeMeta,
+  derive_node_bta,
+  merge_opt_csum,
+  region_subtree_impure_dynamic,
+  region_subtree_pure,
+  validate_hint_ceiling,
+};
+
+import stage.bta.reach_par.{WireData, set_opt_csum, set_value_bta};
+
+import stage.bta.reach_summary.{compute_func_summaries, finalize_region_subtree_summaries};
+
+import stage.bta.reach_wire.{build_value_wire_graph};
+
+import stage.bta.types.{
+  BtaConfig,
+  BtaError,
+  BtaSeeds,
+  FuncBtaSummary,
+  NodeBta,
+  ValueBta,
+  value_bta_dynamic,
+  value_bta_join,
+  value_bta_normalized,
+  value_bta_static,
+};
+
+import stage.core_arr.{get_int_or, sat_add_u64, sat_mul_u64, u32_sentinel};
+
+import stage.core_topo.{push_child_regions};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{IdSpan};
+
+/// Output of [solve_binding_times] passed into Jones's Trick admission and canonical digesting.
+struct ReachOutput {
+  values: [ValueBta],
+  nodes: [NodeBta],
+  funcs: [FuncBtaSummary],
+  static_hint_guards: [int],
+  work_used: int,
+  mem_used: int,
+}
+
+/// DFS frame for iterative Euler-tour construction.
+local struct DfsFrame {
+  is_exit: bool,
+  rid: RegionId,
+  parent: RegionId,
+  fid: FuncId,
+  enc_lam: EnclosingLambda | #none,
+}
+
+/// Perceus `RC=1` replacement on `[EnclosingLambda | #none]`.
+local set_enc_lam(xs: [EnclosingLambda | #none], idx: int, val: EnclosingLambda | #none) -> [EnclosingLambda
+  | #none] = if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Runs iterative $O(V + E)$ binding-time reachability, Hint Ceiling enforcement, and `NodeBta` derivation.
+solve_binding_times(m: ZirModule, seeds: BtaSeeds, config: BtaConfig) -> #ok(ReachOutput) | #err(BtaError) {
+  v_count = m.values.len;
+  n_count = m.nodes.len;
+  base_mem = sat_add_u64(sat_mul_u64(v_count, 18), sat_mul_u64(n_count, 8));
+  if base_mem > config.limits.mem_limit_bytes {
+    #err(#stageErr(#memoryLimitExceeded(config.limits.mem_limit_bytes)))
+  } else {
+    rmeta0 = build_region_tree_meta(m);
+    funcs = compute_func_summaries(m, rmeta0, seeds);
+    rmeta = finalize_region_subtree_summaries(m, funcs, seeds, rmeta0);
+    match build_value_wire_graph(m, rmeta, funcs, seeds, config, 0, base_mem) {
+      #err(e) -> #err(e),
+      #ok((dep_graph, wire_data, work1, mem1)) -> match solve_value_sccs(
+        m,
+        dep_graph,
+        wire_data,
+        work1,
+        config.limits.work_limit,
+      ) {
+        #err(e) -> #err(e),
+        #ok((values, csums, static_hint_guards, work2)) -> {
+          nodes = derive_node_bta(m, rmeta, values, csums, funcs, seeds);
+          match validate_hint_ceiling(m, rmeta, values, seeds, config) {
+            #err(e) -> #err(e),
+            #ok -> #ok(
+              ReachOutput(values:, nodes:, funcs:, static_hint_guards:, work_used: work2, mem_used: mem1),
+            ),
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Builds region-tree Euler tour timestamps, owning `FuncId`, enclosing lambda, and post-order list.
+local build_region_tree_meta(m: ZirModule) -> RegionTreeMeta {
+  r_count = m.regions.len;
+  el0 = loop i {
+    initial .out: [EnclosingLambda | #none] = [];
+    while i < r_count;
+    out' = out.push(#none);
+  }.out;
+  rs0 = loop i {
+    initial .out: [RegionSubtreeSummary] = [];
+    while i < r_count;
+    out' = out.push(region_subtree_pure());
+  }.out;
+  meta0 = RegionTreeMeta(
+    owner_func: fill_ints(r_count, u32_sentinel()),
+    tin: fill_ints(r_count, 0),
+    tout: fill_ints(r_count, 0),
+    enclosing_lambda: el0,
+    post_order: [],
+    subtree_summary: rs0,
+  );
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  pass1 = loop fid {
+    initial .vis = bitset_with_capacity(r_count);
+    initial .meta = meta0;
+    initial .timer = 0;
+    while fid < m.funcs.len;
+    body = (m.funcs[fid] else #outOfBounds -> def_f).body;
+    if body >= 0 && body < r_count && !bitset_contains(vis, body) {
+      fr = DfsFrame(is_exit: false, rid: body, parent: -1, fid:, enc_lam: #none);
+      (v2, m2, t2) = drain_region_dfs(m, [fr], vis, meta, timer);
+      vis' = v2;
+      meta' = m2;
+      timer' = t2;
+    };
+  };
+  pass2 = loop rid {
+    initial .vis = pass1.vis;
+    initial .meta = pass1.meta;
+    initial .timer = pass1.timer;
+    while rid < r_count;
+    if !bitset_contains(vis, rid) {
+      fr = DfsFrame(is_exit: false, rid:, parent: -1, fid: u32_sentinel(), enc_lam: #none);
+      (v2, m2, t2) = drain_region_dfs(m, [fr], vis, meta, timer);
+      vis' = v2;
+      meta' = m2;
+      timer' = t2;
+    };
+  };
+  pass2.meta
+}
+
+/// Pushes child region DFS frames for every node in [reg] onto [stk0].
+local push_region_dfs_children(m: ZirModule, reg: Region, fr: DfsFrame, stk0: [DfsFrame]) -> [DfsFrame] {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop i {
+    initial .s = stk0;
+    while i < reg.nodes.len;
+    nid = reg.nodes[reg.nodes.len - 1 - i] else #outOfBounds -> -1;
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> def_n;
+      s' = match nd.kind {
+        #lambda(body, _, _) -> match zir_node_outputs(m, nid) {
+          #none -> s,
+          #some(os) -> if os.len == 0 { s } else {
+            lv = os[0] else #outOfBounds -> 0;
+            s.push(
+              DfsFrame(
+                is_exit: false,
+                rid: body,
+                parent: fr.rid,
+                fid: fr.fid,
+                enc_lam: EnclosingLambda(body:, lam_val: lv),
+              ),
+            )
+          },
+        },
+        _ -> {
+          kids = push_child_regions(m, nd.kind, []);
+          loop j {
+            initial .s2 = s;
+            while j < kids.len;
+            c = kids[kids.len - 1 - j] else #outOfBounds -> -1;
+            s2' = s2.push(DfsFrame(is_exit: false, rid: c, parent: fr.rid, fid: fr.fid, enc_lam: fr.enc_lam));
+          }.s2
+        },
+      };
+    };
+  }.s
+}
+
+/// Drains iterative region DFS worklist updating Euler timestamps and post-order.
+local drain_region_dfs(m: ZirModule, stk0: [DfsFrame], vis0: BitSet, meta0: RegionTreeMeta, timer0: int) -> (
+  BitSet,
+  RegionTreeMeta,
+  int,
+) {
+  def_fr = DfsFrame(is_exit: true, rid: -1, parent: -1, fid: -1, enc_lam: #none);
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  res = loop {
+    initial stk = stk0;
+    initial .vis = vis0;
+    initial .meta = meta0;
+    initial .timer = timer0;
+    while stk.len > 0;
+    fr = stk[stk.len - 1] else #outOfBounds -> def_fr;
+    rest = stk.slice(0, stk.len - 1);
+    if fr.is_exit {
+      t1 = timer + 1;
+      timer' = t1;
+      meta' = meta with {
+        tout = set_int(meta.tout, fr.rid, t1),
+        post_order = meta.post_order.push((fr.rid, fr.parent)),
+      };
+      stk' = rest;
+    } else if fr.rid < 0 || fr.rid >= meta.tin.len {
+      stk' = rest;
+    } else {
+      (v1, inserted) = bitset_insert(vis, fr.rid);
+      if !inserted {
+        stk' = rest;
+      } else {
+        vis' = v1;
+        t1 = timer + 1;
+        timer' = t1;
+        meta' = meta with {
+          owner_func = set_int(meta.owner_func, fr.rid, fr.fid),
+          enclosing_lambda = set_enc_lam(meta.enclosing_lambda, fr.rid, fr.enc_lam),
+          tin = set_int(meta.tin, fr.rid, t1),
+        };
+        with_exit = rest.push(
+          DfsFrame(is_exit: true, rid: fr.rid, parent: fr.parent, fid: fr.fid, enc_lam: #none),
+        );
+        reg = m.regions[fr.rid] else #outOfBounds -> def_reg;
+        stk' = push_region_dfs_children(m, reg, fr, with_exit);
+      };
+    };
+  };
+  (res.vis, res.meta, res.timer)
+}
+
+/// Collects `Gamma` nodes whose scrutinee is a `#staticBt` hint or proof witness.
+local collect_static_hint_guards(m: ZirModule, vals: [ValueBta]) -> [int] {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop nid {
+    initial .out: [int] = [];
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_n;
+    out' = match nd.kind {
+      #gamma(_) -> match zir_node_inputs(m, nid) {
+        #none -> out,
+        #some(ins) -> if ins.len > 0 {
+          s = ins[0] else #outOfBounds -> -1;
+          if s >= 0 && s < vals.len {
+            sb = vals[s] else #outOfBounds -> value_bta_static();
+            if sb.bt == #staticBt && (sb.is_hint || sb.is_proof) then out.push(nid) else out
+          } else { out }
+        } else { out },
+      },
+      _ -> out,
+    };
+  }.out
+}
+
+/// Folds one value Tarjan SCC into `(acc_bta, acc_csum, next_work, exceeded)`.
+local fold_value_scc(
+  comp: [NodeId],
+  cid: int,
+  component_of: [int],
+  dep_graph: DiGraph,
+  wire: WireData,
+  vals: [ValueBta],
+  csums: [RegionSubtreeSummary | #none],
+  work0: int,
+  work_limit: int,
+) -> (ValueBta, RegionSubtreeSummary | #none, int, bool) {
+  fold1 = loop i {
+    initial .acc = value_bta_static();
+    initial .acsum: RegionSubtreeSummary | #none = #none;
+    initial .w = work0;
+    initial .ex = false;
+    while i < comp.len && !ex;
+    u = comp[i] else #outOfBounds -> node_id(0);
+    nw = sat_add_u64(w, 1);
+    if nw > work_limit {
+      ex' = true;
+    } else {
+      w' = nw;
+      a1 = value_bta_join(acc, wire.val_seeds[u.raw] else #outOfBounds -> value_bta_static());
+      c1 = merge_opt_csum(acsum, wire.closure_seed[u.raw] else #outOfBounds -> #none);
+      succs = digraph_successors(dep_graph, u);
+      g_ctrl = get_int_or(wire.gamma_ctrl_scrutinee, u.raw, u32_sentinel());
+      in_step = loop j {
+        initial .a2 = a1;
+        initial .c2 = c1;
+        while j < succs.len;
+        prod = (succs[j] else #outOfBounds -> node_id(0)).raw;
+        if get_int_or(component_of, prod, -1) != cid {
+          contrib0 = vals[prod] else #outOfBounds -> value_bta_static();
+          contrib = if g_ctrl == prod && contrib0.bt == #staticBt {
+            contrib0 with { is_hint = false, is_proof = false }
+          } else { contrib0 };
+          a2' = value_bta_join(a2, contrib);
+          c2' = merge_opt_csum(c2, csums[prod] else #outOfBounds -> #none);
+        };
+      };
+      acc' = in_step.a2;
+      acsum' = in_step.c2;
+    };
+  };
+  if fold1.ex { (fold1.acc, fold1.acsum, fold1.w, true) } else {
+    acc2 = loop i {
+      initial .a = fold1.acc;
+      while i < comp.len;
+      ui = (comp[i] else #outOfBounds -> node_id(0)).raw;
+      callee_raw = get_int_or(wire.indirect_apply_callee, ui, u32_sentinel());
+      if callee_raw != u32_sentinel() {
+        cs_opt = if get_int_or(component_of, callee_raw, -1) == cid { fold1.acsum } else {
+          csums[callee_raw] else #outOfBounds -> #none
+        };
+        cs = match cs_opt { #none -> region_subtree_impure_dynamic(), s -> s };
+        a1 = value_bta_join(a, cs.effects);
+        a' = if !cs.is_pure then value_bta_join(a1, value_bta_dynamic()) else a1;
+      };
+    }.a;
+    (value_bta_normalized(acc2), fold1.acsum, fold1.w, false)
+  }
+}
+
+/// Solves flattened value dependency Tarjan SCCs in topological order and collects static hint guards.
+local solve_value_sccs(m: ZirModule, dep_graph: DiGraph, wire: WireData, work0: int, work_limit: int) -> #ok(
+  ([ValueBta], [RegionSubtreeSummary | #none], [int], int),
+)
+  | #err(BtaError) {
+  v_count = m.values.len;
+  sccs = tarjan_scc(dep_graph);
+  vals0 = loop i {
+    initial .out: [ValueBta] = [];
+    while i < v_count;
+    out' = out.push(value_bta_static());
+  }.out;
+  cs0 = loop i {
+    initial .out: [RegionSubtreeSummary | #none] = [];
+    while i < v_count;
+    out' = out.push(#none);
+  }.out;
+  res = loop cid {
+    initial .vals = vals0;
+    initial .csums = cs0;
+    initial .work = work0;
+    initial .exceeded = false;
+    while cid < sccs.components.len && !exceeded;
+    empty_c: [NodeId] = [];
+    comp = sccs.components[cid] else #outOfBounds -> empty_c;
+    (final_acc, acc_csum, w2, ex) = fold_value_scc(
+      comp,
+      cid,
+      sccs.component_of,
+      dep_graph,
+      wire,
+      vals,
+      csums,
+      work,
+      work_limit,
+    );
+    if ex {
+      exceeded' = true;
+    } else {
+      work' = w2;
+      upd = loop i {
+        initial .vs = vals;
+        initial .cs = csums;
+        while i < comp.len;
+        ui = (comp[i] else #outOfBounds -> node_id(0)).raw;
+        vs' = set_value_bta(vs, ui, final_acc);
+        cs' = set_opt_csum(cs, ui, acc_csum);
+      };
+      vals' = upd.vs;
+      csums' = upd.cs;
+    };
+  };
+  if res.exceeded { #err(#stageErr(#workLimitExceeded(work_limit))) } else {
+    #ok((res.vals, res.csums, collect_static_hint_guards(m, res.vals), res.work))
+  }
+}

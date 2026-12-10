@@ -1,0 +1,427 @@
+//! Function matching, canonical finite-domain enumeration, deterministic probe generation, and witness
+//! formatting for `mix.equiv` (`zed/selfhost/stage/mix/equiv_domain.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/equiv_domain.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_resolve, sym_id};
+
+import num.error.{int_dec_str};
+
+import num.float.{canon_f64_get};
+
+import num.float.display.{canon_f32_to_string, canon_f64_to_string};
+
+import num.int.{int_to_zed};
+
+import num.rat.{rat_den, rat_num};
+
+import span.types.{span_synthetic};
+
+import stage.bta.trick_domain.{extract_finite_domain};
+
+import stage.bta.types.{BtaSeeds};
+
+import stage.core_arr.{max_int, sort_strs};
+
+import stage.core_const.{const_val_eq};
+
+import stage.core_topo.{push_child_regions};
+
+import stage.mix.equiv_sig.{
+  EquivConfig,
+  EquivalenceMismatch,
+  check_signatures_impl,
+  equiv_config_default_val,
+  project_func_level_seeds_impl,
+};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{ConstVal, IdSpan};
+
+/// Default `EquivConfig` constructor.
+equiv_config_default() -> EquivConfig = equiv_config_default_val();
+
+/// Projects function-level security seeds from [before] onto [after].
+project_func_level_seeds(
+  before: ZirModule,
+  before_seeds: BtaSeeds,
+  after: ZirModule,
+  interner: StringInterner,
+) -> BtaSeeds = project_func_level_seeds_impl(before, before_seeds, after, interner);
+
+/// Verifies exact arity, type, domain, purity, and security-seed compatibility between `bf` and `af`.
+check_signatures(
+  name: Utf8String,
+  before: ZirModule,
+  before_seeds: BtaSeeds,
+  bf: FuncId,
+  after: ZirModule,
+  after_seeds: BtaSeeds,
+  af: FuncId,
+) -> #ok | #err(EquivalenceMismatch) = check_signatures_impl(
+  name,
+  before,
+  before_seeds,
+  bf,
+  after,
+  after_seeds,
+  af,
+);
+
+/// Matches functions between [before] and [after] modules deterministically in sorted name order.
+match_module_funcs_with_policy(
+  before: ZirModule,
+  after: ZirModule,
+  scope_func: Utf8String | #none,
+  allow_mix_clones: bool,
+  interner: StringInterner,
+) -> #ok([(Utf8String, FuncId, FuncId)]) | #err(EquivalenceMismatch) {
+  match index_unique_funcs("before", before, interner) {
+    #err(e) -> #err(e),
+    #ok(b_map) -> match index_unique_funcs("after", after, interner) {
+      #err(e) -> #err(e),
+      #ok(a_map) -> match scope_func {
+        #none -> match_all_module_funcs(b_map, a_map, after, allow_mix_clones),
+        target -> match b_map.get(target) {
+          #notFound -> #err(#missingFunction(target, "before")),
+          bf -> match a_map.get(target) {
+            #notFound -> #err(#missingFunction(target, "after")),
+            af -> #ok([(target, bf, af)]),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Checks full module function bijection (allowing unexported synthesized `__mix_*` clones when requested).
+local match_all_module_funcs(
+  b_map: Map(Utf8String, FuncId),
+  a_map: Map(Utf8String, FuncId),
+  after: ZirModule,
+  allow_mix_clones: bool,
+) -> #ok([(Utf8String, FuncId, FuncId)]) | #err(EquivalenceMismatch) {
+  def_f = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  akeys = a_map.keys();
+  extra_raw = loop i {
+    initial .out: [Utf8String] = [];
+    while i < akeys.len;
+    k = akeys[i] else #outOfBounds -> "";
+    if !b_map.contains(k) {
+      af = a_map.get(k) else #notFound -> -1;
+      unexp = af >= 0 && af < after.funcs.len && !(after.funcs[af] else #outOfBounds -> def_f).exported;
+      if !(allow_mix_clones && unexp && is_synthesized_mix_clone(k, b_map)) {
+        out' = out.push(k);
+      };
+    };
+  }.out;
+  extra_sorted = sort_strs(extra_raw);
+  if extra_sorted.len > 0 { #err(#missingFunction(extra_sorted[0] else #outOfBounds -> "", "before")) } else {
+    names = sort_strs(b_map.keys());
+    res = loop i {
+      initial .pairs: [(Utf8String, FuncId, FuncId)] = [];
+      initial .err: EquivalenceMismatch | #none = #none;
+      while i < names.len && match err { #none -> true, _ -> false };
+      nm = names[i] else #outOfBounds -> "";
+      bf = b_map.get(nm) else #notFound -> 0;
+      match a_map.get(nm) {
+        #notFound -> {
+          err' = #missingFunction(nm, "after");
+        },
+        af -> {
+          pairs' = pairs.push((nm, bf, af));
+        },
+      };
+    };
+    match res.err { #none -> #ok(res.pairs), e -> #err(e) }
+  }
+}
+
+/// Returns `true` when [name] is `"<base>__mix_fallback"` or `"<base>__mix_<digits>"` for a base in [orig].
+local is_synthesized_mix_clone(name: Utf8String, orig: Map(Utf8String, FuncId)) -> bool {
+  marker = "__mix_";
+  n = name.byte_len;
+  mlen = marker.byte_len;
+  if n <= mlen { false } else {
+    split_pos = loop i {
+      initial .found = -1;
+      while i + mlen <= n && found < 0;
+      pos = n - mlen - i;
+      ok = loop j {
+        initial .eq = true;
+        while j < mlen && eq;
+        b1 = name.byte_at(pos + j) else #outOfBounds -> 0;
+        b2 = marker.byte_at(j) else #outOfBounds -> 0;
+        if b1 != b2 {
+          eq' = false;
+        };
+      }.eq;
+      if ok {
+        found' = pos;
+      };
+    }.found;
+    if split_pos < 0 { false } else {
+      base_b = loop i {
+        initial .bs = Bytes();
+        while i < split_pos;
+        bs' = bs ++ Bytes(name.byte_at(i) else #outOfBounds -> 0);
+      }.bs;
+      base = str_from_bytes(base_b) else #badEncoding -> "";
+      suf_start = split_pos + mlen;
+      suf_b = loop i {
+        initial .bs = Bytes();
+        while i < n - suf_start;
+        bs' = bs ++ Bytes(name.byte_at(suf_start + i) else #outOfBounds -> 0);
+      }.bs;
+      suf = str_from_bytes(suf_b) else #badEncoding -> "";
+      all_digits = suf.byte_len > 0
+        && loop i {
+          initial .d = true;
+          while i < suf.byte_len && d;
+          b = suf.byte_at(i) else #outOfBounds -> 0;
+          if b < 48 || b > 57 {
+            d' = false;
+          };
+        }.d;
+      orig.contains(base) && (suf == "fallback" || all_digits)
+    }
+  }
+}
+
+/// Indexes functions in [m] by unique name, rejecting duplicate function names.
+local index_unique_funcs(side: Utf8String, m: ZirModule, interner: StringInterner) -> #ok(
+  Map(Utf8String, FuncId),
+)
+  | #err(EquivalenceMismatch) {
+  def_f = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  res = loop fid {
+    initial .mp: Map(Utf8String, FuncId) = Map();
+    initial .err: EquivalenceMismatch | #none = #none;
+    while fid < m.funcs.len && match err { #none -> true, _ -> false };
+    f = m.funcs[fid] else #outOfBounds -> def_f;
+    nm = match interner_resolve(interner, f.name) { #none -> "f" ++ int_dec_str(fid), s -> s };
+    if mp.contains(nm) {
+      err' = #compilationFailed(side, "duplicate function name `" ++ nm ++ "`");
+    } else {
+      mp' = mp.set(nm, fid);
+    };
+  };
+  match res.err { #none -> #ok(res.mp), e -> #err(e) }
+}
+
+/// Returns `true` when [fid] contains no `PortCall` anywhere in its nested region tree.
+is_pure_func_tree(m: ZirModule, fid: FuncId) -> bool {
+  if fid < 0 || fid >= m.funcs.len { false } else {
+    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    def_n = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    body = (m.funcs[fid] else #outOfBounds -> def_f).body;
+    loop {
+      initial rstack: [RegionId] = [body];
+      initial .pure = true;
+      while rstack.len > 0 && pure;
+      rid = rstack[rstack.len - 1] else #outOfBounds -> -1;
+      rest = rstack.slice(0, rstack.len - 1);
+      if rid < 0 || rid >= m.regions.len {
+        rstack' = rest;
+      } else {
+        reg = m.regions[rid] else #outOfBounds -> def_reg;
+        step = loop i {
+          initial .s = rest;
+          initial .ok = true;
+          while i < reg.nodes.len && ok;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          if nid >= 0 && nid < m.nodes.len {
+            nd = m.nodes[nid] else #outOfBounds -> def_n;
+            match nd.kind {
+              #portCall(_, _) -> {
+                ok' = false;
+              },
+              _ -> {
+                s' = push_child_regions(m, nd.kind, s);
+              },
+            };
+          };
+        };
+        if !step.ok {
+          pure' = false;
+        } else {
+          rstack' = step.s;
+        };
+      };
+    }.pure
+  }
+}
+
+/// Enumerates the exact Cartesian product of parameter finite domains up to `config.max_exhaustive_domain`.
+enumerate_exact_finite_domain(
+  m: ZirModule,
+  fid: FuncId,
+  interner: StringInterner,
+  config: EquivConfig,
+) -> [[ConstVal]] | #none {
+  if fid < 0 || fid >= m.funcs.len { #none } else {
+    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    body = (m.funcs[fid] else #outOfBounds -> def_f).body;
+    if body < 0 || body >= m.regions.len { #none } else {
+      params = (m.regions[body] else #outOfBounds -> def_reg).params;
+      if params.len == 0 {
+        empty_row: [ConstVal] = [];
+        [empty_row]
+      } else {
+        res = loop i {
+          initial .axes: [[ConstVal]] = [];
+          initial .total = 1;
+          initial .ok = true;
+          while i < params.len && ok;
+          pvid = params[i] else #outOfBounds -> -1;
+          match zir_edge_fact(m, pvid) {
+            #none -> {
+              ok' = false;
+            },
+            #some(ef) -> match extract_finite_domain(ef, interner, config.max_exhaustive_domain) {
+              #err(_) -> {
+                ok' = false;
+              },
+              #ok(dom) -> {
+                t2 = total * dom.len;
+                if t2 > config.max_exhaustive_domain {
+                  ok' = false;
+                } else {
+                  total' = t2;
+                  axes' = axes.push(dom);
+                };
+              },
+            },
+          };
+        };
+        if res.ok then cartesian_product(res.axes) else #none
+      }
+    }
+  }
+}
+
+/// Builds deterministic probe tuples for concrete counterexample discovery over unbounded domains.
+build_probe_inputs(m: ZirModule, fid: FuncId, config: EquivConfig) -> [[ConstVal]] {
+  if fid < 0 || fid >= m.funcs.len { [] } else {
+    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    body = (m.funcs[fid] else #outOfBounds -> def_f).body;
+    if body < 0 || body >= m.regions.len { [] } else {
+      params = (m.regions[body] else #outOfBounds -> def_reg).params;
+      if params.len == 0 {
+        empty_row: [ConstVal] = [];
+        [empty_row]
+      } else {
+        int_probes = loop i {
+          initial .out: [ConstVal] = [];
+          while i < config.probe_ints.len && i < 4;
+          out' = out.push(#int(config.probe_ints[i] else #outOfBounds -> 0));
+        }.out;
+        res = loop i {
+          initial .axes: [[ConstVal]] = [];
+          initial .ok = true;
+          while i < params.len && ok;
+          ty_opt: ZirType = match zir_edge_fact(m, params[i] else #outOfBounds -> -1) {
+            #none -> #unknown,
+            #some(f) -> f.ty,
+          };
+          match ty_opt {
+            #bool -> {
+              axes' = axes.push([#bool(false), #bool(true)]);
+            },
+            #unit -> {
+              axes' = axes.push([#unit]);
+            },
+            #atomSym(s) -> {
+              axes' = axes.push([#atom(s)]);
+            },
+            #int -> {
+              axes' = axes.push(int_probes);
+            },
+            #unknown -> {
+              axes' = axes.push(int_probes);
+            },
+            _ -> {
+              ok' = false;
+            },
+          };
+        };
+        if !res.ok { [] } else {
+          prod = cartesian_product(res.axes);
+          cap = max_int(config.max_exhaustive_domain, 1);
+          if prod.len > cap then prod.slice(0, cap) else prod
+        }
+      }
+    }
+  }
+}
+
+/// Computes Cartesian product of [axes] iteratively.
+local cartesian_product(axes: [[ConstVal]]) -> [[ConstVal]] {
+  empty_row: [ConstVal] = [];
+  empty_ax: [ConstVal] = [];
+  loop ai {
+    initial .acc: [[ConstVal]] = [empty_row];
+    while ai < axes.len;
+    axis = axes[ai] else #outOfBounds -> empty_ax;
+    acc' = loop pi {
+      initial .next: [[ConstVal]] = [];
+      while pi < acc.len;
+      pref = acc[pi] else #outOfBounds -> empty_row;
+      next' = loop xi {
+        initial .n2 = next;
+        while xi < axis.len;
+        n2' = n2.push(pref.push(axis[xi] else #outOfBounds -> #unit));
+      }.n2;
+    }.next;
+  }.acc
+}
+
+/// Formats a `ConstVal` into a concise deterministic diagnostic string.
+format_const_witness(val: ConstVal, interner: StringInterner) -> Utf8String {
+  match val {
+    #unit -> "()",
+    #bool(b) -> if b then "true" else "false",
+    #int(n) -> int_dec_str(n),
+    #rat(r) -> int_dec_str(int_to_zed(rat_num(r))) ++ "/" ++ int_dec_str(int_to_zed(rat_den(r))),
+    #f64(f) -> {
+      _ = canon_f64_get(f);
+      canon_f64_to_string(f)
+    },
+    #f32(f) -> canon_f32_to_string(f),
+    #str(s) -> "\"" ++ s ++ "\"",
+    #bytes(bs) -> "Bytes(len=" ++ int_dec_str(bs.len) ++ ")",
+    #atom(sym) -> "#" ++ match interner_resolve(interner, sym) { #none -> "atom", s -> s },
+  }
+}
+
+/// Returns the first diverging `(before_val, after_val)` pair across two result vectors.
+first_diverging_val(b: [ConstVal], a: [ConstVal]) -> (ConstVal, ConstVal) {
+  n = max_int(b.len, a.len);
+  res = loop i {
+    initial .found = false;
+    initial .bv: ConstVal = #unit;
+    initial .av: ConstVal = #unit;
+    while i < n && !found;
+    x = if i < b.len then (b[i] else #outOfBounds -> #unit) else #unit;
+    y = if i < a.len then (a[i] else #outOfBounds -> #unit) else #unit;
+    if !const_val_eq(x, y) {
+      found' = true;
+      bv' = x;
+      av' = y;
+    };
+  };
+  (res.bv, res.av)
+}

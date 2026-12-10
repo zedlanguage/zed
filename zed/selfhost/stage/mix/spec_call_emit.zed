@@ -1,0 +1,168 @@
+//! Post-specialization clone finalization, Level-2 deduplication, and projected/plain `#apply` emission
+//! helpers for `mix.spec_call` (`zed/selfhost/stage/mix/spec_call_emit.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/spec_call.rs (clone completion and call emission split for `<= 500` LOC
+//! compliance).
+
+import ds.id.{ints_eq};
+
+import span.types.{Span};
+
+import stage.bta.types.{bta_summary_func_summary};
+
+import stage.core_arr.{max_int, sat_mul_u64};
+
+import stage.memo.{CacheInsertRequest, mix_cache_insert, mix_l1_key_hex};
+
+import stage.mix.env.{
+  eng_bind_node_outs,
+  eng_latch_zir,
+  eng_materialize_val,
+  eng_materialize_vals,
+  eng_record_const_val,
+  eng_rewind_to,
+};
+
+import stage.mix.local_hash.{extract_pure_const_body, hash_specialized_body};
+
+import stage.mix.structured_par.{spec_signatures_compatible};
+
+import stage.mix.types.{
+  LocalL2Entry,
+  LocalSpecEntry,
+  MixEngine,
+  SpecFuncFinish,
+  mix_budget_charge_mem,
+  node_arena_bytes,
+};
+
+import zir.builder_emit.{builder_emit_apply};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{Region};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget};
+
+/// Finalizes a specialized callee clone, performs Level-2 canonical dedup, caches, and emits call/const.
+eng_finish_spec_func_impl(eng0: MixEngine, fin: SpecFuncFinish) -> MixEngine {
+  act_popped = if eng0.active_specs.len > 0 { eng0.active_specs.slice(0, eng0.active_specs.len - 1) } else {
+    []
+  };
+  e1 = eng_rewind_to(eng0 with { active_specs = act_popped }, fin.scope_mark);
+  is_pure = match bta_summary_func_summary(e1.bta, fin.callee_old_fid) {
+    #none -> false,
+    s -> s.is_pure_static_callable,
+  };
+  folded_const = if is_pure then extract_pure_const_body(e1.builder.module, fin.emitted_body) else #none;
+  canon_hash = hash_specialized_body(
+    e1.builder.module,
+    fin.emitted_fid,
+    fin.emitted_body,
+    e1.bta.digest,
+    fin.surviving_params,
+    e1.interner,
+  );
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  body_nodes = if fin.emitted_body >= 0 && fin.emitted_body < e1.builder.module.regions.len {
+    max_int((e1.builder.module.regions[fin.emitted_body] else #outOfBounds -> def_reg).nodes.len, 1)
+  } else { 1 };
+  est_bytes = sat_mul_u64(body_nodes, node_arena_bytes());
+  chex = canon_hash.digest.to_hex;
+  canonical_target = match e1.local_l2.get(chex) {
+    #notFound -> fin.emitted_fid,
+    prev -> if ints_eq(prev.surviving_params, fin.surviving_params)
+      && spec_signatures_compatible(e1.builder.module, prev.emitted_fid, fin.emitted_body) {
+      prev.emitted_fid
+    } else { fin.emitted_fid },
+  };
+  l2_next = if e1.local_l2.contains(chex) { e1.local_l2 } else {
+    e1.local_l2.set(chex, LocalL2Entry(emitted_fid: canonical_target, surviving_params: fin.surviving_params))
+  };
+  req = CacheInsertRequest(
+    key: fin.l1_key,
+    canonical_hash: canon_hash,
+    specialized_func: canonical_target,
+    surviving_params: fin.surviving_params,
+    folded_const:,
+    estimated_bytes: est_bytes,
+  );
+  c_next = match mix_cache_insert(e1.cache, req) { #err(_) -> e1.cache, #ok((c2, _)) -> c2 };
+  l1_entry = LocalSpecEntry(
+    emitted_fid: canonical_target,
+    surviving_params: fin.surviving_params,
+    folded_const:,
+  );
+  e2 = e1 with {
+    local_l2 = l2_next,
+    cache = c_next,
+    local_specs = e1.local_specs.set(mix_l1_key_hex(fin.l1_key), l1_entry),
+  };
+  match folded_const {
+    #none -> emit_projected_call(
+      e2,
+      fin.caller_region,
+      canonical_target,
+      fin.surviving_params,
+      fin.old_ins,
+      fin.old_outs,
+      fin.out_facts,
+      fin.span,
+    ),
+    cval -> if fin.old_outs.len > 0 {
+      e3 = e2 with { stats = e2.stats with { folded_values = e2.stats.folded_values + 1 } };
+      eng_record_const_val(e3, fin.old_outs[0] else #outOfBounds -> -1, cval)
+    } else { e2 },
+  }
+}
+
+/// Emits a direct `#apply` passing only [surviving_params] slots.
+emit_projected_call(
+  eng0: MixEngine,
+  dst_region: RegionId,
+  target_fid: FuncId,
+  surviving_params: [int],
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> MixEngine {
+  proj = loop i {
+    initial .e = eng0;
+    initial .args: [ValueId] = [];
+    while i < surviving_params.len;
+    idx = surviving_params[i] else #outOfBounds -> -1;
+    if idx >= 0 && idx < old_ins.len {
+      (e2, nv) = eng_materialize_val(e, old_ins[idx] else #outOfBounds -> -1, dst_region, span);
+      e' = e2;
+      args' = args.push(nv);
+    };
+  };
+  (bdg1, _) = mix_budget_charge_mem(proj.e.budget, node_arena_bytes());
+  e1 = proj.e with { budget = bdg1 };
+  match builder_emit_apply(e1.builder, dst_region, #direct(target_fid), proj.args, out_facts, span) {
+    #err(ze) -> eng_latch_zir(e1, ze),
+    (b2, _, outs) -> eng_bind_node_outs(e1 with { builder = b2 }, old_outs, outs),
+  }
+}
+
+/// Emits an unprojected `#apply` node into [dst_region].
+emit_plain_apply(
+  eng0: MixEngine,
+  dst_region: RegionId,
+  target: ApplyTarget,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> MixEngine {
+  (e1, new_ins) = eng_materialize_vals(eng0, old_ins, dst_region, span);
+  (bdg1, _) = mix_budget_charge_mem(e1.budget, node_arena_bytes());
+  e2 = e1 with { budget = bdg1 };
+  match builder_emit_apply(e2.builder, dst_region, target, new_ins, out_facts, span) {
+    #err(ze) -> eng_latch_zir(e2, ze),
+    (b2, _, outs) -> eng_bind_node_outs(e2 with { builder = b2 }, old_outs, outs),
+  }
+}

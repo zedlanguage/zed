@@ -1,0 +1,382 @@
+//! Root specification validation, initial stratum/taint/impurity seeding, and value-consumer adjacency
+//! construction for `reactive.lattice` (`zed/selfhost/stage/reactive/seed.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive/seed.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{set_bool};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.core_arr.{fill_int_buckets, get_bool_or, get_int_or, max_int, push_int_bucket};
+
+import stage.reactive.effects.{
+  collect_child_regions,
+  compute_func_impurity,
+  node_has_impure_output,
+  node_touches_state,
+};
+
+import stage.reactive.model.{ChangeStratum, ReactivePlanError, WaveRootSpec, stratum_eq, stratum_join};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{IdSpan};
+
+/// Mutable SSA value lattice and taint arrays updated during monotone propagation.
+struct ValueState { strata: [ChangeStratum], secret: [bool], untrusted: [bool] }
+
+/// Perceus `RC=1` replacement on `[ChangeStratum]`.
+set_stratum(xs: [ChangeStratum], idx: int, val: ChangeStratum) -> [ChangeStratum] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Safe read on `[ChangeStratum]` with `#staticStratum` fallback.
+get_stratum(xs: [ChangeStratum], idx: int) -> ChangeStratum = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> #staticStratum
+} else { #staticStratum };
+
+/// Joins [s]/[sec]/[unt] into [vs] for SSA value [vid], appending [vid] to [changed] when updated.
+value_state_bump(
+  vs: ValueState,
+  vid: ValueId,
+  s: ChangeStratum,
+  sec: bool,
+  unt: bool,
+  changed: [ValueId],
+) -> (ValueState, [ValueId]) {
+  if vid < 0 || vid >= vs.strata.len { (vs, changed) } else {
+    cur_s = get_stratum(vs.strata, vid);
+    cur_sec = get_bool_or(vs.secret, vid, false);
+    cur_unt = get_bool_or(vs.untrusted, vid, false);
+    ns: ChangeStratum = if sec then #hotTransient else stratum_join(cur_s, s);
+    nsec = cur_sec || sec;
+    nunt = cur_unt || unt;
+    if !stratum_eq(ns, cur_s) || nsec != cur_sec || nunt != cur_unt {
+      vs2 = ValueState(
+        strata: set_stratum(vs.strata, vid, ns),
+        secret: set_bool(vs.secret, vid, nsec),
+        untrusted: set_bool(vs.untrusted, vid, nunt),
+      );
+      (vs2, changed.push(vid))
+    } else { (vs, changed) }
+  }
+}
+
+/// Validates every element of [ids] is in `0..<bound`, returning `#err(#invalidRootId(...))` if not.
+local check_ids_in_bounds(ids: [int], kind: Utf8String, bound: int) -> #ok | #err(ReactivePlanError) {
+  loop i {
+    initial .res: #ok | #err(ReactivePlanError) = #ok;
+    while i < ids.len && match res { #ok -> true, #err(_) -> false };
+    id = ids[i] else #outOfBounds -> -1;
+    if id < 0 || id >= bound {
+      res' = #err(#invalidRootId(kind, id, bound));
+    };
+  }.res
+}
+
+/// Validates every value and node ID referenced in [spec] against [m] bounds.
+validate_root_spec(m: ZirModule, spec: WaveRootSpec) -> #ok | #err(ReactivePlanError) {
+  v_len = m.values.len;
+  n_len = m.nodes.len;
+  v_checks = [
+    check_ids_in_bounds(spec.init_once_values.keys(), "value", v_len),
+    check_ids_in_bounds(spec.wave_values.keys(), "value", v_len),
+    check_ids_in_bounds(spec.secret_values.keys(), "value", v_len),
+    check_ids_in_bounds(spec.untrusted_values.keys(), "value", v_len),
+  ];
+  v_err = loop i {
+    initial .err: #ok | #err(ReactivePlanError) = #ok;
+    while i < v_checks.len && match err { #ok -> true, #err(_) -> false };
+    err' = v_checks[i] else #outOfBounds -> #ok;
+  }.err;
+  match v_err {
+    #err(e) -> #err(e),
+    #ok -> {
+      lkeys = spec.loop_induction_values.keys();
+      l_err = loop i {
+        initial .err: #ok | #err(ReactivePlanError) = #ok;
+        while i < lkeys.len && match err { #ok -> true, #err(_) -> false };
+        v = lkeys[i] else #outOfBounds -> -1;
+        if v < 0 || v >= v_len {
+          err' = #err(#invalidRootId("value", v, v_len));
+        } else {
+          d = spec.loop_induction_values.get(v) else #notFound -> 0;
+          if d <= 0 {
+            err' = #err(#invalidLoopDepth(v));
+          };
+        };
+      }.err;
+      match l_err {
+        #err(e) -> #err(e),
+        #ok -> {
+          n_checks = [
+            check_ids_in_bounds(spec.secret_nodes.keys(), "node", n_len),
+            check_ids_in_bounds(spec.untrusted_nodes.keys(), "node", n_len),
+            check_ids_in_bounds(spec.impure_nodes.keys(), "node", n_len),
+            check_ids_in_bounds(spec.discharged_fallible_nodes.keys(), "node", n_len),
+            check_ids_in_bounds(spec.narrow_waist_nodes.keys(), "node", n_len),
+            check_ids_in_bounds(spec.loop_min_trips.keys(), "node", n_len),
+            check_ids_in_bounds(spec.finite_domain_cards.keys(), "node", n_len),
+            check_ids_in_bounds(spec.explicit_node_costs.keys(), "node", n_len),
+          ];
+          loop i {
+            initial .err: #ok | #err(ReactivePlanError) = #ok;
+            while i < n_checks.len && match err { #ok -> true, #err(_) -> false };
+            err' = n_checks[i] else #outOfBounds -> #ok;
+          }.err
+        },
+      }
+    },
+  }
+}
+
+/// Seeded value and node arrays returned by [seed_initial_facts].
+struct SeededFacts {
+  vals: ValueState,
+  node_strata: [ChangeStratum],
+  node_secret: [bool],
+  node_untrusted: [bool],
+  node_impure: [bool],
+}
+
+/// Seeds initial strata, `@cryptosafe`/`#secret`, `#untrusted`, and impurity facts.
+seed_initial_facts(
+  m: ZirModule,
+  spec: WaveRootSpec,
+  region_loop_depth: [int],
+  region_in_crypto: [bool],
+  vals0: ValueState,
+  node_strata0: [ChangeStratum],
+  node_secret0: [bool],
+  node_untrusted0: [bool],
+  node_impure0: [bool],
+) -> SeededFacts {
+  vals1 = seed_param_and_value_facts(m, spec, vals0);
+  seed_node_facts(
+    m,
+    spec,
+    region_loop_depth,
+    region_in_crypto,
+    vals1,
+    node_strata0,
+    node_secret0,
+    node_untrusted0,
+    node_impure0,
+  )
+}
+
+/// Collects body `RegionId`s of every function directly invoked by `#apply(#direct(_))` in [m].
+local collect_called_func_bodies(m: ZirModule) -> Set(int) {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  called_funcs = loop nid {
+    initial .s: Set(int) = Set();
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_n;
+    s' = match nd.kind { #apply(#direct(fid)) -> s.insert(fid), _ -> s };
+  }.s;
+  loop fid {
+    initial .s: Set(int) = Set();
+    while fid < m.funcs.len;
+    if called_funcs.contains(fid) {
+      f = m.funcs[fid] else #outOfBounds -> def_f;
+      s' = s.insert(f.body);
+    };
+  }.s
+}
+
+/// Seeds function/lambda parameter floors and explicit `WaveRootSpec` value roots.
+local seed_param_and_value_facts(m: ZirModule, spec: WaveRootSpec, vals0: ValueState) -> ValueState {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  called_bodies = collect_called_func_bodies(m);
+  wave_s: ChangeStratum = #waveReactive(spec.wave_depth);
+  s1 = loop rid {
+    initial .st = vals0.strata;
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    if reg.kind == #function || reg.kind == #lambda {
+      is_called = reg.kind == #lambda || called_bodies.contains(rid);
+      st' = loop j {
+        initial .st2 = st;
+        while j < reg.params.len;
+        p = reg.params[j] else #outOfBounds -> -1;
+        seed_s: ChangeStratum = if is_called && !spec.init_once_values.contains(p) { wave_s } else {
+          #initOnce
+        };
+        st2' = set_stratum(st2, p, stratum_join(get_stratum(st2, p), seed_s));
+      }.st2;
+    };
+  }.st;
+  io_list = spec.init_once_values.keys();
+  s2 = loop i {
+    initial .st = s1;
+    while i < io_list.len;
+    v = io_list[i] else #outOfBounds -> -1;
+    st' = set_stratum(st, v, stratum_join(get_stratum(st, v), #initOnce));
+  }.st;
+  lk = spec.loop_induction_values.keys();
+  s3 = loop i {
+    initial .st = s2;
+    while i < lk.len;
+    v = lk[i] else #outOfBounds -> -1;
+    d = spec.loop_induction_values.get(v) else #notFound -> 1;
+    st' = set_stratum(st, v, stratum_join(get_stratum(st, v), #loopInvariant(d)));
+  }.st;
+  wv_list = spec.wave_values.keys();
+  s4 = loop i {
+    initial .st = s3;
+    while i < wv_list.len;
+    v = wv_list[i] else #outOfBounds -> -1;
+    st' = set_stratum(st, v, stratum_join(get_stratum(st, v), wave_s));
+  }.st;
+  sec_list = spec.secret_values.keys();
+  sec_st = loop i {
+    initial .st = s4;
+    initial .sc = vals0.secret;
+    while i < sec_list.len;
+    v = sec_list[i] else #outOfBounds -> -1;
+    sc' = set_bool(sc, v, true);
+    st' = set_stratum(st, v, #hotTransient);
+  };
+  unt_list = spec.untrusted_values.keys();
+  unt2 = loop i {
+    initial .u = vals0.untrusted;
+    while i < unt_list.len;
+    v = unt_list[i] else #outOfBounds -> -1;
+    u' = set_bool(u, v, true);
+  }.u;
+  ValueState(strata: sec_st.st, secret: sec_st.sc, untrusted: unt2)
+}
+
+/// Seeds node-level impurity, secret, untrusted, and `Theta` loop-induction facts.
+local seed_node_facts(
+  m: ZirModule,
+  spec: WaveRootSpec,
+  region_loop_depth: [int],
+  region_in_crypto: [bool],
+  vals0: ValueState,
+  node_strata0: [ChangeStratum],
+  node_secret0: [bool],
+  node_untrusted0: [bool],
+  node_impure0: [bool],
+) -> SeededFacts {
+  func_impure = compute_func_impurity(m);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_reg: Region = Region(kind: #thetaBody, params: [], nodes: [], results: []);
+  res = loop nid {
+    initial .v_st = vals0.strata;
+    initial .ns = node_strata0;
+    initial .nsec = node_secret0;
+    initial .nunt = node_untrusted0;
+    initial .nimp = node_impure0;
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_n;
+    is_port = match nd.kind { #portCall(_, _) -> true, _ -> false };
+    imp_app = match nd.kind {
+      #apply(#indirect) -> true,
+      #apply(#direct(fid)) -> get_bool_or(func_impure, fid, true),
+      _ -> false,
+    };
+    is_imp = is_port
+      || imp_app
+      || node_has_impure_output(m, nid)
+      || node_touches_state(m, nid)
+      || spec.impure_nodes.contains(nid);
+    is_sec = spec.secret_nodes.contains(nid) || get_bool_or(region_in_crypto, nd.region, false);
+    if is_imp {
+      nimp' = set_bool(nimp, nid, true);
+    };
+    if is_sec {
+      nsec' = set_bool(nsec, nid, true);
+    };
+    if is_imp || is_sec {
+      ns' = set_stratum(ns, nid, #hotTransient);
+    };
+    if spec.untrusted_nodes.contains(nid) {
+      nunt' = set_bool(nunt, nid, true);
+    };
+    v_st' = match nd.kind {
+      #theta(body) -> if body >= 0 && body < m.regions.len {
+        breg = m.regions[body] else #outOfBounds -> def_reg;
+        depth = max_int(get_int_or(region_loop_depth, body, 1), 1);
+        loop slot {
+          initial .vs2 = v_st;
+          while slot < breg.params.len;
+          pvid = breg.params[slot] else #outOfBounds -> -1;
+          next_opt = if slot + 1 < breg.results.len { breg.results[slot + 1] else #outOfBounds -> -1 } else {
+            -1
+          };
+          if next_opt != pvid {
+            vs2' = set_stratum(vs2, pvid, stratum_join(get_stratum(vs2, pvid), #loopInvariant(depth)));
+          };
+        }.vs2
+      } else { v_st },
+      _ -> v_st,
+    };
+  };
+  SeededFacts(
+    vals: vals0 with { strata = res.v_st },
+    node_strata: res.ns,
+    node_secret: res.nsec,
+    node_untrusted: res.nunt,
+    node_impure: res.nimp,
+  )
+}
+
+/// Builds reverse adjacency from every `ValueId` to the RVSDG nodes reading it.
+build_value_consumers(m: ZirModule) -> [[NodeId]] {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  loop nid {
+    initial .cons = fill_int_buckets(m.values.len);
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_n;
+    ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+    c1 = loop j {
+      initial .acc = cons;
+      while j < ins.len;
+      acc' = push_int_bucket(acc, ins[j] else #outOfBounds -> -1, nid);
+    }.acc;
+    c2 = match nd.kind {
+      #loadParam(index) -> if nd.region >= 0 && nd.region < m.regions.len {
+        reg = m.regions[nd.region] else #outOfBounds -> def_reg;
+        if index >= 0 && index < reg.params.len {
+          push_int_bucket(c1, reg.params[index] else #outOfBounds -> -1, nid)
+        } else { c1 }
+      } else { c1 },
+      _ -> c1,
+    };
+    kids = collect_child_regions(m, nd.kind);
+    cons' = loop k {
+      initial .acc = c2;
+      while k < kids.len;
+      crid = kids[k] else #outOfBounds -> -1;
+      if crid >= 0 && crid < m.regions.len {
+        creg = m.regions[crid] else #outOfBounds -> def_reg;
+        acc' = loop r {
+          initial .a2 = acc;
+          while r < creg.results.len;
+          a2' = push_int_bucket(a2, creg.results[r] else #outOfBounds -> -1, nid);
+        }.a2;
+      };
+    }.acc;
+  }.cons
+}

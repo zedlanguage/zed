@@ -1,0 +1,65 @@
+//! Pure-Zed unit test module exercising `reactive.effects` edge paths (orphan and already-visited regions)
+//! (`zed/selfhost/stage/reactive/tests_effects.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive/tests_effects.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import stage.reactive.effects.{compute_func_impurity};
+
+import zir.builder.{
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_gamma};
+
+import zir.facts.{edge_fact_typed};
+
+/// Verifies `compute_func_impurity` skips orphan and already-visited regions cleanly, returning `true`.
+test_compute_func_impurity_orphan_and_revisited() -> bool {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  (it1, f0_sym) = interner_intern(interner_new(), "f0");
+  _ = it1;
+  b0 = builder_new();
+  match builder_begin_function(b0, f0_sym, [], true, sp) {
+    #err(_) -> false,
+    (b1, _, r0, _) -> match builder_create_region(b1, #gammaBranch, []) {
+      #err(_) -> false,
+      (b2, g_shared, _) -> match builder_emit_const(b2, g_shared, #int(1), fi, sp) {
+        #err(_) -> false,
+        (b3, _, c1) -> match builder_set_region_results(b3, g_shared, [c1]) {
+          #err(_) -> false,
+          b4 -> match builder_emit_const(b4, r0, #bool(true), edge_fact_typed(#bool), sp) {
+            #err(_) -> false,
+            (b5, _, cond) -> match builder_emit_gamma(b5, r0, cond, [], [g_shared, g_shared], [fi], sp) {
+              #err(_) -> false,
+              (b6, _, go) -> match builder_set_region_results(b6, r0, [go[0] else #outOfBounds -> 0]) {
+                #err(_) -> false,
+                b7 -> match builder_create_region(b7, #gammaBranch, []) {
+                  #err(_) -> false,
+                  (b8, r_orphan, _) -> match builder_emit_const(b8, r_orphan, #int(9), fi, sp) {
+                    #err(_) -> false,
+                    (b9, _, oc) -> match builder_set_region_results(b9, r_orphan, [oc]) {
+                      #err(_) -> false,
+                      b10 -> {
+                        imp = compute_func_impurity(builder_finish(b10));
+                        imp.len == 1 && !(imp[0] else #outOfBounds -> true)
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}

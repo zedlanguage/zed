@@ -1,0 +1,261 @@
+//! Strictly iterative `O(V + E)` interprocedural impurity propagation over canonical RVSDG `ZirModule` call
+//! graphs (`zed/selfhost/stage/reactive/effects.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive/effects.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.core_arr.{fill_int_buckets, get_bool_or, get_int_or, push_int_bucket};
+
+import stage.reactive.model.{WaveRootSpec};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+/// Returns all directly owned child regions of a structured RVSDG node [kind].
+collect_child_regions(m: ZirModule, kind: NodeKind) -> [RegionId] {
+  match kind {
+    #theta(body) -> [body],
+    #lambda(body, _, _) -> [body],
+    #gamma(brs) -> match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs },
+    #parBool(_, _, brs) -> match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs },
+    #parFork(_, _, _, brs) -> match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs },
+    #dagSchedule(_, chunks, _) -> match zir_region_pool_slice(m, chunks) { #none -> [], #some(xs) -> xs },
+    #elseHandle(body, arms, def_arm) -> {
+      a_out: [RegionId] = match zir_else_arms(m, arms) {
+        #none -> [body],
+        #some(xs) -> loop i {
+          initial .acc: [RegionId] = [body];
+          while i < xs.len;
+          h = (xs[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0)).handler;
+          acc' = acc.push(h);
+        }.acc,
+      };
+      match def_arm { #none -> a_out, #some(d) -> a_out.push(d) }
+    },
+    _ -> [],
+  }
+}
+
+/// Returns `true` iff any input or output edge of [nid] carries a `#state(_)` token.
+node_touches_state(m: ZirModule, nid: NodeId) -> bool {
+  ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+  outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  check_list = (vs: [int]) -> loop i {
+    initial .hit = false;
+    while i < vs.len && !hit;
+    vid = vs[i] else #outOfBounds -> -1;
+    is_st = match zir_edge_fact(m, vid) {
+      #none -> false,
+      #some(f) -> match f.ty { #state(_) -> true, _ -> false },
+    };
+    if is_st {
+      hit' = true;
+    };
+  }.hit;
+  check_list(ins) || check_list(outs)
+}
+
+/// Returns `true` iff any output edge of [nid] carries a non-`#pure` effect fact.
+node_has_impure_output(m: ZirModule, nid: NodeId) -> bool {
+  outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  loop i {
+    initial .hit = false;
+    while i < outs.len && !hit;
+    vid = outs[i] else #outOfBounds -> -1;
+    imp = match zir_edge_fact(m, vid) { #none -> false, #some(f) -> f.purity != #pure };
+    if imp {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Computes transitive function impurity in iterative $O(V + E)$ time via reverse BFS.
+compute_func_impurity(m: ZirModule) -> [bool] {
+  f_len = m.funcs.len;
+  region_owner = map_regions_to_funcs(m);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  scan = loop nid {
+    initial .f_imp = fill_bools(f_len, false);
+    initial .callers = fill_int_buckets(f_len);
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_n;
+    owner = get_int_or(region_owner, nd.region, -1);
+    if owner >= 0 && owner < f_len {
+      direct_imp = match nd.kind { #portCall(_, _) -> true, #apply(#indirect) -> true, _ -> false };
+      if direct_imp || node_has_impure_output(m, nid) || node_touches_state(m, nid) {
+        f_imp' = set_bool(f_imp, owner, true);
+      };
+      callers' = match nd.kind {
+        #apply(#direct(callee)) -> if callee >= 0 && callee < f_len {
+          push_int_bucket(callers, callee, owner)
+        } else { callers },
+        _ -> callers,
+      };
+    };
+  };
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < f_len;
+    if get_bool_or(scan.f_imp, i, false) {
+      q' = q.push(i);
+    };
+  }.q;
+  loop {
+    initial head = 0;
+    initial q = q0;
+    initial .imp = scan.f_imp;
+    while head < q.len;
+    callee = get_int_or(q, head, 0);
+    head' = head + 1;
+    empty_l: [int] = [];
+    cs = scan.callers[callee] else #outOfBounds -> empty_l;
+    step = loop j {
+      initial .q2 = q;
+      initial .imp2 = imp;
+      while j < cs.len;
+      caller = get_int_or(cs, j, -1);
+      if caller >= 0 && caller < f_len && !get_bool_or(imp2, caller, false) {
+        imp2' = set_bool(imp2, caller, true);
+        q2' = q2.push(caller);
+      };
+    };
+    q' = step.q2;
+    imp' = step.imp2;
+  }.imp
+}
+
+/// Maps every region reachable from a function body to its owning `FuncId` (`-1` if orphan).
+local map_regions_to_funcs(m: ZirModule) -> [int] {
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  stk0 = loop fid {
+    initial .s: [(int, int)] = [];
+    while fid < m.funcs.len;
+    f = m.funcs[fid] else #outOfBounds -> def_f;
+    s' = s.push((f.body, fid));
+  }.s;
+  loop {
+    initial stk = stk0;
+    initial .owner = fill_ints(m.regions.len, -1);
+    while stk.len > 0;
+    (rid, fid) = stk[stk.len - 1] else #outOfBounds -> (-1, -1);
+    rest = stk.slice(0, stk.len - 1);
+    if rid < 0 || rid >= owner.len || get_int_or(owner, rid, -1) >= 0 {
+      stk' = rest;
+    } else {
+      owner' = set_int(owner, rid, fid);
+      reg = m.regions[rid] else #outOfBounds -> def_reg;
+      stk' = loop i {
+        initial .s2 = rest;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        if nid >= 0 && nid < m.nodes.len {
+          nd = m.nodes[nid] else #outOfBounds -> def_n;
+          kids = collect_child_regions(m, nd.kind);
+          s2' = loop j {
+            initial .s3 = s2;
+            while j < kids.len;
+            s3' = s3.push((kids[j] else #outOfBounds -> -1, fid));
+          }.s3;
+        };
+      }.s2;
+    };
+  }.owner
+}
+
+/// Returns `true` when [nid] is an explicit or structural narrow-waist early-cutoff boundary.
+is_narrow_waist(m: ZirModule, nid: NodeId, spec: WaveRootSpec) -> bool {
+  if spec.narrow_waist_nodes.contains(nid) { true } else {
+    out_small = match zir_node_outputs(m, nid) {
+      #none -> false,
+      #some(os) -> if os.len == 0 { false } else {
+        match zir_edge_fact(m, os[0] else #outOfBounds -> -1) {
+          #none -> false,
+          #some(f) -> match f.ty {
+            #bool -> true,
+            #int -> true,
+            #atomAny -> true,
+            #atomSym(_) -> true,
+            _ -> false,
+          },
+        }
+      },
+    };
+    if !out_small { false } else {
+      ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+      loop i {
+        initial .big = false;
+        while i < ins.len && !big;
+        is_b = match zir_edge_fact(m, ins[i] else #outOfBounds -> -1) {
+          #none -> false,
+          #some(f) -> match f.ty {
+            #str -> true,
+            #bytes -> true,
+            #array(_) -> true,
+            #map(_, _) -> true,
+            #set(_) -> true,
+            #record(_) -> true,
+            #tuple(_) -> true,
+            _ -> false,
+          },
+        };
+        if is_b {
+          big' = true;
+        };
+      }.big
+    }
+  }
+}
+
+/// Returns `true` when [kind] can produce a failure atom (`#divByZero`/`#outOfBounds`/etc.).
+is_fallible_node(kind: NodeKind) -> bool = match kind {
+  #prim(op) -> match op {
+    #div -> true,
+    #mod -> true,
+    #arrayGet -> true,
+    #arrayPop -> true,
+    #arraySet -> true,
+    #mapGet -> true,
+    #bytesGet -> true,
+    #strFromCodepoint -> true,
+    #strCharAt -> true,
+    #strByteAt -> true,
+    #strFromBytes -> true,
+    #castToInt -> true,
+    #rangeGet -> true,
+    #mapInverse -> true,
+    #writeHoleSlot -> true,
+    _ -> false,
+  },
+  #apply(_) -> true,
+  _ -> false,
+};

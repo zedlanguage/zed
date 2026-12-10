@@ -1,0 +1,460 @@
+//! Leaf byte-matching, ASCII character-class, scalar, whitespace, sentinel, and guarded-position ZIR
+//! primitives for `grammar_mix.lower_scan` (`zed/selfhost/stage/grammar_mix/lower_scan_leaf.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix/lower_scan_leaf.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import span.types.{span_synthetic};
+
+import stage.grammar_mix.types.{
+  ScanEnv,
+  ZirEmitter,
+  bytes_per_zir_node,
+  em_charge,
+  em_create_region,
+  em_emit_const,
+  em_emit_gamma,
+  em_emit_prim,
+  em_emit_theta,
+  em_set_results,
+  scan_env_plain,
+};
+
+import syntax.user_grammar.ir.{CharClass, GrammarMode, ScalarType, scalar_type_binary_bit_width};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Standard `#int` `EdgeFact`.
+gm_int_fact() -> EdgeFact = edge_fact_typed(#int);
+
+/// Standard `#bool` `EdgeFact`.
+gm_bool_fact() -> EdgeFact = edge_fact_typed(#bool);
+
+/// Standard `#bytes` `EdgeFact`.
+gm_bytes_fact() -> EdgeFact = edge_fact_typed(#bytes);
+
+/// Emits integer constant [n] into [rid].
+gm_emit_i(em: ZirEmitter, rid: RegionId, n: int) -> (ZirEmitter, ValueId) = em_emit_const(
+  em,
+  rid,
+  #int(n),
+  gm_int_fact(),
+  span_synthetic(),
+);
+
+/// Safe indexed `ValueId` read with [fallback].
+gm_nth_or(vs: [ValueId], idx: int, fallback: ValueId) -> ValueId = if idx >= 0 && idx < vs.len {
+  vs[idx] else #outOfBounds -> fallback
+} else { fallback };
+
+/// Emits a guarded byte-sequence match against literal [bytes], returning `pos + bytes.len` or `-1`.
+emit_match_bytes(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId, bytes: [int]) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  if bytes.len == 0 { (em0, pos) } else {
+    sp = span_synthetic();
+    (e1, n_v) = gm_emit_i(em0, rid, bytes.len);
+    (e2, end_p) = em_emit_prim(e1, rid, #add, [pos, n_v], gm_int_fact(), sp);
+    (e3, has_room) = em_emit_prim(e2, rid, #le, [end_p, env.len], gm_bool_fact(), sp);
+    ps = [param_spec_new(gm_bytes_fact()), param_spec_new(gm_int_fact()), param_spec_new(gm_int_fact())];
+    (e4, br_no, _) = em_create_region(e3, #gammaBranch, ps);
+    (e5, neg1) = gm_emit_i(e4, br_no, -1);
+    e6 = em_set_results(e5, br_no, [neg1]);
+    (e7, br_yes, bp) = em_create_region(e6, #gammaBranch, ps);
+    b_in = gm_nth_or(bp, 0, env.input);
+    b_pos = gm_nth_or(bp, 1, pos);
+    b_end = gm_nth_or(bp, 2, end_p);
+    chk = loop idx {
+      initial .e = e7;
+      initial .all_ok: ValueId | #none = #none;
+      while idx < bytes.len;
+      (ea, off) = gm_emit_i(e, br_yes, idx);
+      (eb, at) = em_emit_prim(ea, br_yes, #add, [b_pos, off], gm_int_fact(), sp);
+      (ec, got) = em_emit_prim(eb, br_yes, #bytesGet, [b_in, at], gm_int_fact(), sp);
+      (ed, exp) = gm_emit_i(ec, br_yes, bytes[idx] else #outOfBounds -> 0);
+      (ee, eq) = em_emit_prim(ed, br_yes, #eq, [got, exp], gm_bool_fact(), sp);
+      (ef, next_ok) = match all_ok {
+        #none -> (ee, eq),
+        prev -> em_emit_prim(ee, br_yes, #and, [prev, eq], gm_bool_fact(), sp),
+      };
+      e' = em_charge(ef, 2, bytes_per_zir_node() * 2);
+      all_ok' = next_ok;
+    };
+    (e8, neg1_y) = gm_emit_i(chk.e, br_yes, -1);
+    pred_ok = match chk.all_ok { #none -> has_room, v -> v };
+    (e9, res) = emit_select_int(e8, br_yes, pred_ok, neg1_y, b_end);
+    e10 = em_set_results(e9, br_yes, [res]);
+    (e11, g) = em_emit_gamma(
+      e10,
+      rid,
+      has_room,
+      [env.input, pos, end_p],
+      [br_no, br_yes],
+      [gm_int_fact()],
+      sp,
+    );
+    (e11, gm_nth_or(g, 0, pos))
+  }
+}
+
+/// Emits a single-byte character class match for [cc], advancing by `1` or returning `-1`.
+emit_match_char_class(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId, cc: CharClass) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  sp = span_synthetic();
+  (e1, in_bounds) = em_emit_prim(em0, rid, #lt, [pos, env.len], gm_bool_fact(), sp);
+  ps = [param_spec_new(gm_bytes_fact()), param_spec_new(gm_int_fact())];
+  (e2, br_no, _) = em_create_region(e1, #gammaBranch, ps);
+  (e3, neg1) = gm_emit_i(e2, br_no, -1);
+  e4 = em_set_results(e3, br_no, [neg1]);
+  (e5, br_yes, bp) = em_create_region(e4, #gammaBranch, ps);
+  b_in = gm_nth_or(bp, 0, env.input);
+  b_pos = gm_nth_or(bp, 1, pos);
+  (e6, b) = em_emit_prim(e5, br_yes, #bytesGet, [b_in, b_pos], gm_int_fact(), sp);
+  (e7, one) = gm_emit_i(e6, br_yes, 1);
+  (e8, next_p) = em_emit_prim(e7, br_yes, #add, [b_pos, one], gm_int_fact(), sp);
+  (e9, matched) = match cc {
+    #alpha -> emit_is_alpha(e8, br_yes, b),
+    #digit -> emit_in_range(e8, br_yes, b, 48, 57),
+    #alnum -> {
+      (ea, a) = emit_is_alpha(e8, br_yes, b);
+      (eb, d) = emit_in_range(ea, br_yes, b, 48, 57);
+      em_emit_prim(eb, br_yes, #or, [a, d], gm_bool_fact(), sp)
+    },
+    #space -> emit_is_space(e8, br_yes, b),
+    #any -> {
+      (ea, z) = gm_emit_i(e8, br_yes, 0);
+      em_emit_prim(ea, br_yes, #ge, [b, z], gm_bool_fact(), sp)
+    },
+  };
+  (e10, neg1_y) = gm_emit_i(e9, br_yes, -1);
+  (e11, out) = emit_select_int(e10, br_yes, matched, neg1_y, next_p);
+  e12 = em_charge(em_set_results(e11, br_yes, [out]), 3, bytes_per_zir_node() * 3);
+  (e13, g) = em_emit_gamma(e12, rid, in_bounds, [env.input, pos], [br_no, br_yes], [gm_int_fact()], sp);
+  (e13, gm_nth_or(g, 0, pos))
+}
+
+/// Emits a text or binary scalar scanner for [sc].
+emit_match_scalar(
+  em0: ZirEmitter,
+  mode: GrammarMode,
+  rid: RegionId,
+  env: ScanEnv,
+  pos: ValueId,
+  sc: ScalarType,
+) -> (ZirEmitter, ValueId) {
+  if mode == #binary {
+    bits = match scalar_type_binary_bit_width(sc) { #none -> 8, w -> w };
+    emit_advance_fixed_bytes(em0, rid, env, pos, bits div 8)
+  } else {
+    match sc {
+      #bool -> {
+        (e1, t) = emit_match_bytes(em0, rid, env, pos, [116, 114, 117, 101]);
+        emit_choice_step(
+          e1,
+          rid,
+          env,
+          t,
+          pos,
+          (e, br, b_env, saved) -> emit_match_bytes(e, br, b_env, saved, [102, 97, 108, 115, 101]),
+        )
+      },
+      #f64 -> emit_scan_text_float(em0, rid, env, pos),
+      #f32 -> emit_scan_text_float(em0, rid, env, pos),
+      _ -> emit_scan_text_int(em0, rid, env, pos),
+    }
+  }
+}
+
+/// Scans an optional fractional decimal suffix `.digits+` after an integer.
+local emit_scan_text_float(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  (e1, after_int) = emit_scan_text_int(em0, rid, env, pos);
+  emit_guarded_pos(
+    e1,
+    rid,
+    env,
+    after_int,
+    (e, br, b_env, bp) -> {
+      (ea, dot) = emit_match_bytes(e, br, b_env, bp, [46]);
+      (eb, frac) = emit_guarded_pos(
+        ea,
+        br,
+        b_env,
+        dot,
+        (e2, r, en, p) -> emit_scan_digits_one_plus(e2, r, en, p),
+      );
+      (ec, z) = gm_emit_i(eb, br, 0);
+      (ed, ok) = em_emit_prim(ec, br, #ge, [frac, z], gm_bool_fact(), span_synthetic());
+      emit_select_int(ed, br, ok, bp, frac)
+    },
+  )
+}
+
+/// Scans an optional `-` followed by one or more ASCII digits.
+local emit_scan_text_int(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  (e1, minus) = emit_match_bytes(em0, rid, env, pos, [45]);
+  (e2, z) = gm_emit_i(e1, rid, 0);
+  (e3, has_m) = em_emit_prim(e2, rid, #ge, [minus, z], gm_bool_fact(), span_synthetic());
+  (e4, start) = emit_select_int(e3, rid, has_m, pos, minus);
+  emit_scan_digits_one_plus(e4, rid, env, start)
+}
+
+/// Scans one or more ASCII digits (`digit+`).
+local emit_scan_digits_one_plus(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  (e1, first) = emit_match_char_class(em0, rid, env, pos, #digit);
+  emit_guarded_pos(e1, rid, env, first, (e, br, b_env, bp) -> emit_char_class_loop(e, br, b_env, bp, #digit))
+}
+
+/// Skips zero or more ASCII whitespace bytes.
+emit_skip_ws(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+) = emit_char_class_loop(em0, rid, env, pos, #space);
+
+/// Scans zero or more bytes matching character class [cc] in a `Theta` loop.
+local emit_char_class_loop(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId, cc: CharClass) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  sp = span_synthetic();
+  t_ps = [param_spec_new(gm_bytes_fact()), param_spec_new(gm_int_fact()), param_spec_new(gm_int_fact())];
+  (e1, tbody, tp) = em_create_region(em0, #thetaBody, t_ps);
+  ti = gm_nth_or(tp, 0, env.input);
+  tl = gm_nth_or(tp, 1, env.len);
+  tpos = gm_nth_or(tp, 2, pos);
+  t_env = scan_env_plain(ti, tl, env.depth);
+  (e2, next) = emit_match_char_class(e1, tbody, t_env, tpos, cc);
+  (e3, cont) = em_emit_prim(e2, tbody, #gt, [next, tpos], gm_bool_fact(), sp);
+  (e4, upd) = emit_select_int(e3, tbody, cont, tpos, next);
+  e5 = em_set_results(e4, tbody, [cont, ti, tl, upd]);
+  (e6, outs) = em_emit_theta(
+    e5,
+    rid,
+    tbody,
+    [env.input, env.len, pos],
+    [gm_bytes_fact(), gm_int_fact(), gm_int_fact()],
+    sp,
+  );
+  (e6, gm_nth_or(outs, 2, pos))
+}
+
+/// Scans until byte [sentinel] is encountered (inclusive), returning next offset or `-1` on EOF.
+emit_scan_terminated(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId, sentinel: int) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  sp = span_synthetic();
+  t_ps = [
+    param_spec_new(gm_bytes_fact()),
+    param_spec_new(gm_int_fact()),
+    param_spec_new(gm_int_fact()),
+    param_spec_new(gm_int_fact()),
+  ];
+  (e1, tbody, tp) = em_create_region(em0, #thetaBody, t_ps);
+  ti = gm_nth_or(tp, 0, env.input);
+  tl = gm_nth_or(tp, 1, env.len);
+  tpos = gm_nth_or(tp, 2, pos);
+  (e2, in_b) = em_emit_prim(e1, tbody, #lt, [tpos, tl], gm_bool_fact(), sp);
+  g_ps = [param_spec_new(gm_bytes_fact()), param_spec_new(gm_int_fact())];
+  (e3, br_eof, _) = em_create_region(e2, #gammaBranch, g_ps);
+  (e4, f_bool) = em_emit_const(e3, br_eof, #bool(false), gm_bool_fact(), sp);
+  (e5, neg1) = gm_emit_i(e4, br_eof, -1);
+  e6 = em_set_results(e5, br_eof, [f_bool, neg1, neg1]);
+  (e7, br_step, bp) = em_create_region(e6, #gammaBranch, g_ps);
+  bi = gm_nth_or(bp, 0, ti);
+  bpos = gm_nth_or(bp, 1, tpos);
+  (e8, b) = em_emit_prim(e7, br_step, #bytesGet, [bi, bpos], gm_int_fact(), sp);
+  (e9, one) = gm_emit_i(e8, br_step, 1);
+  (e10, next_p) = em_emit_prim(e9, br_step, #add, [bpos, one], gm_int_fact(), sp);
+  (e11, sv) = gm_emit_i(e10, br_step, sentinel);
+  (e12, hit) = em_emit_prim(e11, br_step, #eq, [b, sv], gm_bool_fact(), sp);
+  (e13, cont) = em_emit_prim(e12, br_step, #not, [hit], gm_bool_fact(), sp);
+  (e14, neg1_s) = gm_emit_i(e13, br_step, -1);
+  (e15, res_p) = emit_select_int(e14, br_step, hit, neg1_s, next_p);
+  e16 = em_set_results(e15, br_step, [cont, next_p, res_p]);
+  (e17, g) = em_emit_gamma(
+    e16,
+    tbody,
+    in_b,
+    [ti, tpos],
+    [br_eof, br_step],
+    [gm_bool_fact(), gm_int_fact(), gm_int_fact()],
+    sp,
+  );
+  e18 = em_set_results(
+    e17,
+    tbody,
+    [gm_nth_or(g, 0, in_b), ti, tl, gm_nth_or(g, 1, tpos), gm_nth_or(g, 2, tpos)],
+  );
+  (e19, neg1_init) = gm_emit_i(e18, rid, -1);
+  e20 = em_charge(e19, 4, bytes_per_zir_node() * 4);
+  (e21, outs) = em_emit_theta(
+    e20,
+    rid,
+    tbody,
+    [env.input, env.len, pos, neg1_init],
+    [gm_bytes_fact(), gm_int_fact(), gm_int_fact(), gm_int_fact()],
+    sp,
+  );
+  (e21, gm_nth_or(outs, 3, neg1_init))
+}
+
+/// Advances [pos] by fixed [width] bytes if `pos + width <= env.len`, else returns `-1`.
+emit_advance_fixed_bytes(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId, width: int) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  sp = span_synthetic();
+  (e1, w) = gm_emit_i(em0, rid, width);
+  (e2, next) = em_emit_prim(e1, rid, #add, [pos, w], gm_int_fact(), sp);
+  (e3, ok) = em_emit_prim(e2, rid, #le, [next, env.len], gm_bool_fact(), sp);
+  (e4, neg1) = gm_emit_i(e3, rid, -1);
+  e5 = em_charge(e4, 2, bytes_per_zir_node() * 2);
+  emit_select_int(e5, rid, ok, neg1, next)
+}
+
+/// Runs [body_fn] only when `pos >= 0`, otherwise short-circuits to `-1`.
+emit_guarded_pos(
+  em0: ZirEmitter,
+  rid: RegionId,
+  env: ScanEnv,
+  pos: ValueId,
+  body_fn: (ZirEmitter, RegionId, ScanEnv, ValueId) -> (ZirEmitter, ValueId),
+) -> (ZirEmitter, ValueId) {
+  sp = span_synthetic();
+  (e1, zero) = gm_emit_i(em0, rid, 0);
+  (e2, ok) = em_emit_prim(e1, rid, #ge, [pos, zero], gm_bool_fact(), sp);
+  ps = [
+    param_spec_new(gm_bytes_fact()),
+    param_spec_new(gm_int_fact()),
+    param_spec_new(gm_int_fact()),
+    param_spec_new(gm_int_fact()),
+  ];
+  (e3, br_fail, _) = em_create_region(e2, #gammaBranch, ps);
+  (e4, neg1) = gm_emit_i(e3, br_fail, -1);
+  e5 = em_set_results(e4, br_fail, [neg1]);
+  (e6, br_ok, bp) = em_create_region(e5, #gammaBranch, ps);
+  b_env = scan_env_plain(gm_nth_or(bp, 0, env.input), gm_nth_or(bp, 1, env.len), gm_nth_or(bp, 2, env.depth));
+  (e7, next) = body_fn(e6, br_ok, b_env, gm_nth_or(bp, 3, pos));
+  e8 = em_set_results(e7, br_ok, [next]);
+  (e9, g) = em_emit_gamma(
+    e8,
+    rid,
+    ok,
+    [env.input, env.len, env.depth, pos],
+    [br_fail, br_ok],
+    [gm_int_fact()],
+    sp,
+  );
+  (e9, gm_nth_or(g, 0, pos))
+}
+
+/// Emits a two-branch boolean integer select `if cond then when_true else when_false`.
+emit_select_int(em0: ZirEmitter, rid: RegionId, cond: ValueId, when_false: ValueId, when_true: ValueId) -> (
+  ZirEmitter,
+  ValueId,
+) {
+  ps = [param_spec_new(gm_int_fact()), param_spec_new(gm_int_fact())];
+  (e1, br_f, bp_f) = em_create_region(em0, #gammaBranch, ps);
+  e2 = em_set_results(e1, br_f, [gm_nth_or(bp_f, 0, when_false)]);
+  (e3, br_t, bp_t) = em_create_region(e2, #gammaBranch, ps);
+  e4 = em_set_results(e3, br_t, [gm_nth_or(bp_t, 1, when_true)]);
+  (e5, g) = em_emit_gamma(
+    e4,
+    rid,
+    cond,
+    [when_false, when_true],
+    [br_f, br_t],
+    [gm_int_fact()],
+    span_synthetic(),
+  );
+  (e5, gm_nth_or(g, 0, when_false))
+}
+
+/// Emits `lo <= b && b <= hi`.
+local emit_in_range(em0: ZirEmitter, rid: RegionId, b: ValueId, lo: int, hi: int) -> (ZirEmitter, ValueId) {
+  sp = span_synthetic();
+  (e1, lv) = gm_emit_i(em0, rid, lo);
+  (e2, hv) = gm_emit_i(e1, rid, hi);
+  (e3, ge) = em_emit_prim(e2, rid, #ge, [b, lv], gm_bool_fact(), sp);
+  (e4, le) = em_emit_prim(e3, rid, #le, [b, hv], gm_bool_fact(), sp);
+  em_emit_prim(e4, rid, #and, [ge, le], gm_bool_fact(), sp)
+}
+
+/// Emits ASCII letter check (`A-Z` or `a-z`).
+local emit_is_alpha(em0: ZirEmitter, rid: RegionId, b: ValueId) -> (ZirEmitter, ValueId) {
+  (e1, up) = emit_in_range(em0, rid, b, 65, 90);
+  (e2, lo) = emit_in_range(e1, rid, b, 97, 122);
+  em_emit_prim(e2, rid, #or, [up, lo], gm_bool_fact(), span_synthetic())
+}
+
+/// Emits ASCII whitespace check (`' '`, `'\t'`, `'\r'`, `'\n'`).
+local emit_is_space(em0: ZirEmitter, rid: RegionId, b: ValueId) -> (ZirEmitter, ValueId) {
+  sp = span_synthetic();
+  (e1, c0) = gm_emit_i(em0, rid, 32);
+  (e2, eq0) = em_emit_prim(e1, rid, #eq, [b, c0], gm_bool_fact(), sp);
+  (e3, c1) = gm_emit_i(e2, rid, 9);
+  (e4, eq1) = em_emit_prim(e3, rid, #eq, [b, c1], gm_bool_fact(), sp);
+  (e5, c2) = gm_emit_i(e4, rid, 13);
+  (e6, eq2) = em_emit_prim(e5, rid, #eq, [b, c2], gm_bool_fact(), sp);
+  (e7, c3) = gm_emit_i(e6, rid, 10);
+  (e8, eq3) = em_emit_prim(e7, rid, #eq, [b, c3], gm_bool_fact(), sp);
+  (e9, o0) = em_emit_prim(e8, rid, #or, [eq0, eq1], gm_bool_fact(), sp);
+  (e10, o1) = em_emit_prim(e9, rid, #or, [eq2, eq3], gm_bool_fact(), sp);
+  em_emit_prim(e10, rid, #or, [o0, o1], gm_bool_fact(), sp)
+}
+
+/// Ordered-choice step: keeps [cur_best] if `>= 0`, else evaluates [try_next] from [saved_pos].
+emit_choice_step(
+  em0: ZirEmitter,
+  rid: RegionId,
+  env: ScanEnv,
+  cur_best: ValueId,
+  saved_pos: ValueId,
+  try_next: (ZirEmitter, RegionId, ScanEnv, ValueId) -> (ZirEmitter, ValueId),
+) -> (ZirEmitter, ValueId) {
+  sp = span_synthetic();
+  (e1, zero) = gm_emit_i(em0, rid, 0);
+  (e2, failed) = em_emit_prim(e1, rid, #lt, [cur_best, zero], gm_bool_fact(), sp);
+  ps = [
+    param_spec_new(gm_bytes_fact()),
+    param_spec_new(gm_int_fact()),
+    param_spec_new(gm_int_fact()),
+    param_spec_new(gm_int_fact()),
+    param_spec_new(gm_int_fact()),
+  ];
+  (e3, br_keep, bp_k) = em_create_region(e2, #gammaBranch, ps);
+  e4 = em_set_results(e3, br_keep, [gm_nth_or(bp_k, 3, cur_best)]);
+  (e5, br_try, bp_t) = em_create_region(e4, #gammaBranch, ps);
+  b_env = scan_env_plain(
+    gm_nth_or(bp_t, 0, env.input),
+    gm_nth_or(bp_t, 1, env.len),
+    gm_nth_or(bp_t, 2, env.depth),
+  );
+  (e6, next_best) = try_next(e5, br_try, b_env, gm_nth_or(bp_t, 4, saved_pos));
+  e7 = em_charge(em_set_results(e6, br_try, [next_best]), 2, bytes_per_zir_node() * 2);
+  (e8, outs) = em_emit_gamma(
+    e7,
+    rid,
+    failed,
+    [env.input, env.len, env.depth, cur_best, saved_pos],
+    [br_keep, br_try],
+    [gm_int_fact()],
+    sp,
+  );
+  (e8, gm_nth_or(outs, 0, cur_best))
+}

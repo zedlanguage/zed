@@ -1,0 +1,445 @@
+//! Core configuration, telemetry, errors, budget meter, and iterative work-stack state types for direct
+//! memoized partial evaluation (`zed/selfhost/stage/mix/types.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix.rs, crates/zed-stage/src/mix/engine.rs, crates/zed-stage/src/mix/env.rs
+//! (core data structures split acyclically for `mix/*` submodules).
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import stage.bta.types.{BtaConfig, BtaError, BtaSeeds, BtaSummary, bta_config_default};
+
+import stage.core_arr.{sat_add_u64, sat_sub_u64};
+
+import stage.core_types.{
+  ResidualZir,
+  SpecArg,
+  StageError,
+  StageLimits,
+  StageSideTable,
+  default_k_spec,
+  stage_limits_default,
+};
+
+import stage.core_topo.{ModuleTopoDeps};
+
+import stage.memo.{MixL1Key, MixResidualCache};
+
+import stage.memo_hash.{MixCacheTelemetry, mix_cache_telemetry_zero};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, ForkMode, IdSpan, JoinMode, ParBoolOp, PrimOp};
+
+import zir.par_fork.{DagChunkEdge, DagChunkMeta, DagOutputSource, WorkQuantum};
+
+/// Default recursive varying-argument unfolding depth `D_spec` (`4`).
+default_mix_d_spec() -> int = 4;
+
+/// Estimated arena byte footprint charged per emitted ZIR node for `M` metering (`64`).
+node_arena_bytes() -> int = 64;
+
+/// Policy when partial evaluation reaches an explicit `StageLimits(W, M)` bound.
+type MixBudgetPolicy = #abortOnLimit | #residualizeOnLimit;
+
+/// Deterministic configuration for direct memoized partial evaluation (`mix`).
+struct MixConfig {
+  limits: StageLimits,
+  budget_policy: MixBudgetPolicy,
+  bta: BtaConfig,
+  max_spec_depth: int,
+  max_spec_clones: int,
+  enable_jones_trick: bool,
+  enable_theta_unroll: bool,
+  erase_proofs: bool,
+}
+
+/// Default [MixConfig].
+mix_config_default() -> MixConfig {
+  limits = stage_limits_default();
+  MixConfig(
+    limits:,
+    budget_policy: #abortOnLimit,
+    bta: bta_config_default() with { limits = limits },
+    max_spec_depth: default_mix_d_spec(),
+    max_spec_clones: default_k_spec(),
+    enable_jones_trick: true,
+    enable_theta_unroll: true,
+    erase_proofs: true,
+  )
+}
+
+/// Returns a [MixConfig] whose `limits` and nested `bta.limits` are synchronized.
+mix_config_with_limits(cfg: MixConfig, limits: StageLimits) -> MixConfig = cfg with {
+  limits = limits,
+  bta = cfg.bta with { limits = limits },
+};
+
+/// Returns a [MixConfig] using [policy] at the exact `StageLimits(W, M)` boundary.
+mix_config_with_budget_policy(cfg: MixConfig, policy: MixBudgetPolicy) -> MixConfig = cfg with {
+  budget_policy = policy,
+};
+
+/// Deterministic telemetry emitted by direct partial evaluation (`mix`).
+struct MixStats {
+  work_used: int,
+  mem_used: int,
+  folded_values: int,
+  pruned_branches: int,
+  erased_proof_nodes: int,
+  resolved_hint_guards: int,
+  tricks_applied: int,
+  loops_unrolled: int,
+  specialized_funcs: int,
+  recursive_knots_tied: int,
+  widened_calls: int,
+  tree_shake_funcs_removed: int,
+  tree_shake_regions_removed: int,
+  tree_shake_nodes_removed: int,
+  residualized_on_limit: bool,
+  cache_telemetry: MixCacheTelemetry,
+}
+
+/// Zero-initialized [MixStats].
+mix_stats_zero() -> MixStats = MixStats(
+  work_used: 0,
+  mem_used: 0,
+  folded_values: 0,
+  pruned_branches: 0,
+  erased_proof_nodes: 0,
+  resolved_hint_guards: 0,
+  tricks_applied: 0,
+  loops_unrolled: 0,
+  specialized_funcs: 0,
+  recursive_knots_tied: 0,
+  widened_calls: 0,
+  tree_shake_funcs_removed: 0,
+  tree_shake_regions_removed: 0,
+  tree_shake_nodes_removed: 0,
+  residualized_on_limit: false,
+  cache_telemetry: mix_cache_telemetry_zero(),
+);
+
+/// Errors produced by direct memoized partial evaluation (`mix`).
+type MixError = #stageErr(StageError)
+  | #btaErr(BtaError)
+  | #unresolvedHintGuard(NodeId, FuncId)
+  | #targetFuncOutOfBounds(FuncId, int);
+
+/// Complete validated output of direct memoized partial evaluation (`mix`).
+struct MixOutput {
+  residual: ResidualZir,
+  bta: BtaSummary,
+  stats: MixStats,
+  residual_hash: Digest,
+  cache_state_digest: Digest,
+}
+
+/// Exact `StageLimits(W, M)` resource meter enforcing `#abortOnLimit` vs `#residualizeOnLimit`.
+struct MixBudget {
+  limits: StageLimits,
+  policy: MixBudgetPolicy,
+  work_used: int,
+  mem_used: int,
+  limit_hit: bool,
+  abort_err: StageError | #none,
+}
+
+/// Creates a fresh [MixBudget].
+mix_budget_new(limits: StageLimits, policy: MixBudgetPolicy) -> MixBudget = MixBudget(
+  limits:,
+  policy:,
+  work_used: 0,
+  mem_used: 0,
+  limit_hit: false,
+  abort_err: #none,
+);
+
+/// Charges [units] of work against [b], returning `(updated_budget, admitted)`.
+mix_budget_charge_work(b: MixBudget, units: int) -> (MixBudget, bool) {
+  next = sat_add_u64(b.work_used, units);
+  if next > b.limits.work_limit {
+    ab = match b.abort_err {
+      #none -> if b.policy == #abortOnLimit then #workLimitExceeded(b.limits.work_limit) else #none,
+      prev -> prev,
+    };
+    (b with { limit_hit = true, abort_err = ab }, false)
+  } else { (b with { work_used = next }, true) }
+}
+
+/// Charges [bytes] of memory against [b], returning `(updated_budget, admitted)`.
+mix_budget_charge_mem(b: MixBudget, bytes: int) -> (MixBudget, bool) {
+  next = sat_add_u64(b.mem_used, bytes);
+  if next > b.limits.mem_limit_bytes {
+    ab = match b.abort_err {
+      #none -> if b.policy == #abortOnLimit then #memoryLimitExceeded(b.limits.mem_limit_bytes) else #none,
+      prev -> prev,
+    };
+    (b with { limit_hit = true, abort_err = ab }, false)
+  } else { (b with { mem_used = next }, true) }
+}
+
+/// Remaining work headroom on [b].
+mix_budget_remaining_work(b: MixBudget) -> int = sat_sub_u64(b.limits.work_limit, b.work_used);
+
+/// Remaining memory headroom on [b].
+mix_budget_remaining_mem(b: MixBudget) -> int = sat_sub_u64(b.limits.mem_limit_bytes, b.mem_used);
+
+/// Deferred `Gamma` emission frame.
+struct GammaFinish {
+  dst_region: RegionId,
+  new_pred: ValueId,
+  new_fwd: [ValueId],
+  new_branches: [RegionId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+}
+
+/// Deferred `Lambda` emission frame.
+struct LambdaFinish {
+  dst_region: RegionId,
+  new_body: RegionId,
+  param_count: int,
+  result_count: int,
+  new_caps: [ValueId],
+  old_out: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Deferred `Theta` emission frame.
+struct ThetaFinish {
+  dst_region: RegionId,
+  new_body: RegionId,
+  new_carried: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+}
+
+/// Deferred `Theta` unrolling iteration state.
+struct ThetaUnrollState {
+  dst_region: RegionId,
+  func_id: FuncId,
+  body: RegionId,
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+  iter_mark: int,
+}
+
+/// Deferred `ElseHandle` emission frame.
+struct ElseFinish {
+  dst_region: RegionId,
+  new_body: RegionId,
+  new_arms: [ElseArm],
+  new_default: #none | #some(RegionId),
+  new_fwd: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+}
+
+/// Deferred `ParBool` emission frame.
+struct ParBoolFinish {
+  dst_region: RegionId,
+  op: ParBoolOp,
+  full_scan: bool,
+  new_fwd: [ValueId],
+  new_branches: [RegionId],
+  old_out: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Deferred `ParFork` emission frame.
+struct ParForkFinish {
+  dst_region: RegionId,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  new_guard: #none | #some(ValueId),
+  new_fwd: [ValueId],
+  new_branches: [RegionId],
+  branch_quanta: [WorkQuantum],
+  spec_mem_headroom_pct: int,
+  cryptosafe: bool,
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+}
+
+/// Deferred `DagSchedule` emission frame.
+struct DagScheduleFinish {
+  dst_region: RegionId,
+  fork_mode: ForkMode,
+  new_guard: #none | #some(ValueId),
+  new_outer: [ValueId],
+  chunks: [DagChunkMeta],
+  edges: [DagChunkEdge],
+  output_sources: [DagOutputSource],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+}
+
+/// Deferred structured region finish variant.
+type StructuredFinish = #gammaFin(GammaFinish)
+  | #lambdaFin(LambdaFinish)
+  | #thetaFin(ThetaFinish)
+  | #thetaUnrollFin(ThetaUnrollState)
+  | #elseFin(ElseFinish)
+  | #parBoolFin(ParBoolFinish)
+  | #parForkFin(ParForkFinish)
+  | #dagScheduleFin(DagScheduleFinish)
+  | #finishRegionOuts(RegionId, [ValueId], Span);
+
+/// Consumer operation specialized inside each arm of a Jones's Trick dispatch.
+type TrickTarget = #trickGamma(IdSpan, [ValueId], [ValueId], [EdgeFact])
+  | #trickApply(NodeId, FuncId, [ValueId], [ValueId], [EdgeFact])
+  | #trickPrim(PrimOp, [ValueId], [ValueId], [EdgeFact]);
+
+/// Iterative arm-specialization payload pushed onto `MixEngine.stack`.
+struct TrickChainState {
+  arm_region: RegionId,
+  func_id: FuncId,
+  promoted_val: ValueId,
+  domain_const: ConstVal,
+  target: TrickTarget,
+  set_region_results: bool,
+  span: Span,
+}
+
+/// Active recursive specialization frame on `MixEngine.active_specs`.
+struct ActiveSpecFrame {
+  callee: FuncId,
+  l1_key: MixL1Key,
+  args: [SpecArg],
+  surviving_params: [int],
+  emitted_fid: FuncId,
+}
+
+/// Deferred completion frame popped after a specialized callee body finishes.
+struct SpecFuncFinish {
+  caller_region: RegionId,
+  callee_old_fid: FuncId,
+  emitted_fid: FuncId,
+  emitted_body: RegionId,
+  l1_key: MixL1Key,
+  surviving_params: [int],
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+  scope_mark: int,
+}
+
+/// Undo-log entry enabling `O(1)` scoped value binding and `O(|touched|)` rewind.
+struct UndoEntry { vid: ValueId, prev_val: int, prev_const: ConstVal | #none }
+
+/// Active work-stack region cursor (`param_remap` uses `-1` for eliminated static slots).
+struct MixRegionWork {
+  src_region: RegionId,
+  dst_region: RegionId,
+  func_id: FuncId,
+  nodes: [NodeId],
+  cursor: int,
+  spliced: bool,
+  spliced_params: [int],
+  splice_outputs: [ValueId] | #none,
+  is_fn_root: bool,
+  param_remap: [int] | #none,
+  return_span: Span | #none,
+  pure_cse: Map(Utf8String, ValueId),
+}
+
+/// Constructs a normal non-spliced [MixRegionWork] frame.
+mix_region_work_normal(
+  src_region: RegionId,
+  dst_region: RegionId,
+  func_id: FuncId,
+  nodes: [NodeId],
+) -> MixRegionWork = MixRegionWork(
+  src_region:,
+  dst_region:,
+  func_id:,
+  nodes:,
+  cursor: 0,
+  spliced: false,
+  spliced_params: [],
+  splice_outputs: #none,
+  is_fn_root: false,
+  param_remap: #none,
+  return_span: #none,
+  pure_cse: Map(),
+);
+
+/// Iterative work-stack item for [MixEngine].
+type MixWorkItem = #regionItem(MixRegionWork)
+  | #finishItem(StructuredFinish)
+  | #trickItem(TrickChainState)
+  | #finishSpecFuncItem(SpecFuncFinish)
+  | #rewindScopeItem(int);
+
+/// Local specialization entry recorded inside `MixEngine.local_specs`.
+struct LocalSpecEntry { emitted_fid: FuncId, surviving_params: [int], folded_const: ConstVal | #none }
+
+/// Local Level-2 specialization entry recorded inside `MixEngine.local_l2`.
+struct LocalL2Entry { emitted_fid: FuncId, surviving_params: [int] }
+
+/// Root function lowering task prepared by `prepare_root_tasks`.
+struct RootRegionTask {
+  fid: FuncId,
+  old_body: RegionId,
+  new_body: RegionId,
+  new_params: [ValueId],
+  param_remap: [int] | #none,
+  static_binds: [(ValueId, ConstVal)],
+  seeded_frame: ActiveSpecFrame | #none,
+}
+
+/// Raw unfinalized result produced by `run_mix_pass`.
+struct MixRunRaw {
+  module: ZirModule,
+  side_table: StageSideTable,
+  stats: MixStats,
+  interner: StringInterner,
+  cache: MixResidualCache,
+}
+
+/// Complete mutable state of the direct memoized partial evaluation engine (`MixEngine`).
+struct MixEngine {
+  src: ZirModule,
+  bta: BtaSummary,
+  seeds: BtaSeeds,
+  l1_context_digest: Digest,
+  interner: StringInterner,
+  config: MixConfig,
+  cache: MixResidualCache,
+  builder: ModuleBuilder,
+  topo_deps: ModuleTopoDeps,
+  side_table: StageSideTable,
+  stats: MixStats,
+  budget: MixBudget,
+  base_fids: [FuncId],
+  hint_guard_set: Set(int),
+  val_map: [int],
+  val_consts: [ConstVal | #none],
+  undo_log: [UndoEntry],
+  stack: [MixWorkItem],
+  active_specs: [ActiveSpecFrame],
+  local_specs: Map(Utf8String, LocalSpecEntry),
+  local_l2: Map(Utf8String, LocalL2Entry),
+  clone_counts: [int],
+  first_err: MixError | #none,
+}

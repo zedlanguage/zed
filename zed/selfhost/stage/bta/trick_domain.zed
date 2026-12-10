@@ -1,0 +1,268 @@
+//! Exact finite-domain cardinality checking and canonical enumeration from `EdgeFact` (`ZirType` +
+//! `DomainSummary`) without overflow or OOM (`zed/selfhost/stage/bta/trick_domain.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/trick_domain.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty, sym_id};
+
+import stage.bta.types.{TrickRefusalReason};
+
+import stage.core_arr.{min_int, sort_dedup_ints, u64_max};
+
+import zir.facts.{DomainSummary, EdgeFact, ZirType, congruence_is_valid};
+
+import zir.hash_facts_core.{utf8_cmp};
+
+import zir.ir_ops.{ConstVal};
+
+/// Extracts the exact canonical finite domain `{v_1, ..., v_k}` from [ef] whenever `1 <= |D| <= max_card`.
+extract_finite_domain(ef: EdgeFact, interner: StringInterner, max_card: int) -> #ok([ConstVal])
+  | #err(TrickRefusalReason) {
+  if max_card <= 0 { #err(#cardinalityExceeded(1, 0)) } else {
+    is_bot = match ef.domain { #none -> false, d -> d.is_bottom };
+    if is_bot { #err(#emptyDomain) } else {
+      match ef.ty {
+        #unit -> #ok([#unit]),
+        #bool -> if max_card < 2 { #err(#cardinalityExceeded(2, max_card)) } else {
+          #ok([#bool(false), #bool(true)])
+        },
+        #atomSym(sym) -> #ok([#atom(sym)]),
+        #union(arms) -> extract_union_finite_domain(arms, interner, max_card),
+        #int -> match ef.domain {
+          #none -> #err(#nonFiniteDomain),
+          dom -> extract_int_finite_domain(dom, max_card),
+        },
+        _ -> #err(#nonFiniteDomain),
+      }
+    }
+  }
+}
+
+/// Resolved `(name, sym)` pair for canonical atom sorting inside union domains.
+local struct NamedAtom { name: Utf8String, sym: SymId }
+
+/// Returns `true` when [a] <= [b] by `(name, sym.raw)`.
+local atom_le(a: NamedAtom, b: NamedAtom) -> bool {
+  c = utf8_cmp(a.name, b.name);
+  c < 0 || c == 0 && a.sym.raw <= b.sym.raw
+}
+
+/// Merges two ascending [NamedAtom] slices onto [acc].
+local merge_atom_runs(cur: [NamedAtom], acc: [NamedAtom], lo: int, mid: int, hi: int) -> [NamedAtom] {
+  def_a = NamedAtom(name: "", sym: sym_id(0));
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < hi;
+    if i < mid && j < hi {
+      a = cur[i] else #outOfBounds -> def_a;
+      b = cur[j] else #outOfBounds -> def_a;
+      if atom_le(a, b) {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    } else if i < mid {
+      out' = out.push(cur[i] else #outOfBounds -> def_a);
+      i' = i + 1;
+    } else {
+      out' = out.push(cur[j] else #outOfBounds -> def_a);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Sorts and deduplicates [NamedAtom] entries by spelling (when non-empty) or raw `SymId`.
+local sort_dedup_atoms(xs: [NamedAtom]) -> [NamedAtom] {
+  n = xs.len;
+  sorted = if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [NamedAtom] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = merge_atom_runs(cur, acc, pos, mid, hi);
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  };
+  def_a = NamedAtom(name: "", sym: sym_id(0));
+  loop i {
+    initial .out: [NamedAtom] = [];
+    while i < sorted.len;
+    a = sorted[i] else #outOfBounds -> def_a;
+    dup = if out.len == 0 { false } else {
+      prev = out[out.len - 1] else #outOfBounds -> def_a;
+      prev.name != "" && prev.name == a.name || prev.sym.raw == a.sym.raw
+    };
+    if !dup {
+      out' = out.push(a);
+    };
+  }.out
+}
+
+/// Extracts canonical finite domain from a nested `#union` of unit, bool, and singleton atoms.
+local extract_union_finite_domain(arms: [ZirType], interner: StringInterner, max_card: int) -> #ok([ConstVal])
+  | #err(TrickRefusalReason) {
+  init_stk = loop i {
+    initial .s: [ZirType] = [];
+    while i < arms.len;
+    s' = s.push(arms[arms.len - 1 - i] else #outOfBounds -> #unknown);
+  }.s;
+  scan = loop {
+    initial stk = init_stk;
+    initial .has_unit = false;
+    initial .has_bool = false;
+    initial .atoms: [NamedAtom] = [];
+    initial .non_fin = false;
+    while stk.len > 0 && !non_fin;
+    ty = stk[stk.len - 1] else #outOfBounds -> #unknown;
+    rest = stk.slice(0, stk.len - 1);
+    match ty {
+      #unit -> {
+        has_unit' = true;
+        stk' = rest;
+      },
+      #bool -> {
+        has_bool' = true;
+        stk' = rest;
+      },
+      #atomSym(sym) -> {
+        atoms' = atoms.push(NamedAtom(name: interner_resolve_or_empty(interner, sym), sym:));
+        stk' = rest;
+      },
+      #union(inner) -> {
+        stk' = loop j {
+          initial .s2 = rest;
+          while j < inner.len;
+          s2' = s2.push(inner[inner.len - 1 - j] else #outOfBounds -> #unknown);
+        }.s2;
+      },
+      _ -> {
+        non_fin' = true;
+      },
+    };
+  };
+  if scan.non_fin { #err(#nonFiniteDomain) } else {
+    atoms = sort_dedup_atoms(scan.atoms);
+    total = (if scan.has_unit then 1 else 0) + (if scan.has_bool then 2 else 0) + atoms.len;
+    if total == 0 { #err(#emptyDomain) } else if total > max_card {
+      #err(#cardinalityExceeded(total, max_card))
+    } else {
+      o1: [ConstVal] = if scan.has_unit then [#unit] else [];
+      o2: [ConstVal] = if scan.has_bool then o1.push(#bool(false)).push(#bool(true)) else o1;
+      def_a = NamedAtom(name: "", sym: sym_id(0));
+      out = loop i {
+        initial .acc: [ConstVal] = o2;
+        while i < atoms.len;
+        acc' = acc.push(#atom((atoms[i] else #outOfBounds -> def_a).sym));
+      }.acc;
+      #ok(out)
+    }
+  }
+}
+
+/// Extracts canonical finite integer domain from finite set, singleton congruence, or bounded interval.
+local extract_int_finite_domain(dom: DomainSummary, max_card: int) -> #ok([ConstVal])
+  | #err(TrickRefusalReason) {
+  match dom.finite_set {
+    #some(vals) -> {
+      filt = loop i {
+        initial .acc: [int] = [];
+        while i < vals.len;
+        v = vals[i] else #outOfBounds -> 0;
+        if int_matches_constraints(v, dom) {
+          acc' = acc.push(v);
+        };
+      }.acc;
+      sorted = sort_dedup_ints(filt);
+      if sorted.len == 0 { #err(#emptyDomain) } else if sorted.len > max_card {
+        #err(#cardinalityExceeded(sorted.len, max_card))
+      } else {
+        out = loop i {
+          initial .acc: [ConstVal] = [];
+          while i < sorted.len;
+          acc' = acc.push(#int(sorted[i] else #outOfBounds -> 0));
+        }.acc;
+        #ok(out)
+      }
+    },
+    #none -> match dom.congruence {
+      #none -> extract_int_interval_domain(dom, max_card),
+      cong -> if cong.modulus == 0 {
+        if int_matches_constraints(cong.rem, dom) { #ok([#int(cong.rem)]) } else { #err(#emptyDomain) }
+      } else { extract_int_interval_domain(dom, max_card) },
+    },
+  }
+}
+
+/// Enumerates a closed bounded integer interval (optionally intersected with positive congruence).
+local extract_int_interval_domain(dom: DomainSummary, max_card: int) -> #ok([ConstVal])
+  | #err(TrickRefusalReason) {
+  match dom.interval {
+    #none -> #err(#nonFiniteDomain),
+    iv -> match (iv.lo, iv.hi) {
+      (#some(lo), #some(hi)) -> if lo > hi { #err(#emptyDomain) } else {
+        (first, step) = match dom.congruence {
+          #none -> (lo, 1),
+          cong -> if cong.modulus > 0 && congruence_is_valid(cong) {
+            r0 = lo mod cong.modulus else #divByZero -> 0;
+            lo_rem = if r0 < 0 then r0 + cong.modulus else r0;
+            delta = if cong.rem >= lo_rem then cong.rem - lo_rem else cong.modulus + cong.rem - lo_rem;
+            (lo + delta, cong.modulus)
+          } else { (lo, 1) },
+        };
+        if first > hi { #err(#emptyDomain) } else {
+          steps = (hi - first) div step else #divByZero -> 0;
+          card = steps + 1;
+          if card > max_card {
+            capped = if card > u64_max() then u64_max() else card;
+            #err(#cardinalityExceeded(capped, max_card))
+          } else {
+            out = loop i {
+              initial .acc: [ConstVal] = [];
+              initial cur = first;
+              while i < card;
+              acc' = acc.push(#int(cur));
+              cur' = cur + step;
+            }.acc;
+            #ok(out)
+          }
+        }
+      },
+      _ -> #err(#nonFiniteDomain),
+    },
+  }
+}
+
+/// Checks whether integer [v] satisfies [dom]'s interval and congruence constraints.
+local int_matches_constraints(v: int, dom: DomainSummary) -> bool {
+  iv_ok = match dom.interval {
+    #none -> true,
+    iv -> {
+      lo_ok = match iv.lo { #none -> true, #some(lo) -> v >= lo };
+      hi_ok = match iv.hi { #none -> true, #some(hi) -> v <= hi };
+      lo_ok && hi_ok
+    },
+  };
+  if !iv_ok { false } else {
+    match dom.congruence {
+      #none -> true,
+      cong -> if cong.modulus == 0 { v == cong.rem } else if cong.modulus > 0 {
+        r0 = v mod cong.modulus else #divByZero -> 0;
+        r = if r0 < 0 then r0 + cong.modulus else r0;
+        r == cong.rem
+      } else { true },
+    }
+  }
+}

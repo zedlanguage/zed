@@ -1,0 +1,196 @@
+//! Pure-Zed differential and integration probes for core staging modules (`ast_walk`, `purity`, `dag`,
+//! `dag_scc`, `dag_build`, `dag_build_if`, `interval_set_pe`, `interval_set_pe_rewrite`, `tree_shake`).
+//!
+//! Mirrors: crates/zed-stage/src/dag.rs, crates/zed-stage/src/tree_shake.rs,
+//! crates/zed-stage/src/interval_set_pe.rs (test probe exercising Part-1 core graph, purity, and compaction).
+
+import intern.interner.{interner_intern, interner_new};
+
+import num.error.{int_dec_str};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId, ScopeId, UnitId};
+
+import resolve.overload_arena.{OverloadArena};
+
+import resolve.unit_exports.{unit_exports_new};
+
+import resolve.walk_tables.{ResolutionTables};
+
+import span.types.{file_id_new, span_synthetic};
+
+import stage.ast_walk.{collect_expr_def_refs, push_decl_exprs};
+
+import stage.dag.{
+  compile_dag_add_edge,
+  compile_dag_add_node,
+  compile_dag_analyze,
+  compile_dag_compute_iterable_wto,
+  compile_dag_new,
+};
+
+import stage.dag_build.{build_unit_compile_dag};
+
+import stage.dag_scc.{extract_once_cycle_witnesses};
+
+import stage.interval_set_pe.{fold_static_interval_sets};
+
+import stage.purity.{is_expr_syntactically_pure};
+
+import stage.tree_shake.{
+  default_residual_roots,
+  executable_entry_roots,
+  identity_tree_shake_stats,
+  shake_residual_module_default,
+};
+
+import syntax.parser.{parse_module};
+
+import zir.codec_bin.{decode_binary};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+/// Constructs an empty `ResolvedUnit` with optional `decl_defs` mapping for standalone syntax-AST tests.
+local empty_resolved_unit(decl_defs: Map(int, DefId)) -> ResolvedUnit = ResolvedUnit(
+  unit: UnitId(raw: 0),
+  root_scope: ScopeId(raw: 0),
+  defs: [],
+  scopes: [],
+  overloads: OverloadArena(chains: [], entries: []),
+  exports: unit_exports_new(),
+  tables: ResolutionTables(
+    expr_res: Map(),
+    type_res: Map(),
+    pat_res: Map(),
+    decl_defs:,
+    decl_all_defs: Map(),
+    call_arg_pun_res: Map(),
+    record_field_pun_res: Map(),
+    struct_import_res: Map(),
+  ),
+  errors: [],
+);
+
+/// Exercises `CompileDag` condensation, WTO, and `#once` shortest-cycle witness extraction.
+probe_dag_and_cycles() -> Utf8String {
+  sp = span_synthetic();
+  d0 = compile_dag_new();
+  (d1, n0) = compile_dag_add_node(d0, #sig(DefId(raw: 0)), "s0", sp);
+  (d2, n1) = compile_dag_add_node(d1, #sig(DefId(raw: 1)), "s1", sp);
+  (d3, n2) = compile_dag_add_node(d2, #checkDecl(0, #none), "c0", sp);
+  (d4, n3) = compile_dag_add_node(d3, #checkDecl(1, #none), "c1", sp);
+  d5 = compile_dag_add_edge(d4, n0, n1, #hardDep);
+  d6 = compile_dag_add_edge(d5, n1, n0, #hardDep);
+  d7 = compile_dag_add_edge(d6, n1, n2, #hardDep);
+  d8 = compile_dag_add_edge(d7, n2, n3, #hardDep);
+  d9 = compile_dag_add_edge(d8, n3, n2, #peOutcome);
+  ana = compile_dag_analyze(d9);
+  wto = if ana.iterable_sccs.len > 0 {
+    empty_m: [int] = [];
+    compile_dag_compute_iterable_wto(d9, ana.iterable_sccs[0] else #outOfBounds -> empty_m)
+  } else { [] };
+  wits = extract_once_cycle_witnesses(d9, [false, false, true, true]);
+  wlen = if wits.len > 0 { match wits[0] { #outOfBounds -> 0, w -> w.cycle_nodes.len } } else { 0 };
+  "sccs="
+    ++ int_dec_str(ana.iterable_sccs.len)
+    ++ ",wto="
+    ++ int_dec_str(wto.len)
+    ++ ",wits="
+    ++ int_dec_str(wits.len)
+    ++ ",clen="
+    ++ int_dec_str(wlen)
+}
+
+/// Runs `fold_static_interval_sets` on binary-encoded `ZirModule` bytes and returns `"count|alpha_hex"`.
+probe_interval_set_pe_bin(bs: [int]) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err:decode",
+    (it, m) -> match fold_static_interval_sets(m) {
+      #err(_) -> "err:fold",
+      #ok((m2, count)) -> match alpha_hash_module(m2, it) {
+        #err(_) -> "err:hash",
+        d -> int_dec_str(count) ++ "|" ++ d.to_hex,
+      },
+    },
+  }
+}
+
+/// Runs `shake_residual_module_default` on binary ZIR bytes and returns `"before,after,rem|hex"`.
+probe_tree_shake_bin(bs: [int]) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err:decode",
+    (it, m) -> {
+      _ = match default_residual_roots(m) { #none -> 0, _ -> 0 };
+      _ = match executable_entry_roots(m, []) { #entryAndExported -> 0, #explicit(_) -> 0 };
+      _ = identity_tree_shake_stats(m);
+      match shake_residual_module_default(m) {
+        #err(_) -> "err:shake",
+        #ok((m2, _, st)) -> match alpha_hash_module(m2, it) {
+          #err(_) -> "err:hash",
+          d -> int_dec_str(st.funcs_before)
+            ++ ","
+            ++ int_dec_str(st.funcs_after)
+            ++ ","
+            ++ int_dec_str(st.funcs_removed)
+            ++ "|"
+            ++ d.to_hex,
+        },
+      }
+    },
+  }
+}
+
+/// Exercises `ast_walk`, `purity`, `dag_build`, and `dag_build_if` on a small Zed unit snippet.
+probe_ast_dag_build() -> Utf8String {
+  src = "f(x: int) -> int = if x > 0 then x + 1 else if x == 0 then 0 else -x;\ng() -> int = f(3);\n";
+  (it, parsed) = parse_module(file_id_new(0), src, interner_new());
+  ddefs = loop i {
+    initial .mp: Map(int, DefId) = Map();
+    while i < parsed.top_decls.len;
+    mp' = mp.set(parsed.top_decls[i] else #outOfBounds -> 0, DefId(raw: i));
+  }.mp;
+  res_u = empty_resolved_unit(ddefs);
+  built = build_unit_compile_dag(parsed.arena, parsed.top_decls, res_u, it);
+  exprs: [int] = if parsed.top_decls.len > 0 {
+    push_decl_exprs(parsed.arena, parsed.top_decls[0] else #outOfBounds -> 0, [])
+  } else { [] };
+  pure_ok = exprs.len > 0 && is_expr_syntactically_pure(parsed.arena, exprs[0] else #outOfBounds -> 0);
+  refs: [DefId] = if exprs.len > 0 {
+    collect_expr_def_refs(parsed.arena, res_u, exprs[0] else #outOfBounds -> 0, [])
+  } else { [] };
+  "nodes="
+    ++ int_dec_str(built.dag.nodes.len)
+    ++ ",pure="
+    ++ (if pure_ok then "1" else "0")
+    ++ ",refs="
+    ++ int_dec_str(refs.len)
+}
+
+/// Decodes binary ZIR once for scaling benchmarks (called outside measured closure).
+bench_decode_zir(bs: [int]) -> ZirModule | #none = match decode_binary(bs, interner_new()) {
+  #err(_) -> #none,
+  (_, m) -> m,
+};
+
+/// Measures `shake_residual_module_default` on a pre-decoded `ZirModule`.
+bench_tree_shake(m_opt: ZirModule | #none) -> int = match m_opt {
+  #none -> -1,
+  m -> match shake_residual_module_default(m) { #err(_) -> -1, #ok((_, _, st)) -> st.funcs_after + 1 },
+};
+
+/// Builds a linear `CompileDag` of [n] nodes for scaling checks.
+probe_dag_chain_count(n: int) -> int {
+  sp = span_synthetic();
+  (it1, _) = interner_intern(interner_new(), "chain");
+  _ = it1;
+  dag = loop i {
+    initial .d = compile_dag_new();
+    while i < n;
+    (d1, nid) = compile_dag_add_node(d, #sig(DefId(raw: i)), "n", sp);
+    d' = if i > 0 then compile_dag_add_edge(d1, nid - 1, nid, #hardDep) else d1;
+  }.d;
+  compile_dag_analyze(dag).topo_rank.len
+}

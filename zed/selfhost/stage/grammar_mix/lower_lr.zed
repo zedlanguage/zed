@@ -1,0 +1,435 @@
+//! Left-recursive SCC head-slot selection, `<rule>__lr` declaration, and entry-wrapper emission for
+//! `grammar_mix.lower` (`zed/selfhost/stage/grammar_mix/lower_lr.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix/lower.rs (LR SCC analysis and lowering split for `<= 500` LOC).
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import span.types.{span_synthetic};
+
+import stage.core_arr.{get_bool_or};
+
+import stage.grammar_mix.lower_scan_leaf.{gm_bytes_fact, gm_emit_i, gm_int_fact, gm_nth_or};
+
+import stage.grammar_mix.types.{
+  FieldDesc,
+  GrammarMixError,
+  LitDesc,
+  LrSlotInfo,
+  ZirEmitter,
+  em_emit_apply,
+  em_emit_prim,
+  em_set_results,
+};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_item_facets, spec_sym_str};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport};
+
+import zir.builder.{ModuleBuilder, ParamSpec, builder_begin_function, param_spec_new};
+
+import zir.facts.{ZirType};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Declared LR SCC member handle.
+struct LrDecl { ri: int, slot_opt: int | #none, fid: FuncId, rid: RegionId, params: [ValueId] }
+
+/// Declared LR SCC group `(head_count, decls)`.
+struct LrSccGroup { head_count: int, decls: [LrDecl] }
+
+/// Declared scanner function handle `(rule_index, scan_fid, scan_rid, scan_params)`.
+struct ScanDecl { ri: int, sfid: FuncId, srid: RegionId, sparams: [ValueId] }
+
+/// Builds `[ParamSpec]` with one leading `Bytes` param followed by [n] `Int` params.
+bytes_plus_ints(n: int) -> [ParamSpec] {
+  loop i {
+    initial .out: [ParamSpec] = [param_spec_new(gm_bytes_fact())];
+    while i < n;
+    out' = out.push(param_spec_new(gm_int_fact()));
+  }.out
+}
+
+/// Builds left-corner adjacency matrix `m x m` for SCC [members].
+local build_scc_left_adj(spec: UserGrammarSpec, report: GrammarVerifyReport, members: [int]) -> [[bool]] {
+  m = members.len;
+  idx_map = loop j {
+    initial .mp: Map(Utf8String, int) = Map();
+    while j < m;
+    ri = members[j] else #outOfBounds -> 0;
+    mp' = match spec.rules[ri] { #outOfBounds -> mp, r -> mp.set(spec_sym_str(spec, r.name), j) };
+  }.mp;
+  loop u {
+    initial .rows: [[bool]] = [];
+    while u < m;
+    ri = members[u] else #outOfBounds -> 0;
+    body = match spec.rules[ri] { #outOfBounds -> 0, r -> r.body };
+    row = loop {
+      initial stk: [GExprId] = [body];
+      initial .r = fill_bools(m, false);
+      while stk.len > 0;
+      id = stk[stk.len - 1] else #outOfBounds -> 0;
+      rest = stk.slice(0, stk.len - 1);
+      match spec.exprs[id] else #outOfBounds -> #literal("") {
+        #choice(sl) -> {
+          kids = spec_child_slice(spec, sl.start, sl.len);
+          stk' = loop k {
+            initial .s = rest;
+            while k < kids.len;
+            s' = s.push(kids[k] else #outOfBounds -> 0);
+          }.s;
+        },
+        #seq(sl) -> {
+          kids = spec_child_slice(spec, sl.start, sl.len);
+          stk' = loop k {
+            initial .s = rest;
+            initial stop = false;
+            while k < kids.len && !stop;
+            c = kids[k] else #outOfBounds -> 0;
+            s' = s.push(c);
+            if !get_bool_or(report.expr_nullable, c, false) {
+              stop' = true;
+            };
+          }.s;
+        },
+        #item(it) -> {
+          stk' = rest.push(it.primary);
+        },
+        #ruleRef(sym) -> {
+          r' = match idx_map.get(spec_sym_str(spec, sym)) { #notFound -> r, v -> set_bool(r, v, true) };
+          stk' = rest;
+        },
+        _ -> {
+          stk' = rest;
+        },
+      };
+    }.r;
+    rows' = rows.push(row);
+  }.rows
+}
+
+/// Peels non-self-loop vertices with zero in-degree or zero out-degree from [rem0].
+local peel_acyclic_scc_verts(adj: [[bool]], m: int, rem0: [bool]) -> [bool] {
+  edge = (u: int, v: int) -> {
+    empty_r: [bool] = [];
+    get_bool_or(adj[u] else #outOfBounds -> empty_r, v, false)
+  };
+  loop {
+    initial .rm = rem0;
+    initial changed = true;
+    while changed;
+    step = loop u {
+      initial .rm2 = rm;
+      initial .ch = false;
+      while u < m;
+      if get_bool_or(rm2, u, false) && !edge(u, u) {
+        has_out = loop v {
+          initial .h = false;
+          while v < m && !h;
+          if get_bool_or(rm2, v, false) && edge(u, v) {
+            h' = true;
+          };
+        }.h;
+        has_in = loop p {
+          initial .h = false;
+          while p < m && !h;
+          if get_bool_or(rm2, p, false) && edge(p, u) {
+            h' = true;
+          };
+        }.h;
+        if !has_out || !has_in {
+          rm2' = set_bool(rm2, u, false);
+          ch' = true;
+        };
+      };
+    };
+    rm' = step.rm2;
+    changed' = step.ch;
+  }.rm
+}
+
+/// Lexicographic 5-tuple greater-than comparison for feedback vertex selection.
+local key_gt(a: (int, int, int, int, int), b: (int, int, int, int, int)) -> bool {
+  if a[0] != b[0] { a[0] > b[0] } else if a[1] != b[1] { a[1] > b[1] } else if a[2] != b[2] {
+    a[2] > b[2]
+  } else if a[3] != b[3] { a[3] > b[3] } else { a[4] > b[4] }
+}
+
+/// Computes cycle-breaking feedback vertex head slots for one LR SCC ([members]).
+compute_scc_heads(spec: UserGrammarSpec, report: GrammarVerifyReport, members: [int]) -> (
+  [int | #none],
+  int,
+) {
+  m = members.len;
+  adj = build_scc_left_adj(spec, report, members);
+  edge = (u: int, v: int) -> {
+    empty_r: [bool] = [];
+    get_bool_or(adj[u] else #outOfBounds -> empty_r, v, false)
+  };
+  slots0 = loop i {
+    initial .s: [int | #none] = [];
+    while i < m;
+    s' = s.push(#none);
+  }.s;
+  res = loop {
+    initial rem = fill_bools(m, true);
+    initial .slots = slots0;
+    initial .hc = 0;
+    initial done = false;
+    while !done;
+    rem1 = peel_acyclic_scc_verts(adj, m, rem);
+    pick_st = loop u {
+      initial .best = -1;
+      initial .best_key = (-1, -1, -1, -1, -1);
+      while u < m;
+      if get_bool_or(rem1, u, false) {
+        ri = members[u] else #outOfBounds -> 0;
+        self_b = if edge(u, u) then 1 else 0;
+        body = match spec.rules[ri] { #outOfBounds -> 0, r -> r.body };
+        is_ch = match spec.exprs[body] else #outOfBounds -> #literal("") {
+          #choice(sl) -> if sl.len >= 2 then 1 else 0,
+          _ -> 0,
+        };
+        deg = loop v {
+          initial .d = 0;
+          while v < m;
+          if get_bool_or(rem1, v, false) {
+            d' = d + (if edge(u, v) then 1 else 0) + (if edge(v, u) then 1 else 0);
+          };
+        }.d;
+        union_b = match report.rules[ri] { #outOfBounds -> 0, info -> if info.kind == #union then 1 else 0 };
+        key = (self_b, is_ch, deg, union_b, m - u);
+        if best < 0 || key_gt(key, best_key) {
+          best' = u;
+          best_key' = key;
+        };
+      };
+    };
+    if pick_st.best < 0 {
+      done' = true;
+    } else {
+      slots' = slots.set(pick_st.best, hc) else #outOfBounds -> [];
+      hc' = hc + 1;
+      rem' = set_bool(rem1, pick_st.best, false);
+    };
+  };
+  (res.slots, res.hc)
+}
+
+/// Declares all `<rule>__lr` functions for left-recursive SCCs.
+declare_lr_sccs(
+  b0: ModuleBuilder,
+  it0: StringInterner,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  order: [int],
+) -> #ok((ModuleBuilder, StringInterner, [LrSccGroup], [Map(Utf8String, LrSlotInfo)]))
+  | #err(GrammarMixError) {
+  sp = span_synthetic();
+  scc_cnt = report.left_recursive_sccs.len;
+  scc_members0 = loop {
+    initial .out: [[int]] = [];
+    while out.len < scc_cnt;
+    empty_m: [int] = [];
+    out' = out.push(empty_m);
+  }.out;
+  scc_members = loop i {
+    initial .ms = scc_members0;
+    while i < order.len;
+    ri = order[i] else #outOfBounds -> 0;
+    ms' = match report.lr_scc_of_rule[ri] else #outOfBounds -> #none {
+      #none -> ms,
+      si -> if si >= 0 && si < ms.len {
+        empty_m: [int] = [];
+        empty_ms: [[int]] = [];
+        cur = ms[si] else #outOfBounds -> empty_m;
+        cleared = ms.set(si, empty_m) else #outOfBounds -> empty_ms;
+        cleared.set(si, cur.push(ri)) else #outOfBounds -> empty_ms
+      } else { ms },
+    };
+  }.ms;
+  res = loop si {
+    initial .b = b0;
+    initial .it = it0;
+    initial .groups: [LrSccGroup] = [];
+    initial .maps: [Map(Utf8String, LrSlotInfo)] = [];
+    initial .err: GrammarMixError | #none = #none;
+    while si < scc_members.len && match err { #none -> true, _ -> false };
+    empty_m: [int] = [];
+    members = scc_members[si] else #outOfBounds -> empty_m;
+    (head_slots, head_count) = compute_scc_heads(spec, report, members);
+    lr_ps = bytes_plus_ints(4 + head_count);
+    step = loop j {
+      initial .b2 = b;
+      initial .it2 = it;
+      initial .decls: [LrDecl] = [];
+      initial .slots: Map(Utf8String, LrSlotInfo) = Map();
+      initial .e2: GrammarMixError | #none = #none;
+      while j < members.len && match e2 { #none -> true, _ -> false };
+      ri = members[j] else #outOfBounds -> 0;
+      rname = match spec.rules[ri] { #outOfBounds -> "", r -> spec_sym_str(spec, r.name) };
+      (it3, sym) = interner_intern(it2, rname ++ "__lr");
+      match builder_begin_function(b2, sym, lr_ps, false, sp) {
+        #err(ze) -> {
+          e2' = #zirErr(ze);
+        },
+        (b3, fid, rid, params) -> {
+          slot = head_slots[j] else #outOfBounds -> #none;
+          b2' = b3;
+          it2' = it3;
+          slots' = slots.set(rname, LrSlotInfo(slot:, lr_fid: fid));
+          decls' = decls.push(LrDecl(ri:, slot_opt: slot, fid:, rid:, params:));
+        },
+      };
+    };
+    b' = step.b2;
+    it' = step.it2;
+    groups' = groups.push(LrSccGroup(head_count:, decls: step.decls));
+    maps' = maps.push(step.slots);
+    err' = step.e2;
+  };
+  match res.err { #none -> #ok((res.b, res.it, res.groups, res.maps)), e -> #err(e) }
+}
+
+/// Emits the `<rule>__scan` wrapper forwarding into `<rule>__lr` with `-2` initial head seeds.
+emit_lr_entry_wrapper(
+  em0: ZirEmitter,
+  spec: UserGrammarSpec,
+  lr_groups: [LrSccGroup],
+  lr_maps: [Map(Utf8String, LrSlotInfo)],
+  si: int,
+  sd: ScanDecl,
+) -> ZirEmitter {
+  sp = span_synthetic();
+  rname = match spec.rules[sd.ri] { #outOfBounds -> "", r -> spec_sym_str(spec, r.name) };
+  empty_m: Map(Utf8String, LrSlotInfo) = Map();
+  smap = lr_maps[si] else #outOfBounds -> empty_m;
+  lr_fid = match smap.get(rname) { #notFound -> 0, info -> info.lr_fid };
+  head_cnt = match lr_groups[si] { #outOfBounds -> 0, g -> g.head_count };
+  p0 = gm_nth_or(sd.sparams, 0, 0);
+  p1 = gm_nth_or(sd.sparams, 1, 0);
+  p2 = gm_nth_or(sd.sparams, 2, 0);
+  p3 = gm_nth_or(sd.sparams, 3, 0);
+  (e1, len_v) = em_emit_prim(em0, sd.srid, #bytesLen, [p0], gm_int_fact(), sp);
+  (e2, neg2) = gm_emit_i(e1, sd.srid, -2);
+  ins = loop i {
+    initial .xs: [ValueId] = [p0, len_v, p2, p1, p3];
+    while i < head_cnt;
+    xs' = xs.push(neg2);
+  }.xs;
+  (e3, outs) = em_emit_apply(e2, sd.srid, #direct(lr_fid), ins, [gm_int_fact()], sp);
+  em_set_results(e3, sd.srid, outs)
+}
+
+/// Collects bound field descriptors from [root] in traversal order.
+collect_rule_fields(spec: UserGrammarSpec, root: GExprId) -> [FieldDesc] {
+  loop {
+    initial stk: [GExprId] = [root];
+    initial seen: Set(Utf8String) = Set();
+    initial .out: [FieldDesc] = [];
+    while stk.len > 0;
+    id = stk[stk.len - 1] else #outOfBounds -> 0;
+    rest = stk.slice(0, stk.len - 1);
+    match spec.exprs[id] else #outOfBounds -> #literal("") {
+      #choice(sl) -> {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        stk' = loop i {
+          initial .s = rest;
+          while i < kids.len;
+          s' = s.push(kids[kids.len - 1 - i] else #outOfBounds -> 0);
+        }.s;
+      },
+      #seq(sl) -> {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        stk' = loop i {
+          initial .s = rest;
+          while i < kids.len;
+          s' = s.push(kids[kids.len - 1 - i] else #outOfBounds -> 0);
+        }.s;
+      },
+      #item(it) -> match it.capture {
+        #none -> {
+          stk' = rest.push(it.primary);
+        },
+        sym -> {
+          fname = spec_sym_str(spec, sym);
+          if !seen.contains(fname) {
+            seen' = seen.insert(fname);
+            facets = spec_item_facets(spec, it.facets_start, it.facets_len);
+            is_term = loop i {
+              initial .h = false;
+              while i < facets.len && !h;
+              h' = match facets[i] else #outOfBounds -> #bits(0) { #terminated(_) -> true, _ -> h };
+            }.h;
+            is_list = it.repeat == #zeroOrMore || it.repeat == #oneOrMore;
+            base_ty: ZirType = if is_term then #bytes else infer_primary_zir_type(spec, it.primary);
+            zir_type: ZirType = if is_list then #array(base_ty) else base_ty;
+            out' = out.push(FieldDesc(name: fname, zir_type:, is_list:));
+          };
+          stk' = rest;
+        },
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.out
+}
+
+/// Infers `ZirType` for a grammar item's primary expression [id].
+local infer_primary_zir_type(spec: UserGrammarSpec, id: GExprId) -> ZirType {
+  match spec.exprs[id] else #outOfBounds -> #literal("") {
+    #scalar(sc) -> match sc { #bool -> #bool, #f64 -> #f64, #f32 -> #f32, _ -> #int },
+    #bytesLit(_) -> #bytes,
+    #literal(_) -> #str,
+    #charClass(_) -> #str,
+    #ruleRef(_) -> #str,
+    _ -> #unknown,
+  }
+}
+
+/// Collects text and binary literals from [root] in traversal order.
+collect_rule_literals(spec: UserGrammarSpec, root: GExprId) -> [LitDesc] {
+  loop {
+    initial stk: [GExprId] = [root];
+    initial .out: [LitDesc] = [];
+    while stk.len > 0;
+    id = stk[stk.len - 1] else #outOfBounds -> 0;
+    rest = stk.slice(0, stk.len - 1);
+    match spec.exprs[id] else #outOfBounds -> #literal("") {
+      #choice(sl) -> {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        stk' = loop i {
+          initial .s = rest;
+          while i < kids.len;
+          s' = s.push(kids[kids.len - 1 - i] else #outOfBounds -> 0);
+        }.s;
+      },
+      #seq(sl) -> {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        stk' = loop i {
+          initial .s = rest;
+          while i < kids.len;
+          s' = s.push(kids[kids.len - 1 - i] else #outOfBounds -> 0);
+        }.s;
+      },
+      #item(it) -> {
+        s1 = match it.sep { #none -> rest, sep -> rest.push(sep) };
+        stk' = s1.push(it.primary);
+      },
+      #literal(s) -> {
+        out' = out.push(#litText(s));
+        stk' = rest;
+      },
+      #bytesLit(bs) -> {
+        out' = out.push(#litBytes(bs));
+        stk' = rest;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.out
+}

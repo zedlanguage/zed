@@ -1,0 +1,203 @@
+//! Region topological node ordering (`O(V_r + E_r)` fast path when ordered, min-slot Kahn fallback else) for
+//! `stage.core_topo` (`zed/selfhost/stage/core_topo_kahn.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/env.rs (region Kahn topological ordering helper).
+
+import ds.id.{fill_ints, set_int};
+
+import stage.core_arr.{fill_int_buckets, get_int_or, push_int_bucket};
+
+import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+/// Returns local predecessor slots of [nid] inside [rid].
+local local_pred_slots(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  node_slot: Map(int, int),
+  extra_preds: [[NodeId]],
+) -> [int] {
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+  s1 = loop i {
+    initial .out: [int] = [];
+    while i < ins.len;
+    iv = ins[i] else #outOfBounds -> -1;
+    if iv >= 0 && iv < m.values.len {
+      vdef = m.values[iv] else #outOfBounds -> def_v;
+      if vdef.region == rid {
+        out' = match vdef.origin {
+          #nodeOutput(pn, _) -> match node_slot.get(pn) { #notFound -> out, pslot -> out.push(pslot) },
+          #regionParam(_, _) -> out,
+        };
+      };
+    };
+  }.out;
+  empty_l: [int] = [];
+  extra = if nid >= 0 && nid < extra_preds.len { extra_preds[nid] else #outOfBounds -> empty_l } else {
+    empty_l
+  };
+  loop i {
+    initial .out = s1;
+    while i < extra.len;
+    dn = extra[i] else #outOfBounds -> -1;
+    out' = match node_slot.get(dn) { #notFound -> out, pslot -> out.push(pslot) };
+  }.out
+}
+
+/// Inserts [val] into min-heap [heap] in $O(\log n)$ time.
+local min_heap_push(heap: [int], val: int) -> [int] {
+  h0 = heap.push(val);
+  loop {
+    initial .h = h0;
+    initial idx = h0.len - 1;
+    while idx > 0;
+    par = (idx - 1) div 2;
+    pv = get_int_or(h, par, 0);
+    cv = get_int_or(h, idx, 0);
+    if cv < pv {
+      h1 = set_int(h, par, cv);
+      h' = set_int(h1, idx, pv);
+      idx' = par;
+    } else {
+      idx' = 0;
+    };
+  }.h
+}
+
+/// Pops minimum element from non-empty min-heap [heap] in $O(\log n)$ time.
+local min_heap_pop(heap: [int]) -> (int, [int]) {
+  top = get_int_or(heap, 0, 0);
+  if heap.len <= 1 { (top, []) } else {
+    last = get_int_or(heap, heap.len - 1, 0);
+    trimmed = set_int(heap.slice(0, heap.len - 1), 0, last);
+    n = trimmed.len;
+    fixed = loop {
+      initial .h = trimmed;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      l = idx * 2 + 1;
+      r = l + 1;
+      cur = get_int_or(h, idx, 0);
+      best = if l < n && get_int_or(h, l, 0) < cur then l else idx;
+      best2 = if r < n && get_int_or(h, r, 0) < get_int_or(h, best, 0) then r else best;
+      if best2 != idx {
+        bv = get_int_or(h, best2, 0);
+        h1 = set_int(h, idx, bv);
+        h' = set_int(h1, best2, cur);
+        idx' = best2;
+      } else {
+        done' = true;
+      };
+    }.h;
+    (top, fixed)
+  }
+}
+
+/// Topologically orders `region.nodes` using precomputed [extra_preds], preserving source order as
+/// deterministic tie-breaker (`O(V_r + E_r)` fast path when already ordered).
+kahn_topo_order_region_nodes(m: ZirModule, rid: RegionId, extra_preds: [[NodeId]]) -> [NodeId] {
+  if rid < 0 || rid >= m.regions.len { [] } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    n = reg.nodes.len;
+    if n <= 1 { reg.nodes } else {
+      node_slot = loop i {
+        initial .mp: Map(int, int) = Map();
+        while i < n;
+        mp' = mp.set(reg.nodes[i] else #outOfBounds -> -1, i);
+      }.mp;
+      ordered_ok = loop slot {
+        initial .ok = true;
+        while slot < n && ok;
+        nid = reg.nodes[slot] else #outOfBounds -> -1;
+        ps = local_pred_slots(m, rid, nid, node_slot, extra_preds);
+        bad = loop j {
+          initial .b = false;
+          while j < ps.len && !b;
+          if (ps[j] else #outOfBounds -> -1) > slot {
+            b' = true;
+          };
+        }.b;
+        if bad {
+          ok' = false;
+        };
+      }.ok;
+      if ordered_ok { reg.nodes } else { kahn_order_region(m, rid, reg, node_slot, extra_preds) }
+    }
+  }
+}
+
+/// Deterministic min-slot Kahn topological sort fallback for out-of-order region nodes.
+local kahn_order_region(
+  m: ZirModule,
+  rid: RegionId,
+  reg: Region,
+  node_slot: Map(int, int),
+  extra_preds: [[NodeId]],
+) -> [NodeId] {
+  n = reg.nodes.len;
+  graph = loop slot {
+    initial .indeg = fill_ints(n, 0);
+    initial .adj = fill_int_buckets(n);
+    while slot < n;
+    nid = reg.nodes[slot] else #outOfBounds -> -1;
+    ps = local_pred_slots(m, rid, nid, node_slot, extra_preds);
+    step = loop j {
+      initial .seen: Set(int) = Set();
+      initial .ind = indeg;
+      initial .ad = adj;
+      while j < ps.len;
+      pslot = ps[j] else #outOfBounds -> -1;
+      if pslot >= 0 && pslot != slot && !seen.contains(pslot) {
+        seen' = seen.insert(pslot);
+        ad' = push_int_bucket(ad, pslot, slot);
+        ind' = set_int(ind, slot, get_int_or(ind, slot, 0) + 1);
+      };
+    };
+    indeg' = step.ind;
+    adj' = step.ad;
+  };
+  ready0 = loop slot {
+    initial .h: [int] = [];
+    while slot < n;
+    if get_int_or(graph.indeg, slot, 0) == 0 {
+      h' = min_heap_push(h, slot);
+    };
+  }.h;
+  res = loop {
+    initial .heap = ready0;
+    initial .ind = graph.indeg;
+    initial .out: [NodeId] = [];
+    while heap.len > 0;
+    (slot, h1) = min_heap_pop(heap);
+    out' = out.push(reg.nodes[slot] else #outOfBounds -> 0);
+    empty_l: [int] = [];
+    succs = graph.adj[slot] else #outOfBounds -> empty_l;
+    step = loop j {
+      initial .h2 = h1;
+      initial .ind2 = ind;
+      while j < succs.len;
+      sc = succs[j] else #outOfBounds -> -1;
+      d = get_int_or(ind2, sc, 0) - 1;
+      ind2' = set_int(ind2, sc, d);
+      if d == 0 {
+        h2' = min_heap_push(h2, sc);
+      };
+    };
+    heap' = step.h2;
+    ind' = step.ind2;
+  };
+  if res.out.len >= n { res.out } else {
+    loop slot {
+      initial .acc = res.out;
+      while slot < n;
+      if get_int_or(res.ind, slot, 0) > 0 {
+        acc' = acc.push(reg.nodes[slot] else #outOfBounds -> 0);
+      };
+    }.acc
+  }
+}

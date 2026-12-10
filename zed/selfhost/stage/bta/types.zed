@@ -1,0 +1,415 @@
+//! Core data structures, lattice operations, seeds, errors, and lookup helpers for multi-stage RVSDG
+//! binding-time analysis (`zed/selfhost/stage/bta/types.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta.rs, crates/zed-stage/src/bta/shape.rs, crates/zed-stage/src/bta/trick.rs
+//! (core BTA carrier types split acyclically for `bta/*` submodules).
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import stage.core_types.{BindingTime, SpecMask, StageError, StageLimits, stage_limits_default};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+import zir.ir_ids.{FuncId, NodeId, ValueId};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Default explicit deterministic cardinality cap for Jones's Trick finite-domain admission (`16`).
+default_max_finite_domain_card() -> int = 16;
+
+/// Domain-separation tag for canonical `BtaSummary` BLAKE3 digests (`0x79`).
+dom_bta_summary() -> int = 0x79;
+
+/// Discrete multi-stage binding-time depth (`0` = compile-time `Static`, `1` = runtime `Dynamic`).
+struct StageLevel { raw: int }
+
+/// Stage 0: compile-time static evaluation.
+stage_level_compile_time() -> StageLevel = StageLevel(raw: 0);
+
+/// Stage 1: standard runtime execution.
+stage_level_runtime() -> StageLevel = StageLevel(raw: 1);
+
+/// Monotone join of two [StageLevel]s (`max`).
+stage_level_join(a: StageLevel, b: StageLevel) -> StageLevel = if a.raw >= b.raw then a else b;
+
+/// Settled per-value binding-time, stage-level, and security/hint isolation state.
+struct ValueBta {
+  bt: BindingTime,
+  stage: StageLevel,
+  is_untrusted: bool,
+  is_secret: bool,
+  is_hint: bool,
+  is_proof: bool,
+}
+
+/// Bottom element of the BTA lattice (`Static` at stage 0, clean of taints/hints/proofs).
+value_bta_static() -> ValueBta = ValueBta(
+  bt: #staticBt,
+  stage: stage_level_compile_time(),
+  is_untrusted: false,
+  is_secret: false,
+  is_hint: false,
+  is_proof: false,
+);
+
+/// Standard runtime `Dynamic` state (stage 1, untainted, non-secret).
+value_bta_dynamic() -> ValueBta = ValueBta(
+  bt: #dynamicBt,
+  stage: stage_level_runtime(),
+  is_untrusted: false,
+  is_secret: false,
+  is_hint: false,
+  is_proof: false,
+);
+
+/// Creates a clean [ValueBta] at multi-stage level [stage].
+value_bta_at_stage(stage: StageLevel) -> ValueBta {
+  bt: BindingTime = if stage.raw == 0 then #staticBt else #dynamicBt;
+  ValueBta(bt:, stage:, is_untrusted: false, is_secret: false, is_hint: false, is_proof: false)
+}
+
+/// Enforces fail-closed invariants: `#untrusted` and `@cryptosafe` secrets are ALWAYS `#dynamicBt`.
+value_bta_normalized(vb: ValueBta) -> ValueBta {
+  if vb.is_untrusted || vb.is_secret {
+    st = if vb.stage.raw == 0 then stage_level_runtime() else vb.stage;
+    vb with { bt = #dynamicBt, stage = st }
+  } else if vb.stage.raw > 0 { vb with { bt = #dynamicBt } } else if vb.bt == #dynamicBt
+    && vb.stage.raw == 0 { vb with { stage = stage_level_runtime() } } else { vb }
+}
+
+/// Monotone join in the finite-height [ValueBta] lattice.
+value_bta_join(a: ValueBta, b: ValueBta) -> ValueBta {
+  bt: BindingTime = if a.bt == #staticBt && b.bt == #staticBt then #staticBt else #dynamicBt;
+  value_bta_normalized(
+    ValueBta(
+      bt:,
+      stage: stage_level_join(a.stage, b.stage),
+      is_untrusted: a.is_untrusted || b.is_untrusted,
+      is_secret: a.is_secret || b.is_secret,
+      is_hint: a.is_hint || b.is_hint,
+      is_proof: a.is_proof || b.is_proof,
+    ),
+  )
+}
+
+/// Exact equality of two [ValueBta] values.
+value_bta_eq(a: ValueBta, b: ValueBta) -> bool = a.bt == b.bt
+  && a.stage.raw == b.stage.raw
+  && a.is_untrusted == b.is_untrusted
+  && a.is_secret == b.is_secret
+  && a.is_hint == b.is_hint
+  && a.is_proof == b.is_proof;
+
+/// Returns `true` iff [vb] is statically known at [target] and clean of `#untrusted`/`#secret`.
+value_bta_is_static_at(vb: ValueBta, target: StageLevel) -> bool = !vb.is_untrusted
+  && !vb.is_secret
+  && vb.stage.raw <= target.raw;
+
+/// Settled per-node binding-time and purity classification.
+struct NodeBta {
+  bt: BindingTime,
+  stage: StageLevel,
+  is_pure: bool,
+  is_untrusted: bool,
+  is_secret: bool,
+  is_hint: bool,
+  is_proof: bool,
+}
+
+/// Default pure static [NodeBta].
+node_bta_default() -> NodeBta = NodeBta(
+  bt: #staticBt,
+  stage: stage_level_compile_time(),
+  is_pure: true,
+  is_untrusted: false,
+  is_secret: false,
+  is_hint: false,
+  is_proof: false,
+);
+
+/// Per-function BTA purity and taint summary computed in reverse call-graph SCC order.
+struct FuncBtaSummary {
+  is_pure_static_callable: bool,
+  is_recursive: bool,
+  introduces_untrusted: bool,
+  introduces_secret: bool,
+  introduces_hint: bool,
+  min_stage: StageLevel,
+}
+
+/// Default empty [FuncBtaSummary].
+func_bta_summary_default() -> FuncBtaSummary = FuncBtaSummary(
+  is_pure_static_callable: false,
+  is_recursive: false,
+  introduces_untrusted: false,
+  introduces_secret: false,
+  introduces_hint: false,
+  min_stage: stage_level_compile_time(),
+);
+
+/// Classification of a compile-time Hint Ceiling or Proof Erasure violation (`design/05-02 §3.7`).
+type HintEscapeKind = #dynamicFlow | #runtimePortEscape | #exportedProofReturn;
+
+/// Concrete witness for a Hint Ceiling / Proof Erasure rejection.
+struct HintEscape {
+  value: #none | #some(ValueId),
+  node: #none | #some(NodeId),
+  func: FuncId,
+  kind: HintEscapeKind,
+  span: Span,
+}
+
+/// Kind of introspective type-structure read triggering per-instantiation `mix`.
+type ShapeReadKind = #shape | #fields | #members | #values;
+
+/// Canonical tag byte for deterministic [ShapeReadKind] hashing.
+shape_read_kind_tag(k: ShapeReadKind) -> int = match k {
+  #shape -> 1,
+  #fields -> 2,
+  #members -> 3,
+  #values -> 4,
+};
+
+/// Compile-time-only hint or evidence facet category subject to the Hint Ceiling.
+type HintFacetKind = #cost | #depth | #plan | #zir | #residual;
+
+/// Canonical discriminant byte (`0..=4`) matching Rust `HintFacetKind as u8`.
+hint_facet_kind_tag(k: HintFacetKind) -> int = match k {
+  #cost -> 0,
+  #depth -> 1,
+  #plan -> 2,
+  #zir -> 3,
+  #residual -> 4,
+};
+
+/// Single introspective `T::shape`/`T::fields`/`T::members`/`T::values` trigger.
+struct ShapeTrigger {
+  func_def: DefId,
+  expr_id: ExprId,
+  kind: ShapeReadKind,
+  target_sym: SymId | #none,
+  param_slot: int | #none,
+  span: Span,
+}
+
+/// Compile-time hint facet read recorded during AST trigger scanning.
+struct HintFacetRead { func_def: DefId, expr_id: ExprId, kind: HintFacetKind, span: Span }
+
+/// Indexed unit-wide table of discovered [ShapeTrigger]s and [HintFacetRead]s.
+struct ShapeTriggerTable { triggers: [ShapeTrigger], by_def: Map(int, [int]), hint_reads: [HintFacetRead] }
+
+/// Creates an empty [ShapeTriggerTable].
+shape_trigger_table_new() -> ShapeTriggerTable = ShapeTriggerTable(
+  triggers: [],
+  by_def: Map(),
+  hint_reads: [],
+);
+
+/// Returns `true` in `O(1)` iff [def] has at least one shape trigger in [tbl].
+shape_trigger_table_has(tbl: ShapeTriggerTable, def: DefId) -> bool = tbl.by_def.contains(def.raw);
+
+/// Returns the trigger indices for [def] in [tbl].
+shape_trigger_table_indices(tbl: ShapeTriggerTable, def: DefId) -> [int] {
+  empty_ix: [int] = [];
+  tbl.by_def.get(def.raw) else #notFound -> empty_ix
+}
+
+/// Returns all [ShapeTrigger]s belonging to [def] in [tbl].
+shape_trigger_table_for(tbl: ShapeTriggerTable, def: DefId) -> [ShapeTrigger] {
+  idxs = shape_trigger_table_indices(tbl, def);
+  loop i {
+    initial .out: [ShapeTrigger] = [];
+    while i < idxs.len;
+    idx = idxs[i] else #outOfBounds -> -1;
+    if idx >= 0 && idx < tbl.triggers.len {
+      out' = match tbl.triggers[idx] { #outOfBounds -> out, tr -> out.push(tr) };
+    };
+  }.out
+}
+
+/// Appends one [ShapeTrigger] onto [tbl].
+shape_trigger_table_push(tbl: ShapeTriggerTable, tr: ShapeTrigger) -> ShapeTriggerTable {
+  idx = tbl.triggers.len;
+  empty_ix: [int] = [];
+  prev = tbl.by_def.get(tr.func_def.raw) else #notFound -> empty_ix;
+  tbl with { triggers = tbl.triggers.push(tr), by_def = tbl.by_def.set(tr.func_def.raw, prev.push(idx)) }
+}
+
+/// Static-benefiting consumer context where Jones's Trick unlocks specialization.
+type TrickConsumerKind = #gammaScrutinee(NodeId, int)
+  | #applyStaticParam(NodeId, #none | #some(FuncId), int)
+  | #primDispatch(NodeId, PrimOp);
+
+/// Returns the consuming `NodeId` of [c].
+trick_consumer_node(c: TrickConsumerKind) -> NodeId = match c {
+  #gammaScrutinee(n, _) -> n,
+  #applyStaticParam(n, _, _) -> n,
+  #primDispatch(n, _) -> n,
+};
+
+/// Admitted Jones's Trick finite-domain specialization candidate ready for `mix`.
+struct FiniteDomainTrick {
+  func: FuncId,
+  value: ValueId,
+  consumer: TrickConsumerKind,
+  domain_values: [ConstVal],
+  estimated_work: int,
+  estimated_bytes: int,
+}
+
+/// Deterministic fail-closed refusal reason for a rejected finite-domain candidate.
+type TrickRefusalReason = #untrustedTaint
+  | #cryptosafeSecret
+  | #hintValue
+  | #emptyDomain
+  | #nonFiniteDomain
+  | #cardinalityExceeded(int, int)
+  | #workLimitExceeded(int, int)
+  | #memoryLimitExceeded(int, int);
+
+/// Recorded refusal witness for a dynamic candidate not admitted for Jones's Trick.
+struct TrickRefusal { func: FuncId, value: ValueId, consumer: TrickConsumerKind, reason: TrickRefusalReason }
+
+/// Aggregated result of Jones's Trick finite-domain admission over a module.
+struct TrickOutput { admitted: [FiniteDomainTrick], refused: [TrickRefusal], work_used: int, bytes_used: int }
+
+/// Empty default [TrickOutput].
+trick_output_empty() -> TrickOutput = TrickOutput(admitted: [], refused: [], work_used: 0, bytes_used: 0);
+
+/// Explicit, deterministic configuration for binding-time analysis and finite-domain admission.
+struct BtaConfig {
+  limits: StageLimits,
+  max_finite_domain_cardinality: int,
+  target_stage: StageLevel,
+  reject_exported_proof_return: bool,
+}
+
+/// Default [BtaConfig].
+bta_config_default() -> BtaConfig = BtaConfig(
+  limits: stage_limits_default(),
+  max_finite_domain_cardinality: default_max_finite_domain_card(),
+  target_stage: stage_level_compile_time(),
+  reject_exported_proof_return: true,
+);
+
+/// External semantic seeds supplied to `analyze_bta`.
+struct BtaSeeds {
+  pinned_ports: Map(int, bool),
+  static_params: Map((int, int), StageLevel),
+  settled_values: Map(int, StageLevel),
+  untrusted_values: Map(int, bool),
+  untrusted_params: Map((int, int), bool),
+  secret_values: Map(int, bool),
+  secret_params: Map((int, int), bool),
+  cryptosafe_funcs: Map(int, bool),
+  impure_funcs: Map(int, bool),
+  hint_values: Map(int, bool),
+  hint_nodes: Map(int, bool),
+  proof_values: Map(int, bool),
+  proof_nodes: Map(int, bool),
+  stage_lifts: Map(int, StageLevel),
+  spec_masks: Map(int, SpecMask),
+  func_defs: Map(int, DefId),
+  shape_triggers: ShapeTriggerTable,
+}
+
+/// Empty default [BtaSeeds].
+bta_seeds_default() -> BtaSeeds = BtaSeeds(
+  pinned_ports: Map(),
+  static_params: Map(),
+  settled_values: Map(),
+  untrusted_values: Map(),
+  untrusted_params: Map(),
+  secret_values: Map(),
+  secret_params: Map(),
+  cryptosafe_funcs: Map(),
+  impure_funcs: Map(),
+  hint_values: Map(),
+  hint_nodes: Map(),
+  proof_values: Map(),
+  proof_nodes: Map(),
+  stage_lifts: Map(),
+  spec_masks: Map(),
+  func_defs: Map(),
+  shape_triggers: shape_trigger_table_new(),
+);
+
+/// Payload of `#nonSubtermRecursiveInstantiation` in [BtaError].
+struct NonSubtermErrorInfo {
+  func_name: Utf8String,
+  root_ty: TypeId,
+  offending_ty: TypeId,
+  root_display: Utf8String,
+  offending_display: Utf8String,
+  call_span: Span,
+}
+
+/// Errors produced by binding-time analysis, Hint Ceiling enforcement, or finite-subterm verification.
+type BtaError = #stageErr(StageError)
+  | #hintEscapesToDynamic([HintEscape])
+  | #nonSubtermRecursiveInstantiation(NonSubtermErrorInfo);
+
+/// Complete, content-addressed output of RVSDG binding-time reachability and Jones's Trick admission.
+struct BtaSummary {
+  values: [ValueBta],
+  nodes: [NodeBta],
+  funcs: [FuncBtaSummary],
+  static_hint_guards: [NodeId],
+  shape_triggers: ShapeTriggerTable,
+  admitted_tricks: [FiniteDomainTrick],
+  refused_tricks: [TrickRefusal],
+  node_to_trick: [int],
+  trick_work_used: int,
+  trick_bytes_used: int,
+  digest: Digest,
+}
+
+/// Returns settled [ValueBta] for [value] in `O(1)`, or `#none`.
+bta_summary_value_bta(s: BtaSummary, value: ValueId) -> ValueBta | #none = if value >= 0
+  && value < s.values.len { s.values[value] else #outOfBounds -> #none } else { #none };
+
+/// Returns settled [NodeBta] for [node] in `O(1)`, or `#none`.
+bta_summary_node_bta(s: BtaSummary, node: NodeId) -> NodeBta | #none = if node >= 0 && node < s.nodes.len {
+  s.nodes[node] else #outOfBounds -> #none
+} else { #none };
+
+/// Returns settled [FuncBtaSummary] for [func] in `O(1)`, or `#none`.
+bta_summary_func_summary(s: BtaSummary, func: FuncId) -> FuncBtaSummary | #none = if func >= 0
+  && func < s.funcs.len { s.funcs[func] else #outOfBounds -> #none } else { #none };
+
+/// Returns `true` iff [value] is statically known at compile time (`O(1)`, zero allocation).
+bta_summary_is_static(s: BtaSummary, value: ValueId) -> bool {
+  match bta_summary_value_bta(s, value) {
+    #none -> false,
+    vb -> !vb.is_untrusted && !vb.is_secret && vb.stage.raw == 0,
+  }
+}
+
+/// Returns `true` iff [value] is statically known at [stage] (`O(1)`).
+bta_summary_is_static_at(s: BtaSummary, value: ValueId, stage: StageLevel) -> bool {
+  match bta_summary_value_bta(s, value) { #none -> false, vb -> value_bta_is_static_at(vb, stage) }
+}
+
+/// Looks up an admitted Jones's Trick entry for consumer [node] in `O(1)`.
+bta_summary_trick_for_consumer(s: BtaSummary, node: NodeId) -> FiniteDomainTrick | #none {
+  if node < 0 || node >= s.node_to_trick.len { #none } else {
+    idx = s.node_to_trick[node] else #outOfBounds -> -1;
+    if idx < 0 || idx >= s.admitted_tricks.len { #none } else {
+      s.admitted_tricks[idx] else #outOfBounds -> #none
+    }
+  }
+}
+
+/// Returns `true` iff [def] carries any shape trigger (`O(1)`).
+bta_summary_has_shape_triggers(s: BtaSummary, def: DefId) -> bool = shape_trigger_table_has(
+  s.shape_triggers,
+  def,
+);

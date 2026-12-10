@@ -1,0 +1,134 @@
+//! Squirrel-LR SCC member body and fixpoint `Theta` emitter for `grammar_mix.lower`
+//! (`zed/selfhost/stage/grammar_mix/lower_scan_lr.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix/lower_scan_loop.rs (`emit_lr_member_body` and
+//! `emit_lr_member_theta` split acyclically from `lower_scan.zed`).
+
+import ds.id.{set_int};
+
+import span.types.{span_synthetic};
+
+import stage.grammar_mix.digest.{emit_pack_pos_far};
+
+import stage.grammar_mix.lower_scan.{emit_expr};
+
+import stage.grammar_mix.lower_scan_leaf.{
+  emit_select_int,
+  gm_bool_fact,
+  gm_bytes_fact,
+  gm_emit_i,
+  gm_int_fact,
+  gm_nth_or,
+};
+
+import stage.grammar_mix.types.{
+  ScanCtx,
+  ScanEnv,
+  ZirEmitter,
+  bytes_per_zir_node,
+  em_charge,
+  em_create_region,
+  em_emit_gamma,
+  em_emit_prim,
+  em_emit_theta,
+  em_set_results,
+};
+
+import syntax.user_grammar.ir.{GExprId};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Emits one LR SCC member body: cycle-breaking heads run a Squirrel-LR fixpoint `Theta` loop; pass-through
+/// helpers run single-pass forwarding active SCC head seeds.
+emit_lr_member_body(
+  em0: ZirEmitter,
+  ctx: ScanCtx,
+  rid: RegionId,
+  params: [ValueId],
+  slot: int | #none,
+  body: GExprId,
+) -> ZirEmitter {
+  sp = span_synthetic();
+  depth = gm_nth_or(params, 2, 0);
+  start_pos = gm_nth_or(params, 3, 0);
+  far = gm_nth_or(params, 4, 0);
+  (e1, zero) = gm_emit_i(em0, rid, 0);
+  (e2, d_ok) = em_emit_prim(e1, rid, #gt, [depth, zero], gm_bool_fact(), sp);
+  (e3, p_ok) = em_emit_prim(e2, rid, #ge, [start_pos, zero], gm_bool_fact(), sp);
+  (e4, ok) = em_emit_prim(e3, rid, #and, [d_ok, p_ok], gm_bool_fact(), sp);
+  e5 = em_charge(e4, 4, bytes_per_zir_node() * 4);
+  facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < params.len;
+    fs' = fs.push(if i == 0 then gm_bytes_fact() else gm_int_fact());
+  }.fs;
+  ps = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < facts.len;
+    out' = out.push(param_spec_new(facts[i] else #outOfBounds -> gm_int_fact()));
+  }.out;
+  (e6, br_fail, bp_f) = em_create_region(e5, #gammaBranch, ps);
+  e7 = em_set_results(e6, br_fail, [gm_nth_or(bp_f, 4, far)]);
+  (e8, br_ok, bp_ok) = em_create_region(e7, #gammaBranch, ps);
+  (e9, packed) = match slot {
+    #none -> {
+      bests = if bp_ok.len > 5 then bp_ok.slice(5, bp_ok.len) else [];
+      env = ScanEnv(
+        input: gm_nth_or(bp_ok, 0, gm_nth_or(params, 0, 0)),
+        len: gm_nth_or(bp_ok, 1, gm_nth_or(params, 1, 0)),
+        depth: gm_nth_or(bp_ok, 2, depth),
+        scc_start: gm_nth_or(bp_ok, 3, start_pos),
+        scc_bests: bests,
+      );
+      b_st = gm_nth_or(bp_ok, 3, start_pos);
+      b_fr = gm_nth_or(bp_ok, 4, far);
+      (ea, np, nf) = emit_expr(e8, ctx, br_ok, env, b_st, b_fr, body);
+      emit_pack_pos_far(ea, br_ok, np, nf)
+    },
+    s -> emit_lr_member_theta(e8, ctx, br_ok, bp_ok, facts, ps, s, body),
+  };
+  e10 = em_set_results(e9, br_ok, [packed]);
+  (e11, outs) = em_emit_gamma(e10, rid, ok, params, [br_fail, br_ok], [gm_int_fact()], sp);
+  em_set_results(e11, rid, outs)
+}
+
+/// Emits the iterative Squirrel-LR fixpoint `Theta` loop for cycle-breaking head [slot].
+local emit_lr_member_theta(
+  em0: ZirEmitter,
+  ctx: ScanCtx,
+  rid: RegionId,
+  bp: [ValueId],
+  facts: [EdgeFact],
+  ps: [ParamSpec],
+  slot: int,
+  body: GExprId,
+) -> (ZirEmitter, ValueId) {
+  sp = span_synthetic();
+  (e1, neg1) = gm_emit_i(em0, rid, -1);
+  t_ins = set_int(bp, 5 + slot, neg1);
+  (e2, tbody, tp) = em_create_region(e1, #thetaBody, ps);
+  ti = gm_nth_or(tp, 0, gm_nth_or(bp, 0, 0));
+  tl = gm_nth_or(tp, 1, gm_nth_or(bp, 1, 0));
+  td = gm_nth_or(tp, 2, gm_nth_or(bp, 2, 0));
+  ts = gm_nth_or(tp, 3, gm_nth_or(bp, 3, 0));
+  t_far = gm_nth_or(tp, 4, gm_nth_or(bp, 4, 0));
+  t_bests = if tp.len > 5 then tp.slice(5, tp.len) else [];
+  cur_self = gm_nth_or(t_bests, slot, neg1);
+  iter_env = ScanEnv(input: ti, len: tl, depth: td, scc_start: ts, scc_bests: t_bests);
+  (e3, tried, next_far) = emit_expr(e2, ctx, tbody, iter_env, ts, t_far, body);
+  (e4, grew) = em_emit_prim(e3, tbody, #gt, [tried, cur_self], gm_bool_fact(), sp);
+  (e5, next_self) = emit_select_int(e4, tbody, grew, cur_self, tried);
+  upd_bests = set_int(t_bests, slot, next_self);
+  t_res = loop i {
+    initial .acc: [ValueId] = [grew, ti, tl, td, ts, next_far];
+    while i < upd_bests.len;
+    acc' = acc.push(upd_bests[i] else #outOfBounds -> 0);
+  }.acc;
+  e6 = em_set_results(e5, tbody, t_res);
+  (e7, outs) = em_emit_theta(e6, rid, tbody, t_ins, facts, sp);
+  emit_pack_pos_far(e7, rid, gm_nth_or(outs, 5 + slot, neg1), gm_nth_or(outs, 4, gm_nth_or(bp, 4, 0)))
+}

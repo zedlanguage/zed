@@ -1,0 +1,208 @@
+//! Compile-time staging bridge compiling a `UserGrammarSpec` under explicit `StageLimits(W, M)` into
+//! specialized parser & printer `ZirModule` plans, verified `CompiledUserGrammar` tables, and canonical
+//! α-invariant / declaration-order-invariant BLAKE3 digests (`zed/selfhost/stage/grammar_mix.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import stage.core_arr.{max_int, sat_add_u64, sat_mul_u64};
+
+import stage.core_types.{StageLimits};
+
+import stage.grammar_mix.digest.{compute_combined_plan_digest, compute_spec_digest};
+
+import stage.grammar_mix.lower.{lower_grammar_zir_plans};
+
+import stage.grammar_mix.types.{
+  GrammarMixCache,
+  GrammarMixError,
+  StagedGrammarPlan,
+  StagedGrammarSummary,
+  grammar_budget_charge_mem,
+  grammar_budget_charge_work,
+  grammar_budget_zero,
+  grammar_mix_cache_get,
+  grammar_mix_cache_insert,
+};
+
+import syntax.user_grammar.compile.{compiled_user_grammar_compile_with_report};
+
+import syntax.user_grammar.compile_types.{CompiledUserGrammar};
+
+import syntax.user_grammar.error.{GrammarVerifyError};
+
+import syntax.user_grammar.ir.{UserGrammarSpec};
+
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.validate.{validate_module};
+
+/// Narrows `GrammarVerifyReport | GrammarVerifyError` into `#ok(report) | #err(#verifyErr(e))`.
+local narrow_verify_report(res: GrammarVerifyReport | GrammarVerifyError) -> #ok(GrammarVerifyReport)
+  | #err(GrammarMixError) {
+  match res {
+    #duplicateRule(e) -> #err(#verifyErr(#duplicateRule(e))),
+    #undefinedRule(e) -> #err(#verifyErr(#undefinedRule(e))),
+    #duplicateCaptureField(e) -> #err(#verifyErr(#duplicateCaptureField(e))),
+    #invalidSeparatedOptional(e) -> #err(#verifyErr(#invalidSeparatedOptional(e))),
+    #nullableRepetition(e) -> #err(#verifyErr(#nullableRepetition(e))),
+    #nullableSeparatedList(e) -> #err(#verifyErr(#nullableSeparatedList(e))),
+    #unguardedLeftRecursion(e) -> #err(#verifyErr(#unguardedLeftRecursion(e))),
+    #mixedTextAndBinary(e) -> #err(#verifyErr(#mixedTextAndBinary(e))),
+    #missingEndianness(e) -> #err(#verifyErr(#missingEndianness(e))),
+    #missingBitOrder(e) -> #err(#verifyErr(#missingBitOrder(e))),
+    #unalignedBitWidth(e) -> #err(#verifyErr(#unalignedBitWidth(e))),
+    #unknownLengthField(e) -> #err(#verifyErr(#unknownLengthField(e))),
+    #nonIntegerLengthField(e) -> #err(#verifyErr(#nonIntegerLengthField(e))),
+    #variableWidthLengthElement(e) -> #err(#verifyErr(#variableWidthLengthElement(e))),
+    #unknownTagField(e) -> #err(#verifyErr(#unknownTagField(e))),
+    #duplicateUnionTag(e) -> #err(#verifyErr(#duplicateUnionTag(e))),
+    #tagCountMismatch(e) -> #err(#verifyErr(#tagCountMismatch(e))),
+    #uncapturedVariableItem(e) -> #err(#verifyErr(#uncapturedVariableItem(e))),
+    #overlappingChoice(e) -> #err(#verifyErr(#overlappingChoice(e))),
+    #invalidFacet(e) -> #err(#verifyErr(#invalidFacet(e))),
+    report -> #ok(report),
+  }
+}
+
+/// Narrows `CompiledUserGrammar | GrammarVerifyError` into `#ok(compiled) | #err(#verifyErr(e))`.
+local narrow_compiled_ug(res: CompiledUserGrammar | GrammarVerifyError) -> #ok(CompiledUserGrammar)
+  | #err(GrammarMixError) {
+  match res {
+    #duplicateRule(e) -> #err(#verifyErr(#duplicateRule(e))),
+    #undefinedRule(e) -> #err(#verifyErr(#undefinedRule(e))),
+    #duplicateCaptureField(e) -> #err(#verifyErr(#duplicateCaptureField(e))),
+    #invalidSeparatedOptional(e) -> #err(#verifyErr(#invalidSeparatedOptional(e))),
+    #nullableRepetition(e) -> #err(#verifyErr(#nullableRepetition(e))),
+    #nullableSeparatedList(e) -> #err(#verifyErr(#nullableSeparatedList(e))),
+    #unguardedLeftRecursion(e) -> #err(#verifyErr(#unguardedLeftRecursion(e))),
+    #mixedTextAndBinary(e) -> #err(#verifyErr(#mixedTextAndBinary(e))),
+    #missingEndianness(e) -> #err(#verifyErr(#missingEndianness(e))),
+    #missingBitOrder(e) -> #err(#verifyErr(#missingBitOrder(e))),
+    #unalignedBitWidth(e) -> #err(#verifyErr(#unalignedBitWidth(e))),
+    #unknownLengthField(e) -> #err(#verifyErr(#unknownLengthField(e))),
+    #nonIntegerLengthField(e) -> #err(#verifyErr(#nonIntegerLengthField(e))),
+    #variableWidthLengthElement(e) -> #err(#verifyErr(#variableWidthLengthElement(e))),
+    #unknownTagField(e) -> #err(#verifyErr(#unknownTagField(e))),
+    #duplicateUnionTag(e) -> #err(#verifyErr(#duplicateUnionTag(e))),
+    #tagCountMismatch(e) -> #err(#verifyErr(#tagCountMismatch(e))),
+    #uncapturedVariableItem(e) -> #err(#verifyErr(#uncapturedVariableItem(e))),
+    #overlappingChoice(e) -> #err(#verifyErr(#overlappingChoice(e))),
+    #invalidFacet(e) -> #err(#verifyErr(#invalidFacet(e))),
+    compiled -> #ok(compiled),
+  }
+}
+
+/// Verifies, compiles, and stages a `UserGrammarSpec` under `StageLimits(W, M)` into validated parser &
+/// printer `ZirModule` plans and BLAKE3 digests.
+stage_user_grammar(spec: UserGrammarSpec, limits: StageLimits) -> #ok(StagedGrammarPlan)
+  | #err(GrammarMixError) {
+  base_work = max_int(sat_add_u64(sat_add_u64(spec.rules.len, spec.exprs.len), spec.facets.len), 1);
+  base_mem = sat_add_u64(
+    sat_add_u64(sat_mul_u64(spec.rules.len, 64), sat_mul_u64(spec.exprs.len, 48)),
+    sat_mul_u64(spec.facets.len, 32),
+  );
+  match grammar_budget_charge_work(grammar_budget_zero(), base_work, limits) {
+    #err(e) -> #err(e),
+    #ok(b1) -> match grammar_budget_charge_mem(b1, base_mem, limits) {
+      #err(e) -> #err(e),
+      #ok(b2) -> match narrow_verify_report(verify_user_grammar(spec)) {
+        #err(e) -> #err(e),
+        #ok(report) -> match narrow_compiled_ug(compiled_user_grammar_compile_with_report(spec, report)) {
+          #err(e) -> #err(e),
+          #ok(compiled) -> {
+            spec_digest = compute_spec_digest(spec, report.mode);
+            match lower_grammar_zir_plans(spec, report, limits, b2) {
+              #err(e) -> #err(e),
+              #ok((zir_interner, parser_zir, printer_zir, rule_plans, budget)) -> match validate_module(
+                parser_zir,
+              ) {
+                #err(ze) -> #err(#zirErr(ze)),
+                #ok -> match validate_module(printer_zir) {
+                  #err(ze) -> #err(#zirErr(ze)),
+                  #ok -> match alpha_hash_module(parser_zir, zir_interner) {
+                    #err(ze) -> #err(#zirErr(ze)),
+                    parser_zir_digest -> match alpha_hash_module(printer_zir, zir_interner) {
+                      #err(ze) -> #err(#zirErr(ze)),
+                      printer_zir_digest -> {
+                        combined_digest = compute_combined_plan_digest(
+                          report.mode,
+                          spec_digest,
+                          parser_zir_digest,
+                          printer_zir_digest,
+                        );
+                        summary = StagedGrammarSummary(
+                          mode: report.mode,
+                          spec_digest:,
+                          parser_zir_digest:,
+                          printer_zir_digest:,
+                          combined_digest:,
+                          rule_count: rule_plans.len,
+                          parser_node_count: parser_zir.nodes.len,
+                          printer_node_count: printer_zir.nodes.len,
+                          budget:,
+                        );
+                        #ok(
+                          StagedGrammarPlan(
+                            mode: report.mode,
+                            compiled:,
+                            constraints: report.constraints,
+                            report:,
+                            zir_interner:,
+                            parser_zir:,
+                            printer_zir:,
+                            rule_plans:,
+                            summary:,
+                          ),
+                        )
+                      },
+                    },
+                  },
+                },
+              },
+            }
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses Zed grammar source text and stages it under `StageLimits(W, M)`.
+stage_user_grammar_source(source: Utf8String, limits: StageLimits) -> #ok(StagedGrammarPlan)
+  | #err(GrammarMixError) {
+  match parse_user_grammar_spec(source) {
+    #lex(e) -> #err(#parseErr(#lex(e))),
+    #unexpectedToken(e) -> #err(#parseErr(#unexpectedToken(e))),
+    #invalidString(e) -> #err(#parseErr(#invalidString(e))),
+    #invalidFacet(e) -> #err(#parseErr(#invalidFacet(e))),
+    #emptySpec -> #err(#parseErr(#emptySpec)),
+    spec -> stage_user_grammar(spec, limits),
+  }
+}
+
+/// Stages [spec] with `O(1)` content-addressed caching via [cache].
+stage_user_grammar_cached(spec: UserGrammarSpec, limits: StageLimits, cache: GrammarMixCache) -> (
+  GrammarMixCache,
+  #ok(StagedGrammarSummary) | #err(GrammarMixError),
+) {
+  match narrow_verify_report(verify_user_grammar(spec)) {
+    #err(e) -> (cache, #err(e)),
+    #ok(report) -> {
+      spec_digest = compute_spec_digest(spec, report.mode);
+      match grammar_mix_cache_get(cache, spec_digest) {
+        #none -> match stage_user_grammar(spec, limits) {
+          #err(e) -> (cache with { misses = sat_add_u64(cache.misses, 1) }, #err(e)),
+          #ok(plan) -> {
+            c1 = grammar_mix_cache_insert(cache with { misses = sat_add_u64(cache.misses, 1) }, plan.summary);
+            (c1, #ok(plan.summary))
+          },
+        },
+        hit -> (cache with { hits = sat_add_u64(cache.hits, 1) }, #ok(hit)),
+      }
+    },
+  }
+}

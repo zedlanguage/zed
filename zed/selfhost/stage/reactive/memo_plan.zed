@@ -1,0 +1,246 @@
+//! Rule-4 opt-in `@reactive` memo checkpoint staging, narrow-waist early-cutoff density scoring, and
+//! budget-bounded knapsack admission (`zed/selfhost/stage/reactive/memo_plan.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive/memo_plan.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import stage.core_arr.{
+  get_bool_or,
+  get_int_or,
+  max_int,
+  min_int,
+  sat_add_u64,
+  sat_mul_u64,
+  sat_sub_u64,
+  u64_max,
+};
+
+import stage.reactive.effects.{is_narrow_waist};
+
+import stage.reactive.lattice.{LatticeAnalysis};
+
+import stage.reactive.model.{
+  ChangeStratum,
+  ReactiveAction,
+  ReactiveReason,
+  ReactiveRemark,
+  ReactivityProfile,
+  WaveRootSpec,
+};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId};
+
+/// Staged Rule-4 memo checkpoint candidate awaiting global density knapsack selection.
+struct MemoCandidate {
+  node: NodeId,
+  entry_bytes: int,
+  density_score: int,
+  est_cycles_saved: int,
+  max_entries: int,
+}
+
+/// Constructs a [ReactiveRemark] record.
+mk_remark(
+  node: NodeId,
+  stratum: ChangeStratum,
+  action: ReactiveAction,
+  est_cycles_saved: int,
+  bytes_spent: int,
+  reason: ReactiveReason,
+) -> ReactiveRemark = ReactiveRemark(node:, stratum:, action:, est_cycles_saved:, bytes_spent:, reason:);
+
+/// Perceus `RC=1` replacement on `[ReactiveAction]`.
+set_action(xs: [ReactiveAction], idx: int, val: ReactiveAction) -> [ReactiveAction] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Perceus `RC=1` replacement on `[ReactiveRemark]`.
+set_remark(xs: [ReactiveRemark], idx: int, val: ReactiveRemark) -> [ReactiveRemark] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Evaluates Rule 4 eligibility, compute floor, and untrusted cap, appending profitable candidates.
+stage_memo_candidate(
+  m: ZirModule,
+  nid: NodeId,
+  stratum: ChangeStratum,
+  c_eval: int,
+  s_val: int,
+  lat: LatticeAnalysis,
+  spec: WaveRootSpec,
+  profile: ReactivityProfile,
+  candidates: [MemoCandidate],
+) -> (ReactiveRemark, [MemoCandidate]) {
+  if !profile.reactive_enabled {
+    (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #reactiveDisabled), candidates)
+  } else if profile.memo_budget_bytes == 0 || profile.mem_weight == u64_max() {
+    (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #memoBudgetExhausted), candidates)
+  } else {
+    tau_memo = max_int(sat_add_u64(sat_add_u64(24, sat_add_u64(8, s_val div 8)), 16), 48);
+    if c_eval < tau_memo {
+      (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #belowMemoComputeFloor), candidates)
+    } else {
+      is_unt = get_bool_or(lat.node_untrusted, nid, false);
+      if is_unt && profile.max_untrusted_entries == 0 {
+        (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #memoBudgetExhausted), candidates)
+      } else {
+        score_memo_candidate(
+          m,
+          nid,
+          stratum,
+          c_eval,
+          s_val,
+          get_int_or(lat.downstream_costs, nid, 0),
+          is_unt,
+          spec,
+          profile,
+          candidates,
+        )
+      }
+    }
+  }
+}
+
+/// Scores amortized memo benefit and narrow-waist early-cutoff density for [nid].
+local score_memo_candidate(
+  m: ZirModule,
+  nid: NodeId,
+  stratum: ChangeStratum,
+  c_eval: int,
+  s_val: int,
+  downstream_cost: int,
+  is_untrusted: bool,
+  spec: WaveRootSpec,
+  profile: ReactivityProfile,
+  candidates: [MemoCandidate],
+) -> (ReactiveRemark, [MemoCandidate]) {
+  s_entry = sat_add_u64(sat_add_u64(32, s_val), 32);
+  narrow = is_narrow_waist(m, nid, spec);
+  p_hit = if narrow then 75 else 50;
+  p_cutoff = if narrow then 60 else 15;
+  gross_saved = sat_mul_u64(sat_mul_u64(profile.expected_waves, p_hit), sat_sub_u64(c_eval, 24)) div 100;
+  cost = sat_add_u64(48, sat_mul_u64(profile.mem_weight, s_entry));
+  if gross_saved <= cost {
+    (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #insufficientMemoBenefit), candidates)
+  } else {
+    net_saved = sat_sub_u64(gross_saved, cost);
+    cutoff_bonus = sat_mul_u64(downstream_cost, p_cutoff) div 100;
+    total_benefit = sat_add_u64(net_saved, cutoff_bonus);
+    denom = max_int(s_entry, 1);
+    density_score = sat_mul_u64(total_benefit, 1_000) div denom else #divByZero -> 0;
+    budget_entries = max_int(profile.memo_budget_bytes div denom else #divByZero -> 1, 1);
+    max_entries = if is_untrusted { min_int(budget_entries, profile.max_untrusted_entries) } else {
+      budget_entries
+    };
+    cand = MemoCandidate(
+      node: nid,
+      entry_bytes: s_entry,
+      density_score:,
+      est_cycles_saved: total_benefit,
+      max_entries:,
+    );
+    (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #memoBudgetExhausted), candidates.push(cand))
+  }
+}
+
+/// Returns `true` when [a] ranks before [b] (`descending density_score`, tie-break `ascending node`).
+local cand_le(a: MemoCandidate, b: MemoCandidate) -> bool = a.density_score > b.density_score
+  || a.density_score == b.density_score && a.node <= b.node;
+
+/// Merges two sorted [MemoCandidate] runs onto [acc].
+local merge_cand_runs(
+  cur: [MemoCandidate],
+  acc: [MemoCandidate],
+  lo: int,
+  mid: int,
+  hi: int,
+) -> [MemoCandidate] {
+  def_c = MemoCandidate(node: 0, entry_bytes: 1, density_score: 0, est_cycles_saved: 0, max_entries: 0);
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < hi;
+    if i < mid && j < hi {
+      a = cur[i] else #outOfBounds -> def_c;
+      b = cur[j] else #outOfBounds -> def_c;
+      if cand_le(a, b) {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    } else if i < mid {
+      out' = out.push(cur[i] else #outOfBounds -> def_c);
+      i' = i + 1;
+    } else {
+      out' = out.push(cur[j] else #outOfBounds -> def_c);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Bottom-up iterative $O(m \log m)$ sort of [MemoCandidate]s by descending density.
+local sort_candidates(xs: [MemoCandidate]) -> [MemoCandidate] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [MemoCandidate] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = merge_cand_runs(cur, acc, pos, mid, hi);
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Admits staged candidates in deterministic descending density order up to `profile.memo_budget_bytes`.
+admit_memo_knapsack(
+  profile: ReactivityProfile,
+  memo_bytes_used0: int,
+  candidates0: [MemoCandidate],
+  actions0: [ReactiveAction],
+  remarks0: [ReactiveRemark],
+) -> (int, [ReactiveAction], [ReactiveRemark]) {
+  sorted = sort_candidates(candidates0);
+  denom_n = max_int(sorted.len, 1);
+  share = profile.memo_budget_bytes div denom_n else #divByZero -> 0;
+  def_c = MemoCandidate(node: 0, entry_bytes: 1, density_score: 0, est_cycles_saved: 0, max_entries: 0);
+  def_r = mk_remark(0, #staticStratum, #inlineRecompute, 0, 0, #memoBudgetExhausted);
+  res = loop i {
+    initial .used = memo_bytes_used0;
+    initial .acts = actions0;
+    initial .rems = remarks0;
+    while i < sorted.len;
+    cand = sorted[i] else #outOfBounds -> def_c;
+    rem = sat_sub_u64(profile.memo_budget_bytes, used);
+    alloc_b = min_int(max_int(share, cand.entry_bytes), rem);
+    eb = max_int(cand.entry_bytes, 1);
+    fit = alloc_b div eb else #divByZero -> 0;
+    entries = min_int(cand.max_entries, fit);
+    if entries > 0 {
+      spent = sat_mul_u64(entries, cand.entry_bytes);
+      used' = sat_add_u64(used, spent);
+      action: ReactiveAction = #memoCheckpoint(cand.entry_bytes, cand.density_score, entries);
+      acts' = set_action(acts, cand.node, action);
+      old_r = rems[cand.node] else #outOfBounds -> def_r;
+      upd_r = old_r with {
+        action = action,
+        est_cycles_saved = cand.est_cycles_saved,
+        bytes_spent = spent,
+        reason = #memoCheckpointAdmitted,
+      };
+      rems' = set_remark(rems, cand.node, upd_r);
+    };
+  };
+  (res.used, res.acts, res.rems)
+}

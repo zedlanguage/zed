@@ -1,0 +1,306 @@
+//! Core Perceus `RC=1` array, sorting, and string-byte utilities shared across `zed/selfhost/stage/`.
+//!
+//! Mirrors: crates/zed-stage/src/dag.rs (dense table updates, deterministic deduplication, and canonical
+//! sorting helpers shared across Part-1 staging passes).
+
+import ds.id.{reverse_ints};
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import zir.hash_facts_core.{utf8_cmp};
+
+/// Unsigned 64-bit maximum `2^64 - 1` used for saturating budget arithmetic.
+u64_max() -> int = 18_446_744_073_709_551_615;
+
+/// Unsigned 32-bit sentinel `0xFFFF_FFFF` (`u32::MAX`).
+u32_sentinel() -> int = 4_294_967_295;
+
+/// Clamps [a] + [b] at `u64_max()`, mirroring Rust `u64::saturating_add`.
+sat_add_u64(a: int, b: int) -> int {
+  s = a + b;
+  if s < 0 then 0 else if s > u64_max() then u64_max() else s
+}
+
+/// Clamps [a] - [b] at `0`, mirroring Rust `u64::saturating_sub`.
+sat_sub_u64(a: int, b: int) -> int = if a > b then a - b else 0;
+
+/// Clamps [a] * [b] at `u64_max()`, mirroring Rust `u64::saturating_mul`.
+sat_mul_u64(a: int, b: int) -> int {
+  if a <= 0 || b <= 0 { 0 } else {
+    p = a * b;
+    if p > u64_max() then u64_max() else p
+  }
+}
+
+/// Returns the smaller of [a] and [b].
+min_int(a: int, b: int) -> int = if a < b then a else b;
+
+/// Returns the larger of [a] and [b].
+max_int(a: int, b: int) -> int = if a > b then a else b;
+
+/// Clamps [v] to the closed interval `[lo, hi]`.
+clamp_int(v: int, lo: int, hi: int) -> int = if v < lo then lo else if v > hi then hi else v;
+
+/// Safe indexed read on `[int]` with [fallback] on out-of-bounds.
+get_int_or(xs: [int], idx: int, fallback: int) -> int = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> fallback
+} else { fallback };
+
+/// Safe indexed read on `[bool]` with [fallback] on out-of-bounds.
+get_bool_or(xs: [bool], idx: int, fallback: bool) -> bool = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> fallback
+} else { fallback };
+
+/// Safe indexed read on `[Utf8String]` with [fallback] on out-of-bounds.
+get_str_or(xs: [Utf8String], idx: int, fallback: Utf8String) -> Utf8String = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> fallback
+} else { fallback };
+
+/// Perceus `RC=1` in-place replacement on `[[int]]`.
+set_int_list(xs: [[int]], idx: int, val: [int]) -> [[int]] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Appends [v] into inner bucket `adj[idx]` with `RC=1` in-place reuse.
+push_int_bucket(adj: [[int]], idx: int, v: int) -> [[int]] {
+  if idx < 0 || idx >= adj.len { adj } else {
+    empty_b: [int] = [];
+    cur = adj[idx] else #outOfBounds -> empty_b;
+    cleared = adj.set(idx, empty_b) else #outOfBounds -> [];
+    set_int_list(cleared, idx, cur.push(v))
+  }
+}
+
+/// Creates a length-[n] array of empty `[int]` buckets.
+fill_int_buckets(n: int) -> [[int]] {
+  loop i {
+    initial .out: [[int]] = [];
+    while i < n;
+    empty_b: [int] = [];
+    out' = out.push(empty_b);
+  }.out
+}
+
+/// Converts UTF-8 string [s] into its raw byte array (`0..=255`).
+str_utf8_bytes(s: Utf8String) -> [int] {
+  n = s.byte_len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    out' = out.push(b);
+  }.out
+}
+
+/// Returns `true` iff [xs] contains integer [target].
+ints_contain(xs: [int], target: int) -> bool {
+  loop i {
+    initial .found = false;
+    while i < xs.len && !found;
+    if (xs[i] else #outOfBounds -> -1) == target {
+      found' = true;
+    };
+  }.found
+}
+
+/// Appends [target] to [xs] only when absent.
+ints_push_unique(xs: [int], target: int) -> [int] = if ints_contain(xs, target) then xs else xs.push(target);
+
+/// Merges two adjacent ascending integer runs inside [cur] onto [acc].
+local merge_int_runs(cur: [int], acc: [int], lo: int, mid: int, hi: int) -> [int] {
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < hi;
+    if i < mid && j < hi {
+      a = cur[i] else #outOfBounds -> 0;
+      b = cur[j] else #outOfBounds -> 0;
+      if a <= b {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    } else if i < mid {
+      out' = out.push(cur[i] else #outOfBounds -> 0);
+      i' = i + 1;
+    } else {
+      out' = out.push(cur[j] else #outOfBounds -> 0);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Bottom-up iterative $O(n \log n)$ merge sort for `[int]` in ascending order.
+sort_ints(xs: [int]) -> [int] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [int] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = merge_int_runs(cur, acc, pos, mid, hi);
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Returns ascending sorted unique integers from [xs] in $O(n \log n)$ time.
+sort_dedup_ints(xs: [int]) -> [int] {
+  s = sort_ints(xs);
+  loop i {
+    initial .out: [int] = [];
+    while i < s.len;
+    v = s[i] else #outOfBounds -> 0;
+    if out.len == 0 || (out[out.len - 1] else #outOfBounds -> 0) != v {
+      out' = out.push(v);
+    };
+  }.out
+}
+
+/// Binary searches sorted ascending [xs] for [target] in $O(\log n)$ time.
+binary_search_int(xs: [int], target: int) -> bool {
+  loop {
+    initial lo = 0;
+    initial hi = xs.len;
+    initial .found = false;
+    while lo < hi && !found;
+    mid = lo + (hi - lo) div 2;
+    v = xs[mid] else #outOfBounds -> 0;
+    if v == target {
+      found' = true;
+    } else if v < target {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.found
+}
+
+/// Merges two adjacent ascending `Digest` runs inside [cur] onto [acc].
+local merge_digest_runs(cur: [Digest], acc: [Digest], lo: int, mid: int, hi: int) -> [Digest] {
+  z = digest_zero();
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < hi;
+    if i < mid && j < hi {
+      a = cur[i] else #outOfBounds -> z;
+      b = cur[j] else #outOfBounds -> z;
+      if digest_cmp(a, b) <= 0 {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    } else if i < mid {
+      out' = out.push(cur[i] else #outOfBounds -> z);
+      i' = i + 1;
+    } else {
+      out' = out.push(cur[j] else #outOfBounds -> z);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Bottom-up iterative $O(n \log n)$ ascending merge sort for `[Digest]`.
+sort_digests(xs: [Digest]) -> [Digest] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [Digest] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = merge_digest_runs(cur, acc, pos, mid, hi);
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Merges two adjacent ascending UTF-8 string runs inside [cur] onto [acc].
+local merge_str_runs(cur: [Utf8String], acc: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] {
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < hi;
+    if i < mid && j < hi {
+      a = cur[i] else #outOfBounds -> "";
+      b = cur[j] else #outOfBounds -> "";
+      if utf8_cmp(a, b) <= 0 {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    } else if i < mid {
+      out' = out.push(cur[i] else #outOfBounds -> "");
+      i' = i + 1;
+    } else {
+      out' = out.push(cur[j] else #outOfBounds -> "");
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Bottom-up iterative $O(n \log n)$ lexicographic merge sort for `[Utf8String]`.
+sort_strs(xs: [Utf8String]) -> [Utf8String] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [Utf8String] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = merge_str_runs(cur, acc, pos, mid, hi);
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Returns ascending lexicographically sorted unique strings from [xs].
+sort_dedup_strs(xs: [Utf8String]) -> [Utf8String] {
+  s = sort_strs(xs);
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < s.len;
+    v = s[i] else #outOfBounds -> "";
+    if out.len == 0 || (out[out.len - 1] else #outOfBounds -> "") != v {
+      out' = out.push(v);
+    };
+  }.out
+}
+
+/// Reverses an `[int]` array (re-exported from `ds.id`).
+rev_ints(xs: [int]) -> [int] = reverse_ints(xs);

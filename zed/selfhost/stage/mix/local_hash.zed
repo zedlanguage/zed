@@ -1,0 +1,475 @@
+//! Strictly `O(|body|)` iterative α-invariant local region hasher for computing post-fold `CanonicalSpecHash`
+//! values inside `mix.spec_call` without scanning unfinished outer functions
+//! (`zed/selfhost/stage/mix/local_hash.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/local_hash.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.core_types.{CanonicalSpecHash, SpecArg, dom_spec_residual_bytes};
+
+import stage.mix.eval_cast_const.{is_pure_non_trapping_cast_or_str_op};
+
+import zir.builder.{ParamSpec};
+
+import zir.facts.{edge_fact_unknown, edge_fact_with_alias};
+
+import zir.hash_facts.{hash_prim_op, hash_region_kind};
+
+import zir.hash_facts_core.{hash_const, hash_edge_fact};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_par_fork_plan_for,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, ForkMode, IdSpan, JoinMode, NodeKind, OptRegionId};
+
+import zir.par_bool.{par_bool_to_tag};
+
+import zir.par_fork.{fork_mode_to_tag, join_mode_to_tag};
+
+/// Hashes all nodes in [reg] into `(hn, val_ord, next_ord, child_stack)`.
+local hash_region_nodes(
+  h0: FramedHasher,
+  m: ZirModule,
+  self_fid: FuncId,
+  reg: Region,
+  interner: StringInterner,
+  empty_depths: int ->? int,
+  val_ord0: Map(int, int),
+  next_ord0: int,
+  stk0: [RegionId],
+) -> (FramedHasher, Map(int, int), int, [RegionId]) {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  n_st = loop i {
+    initial .hn = h0.write_u64(reg.nodes.len);
+    initial .vo = val_ord0;
+    initial .no = next_ord0;
+    initial .stk = stk0;
+    while i < reg.nodes.len;
+    nid = reg.nodes[i] else #outOfBounds -> -1;
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> def_n;
+      (h1, stk1) = hash_local_node_kind(hn, m, self_fid, nid, nd.kind, interner, stk);
+      ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+      h2 = loop j {
+        initial .hi = h1.write_u64(ins.len);
+        while j < ins.len;
+        iv = ins[j] else #outOfBounds -> -1;
+        hi' = match vo.get(iv) { #notFound -> hi.write_tag(0), ord -> hi.write_tag(1).write_u32(ord) };
+      }.hi;
+      outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+      o_st = loop j {
+        initial .ho = h2.write_u64(outs.len);
+        initial .vo2 = vo;
+        initial .no2 = no;
+        while j < outs.len;
+        ov = outs[j] else #outOfBounds -> -1;
+        vo2' = vo2.set(ov, no2);
+        no2' = no2 + 1;
+        ho' = hash_val_fact(ho, m, ov, interner, empty_depths);
+      };
+      hn' = o_st.ho;
+      vo' = o_st.vo2;
+      no' = o_st.no2;
+      stk' = stk1;
+    };
+  };
+  (n_st.hn, n_st.vo, n_st.no, n_st.stk)
+}
+
+/// Computes a deterministic α-invariant post-fold `CanonicalSpecHash` for a single specialized function body
+/// in strict $O(|\text{body}|)$ time.
+hash_specialized_body(
+  m: ZirModule,
+  self_fid: FuncId,
+  body: RegionId,
+  bta_digest: Digest,
+  surviving_params: [int],
+  interner: StringInterner,
+) -> CanonicalSpecHash {
+  h0 = loop i {
+    initial .h = hasher_new(#zir)
+      .write_bytes(dom_spec_residual_bytes())
+      .write_digest(bta_digest)
+      .write_u64(surviving_params.len);
+    while i < surviving_params.len;
+    h' = h.write_u64(surviving_params[i] else #outOfBounds -> 0);
+  }.h;
+  empty_depths: int ->? int = Map();
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  res = loop {
+    initial rstack: [RegionId] = [body];
+    initial .h = h0;
+    initial val_ord: Map(int, int) = Map();
+    initial next_ord = 0;
+    while rstack.len > 0;
+    rid = rstack[rstack.len - 1] else #outOfBounds -> -1;
+    rest = rstack.slice(0, rstack.len - 1);
+    if rid < 0 || rid >= m.regions.len {
+      rstack' = rest;
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> def_reg;
+      p_st = loop i {
+        initial .hp = hash_region_kind(h, reg.kind).write_u64(reg.params.len);
+        initial .vo = val_ord;
+        initial .no = next_ord;
+        while i < reg.params.len;
+        pv = reg.params[i] else #outOfBounds -> -1;
+        vo' = vo.set(pv, no);
+        no' = no + 1;
+        hp' = hash_val_fact(hp, m, pv, interner, empty_depths);
+      };
+      (hn, vo_n, no_n, stk_n) = hash_region_nodes(
+        p_st.hp,
+        m,
+        self_fid,
+        reg,
+        interner,
+        empty_depths,
+        p_st.vo,
+        p_st.no,
+        rest,
+      );
+      h' = loop i {
+        initial .hr = hn.write_u64(reg.results.len);
+        while i < reg.results.len;
+        rv = reg.results[i] else #outOfBounds -> -1;
+        hr1 = match vo_n.get(rv) { #notFound -> hr.write_tag(0), ord -> hr.write_tag(1).write_u32(ord) };
+        hr' = hash_val_fact(hr1, m, rv, interner, empty_depths);
+      }.hr;
+      val_ord' = vo_n;
+      next_ord' = no_n;
+      rstack' = stk_n;
+    };
+  };
+  CanonicalSpecHash(digest: res.h.finish)
+}
+
+/// Hashes normalized `EdgeFact` (with `alias = #unknown`) for [vid] into [h].
+local hash_val_fact(
+  h: FramedHasher,
+  m: ZirModule,
+  vid: ValueId,
+  interner: StringInterner,
+  empty_depths: int ->? int,
+) -> FramedHasher {
+  match zir_edge_fact(m, vid) {
+    #none -> h.write_tag(0),
+    #some(ef) -> hash_edge_fact(h.write_tag(1), edge_fact_with_alias(ef, #unknown), interner, empty_depths),
+  }
+}
+
+/// Pushes region slice in reverse onto [rstack] while writing its length into [h].
+local push_rev_regions(h: FramedHasher, rs: [RegionId], rstack: [RegionId]) -> (FramedHasher, [RegionId]) {
+  s1 = loop i {
+    initial .stk = rstack;
+    while i < rs.len;
+    stk' = stk.push(rs[rs.len - 1 - i] else #outOfBounds -> -1);
+  }.stk;
+  (h.write_u64(rs.len), s1)
+}
+
+/// Hashes one `NodeKind` tag, payload, and child regions into `(h, rstack)`.
+local hash_local_node_kind(
+  h: FramedHasher,
+  m: ZirModule,
+  self_fid: FuncId,
+  nid: NodeId,
+  kind: NodeKind,
+  interner: StringInterner,
+  rstack: [RegionId],
+) -> (FramedHasher, [RegionId]) {
+  match kind {
+    #constVal(cid) -> {
+      h1 = h.write_tag(1);
+      h2 = match zir_const_val(m, cid) { #none -> h1, #some(cv) -> hash_const(h1, cv, interner) };
+      (h2, rstack)
+    },
+    #prim(op) -> (hash_prim_op(h.write_tag(2), op, interner), rstack),
+    #loadParam(index) -> (h.write_tag(3).write_u32(index), rstack),
+    #returnNode -> (h.write_tag(4), rstack),
+    #apply(target) -> (hash_apply_node(h, m, self_fid, target, interner), rstack),
+    #gamma(brs) -> {
+      rs: [int] = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
+      push_rev_regions(h.write_tag(6), rs, rstack)
+    },
+    #theta(body) -> (h.write_tag(7), rstack.push(body)),
+    #lambda(body, pc, rc) -> (h.write_tag(8).write_u32(pc).write_u32(rc), rstack.push(body)),
+    #elseHandle(body, arms, def_arm) -> hash_else_handle(h, m, body, arms, def_arm, interner, rstack),
+    #portCall(port, op) -> {
+      op_tag = match op { #read -> 0, #push -> 1, #sync -> 2 };
+      (h.write_tag(10).write_str(interner_resolve_or_empty(interner, port)).write_tag(op_tag), rstack)
+    },
+    #parBool(op, full_scan, brs) -> {
+      rs: [int] = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
+      push_rev_regions(h.write_tag(11).write_tag(par_bool_to_tag(op)).write_bool(full_scan), rs, rstack)
+    },
+    #parFork(jm, fm, sm, brs) -> hash_par_fork_node(h, m, nid, jm, fm, sm, brs, rstack),
+    #dagSchedule(fm, chunks, si) -> {
+      rs: [int] = match zir_region_pool_slice(m, chunks) { #none -> [], #some(xs) -> xs };
+      push_rev_regions(h.write_tag(13).write_tag(fork_mode_to_tag(fm)).write_u32(si), rs, rstack)
+    },
+  }
+}
+
+/// Hashes `#apply` target relative to [self_fid].
+local hash_apply_node(
+  h: FramedHasher,
+  m: ZirModule,
+  self_fid: FuncId,
+  target: ApplyTarget,
+  interner: StringInterner,
+) -> FramedHasher {
+  h1 = h.write_tag(5);
+  match target {
+    #direct(f) -> if f == self_fid { h1.write_tag(1) } else {
+      hash_callee_identity(h1.write_tag(2), m, f, interner)
+    },
+    #indirect -> h1.write_tag(3),
+  }
+}
+
+/// Hashes `#parFork` metadata and branches into `(h, rstack)`.
+local hash_par_fork_node(
+  h: FramedHasher,
+  m: ZirModule,
+  nid: NodeId,
+  jm: JoinMode,
+  fm: ForkMode,
+  sm: int,
+  brs: IdSpan,
+  rstack: [RegionId],
+) -> (FramedHasher, [RegionId]) {
+  h1 = h.write_tag(12).write_tag(join_mode_to_tag(jm)).write_tag(fork_mode_to_tag(fm)).write_u32(sm);
+  h2 = match zir_par_fork_plan_for(m, nid) {
+    #none -> h1,
+    #some(p) -> h1.write_bool(p.cryptosafe).write_u8(p.spec_mem_headroom_pct),
+  };
+  rs: [int] = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
+  push_rev_regions(h2, rs, rstack)
+}
+
+/// Hashes `#elseHandle` body, arms, and optional default arm into `(h, rstack)`.
+local hash_else_handle(
+  h: FramedHasher,
+  m: ZirModule,
+  body: RegionId,
+  arms: IdSpan,
+  def_arm: OptRegionId,
+  interner: StringInterner,
+  rstack: [RegionId],
+) -> (FramedHasher, [RegionId]) {
+  (h1, stk1) = match def_arm {
+    #none -> (h.write_tag(9).write_tag(0), rstack),
+    #some(d) -> (h.write_tag(9).write_tag(1), rstack.push(d)),
+  };
+  arm_slice: [ElseArm] = match zir_else_arms(m, arms) { #none -> [], #some(xs) -> xs };
+  st = loop i {
+    initial .ha = h1.write_u64(arm_slice.len);
+    initial .sk = stk1;
+    while i < arm_slice.len;
+    arm = arm_slice[arm_slice.len - 1 - i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+    ha' = ha.write_str(interner_resolve_or_empty(interner, arm.atom));
+    sk' = sk.push(arm.handler);
+  };
+  (st.ha, st.sk.push(body))
+}
+
+/// Hashes a direct external callee's name, export bit, and parameter/result edge facts.
+local hash_callee_identity(
+  h: FramedHasher,
+  m: ZirModule,
+  fid: FuncId,
+  interner: StringInterner,
+) -> FramedHasher {
+  if fid < 0 || fid >= m.funcs.len { h.write_tag(0) } else {
+    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    fdef = m.funcs[fid] else #outOfBounds -> def_f;
+    h1 = h.write_tag(1).write_str(interner_resolve_or_empty(interner, fdef.name)).write_bool(fdef.exported);
+    if fdef.body < 0 || fdef.body >= m.regions.len { h1 } else {
+      def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+      reg = m.regions[fdef.body] else #outOfBounds -> def_reg;
+      empty_depths: int ->? int = Map();
+      h2 = loop i {
+        initial .hp = h1.write_u64(reg.params.len);
+        while i < reg.params.len;
+        hp' = hash_val_fact(hp, m, reg.params[i] else #outOfBounds -> -1, interner, empty_depths);
+      }.hp;
+      loop i {
+        initial .hr = h2.write_u64(reg.results.len);
+        while i < reg.results.len;
+        hr' = hash_val_fact(hr, m, reg.results[i] else #outOfBounds -> -1, interner, empty_depths);
+      }.hr
+    }
+  }
+}
+
+/// Extracts a pure constant return value if [body] collapsed to a single pure `Const` result.
+extract_pure_const_body(m: ZirModule, body: RegionId) -> ConstVal | #none {
+  if body < 0 || body >= m.regions.len { #none } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+    def_n = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    reg = m.regions[body] else #outOfBounds -> def_reg;
+    if reg.results.len != 1 { #none } else {
+      r0 = reg.results[0] else #outOfBounds -> -1;
+      if r0 < 0 || r0 >= m.values.len { #none } else {
+        match (m.values[r0] else #outOfBounds -> def_v).origin {
+          #regionParam(_, _) -> #none,
+          #nodeOutput(node, _) -> if node < 0 || node >= m.nodes.len { #none } else {
+            match (m.nodes[node] else #outOfBounds -> def_n).kind {
+              #constVal(cid) -> {
+                all_ok = loop i {
+                  initial .ok = true;
+                  while i < reg.nodes.len && ok;
+                  if !is_pure_non_trapping_const_body_node(m, reg.nodes[i] else #outOfBounds -> -1) {
+                    ok' = false;
+                  };
+                }.ok;
+                if !all_ok { #none } else { match zir_const_val(m, cid) { #none -> #none, #some(cv) -> cv } }
+              },
+              _ -> #none,
+            }
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Returns `true` when [nid] is a pure non-trapping node allowed in a constant-folded body.
+local is_pure_non_trapping_const_body_node(m: ZirModule, nid: NodeId) -> bool {
+  if nid < 0 || nid >= m.nodes.len { false } else {
+    outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+    all_pure = loop i {
+      initial .ok = true;
+      while i < outs.len && ok;
+      p = match zir_edge_fact(m, outs[i] else #outOfBounds -> -1) {
+        #none -> false,
+        #some(f) -> f.purity == #pure,
+      };
+      if !p {
+        ok' = false;
+      };
+    }.ok;
+    if !all_pure { false } else {
+      def_n = Node(
+        region: 0,
+        kind: #returnNode,
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 0),
+      );
+      match (m.nodes[nid] else #outOfBounds -> def_n).kind {
+        #constVal(_) -> true,
+        #loadParam(_) -> true,
+        #returnNode -> true,
+        #prim(op) -> is_pure_non_trapping_cast_or_str_op(op)
+          || match op {
+            #add -> true,
+            #sub -> true,
+            #mul -> true,
+            #neg -> true,
+            #abs -> true,
+            #and -> true,
+            #or -> true,
+            #not -> true,
+            #xor -> true,
+            #bitAnd -> true,
+            #bitOr -> true,
+            #bitXor -> true,
+            #bitNot -> true,
+            #eq -> true,
+            #ne -> true,
+            #lt -> true,
+            #le -> true,
+            #gt -> true,
+            #ge -> true,
+            #isAnyAtom -> true,
+            #atomIs(_) -> true,
+            #atomTag -> true,
+            #tupleMake -> true,
+            #arrayMake -> true,
+            #recordMake -> true,
+            #bytesLen -> true,
+            #bytesConcat -> true,
+            #strLen -> true,
+            #strByteLen -> true,
+            #strBytes -> true,
+            #strSlice -> true,
+            _ -> false,
+          },
+        _ -> false,
+      }
+    }
+  }
+}
+
+/// Result of projecting callee formal parameters onto dynamic `ParamSpec`s and static bindings.
+struct ProjectedSpecParams {
+  specs: [ParamSpec],
+  surviving: [int],
+  remap: [int],
+  static_binds: [(ValueId, ConstVal)],
+}
+
+/// Partitions callee parameters into surviving dynamic `ParamSpec`s, surviving indices, remap (`-1` when
+/// eliminated), and static constant bindings.
+project_spec_params(src: ZirModule, old_params: [ValueId], args: [SpecArg]) -> ProjectedSpecParams {
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  res = loop idx {
+    initial .specs: [ParamSpec] = [];
+    initial .surviving: [int] = [];
+    initial .remap: [int] = [];
+    initial .sbinds: [(ValueId, ConstVal)] = [];
+    while idx < old_params.len;
+    pvid = old_params[idx] else #outOfBounds -> -1;
+    arg: SpecArg = if idx < args.len then (args[idx] else #outOfBounds -> #dynamicArg) else #dynamicArg;
+    match arg {
+      #constArg(c) -> {
+        remap' = remap.push(-1);
+        sbinds' = sbinds.push((pvid, c));
+      },
+      _ -> {
+        slot = specs.len;
+        remap' = remap.push(slot);
+        surviving' = surviving.push(idx);
+        nm = if pvid >= 0 && pvid < src.values.len {
+          (src.values[pvid] else #outOfBounds -> def_v).name
+        } else { #none };
+        ef = match zir_edge_fact(src, pvid) { #none -> edge_fact_unknown(), #some(f) -> f };
+        specs' = specs.push(ParamSpec(name: nm, fact: ef));
+      },
+    };
+  };
+  ProjectedSpecParams(specs: res.specs, surviving: res.surviving, remap: res.remap, static_binds: res.sbinds)
+}

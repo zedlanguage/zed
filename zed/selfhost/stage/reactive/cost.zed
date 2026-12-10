@@ -1,0 +1,441 @@
+//! Region nesting metadata, per-region topological orders, reverse-topological downstream cost DP, and static
+//! value/code/domain/narrow-waist estimators (`zed/selfhost/stage/reactive/cost.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/reactive/cost.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
+
+import ds.topo.{topo_sort};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.core_arr.{get_int_or, min_int, sat_add_u64, sat_mul_u64, sort_dedup_ints};
+
+import stage.reactive.model.{WaveRootSpec};
+
+import zir.facts.{DomainSummary, EdgeFact, ZirType};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PrimOp};
+
+/// Maximum finite input domain cardinality for Rule-2B static LUTs (`65536`).
+max_finite_lut_card() -> int = 65_536;
+
+/// Derived per-region nesting depth, conditional flag, `@cryptosafe` propagation, theta owner, and parent.
+struct RegionMeta {
+  loop_depth: [int],
+  in_cond: [bool],
+  in_crypto: [bool],
+  enclosing_theta: [int],
+  parent_region: [int],
+}
+
+/// Work-stack frame for iterative [compute_region_meta].
+local struct MetaFrame { rid: RegionId, depth: int, crypto: bool, theta: int, parent: int }
+
+/// Extracts iterative region loop depth, conditional kind, `@cryptosafe` flag, theta owner, and parent.
+compute_region_meta(m: ZirModule) -> RegionMeta {
+  r_len = m.regions.len;
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  stk0 = loop fid {
+    initial .s: [MetaFrame] = [];
+    while fid < m.funcs.len;
+    f = m.funcs[fid] else #outOfBounds -> def_f;
+    s' = s.push(MetaFrame(rid: f.body, depth: 0, crypto: false, theta: -1, parent: -1));
+  }.s;
+  res = loop {
+    initial stk = stk0;
+    initial .ld = fill_ints(r_len, 0);
+    initial .ic = fill_bools(r_len, false);
+    initial .cr = fill_bools(r_len, false);
+    initial .th = fill_ints(r_len, -1);
+    initial .pr = fill_ints(r_len, -1);
+    while stk.len > 0;
+    fr = stk[stk.len - 1]
+      else #outOfBounds -> MetaFrame(rid: -1, depth: 0, crypto: false, theta: -1, parent: -1);
+    rest = stk.slice(0, stk.len - 1);
+    if fr.rid < 0 || fr.rid >= r_len {
+      stk' = rest;
+    } else {
+      reg = m.regions[fr.rid] else #outOfBounds -> def_reg;
+      my_depth = if reg.kind == #thetaBody then fr.depth + 1 else fr.depth;
+      my_cond = match reg.kind {
+        #gammaBranch -> true,
+        #lambda -> true,
+        #elseHandler -> true,
+        #parBoolBranch -> true,
+        #parForkBranch -> true,
+        _ -> false,
+      };
+      ld' = set_int(ld, fr.rid, my_depth);
+      ic' = set_bool(ic, fr.rid, my_cond);
+      cr' = set_bool(cr, fr.rid, fr.crypto);
+      th' = set_int(th, fr.rid, fr.theta);
+      pr' = set_int(pr, fr.rid, fr.parent);
+      stk' = loop i {
+        initial .s2 = rest;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        if nid >= 0 && nid < m.nodes.len {
+          nd = m.nodes[nid] else #outOfBounds -> def_n;
+          s2' = push_child_meta(m, nid, nd.kind, fr.rid, my_depth, fr.crypto, fr.theta, s2);
+        };
+      }.s2;
+    };
+  };
+  RegionMeta(
+    loop_depth: res.ld,
+    in_cond: res.ic,
+    in_crypto: res.cr,
+    enclosing_theta: res.th,
+    parent_region: res.pr,
+  )
+}
+
+/// Pushes child regions of [kind] with inherited metadata onto [stk].
+local push_child_meta(
+  m: ZirModule,
+  nid: NodeId,
+  kind: NodeKind,
+  parent: RegionId,
+  depth: int,
+  crypto: bool,
+  theta: int,
+  stk: [MetaFrame],
+) -> [MetaFrame] {
+  push_span = (sp: IdSpan, c_crypto: bool) -> match zir_region_pool_slice(m, sp) {
+    #none -> stk,
+    #some(brs) -> loop i {
+      initial .s = stk;
+      while i < brs.len;
+      s' = s.push(MetaFrame(rid: brs[i] else #outOfBounds -> -1, depth:, crypto: c_crypto, theta:, parent:));
+    }.s,
+  };
+  match kind {
+    #theta(body) -> stk.push(MetaFrame(rid: body, depth:, crypto:, theta: nid, parent:)),
+    #lambda(body, _, _) -> stk.push(MetaFrame(rid: body, depth: 0, crypto:, theta: -1, parent:)),
+    #gamma(brs) -> push_span(brs, crypto),
+    #parFork(_, _, _, brs) -> push_span(brs, crypto),
+    #dagSchedule(_, chunks, _) -> push_span(chunks, crypto),
+    #parBool(_, full_scan, brs) -> push_span(brs, crypto || full_scan),
+    #elseHandle(body, arms, def_arm) -> {
+      s1 = stk.push(MetaFrame(rid: body, depth:, crypto:, theta:, parent:));
+      s2 = match zir_else_arms(m, arms) {
+        #none -> s1,
+        #some(xs) -> loop i {
+          initial .s = s1;
+          while i < xs.len;
+          h = (xs[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1)).handler;
+          s' = s.push(MetaFrame(rid: h, depth:, crypto:, theta:, parent:));
+        }.s,
+      };
+      match def_arm { #none -> s2, #some(d) -> s2.push(MetaFrame(rid: d, depth:, crypto:, theta:, parent:)) }
+    },
+    _ -> stk,
+  }
+}
+
+/// Computes intra-region topological node orders in linear $O(V + E)$ time.
+compute_region_topo_orders(m: ZirModule) -> [[NodeId]] {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  local_pos = loop rid {
+    initial .lp = fill_ints(m.nodes.len, -1);
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    lp' = loop i {
+      initial .lp2 = lp;
+      while i < reg.nodes.len;
+      lp2' = set_int(lp2, reg.nodes[i] else #outOfBounds -> -1, i);
+    }.lp2;
+  }.lp;
+  loop rid {
+    initial .orders: [[NodeId]] = [];
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    gb_end = loop u_idx {
+      initial .gb = digraph_builder_with_nodes(reg.nodes.len);
+      while u_idx < reg.nodes.len;
+      nid = reg.nodes[u_idx] else #outOfBounds -> -1;
+      ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+      gb' = loop j {
+        initial .g2 = gb;
+        while j < ins.len;
+        inp = ins[j] else #outOfBounds -> -1;
+        if inp >= 0 && inp < m.values.len {
+          vdef = m.values[inp] else #outOfBounds -> def_v;
+          if vdef.region == rid {
+            g2' = match vdef.origin {
+              #nodeOutput(src, _) -> {
+                s_pos = get_int_or(local_pos, src, -1);
+                if s_pos >= 0 then digraph_builder_add_edge(g2, node_id(s_pos), node_id(u_idx)) else g2
+              },
+              #regionParam(_, _) -> g2,
+            };
+          };
+        };
+      }.g2;
+    }.gb;
+    empty_gn: [{ raw: int }] = [];
+    sorted = match topo_sort(digraph_builder_build(gb_end)) { #ok(xs) -> xs, #cycle(_) -> empty_gn };
+    ord = loop k {
+      initial .out: [NodeId] = [];
+      while k < sorted.len;
+      pos = (sorted[k] else #outOfBounds -> node_id(0)).raw;
+      out' = out.push(reg.nodes[pos] else #outOfBounds -> 0);
+    }.out;
+    orders' = orders.push(ord);
+  }.orders
+}
+
+/// Reverse-topological DP accumulating bounded downstream evaluation cost per node.
+compute_downstream_costs(m: ZirModule, region_topo_orders: [[NodeId]], node_costs: [int]) -> [int] {
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  empty_o: [NodeId] = [];
+  loop rid {
+    initial .ds = fill_ints(m.nodes.len, 0);
+    while rid < region_topo_orders.len;
+    order = region_topo_orders[rid] else #outOfBounds -> empty_o;
+    reg_total = loop i {
+      initial .acc = 0;
+      while i < order.len;
+      acc' = sat_add_u64(acc, get_int_or(node_costs, order[i] else #outOfBounds -> -1, 0));
+    }.acc;
+    ds' = loop ri {
+      initial .d = ds;
+      while ri < order.len;
+      nid = order[order.len - 1 - ri] else #outOfBounds -> -1;
+      my_total = sat_add_u64(get_int_or(node_costs, nid, 0), get_int_or(d, nid, 0));
+      ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+      raw_srcs = loop j {
+        initial .ss: [int] = [];
+        while j < ins.len;
+        inp = ins[j] else #outOfBounds -> -1;
+        if inp >= 0 && inp < m.values.len {
+          vdef = m.values[inp] else #outOfBounds -> def_v;
+          if vdef.region == rid {
+            ss' = match vdef.origin { #nodeOutput(src, _) -> ss.push(src), #regionParam(_, _) -> ss };
+          };
+        };
+      }.ss;
+      uniq = sort_dedup_ints(raw_srcs);
+      d' = loop j {
+        initial .d2 = d;
+        while j < uniq.len;
+        src = uniq[j] else #outOfBounds -> -1;
+        upd = min_int(sat_add_u64(get_int_or(d2, src, 0), my_total), reg_total);
+        d2' = set_int(d2, src, upd);
+      }.d2;
+    }.d;
+  }.ds
+}
+
+/// Estimates static eval cycles `C_eval(G)` from overrides, `CostHint`, or `NodeKind`/`PrimOp`.
+estimate_node_eval_cost(m: ZirModule, nid: NodeId, spec: WaveRootSpec) -> int {
+  match spec.explicit_node_costs.get(nid) {
+    #notFound -> {
+      hint = match zir_node_outputs(m, nid) {
+        #none -> -1,
+        #some(os) -> if os.len == 0 { -1 } else {
+          match zir_edge_fact(m, os[0] else #outOfBounds -> -1) {
+            #none -> -1,
+            #some(ef) -> cost_from_hint(ef),
+          }
+        },
+      };
+      if hint >= 0 { hint } else if nid >= 0 && nid < m.nodes.len {
+        def_n = Node(
+          region: 0,
+          kind: #returnNode,
+          inputs: IdSpan(start: 0, len: 0),
+          outputs: IdSpan(start: 0, len: 0),
+        );
+        match (m.nodes[nid] else #outOfBounds -> def_n).kind {
+          #constVal(_) -> 1,
+          #loadParam(_) -> 1,
+          #returnNode -> 1,
+          #prim(op) -> prim_default_cost(op),
+          #apply(_) -> 128,
+          #theta(_) -> 256,
+          #portCall(_, _) -> 512,
+          _ -> 16,
+        }
+      } else { 1 }
+    },
+    explicit -> explicit,
+  }
+}
+
+/// Extracts explicit cycle cost from `fact.cost`, or `-1` when `#unknown`.
+local cost_from_hint(fact: EdgeFact) -> int = match fact.cost {
+  #unknown -> -1,
+  #constant(c) -> c,
+  #linear -> 256,
+  #linearLog -> 1_024,
+  #bounded(work, _) -> work,
+  #workSpan(_, work_ub, _, _, _) -> work_ub,
+};
+
+/// Default static cycle estimate for each `PrimOp`.
+local prim_default_cost(op: PrimOp) -> int = match op {
+  #add -> 2,
+  #sub -> 2,
+  #neg -> 2,
+  #abs -> 2,
+  #eq -> 2,
+  #ne -> 2,
+  #lt -> 2,
+  #le -> 2,
+  #gt -> 2,
+  #ge -> 2,
+  #and -> 2,
+  #or -> 2,
+  #not -> 2,
+  #xor -> 2,
+  #bitAnd -> 2,
+  #bitOr -> 2,
+  #bitXor -> 2,
+  #bitNot -> 2,
+  #shl -> 2,
+  #shr -> 2,
+  #tupleGet(_) -> 2,
+  #arrayLen -> 2,
+  #mapLen -> 2,
+  #setLen -> 2,
+  #bytesLen -> 2,
+  #strLen -> 2,
+  #strByteLen -> 2,
+  #castToF64 -> 2,
+  #castToF32 -> 2,
+  #rangeLen -> 2,
+  #atomTag -> 2,
+  #atomPayload -> 2,
+  #atomIs(_) -> 2,
+  #isAnyAtom -> 2,
+  #recordGet(_) -> 2,
+  #mul -> 4,
+  #div -> 24,
+  #mod -> 24,
+  #pow -> 24,
+  #reindex -> 256,
+  #group -> 256,
+  #discard -> 256,
+  #mapInverse -> 256,
+  #mapImage -> 256,
+  #classes -> 256,
+  #seqSort -> 256,
+  #seqChunkBy -> 256,
+  #prefixScan -> 256,
+  #join3 -> 256,
+  #joinDiff -> 256,
+  #joinNWay -> 256,
+  _ -> 16,
+};
+
+/// Estimates serialized or resident value footprint `S_val(G)` in bytes.
+estimate_value_bytes(m: ZirModule, nid: NodeId) -> int {
+  ef_opt = match zir_node_outputs(m, nid) {
+    #none -> #none,
+    #some(os) -> if os.len == 0 then #none else zir_edge_fact(m, os[0] else #outOfBounds -> -1),
+  };
+  match ef_opt {
+    #none -> 16,
+    #some(f) -> match f.ty {
+      #unit -> 8,
+      #bool -> 8,
+      #f32 -> 8,
+      #atomSym(_) -> 8,
+      #state(_) -> 8,
+      #int -> 16,
+      #f64 -> 16,
+      #rat -> 16,
+      #tuple(xs) -> sat_add_u64(24, sat_mul_u64(xs.len, 16)),
+      #record(fs) -> sat_add_u64(32, sat_mul_u64(fs.len, 16)),
+      #str -> 64,
+      #bytes -> 64,
+      #array(_) -> 256,
+      #map(_, _) -> 256,
+      #set(_) -> 256,
+      #range(_) -> 256,
+      #func(_, _) -> 48,
+      _ -> 32,
+    },
+  }
+}
+
+/// Estimates unspecialized machine-code footprint `S_code(G)` in bytes.
+estimate_code_bytes(kind: NodeKind) -> int = match kind { #constVal(_) -> 16, #prim(_) -> 24, _ -> 40 };
+
+/// Estimates finite input domain cardinality `K(G)` for Rule-2B Jones's Trick LUTs (`-1` when unbounded).
+estimate_domain_card(m: ZirModule, nid: NodeId, spec: WaveRootSpec) -> int {
+  match spec.finite_domain_cards.get(nid) {
+    #notFound -> match zir_node_inputs(m, nid) {
+      #none -> -1,
+      #some(ins) -> if ins.len == 0 { -1 } else {
+        loop i {
+          initial .prod = 1;
+          while i < ins.len && prod >= 0;
+          inp = ins[i] else #outOfBounds -> -1;
+          c = match zir_edge_fact(m, inp) { #none -> -1, #some(ef) -> value_domain_card(ef.ty, ef.domain) };
+          if c < 0 {
+            prod' = -1;
+          } else {
+            p2 = prod * c;
+            if p2 > max_finite_lut_card() {
+              prod' = -1;
+            } else {
+              prod' = p2;
+            };
+          };
+        }.prod
+      },
+    },
+    card -> card,
+  }
+}
+
+/// Returns finite cardinality of `(ty, dom)` up to `max_finite_lut_card()`, or `-1`.
+local value_domain_card(ty: ZirType, dom_opt: DomainSummary | #none) -> int {
+  from_dom = match dom_opt {
+    #none -> -1,
+    d -> match d.finite_set {
+      #some(fs) -> if fs.len > 0 then fs.len else -1,
+      #none -> match d.interval {
+        #none -> -1,
+        iv -> match (iv.lo, iv.hi) {
+          (#some(lo), #some(hi)) -> if hi >= lo {
+            span = hi - lo + 1;
+            if span > 0 && span <= max_finite_lut_card() then span else -1
+          } else { -1 },
+          _ -> -1,
+        },
+      },
+    },
+  };
+  if from_dom > 0 { from_dom } else { match ty { #bool -> 2, #unit -> 1, _ -> -1 } }
+}

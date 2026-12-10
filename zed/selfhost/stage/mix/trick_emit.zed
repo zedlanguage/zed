@@ -1,0 +1,331 @@
+//! Jones's Trick (`design/05-02 §3.5`) finite-domain specialization dispatch emission for `MixEngine`
+//! (`zed/selfhost/stage/mix/trick_emit.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/trick_emit.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import span.types.{Span};
+
+import stage.bta.types.{FiniteDomainTrick};
+
+import stage.core_const.{const_to_edge_fact};
+
+import stage.mix.env.{
+  eng_bind_entry,
+  eng_bind_node_outs,
+  eng_get_const,
+  eng_is_security_isolated,
+  eng_latch_zir,
+  eng_materialize_val,
+  eng_materialize_vals,
+  eng_record_const_val,
+};
+
+import stage.mix.eval_kernel.{eval_static_prim_via_kernel};
+
+import stage.mix.types.{
+  MixEngine,
+  MixRegionWork,
+  TrickChainState,
+  TrickTarget,
+  mix_budget_charge_mem,
+  mix_budget_charge_work,
+  mix_budget_remaining_mem,
+  mix_budget_remaining_work,
+  node_arena_bytes,
+};
+
+import zir.builder.{builder_create_region, builder_set_region_results};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_prim};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, IdSpan, PrimOp};
+
+/// Attempts to admit [trick] under `(W, M)` and security isolation, returning `(eng, admitted)`.
+eng_admit_trick_budget(eng: MixEngine, trick: FiniteDomainTrick) -> (MixEngine, bool) {
+  if trick.domain_values.len == 0 || eng_is_security_isolated(eng, trick.value) { (eng, false) } else {
+    (b1, w_ok) = mix_budget_charge_work(eng.budget, trick.estimated_work);
+    if !w_ok { (eng with { budget = b1 }, false) } else {
+      (b2, m_ok) = mix_budget_charge_mem(b1, trick.estimated_bytes);
+      if !m_ok { (eng with { budget = b2 }, false) } else {
+        (
+          eng with { budget = b2, stats = eng.stats with { tricks_applied = eng.stats.tricks_applied + 1 } },
+          true,
+        )
+      }
+    }
+  }
+}
+
+/// Starts Jones's Trick finite-domain specialization for a `Gamma` consumer (`(eng, started)`).
+eng_start_gamma_trick(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  branches: IdSpan,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+  trick: FiniteDomainTrick,
+) -> (MixEngine, bool) {
+  (e1, ok) = eng_admit_trick_budget(eng0, trick);
+  if !ok { (e1, false) } else {
+    e2 = e1 with { stack = e1.stack.push(#regionItem(rw)) };
+    tgt: TrickTarget = #trickGamma(branches, old_ins, old_outs, out_facts);
+    (emit_trick_dispatch(e2, rw.dst_region, rw.func_id, trick, old_outs, out_facts, span, tgt), true)
+  }
+}
+
+/// Starts Jones's Trick finite-domain specialization for a direct `Apply` consumer (`(eng, started)`).
+eng_start_apply_trick(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  old_nid: NodeId,
+  callee: FuncId,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+  trick: FiniteDomainTrick,
+) -> (MixEngine, bool) {
+  (e1, ok) = eng_admit_trick_budget(eng0, trick);
+  if !ok { (e1, false) } else {
+    e2 = e1 with { stack = e1.stack.push(#regionItem(rw)) };
+    tgt: TrickTarget = #trickApply(old_nid, callee, old_ins, old_outs, out_facts);
+    (emit_trick_dispatch(e2, rw.dst_region, rw.func_id, trick, old_outs, out_facts, span, tgt), true)
+  }
+}
+
+/// Starts Jones's Trick finite-domain specialization for a `Prim` dispatch consumer (`(eng, started)`).
+eng_start_prim_trick(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  op: PrimOp,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+  trick: FiniteDomainTrick,
+) -> (MixEngine, bool) {
+  (e1, ok) = eng_admit_trick_budget(eng0, trick);
+  if !ok { (e1, false) } else {
+    e2 = e1 with { stack = e1.stack.push(#regionItem(rw)) };
+    tgt: TrickTarget = #trickPrim(op, old_ins, old_outs, out_facts);
+    (emit_trick_dispatch(e2, rw.dst_region, rw.func_id, trick, old_outs, out_facts, span, tgt), true)
+  }
+}
+
+/// Emits one `Gamma(scrut == val)` split inside [cur_reg], returning `(eng, true_br, false_br)`.
+local emit_trick_branch_step(
+  eng: MixEngine,
+  cur_reg: RegionId,
+  scrut_ssa: ValueId,
+  val: ConstVal,
+  is_first: bool,
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (MixEngine, RegionId, RegionId) {
+  (ea, cond) = emit_domain_eq_test(eng, cur_reg, scrut_ssa, val, span);
+  (eb, false_br) = match builder_create_region(ea.builder, #gammaBranch, []) {
+    #err(ze) -> (eng_latch_zir(ea, ze), 0),
+    (b2, fr, _) -> (ea with { builder = b2 }, fr),
+  };
+  (ec, true_br) = match builder_create_region(eb.builder, #gammaBranch, []) {
+    #err(ze) -> (eng_latch_zir(eb, ze), 0),
+    (b2, tr, _) -> (eb with { builder = b2 }, tr),
+  };
+  (bdg, _) = mix_budget_charge_mem(ec.budget, node_arena_bytes());
+  ed = ec with { budget = bdg };
+  (ee, gamma_outs) = match builder_emit_gamma(
+    ed.builder,
+    cur_reg,
+    cond,
+    [],
+    [false_br, true_br],
+    out_facts,
+    span,
+  ) {
+    #err(ze) -> (eng_latch_zir(ed, ze), []),
+    (b2, _, go) -> (ed with { builder = b2 }, go),
+  };
+  ef = if is_first { eng_bind_node_outs(ee, old_outs, gamma_outs) } else {
+    match builder_set_region_results(ee.builder, cur_reg, gamma_outs) {
+      #err(ze) -> eng_latch_zir(ee, ze),
+      b2 -> ee with { builder = b2 },
+    }
+  };
+  (ef, true_br, false_br)
+}
+
+/// Builds the binary `Gamma(x == v_i)` dispatch chain and queues `TrickChainState` items per arm.
+local emit_trick_dispatch(
+  eng0: MixEngine,
+  dst_region: RegionId,
+  func_id: FuncId,
+  trick: FiniteDomainTrick,
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+  target: TrickTarget,
+) -> MixEngine {
+  if trick.domain_values.len == 1 {
+    val = trick.domain_values[0] else #outOfBounds -> #unit;
+    st = TrickChainState(
+      arm_region: dst_region,
+      func_id:,
+      promoted_val: trick.value,
+      domain_const: val,
+      target:,
+      set_region_results: false,
+      span:,
+    );
+    eng0 with { stack = eng0.stack.push(#trickItem(st)) }
+  } else {
+    (e1, scrut_ssa) = eng_materialize_val(eng0, trick.value, dst_region, span);
+    last_idx = trick.domain_values.len - 1;
+    chain = loop idx {
+      initial .e = e1;
+      initial cur_reg = dst_region;
+      initial .arms: [(RegionId, ConstVal)] = [];
+      while idx < trick.domain_values.len;
+      val = trick.domain_values[idx] else #outOfBounds -> #unit;
+      if idx == last_idx {
+        arms' = arms.push((cur_reg, val));
+      } else {
+        (ef, true_br, false_br) = emit_trick_branch_step(
+          e,
+          cur_reg,
+          scrut_ssa,
+          val,
+          idx == 0,
+          old_outs,
+          out_facts,
+          span,
+        );
+        e' = ef;
+        arms' = arms.push((true_br, val));
+        cur_reg' = false_br;
+      };
+    };
+    stk = loop i {
+      initial .s = chain.e.stack;
+      while i < chain.arms.len;
+      (arm_region, val) = chain.arms[chain.arms.len - 1 - i] else #outOfBounds -> (0, #unit);
+      st = TrickChainState(
+        arm_region:,
+        func_id:,
+        promoted_val: trick.value,
+        domain_const: val,
+        target:,
+        set_region_results: true,
+        span:,
+      );
+      s' = s.push(#trickItem(st));
+    }.s;
+    chain.e with { stack = stk }
+  }
+}
+
+/// Emits `AtomIs(sym)` or `Eq(scrut, Const(val))` inside [region].
+local emit_domain_eq_test(eng: MixEngine, region: RegionId, scrut: ValueId, val: ConstVal, span: Span) -> (
+  MixEngine,
+  ValueId,
+) {
+  bf = edge_fact_typed(#bool);
+  match val {
+    #atom(sym) -> match builder_emit_prim(eng.builder, region, #atomIs(sym), [scrut], bf, span) {
+      #err(ze) -> (eng_latch_zir(eng, ze), 0),
+      (b2, _, out) -> (eng with { builder = b2 }, out),
+    },
+    _ -> {
+      cf = const_to_edge_fact(val);
+      match builder_emit_const(eng.builder, region, val, cf, span) {
+        #err(ze) -> (eng_latch_zir(eng, ze), 0),
+        (b1, _, c_val) -> match builder_emit_prim(b1, region, #eq, [scrut, c_val], bf, span) {
+          #err(ze) -> (eng_latch_zir(eng with { builder = b1 }, ze), 0),
+          (b2, _, eq_out) -> (eng with { builder = b2 }, eq_out),
+        },
+      }
+    },
+  }
+}
+
+/// Evaluates or residualizes one promoted `Prim` arm of a Jones's Trick dispatch.
+eng_emit_trick_prim_arm(
+  eng0: MixEngine,
+  arm_region: RegionId,
+  op: PrimOp,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  set_region_results: bool,
+  span: Span,
+) -> MixEngine {
+  out0 = if old_outs.len > 0 then (old_outs[0] else #outOfBounds -> -1) else -1;
+  f0 = if out_facts.len > 0 { out_facts[0] else #outOfBounds -> edge_fact_unknown() } else {
+    edge_fact_unknown()
+  };
+  gathered = loop i {
+    initial .cvals: [ConstVal] = [];
+    initial .all_c = true;
+    while i < old_ins.len && all_c;
+    match eng_get_const(eng0, old_ins[i] else #outOfBounds -> -1) {
+      #none -> {
+        all_c' = false;
+      },
+      cv -> {
+        cvals' = cvals.push(cv);
+      },
+    };
+  };
+  (eng1, done_inline, out_val_opt) = if gathered.all_c {
+    (it2, outcome) = eval_static_prim_via_kernel(
+      op,
+      gathered.cvals,
+      eng0.interner,
+      mix_budget_remaining_work(eng0.budget),
+      mix_budget_remaining_mem(eng0.budget),
+    );
+    ea = eng0 with { interner = it2 };
+    match outcome {
+      #evaluated(val, work, bytes) -> {
+        (b1, _) = mix_budget_charge_work(ea.budget, work);
+        (b2, _) = mix_budget_charge_mem(b1, bytes);
+        eb = ea with { budget = b2 };
+        if !eb.budget.limit_hit {
+          ec = eb with { stats = eb.stats with { folded_values = eb.stats.folded_values + 1 } };
+          if set_region_results {
+            fact = const_to_edge_fact(val);
+            match builder_emit_const(ec.builder, arm_region, val, fact, span) {
+              #err(ze) -> (eng_latch_zir(ec, ze), false, #some(0)),
+              (bm, _, nv) -> (ec with { builder = bm }, false, #some(nv)),
+            }
+          } else { (eng_record_const_val(ec, out0, val), true, #none) }
+        } else { (eb, false, #none) }
+      },
+      _ -> (ea, false, #none),
+    }
+  } else { (eng0, false, #none) };
+  if done_inline { eng1 } else {
+    (eng2, final_out) = match out_val_opt {
+      #some(v) -> (eng1, v),
+      #none -> {
+        (ea, new_ins) = eng_materialize_vals(eng1, old_ins, arm_region, span);
+        match builder_emit_prim(ea.builder, arm_region, op, new_ins, f0, span) {
+          #err(ze) -> (eng_latch_zir(ea, ze), 0),
+          (bm, _, nv) -> (ea with { builder = bm }, nv),
+        }
+      },
+    };
+    if set_region_results {
+      match builder_set_region_results(eng2.builder, arm_region, [final_out]) {
+        #err(ze) -> eng_latch_zir(eng2, ze),
+        bm -> eng2 with { builder = bm },
+      }
+    } else { eng_bind_entry(eng2, out0, final_out, #none) }
+  }
+}

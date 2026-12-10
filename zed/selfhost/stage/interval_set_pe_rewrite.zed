@@ -1,0 +1,250 @@
+//! Strictly `O(V + E)` in-place ZIR interval-set rewrite helper used when attached metadata requires stable
+//! existing `NodeId`/`ValueId`/`RegionId` numbering prior to tree-shaking
+//! (`zed/selfhost/stage/interval_set_pe_rewrite.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/interval_set_pe_rewrite.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{fill_bools, set_bool};
+
+import span.types.{span_synthetic};
+
+import stage.core_arr.{get_bool_or};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.interval_set.{TestIntervalSetSpec, test_interval_set_encode};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs, zir_node_span};
+
+import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, IdSpan};
+
+/// Planned replacement for a ZIR node folded by `fold_static_interval_sets`.
+///
+/// ## Variants
+/// - [#testRewrite]: Replaces membership test against compile-time `IntervalSet` with `TestIntervalSet`.
+/// - [#constRewrite]: Replaces a fully static query with `(ConstVal, EdgeFact)`.
+type IntervalSetRewrite = #testRewrite(TestIntervalSetSpec, ValueId) | #constRewrite(ConstVal, EdgeFact);
+
+/// Perceus `RC=1` replacement on `[Node]`.
+local set_node(ns: [Node], idx: int, val: Node) -> [Node] = if idx >= 0 && idx < ns.len {
+  ns.set(idx, val) else #outOfBounds -> []
+} else { ns };
+
+/// Perceus `RC=1` replacement on `[EdgeFact]`.
+local set_ef(fs: [EdgeFact], idx: int, val: EdgeFact) -> [EdgeFact] = if idx >= 0 && idx < fs.len {
+  fs.set(idx, val) else #outOfBounds -> []
+} else { fs };
+
+/// Perceus `RC=1` replacement on `[Region]`.
+local set_reg(rs: [Region], idx: int, val: Region) -> [Region] = if idx >= 0 && idx < rs.len {
+  rs.set(idx, val) else #outOfBounds -> []
+} else { rs };
+
+/// Applies planned [IntervalSetRewrite] replacements and neutralizes dead pure setup nodes in-place without
+/// invalidating existing node/value/region IDs.
+apply_rewrites_in_place(m0: ZirModule, live: [bool], rewrites: Map(int, IntervalSetRewrite)) -> ZirModule {
+  orig_nodes = m0.nodes.len;
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  st = loop idx {
+    initial .m = m0;
+    initial unit_cid = -1;
+    initial .prepend: Map(int, Map(int, int)) = Map();
+    while idx < orig_nodes && idx < live.len;
+    nd = m.nodes[idx] else #outOfBounds -> def_n;
+    outs: [int] = match zir_node_outputs(m, idx) { #none -> [], #some(os) -> os };
+    if outs.len > 0 {
+      out0 = outs[0] else #outOfBounds -> 0;
+      match rewrites.get(idx) {
+        #notFound -> if !get_bool_or(live, idx, true) && outs.len == 1 {
+          is_c = match nd.kind { #constVal(_) -> true, _ -> false };
+          if !is_c {
+            (m1, cid) = if unit_cid >= 0 { (m, unit_cid) } else {
+              c = m.consts.len;
+              (m with { consts = m.consts.push(#unit) }, c)
+            };
+            unit_cid' = cid;
+            m' = replace_with_const(m1, idx, out0, cid, edge_fact_typed(#unit));
+          };
+        },
+        rw -> {
+          (m2, prep2) = rewrite_node_in_place(m, idx, nd.region, out0, rw, prepend);
+          m' = m2;
+          prepend' = prep2;
+        },
+      };
+    };
+  };
+  insert_prepended_nodes(st.m, st.prepend)
+}
+
+/// Applies one in-place rewrite to node [nid].
+local rewrite_node_in_place(
+  m: ZirModule,
+  nid: NodeId,
+  region: RegionId,
+  out: ValueId,
+  rw: IntervalSetRewrite,
+  prepend: Map(int, Map(int, int)),
+) -> (ZirModule, Map(int, Map(int, int))) {
+  match rw {
+    #constRewrite(cv, fact) -> {
+      cid = m.consts.len;
+      m1 = m with { consts = m.consts.push(cv) };
+      (replace_with_const(m1, nid, out, cid, fact), prepend)
+    },
+    #testRewrite(spec, scrut) -> {
+      cid = m.consts.len;
+      sp = match zir_node_span(m, nid) { #none -> span_synthetic(), #some(s) -> s };
+      spec_nid = m.nodes.len;
+      spec_vid = m.values.len;
+      out_start = m.value_pool.len;
+      vp1 = m.value_pool.push(spec_vid);
+      in_start = vp1.len;
+      vp2 = vp1.push(spec_vid).push(scrut);
+      spec_vdef = ValueDef(region:, origin: #nodeOutput(spec_nid, 0), name: #none);
+      spec_node = Node(
+        region:,
+        kind: #constVal(cid),
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: out_start, len: 1),
+      );
+      def_n = Node(
+        region: 0,
+        kind: #returnNode,
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 0),
+      );
+      old_n = m.nodes[nid] else #outOfBounds -> def_n;
+      upd_n = old_n with { kind = #prim(#rangeContains), inputs = IdSpan(start: in_start, len: 2) };
+      nodes1 = set_node(m.nodes.push(spec_node), nid, upd_n);
+      m1 = m with {
+        consts = m.consts.push(#bytes(test_interval_set_encode(spec))),
+        values = m.values.push(spec_vdef),
+        edge_facts = m.edge_facts.push(edge_fact_typed(#unit)),
+        value_pool = vp2,
+        nodes = nodes1,
+        node_spans = m.node_spans.push(sp),
+      };
+      empty_rm: Map(int, int) = Map();
+      rmap = prepend.get(region) else #notFound -> empty_rm;
+      (m1, prepend.set(region, rmap.set(nid, spec_nid)))
+    },
+  }
+}
+
+/// Replaces node [nid] with `#constVal(cid)` and updates `edge_facts[out]`.
+local replace_with_const(m: ZirModule, nid: NodeId, out: ValueId, cid: ConstId, fact: EdgeFact) -> ZirModule {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  old_n = m.nodes[nid] else #outOfBounds -> def_n;
+  upd_n = old_n with { kind = #constVal(cid), inputs = IdSpan(start: 0, len: 0) };
+  m with { nodes = set_node(m.nodes, nid, upd_n), edge_facts = set_ef(m.edge_facts, out, fact) }
+}
+
+/// Inserts prepended spec-const nodes ahead of their rewritten `#rangeContains` nodes in each region.
+local insert_prepended_nodes(m: ZirModule, prepend: Map(int, Map(int, int))) -> ZirModule {
+  rids = prepend.keys();
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  empty_rm: Map(int, int) = Map();
+  regs = loop i {
+    initial .rs = m.regions;
+    while i < rids.len;
+    rid = rids[i] else #outOfBounds -> -1;
+    if rid >= 0 && rid < rs.len {
+      rmap = prepend.get(rid) else #notFound -> empty_rm;
+      reg = rs[rid] else #outOfBounds -> def_reg;
+      next_nodes = loop j {
+        initial .out: [NodeId] = [];
+        while j < reg.nodes.len;
+        nid = reg.nodes[j] else #outOfBounds -> 0;
+        out' = match rmap.get(nid) { #notFound -> out.push(nid), prep -> out.push(prep).push(nid) };
+      }.out;
+      rs' = set_reg(rs, rid, reg with { nodes = next_nodes });
+    };
+  }.rs;
+  m with { regions = regs }
+}
+
+/// Computes node liveness after applying [rewrites] in strictly $O(V + E)$ worklist time.
+compute_live_after_rewrites(
+  m: ZirModule,
+  eliminable: [bool],
+  rewrites: Map(int, IntervalSetRewrite),
+) -> [bool] {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  work0 = loop ri {
+    initial .w: [ValueId] = [];
+    while ri < m.regions.len;
+    reg = m.regions[ri] else #outOfBounds -> def_reg;
+    w' = loop j {
+      initial .w2 = w;
+      while j < reg.results.len;
+      w2' = w2.push(reg.results[j] else #outOfBounds -> -1);
+    }.w2;
+  }.w;
+  seed = loop nid {
+    initial .live = fill_bools(m.nodes.len, false);
+    initial .work = work0;
+    while nid < m.nodes.len;
+    if !get_bool_or(eliminable, nid, false) {
+      live' = set_bool(live, nid, true);
+      work' = enqueue_effective_inputs(m, nid, rewrites, work);
+    };
+  };
+  loop {
+    initial .live = seed.live;
+    initial work = seed.work;
+    while work.len > 0;
+    vid = work[work.len - 1] else #outOfBounds -> -1;
+    rest = work.slice(0, work.len - 1);
+    if vid >= 0 && vid < m.values.len {
+      vdef = m.values[vid] else #outOfBounds -> def_v;
+      match vdef.origin {
+        #nodeOutput(node, _) -> if node >= 0 && node < live.len && !get_bool_or(live, node, false) {
+          live' = set_bool(live, node, true);
+          work' = enqueue_effective_inputs(m, node, rewrites, rest);
+        } else {
+          work' = rest;
+        },
+        #regionParam(_, _) -> {
+          work' = rest;
+        },
+      };
+    } else {
+      work' = rest;
+    };
+  }.live
+}
+
+/// Pushes the effective SSA input dependencies of [nid] under [rewrites] onto [work0].
+local enqueue_effective_inputs(
+  m: ZirModule,
+  nid: NodeId,
+  rewrites: Map(int, IntervalSetRewrite),
+  work: [ValueId],
+) -> [ValueId] {
+  match rewrites.get(nid) {
+    #notFound -> {
+      ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+      loop i {
+        initial .w = work;
+        while i < ins.len;
+        w' = w.push(ins[i] else #outOfBounds -> -1);
+      }.w
+    },
+    #testRewrite(_, scrut) -> work.push(scrut),
+    #constRewrite(_, _) -> work,
+  }
+}

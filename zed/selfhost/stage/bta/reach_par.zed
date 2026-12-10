@@ -1,0 +1,289 @@
+//! Exact `ParFork`, `DagSchedule`, and direct `Apply` BTA value-dependency wiring helpers plus shared
+//! `WireData` / `ValueWireState` state (`zed/selfhost/stage/bta/reach_par.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/reach_par.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_with_nodes};
+
+import ds.id.{fill_ints, node_id, set_int};
+
+import stage.bta.hints.{
+  RegionSubtreeSummary,
+  RegionTreeMeta,
+  merge_opt_csum,
+  region_subtree_impure_dynamic,
+  region_subtree_merge,
+  region_subtree_pure,
+  rmeta_region_summary,
+  zir_type_may_contain_closure,
+};
+
+import stage.bta.types.{
+  BtaConfig,
+  BtaSeeds,
+  FuncBtaSummary,
+  ValueBta,
+  func_bta_summary_default,
+  value_bta_at_stage,
+  value_bta_dynamic,
+  value_bta_join,
+  value_bta_normalized,
+  value_bta_static,
+};
+
+import stage.core_arr.{sat_add_u64, u32_sentinel};
+
+import stage.core_types.{StageError};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.par_fork_io.{for_each_par_node_dataflow_edge};
+
+/// Settled seed arrays handed from `ValueWireState` into the Tarjan-SCC value solver.
+struct WireData {
+  val_seeds: [ValueBta],
+  closure_seed: [RegionSubtreeSummary | #none],
+  gamma_ctrl_scrutinee: [int],
+  indirect_apply_callee: [int],
+}
+
+/// Mutable state constructing the flattened RVSDG value-dependency graph in $O(V + E)$.
+struct ValueWireState { gb: DiGraphBuilder, data: WireData, limit_err: StageError | #none }
+
+/// Perceus `RC=1` replacement on `[ValueBta]`.
+set_value_bta(xs: [ValueBta], idx: int, val: ValueBta) -> [ValueBta] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Perceus `RC=1` replacement on `[RegionSubtreeSummary | #none]`.
+set_opt_csum(
+  xs: [RegionSubtreeSummary | #none],
+  idx: int,
+  val: RegionSubtreeSummary | #none,
+) -> [RegionSubtreeSummary | #none] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Creates an initialized [ValueWireState] sized for [v_count] SSA values.
+value_wire_state_new(v_count: int) -> ValueWireState {
+  vs = loop i {
+    initial .out: [ValueBta] = [];
+    while i < v_count;
+    out' = out.push(value_bta_static());
+  }.out;
+  cs = loop i {
+    initial .out: [RegionSubtreeSummary | #none] = [];
+    while i < v_count;
+    out' = out.push(#none);
+  }.out;
+  ValueWireState(
+    gb: digraph_builder_with_nodes(v_count),
+    data: WireData(
+      val_seeds: vs,
+      closure_seed: cs,
+      gamma_ctrl_scrutinee: fill_ints(v_count, u32_sentinel()),
+      indirect_apply_callee: fill_ints(v_count, u32_sentinel()),
+    ),
+    limit_err: #none,
+  )
+}
+
+/// Returns `true` iff [v] is a clean settled `PeOutcome` value (neither untrusted nor secret).
+wire_is_clean_settled(seeds: BtaSeeds, v: ValueId) -> bool = seeds.settled_values.contains(v)
+  && !seeds.untrusted_values.contains(v)
+  && !seeds.secret_values.contains(v);
+
+/// Joins [bta] into `st.data.val_seeds[v]`.
+wire_seed_val(st: ValueWireState, v: ValueId, bta: ValueBta) -> ValueWireState {
+  if v < 0 || v >= st.data.val_seeds.len { st } else {
+    cur = st.data.val_seeds[v] else #outOfBounds -> value_bta_static();
+    next_seeds = set_value_bta(st.data.val_seeds, v, value_bta_join(cur, bta));
+    st with { data = st.data with { val_seeds = next_seeds } }
+  }
+}
+
+/// Joins [bta] into `st.data.val_seeds[v]` only when [v] is not a clean settled value.
+wire_seed_if_unsettled(st: ValueWireState, seeds: BtaSeeds, v: ValueId, bta: ValueBta) -> ValueWireState {
+  if wire_is_clean_settled(seeds, v) then st else wire_seed_val(st, v, bta)
+}
+
+/// Adds value-dependency edge `consumer -> producer` under `config.limits(W, M)`.
+wire_add_dep(
+  st: ValueWireState,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  consumer: ValueId,
+  producer: ValueId,
+  work: int,
+  mem: int,
+) -> (ValueWireState, int, int) {
+  has_err = match st.limit_err { #none -> false, _ -> true };
+  if has_err || wire_is_clean_settled(seeds, consumer) { (st, work, mem) } else {
+    w1 = sat_add_u64(work, 1);
+    m1 = sat_add_u64(mem, 4);
+    if w1 > config.limits.work_limit {
+      (st with { limit_err = #workLimitExceeded(config.limits.work_limit) }, w1, m1)
+    } else if m1 > config.limits.mem_limit_bytes {
+      (st with { limit_err = #memoryLimitExceeded(config.limits.mem_limit_bytes) }, w1, m1)
+    } else {
+      (st with { gb = digraph_builder_add_edge(st.gb, node_id(consumer), node_id(producer)) }, w1, m1)
+    }
+  }
+}
+
+/// Adds all Cartesian dependency edges `ov -> iv` for `ov in outs, iv in ins`.
+wire_add_all_deps(
+  st0: ValueWireState,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  ins: [ValueId],
+  outs: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  res = loop oi {
+    initial .st = st0;
+    initial .w = work0;
+    initial .m = mem0;
+    while oi < outs.len;
+    ov = outs[oi] else #outOfBounds -> -1;
+    inner = loop ii {
+      initial .s2 = st;
+      initial .w2 = w;
+      initial .m2 = m;
+      while ii < ins.len;
+      (s3, w3, m3) = wire_add_dep(s2, seeds, config, ov, ins[ii] else #outOfBounds -> -1, w2, m2);
+      s2' = s3;
+      w2' = w3;
+      m2' = m3;
+    };
+    st' = inner.s2;
+    w' = inner.w2;
+    m' = inner.m2;
+  };
+  (res.st, res.w, res.m)
+}
+
+/// Marks closure-capable values in [vids] with an impure dynamic closure summary seed.
+wire_mark_closures_impure(
+  st0: ValueWireState,
+  m: ZirModule,
+  vids: [ValueId],
+  check_type: bool,
+) -> ValueWireState {
+  loop i {
+    initial .st = st0;
+    while i < vids.len;
+    vid = vids[i] else #outOfBounds -> -1;
+    needs = !check_type
+      || match zir_edge_fact(m, vid) { #none -> true, #some(ef) -> zir_type_may_contain_closure(ef.ty) };
+    if needs && vid >= 0 && vid < st.data.closure_seed.len {
+      cur = st.data.closure_seed[vid] else #outOfBounds -> #none;
+      merged = merge_opt_csum(cur, region_subtree_impure_dynamic());
+      next_cs = set_opt_csum(st.data.closure_seed, vid, merged);
+      st' = st with { data = st.data with { closure_seed = next_cs } };
+    };
+  }.st
+}
+
+/// Seeds impure subtree effects onto [outs] when `sub_sum` is impure.
+wire_seed_impure_outputs(
+  st0: ValueWireState,
+  seeds: BtaSeeds,
+  sub_sum: RegionSubtreeSummary,
+  outs: [ValueId],
+) -> ValueWireState {
+  if sub_sum.is_pure { st0 } else {
+    eff = value_bta_join(sub_sum.effects, value_bta_dynamic());
+    loop i {
+      initial .st = st0;
+      while i < outs.len;
+      st' = wire_seed_if_unsettled(st, seeds, outs[i] else #outOfBounds -> -1, eff);
+    }.st
+  }
+}
+
+/// Wires direct call `Apply(Direct(callee))` dependencies and interprocedural summary effects.
+wire_direct_apply(
+  st0: ValueWireState,
+  m: ZirModule,
+  funcs: [FuncBtaSummary],
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  callee: FuncId,
+  ins: [ValueId],
+  outs: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  sum = if callee >= 0 && callee < funcs.len {
+    funcs[callee] else #outOfBounds -> func_bta_summary_default()
+  } else { func_bta_summary_default() };
+  e0 = value_bta_at_stage(sum.min_stage);
+  e1 = if !sum.is_pure_static_callable then value_bta_join(e0, value_bta_dynamic()) else e0;
+  extra = value_bta_normalized(
+    e1 with {
+      is_untrusted = e1.is_untrusted || sum.introduces_untrusted,
+      is_secret = e1.is_secret || sum.introduces_secret,
+      is_hint = e1.is_hint || sum.introduces_hint,
+    },
+  );
+  (st1, w1, m1) = wire_add_all_deps(st0, seeds, config, ins, outs, work0, mem0);
+  st2 = loop i {
+    initial .st = st1;
+    while i < outs.len;
+    st' = wire_seed_if_unsettled(st, seeds, outs[i] else #outOfBounds -> -1, extra);
+  }.st;
+  (wire_mark_closures_impure(st2, m, outs, true), w1, m1)
+}
+
+/// Wires exact `ParFork` and `DagSchedule` dataflow edges using `zir.par_fork_io`.
+wire_par_or_dag(
+  st0: ValueWireState,
+  m: ZirModule,
+  rmeta: RegionTreeMeta,
+  seeds: BtaSeeds,
+  config: BtaConfig,
+  kind: NodeKind,
+  span: IdSpan,
+  ins: [ValueId],
+  outs: [ValueId],
+  work0: int,
+  mem0: int,
+) -> (ValueWireState, int, int) {
+  brs: [int] = match zir_region_pool_slice(m, span) { #none -> [], #some(xs) -> xs };
+  sub = loop i {
+    initial .acc = region_subtree_pure();
+    while i < brs.len;
+    acc' = region_subtree_merge(acc, rmeta_region_summary(rmeta, brs[i] else #outOfBounds -> -1));
+  }.acc;
+  edges = for_each_par_node_dataflow_edge(m, kind, ins, outs);
+  wired = loop i {
+    initial .st = st0;
+    initial .w = work0;
+    initial .mem = mem0;
+    while i < edges.len;
+    (s2, w2, m2) = match edges[i] {
+      #outOfBounds -> (st, w, mem),
+      pe -> wire_add_dep(st, seeds, config, pe.second, pe.first, w, mem),
+    };
+    st' = s2;
+    w' = w2;
+    mem' = m2;
+  };
+  (wire_seed_impure_outputs(wired.st, seeds, sub, outs), wired.w, wired.mem)
+}
+
+/// Records `gamma_ctrl_scrutinee[ov] = scrut` for static hint guard control isolation.
+wire_set_gamma_ctrl(st: ValueWireState, ov: ValueId, scrut: ValueId) -> ValueWireState = st with {
+  data = st.data with { gamma_ctrl_scrutinee = set_int(st.data.gamma_ctrl_scrutinee, ov, scrut) },
+};
+
+/// Records `indirect_apply_callee[ov] = callee_val` for closure effect propagation.
+wire_set_indirect_callee(st: ValueWireState, ov: ValueId, callee_val: ValueId) -> ValueWireState = st with {
+  data = st.data with { indirect_apply_callee = set_int(st.data.indirect_apply_callee, ov, callee_val) },
+};

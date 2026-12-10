@@ -1,0 +1,382 @@
+//! Finite-domain specialization admission ("Jones's Trick", `design/05-02 §3.5`): admits bounded `Dynamic`
+//! specialization only when fail-closed security/hint isolation holds, `1 <= |D| <= max_card`, and
+//! `|D| * cost` fits within remaining `StageLimits(W, M)` (`zed/selfhost/stage/bta/trick.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/trick.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import intern.interner.{StringInterner, sym_id};
+
+import span.types.{span_synthetic};
+
+import stage.bta.trick_domain.{extract_finite_domain};
+
+import stage.bta.types.{
+  BtaConfig,
+  BtaSeeds,
+  FiniteDomainTrick,
+  TrickConsumerKind,
+  TrickOutput,
+  TrickRefusal,
+  TrickRefusalReason,
+  ValueBta,
+  trick_output_empty,
+  value_bta_static,
+};
+
+import stage.core_arr.{get_bool_or, get_int_or, max_int, sat_add_u64, sat_mul_u64, sat_sub_u64, u32_sentinel};
+
+import stage.core_const.{const_val_mem_bytes};
+
+import stage.core_topo.{push_child_regions};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
+
+/// Per-clone baseline arena overhead in bytes for deterministic `M` accounting.
+local trick_clone_base_bytes() -> int = 64;
+
+/// Discovered dynamic consumer candidate inside a single ZIR node.
+local struct RawConsumer { val: ValueId, consumer: TrickConsumerKind, body_work: int, body_bytes: int }
+
+/// Evaluates all static-benefiting dynamic consumers in [m] in deterministic `NodeId` order and admits
+/// Jones's Trick specializations strictly within security isolation, cardinality, and `StageLimits(W, M)`.
+admit_finite_domain_tricks(
+  m: ZirModule,
+  values: [ValueBta],
+  seeds: BtaSeeds,
+  interner: StringInterner,
+  config: BtaConfig,
+  prior_work: int,
+  prior_bytes: int,
+) -> TrickOutput {
+  (region_owner, region_work, region_bytes) = compute_region_owners_and_costs(m);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_c = RawConsumer(val: 0, consumer: #gammaScrutinee(0, 0), body_work: 1, body_bytes: 64);
+  loop nid {
+    initial .out = trick_output_empty();
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_n;
+    cands = collect_consumers(m, nid, nd.kind, seeds, region_work, region_bytes);
+    if cands.len > 0 {
+      func = get_int_or(region_owner, nd.region, u32_sentinel());
+      out' = loop j {
+        initial .acc = out;
+        while j < cands.len;
+        cand = cands[j] else #outOfBounds -> def_c;
+        if cand.val >= 0 && cand.val < values.len {
+          vb = values[cand.val] else #outOfBounds -> value_bta_static();
+          if vb.bt == #dynamicBt {
+            acc' = evaluate_candidate(
+              m,
+              seeds,
+              interner,
+              config,
+              prior_work,
+              prior_bytes,
+              func,
+              cand,
+              vb,
+              acc,
+            );
+          };
+        };
+      }.acc;
+    };
+  }.out
+}
+
+/// Evaluates security isolation, finite domain extraction, and `(W, M)` budgets for one candidate.
+local evaluate_candidate(
+  m: ZirModule,
+  seeds: BtaSeeds,
+  interner: StringInterner,
+  config: BtaConfig,
+  prior_work: int,
+  prior_bytes: int,
+  func: FuncId,
+  cand: RawConsumer,
+  vb: ValueBta,
+  out: TrickOutput,
+) -> TrickOutput {
+  match check_security_isolation(func, cand.consumer, vb, seeds) {
+    #none -> {
+      dom_res = match zir_edge_fact(m, cand.val) {
+        #none -> #err(#nonFiniteDomain),
+        #some(ef) -> extract_finite_domain(ef, interner, config.max_finite_domain_cardinality),
+      };
+      match dom_res {
+        #err(reason) -> out with {
+          refused = out.refused.push(TrickRefusal(func:, value: cand.val, consumer: cand.consumer, reason:)),
+        },
+        #ok(domain_values) -> {
+          card = domain_values.len;
+          val_bytes = loop i {
+            initial .acc = 0;
+            while i < card;
+            cv = domain_values[i] else #outOfBounds -> #unit;
+            acc' = sat_add_u64(acc, const_val_mem_bytes(cv));
+          }.acc;
+          est_work = sat_mul_u64(card, max_int(cand.body_work, 1));
+          est_bytes = sat_add_u64(
+            sat_mul_u64(card, max_int(cand.body_bytes, trick_clone_base_bytes())),
+            val_bytes,
+          );
+          match check_trick_budget(config, prior_work, prior_bytes, out, est_work, est_bytes) {
+            #none -> {
+              tr = FiniteDomainTrick(
+                func:,
+                value: cand.val,
+                consumer: cand.consumer,
+                domain_values:,
+                estimated_work: est_work,
+                estimated_bytes: est_bytes,
+              );
+              out with {
+                admitted = out.admitted.push(tr),
+                work_used = sat_add_u64(out.work_used, est_work),
+                bytes_used = sat_add_u64(out.bytes_used, est_bytes),
+              }
+            },
+            reason -> out with {
+              refused = out.refused.push(
+                TrickRefusal(func:, value: cand.val, consumer: cand.consumer, reason:),
+              ),
+            },
+          }
+        },
+      }
+    },
+    reason -> out with {
+      refused = out.refused.push(TrickRefusal(func:, value: cand.val, consumer: cand.consumer, reason:)),
+    },
+  }
+}
+
+/// Checks remaining `StageLimits(W, M)` headroom for one candidate.
+local check_trick_budget(
+  config: BtaConfig,
+  prior_work: int,
+  prior_bytes: int,
+  out: TrickOutput,
+  est_work: int,
+  est_bytes: int,
+) -> TrickRefusalReason | #none {
+  rem_work = sat_sub_u64(config.limits.work_limit, sat_add_u64(prior_work, out.work_used));
+  if est_work > rem_work { #workLimitExceeded(est_work, rem_work) } else {
+    rem_bytes = sat_sub_u64(config.limits.mem_limit_bytes, sat_add_u64(prior_bytes, out.bytes_used));
+    if est_bytes > rem_bytes then #memoryLimitExceeded(est_bytes, rem_bytes) else #none
+  }
+}
+
+/// Enforces fail-closed `#untrusted`, `@cryptosafe`/`#secret`, and hint isolation.
+local check_security_isolation(
+  func: FuncId,
+  consumer: TrickConsumerKind,
+  vb: ValueBta,
+  seeds: BtaSeeds,
+) -> TrickRefusalReason | #none {
+  targets_cs = match consumer {
+    #applyStaticParam(_, #some(c), _) -> seeds.cryptosafe_funcs.contains(c),
+    _ -> false,
+  };
+  if vb.is_untrusted { #untrustedTaint } else if vb.is_secret
+    || seeds.cryptosafe_funcs.contains(func)
+    || targets_cs { #cryptosafeSecret } else if vb.is_hint || vb.is_proof { #hintValue } else { #none }
+}
+
+/// Collects deduplicated dispatch-primitive consumer slots for [op] on [nid].
+local collect_prim_consumers(nid: NodeId, op: PrimOp, ins: [ValueId], base_b: int) -> [RawConsumer] {
+  if !is_dispatch_prim(op) { [] } else {
+    loop idx {
+      initial .out: [RawConsumer] = [];
+      while idx < ins.len;
+      arg = ins[idx] else #outOfBounds -> -1;
+      seen_prev = loop j {
+        initial .hit = false;
+        while j < idx && !hit;
+        if (ins[j] else #outOfBounds -> -1) == arg {
+          hit' = true;
+        };
+      }.hit;
+      if !seen_prev {
+        out' = out.push(
+          RawConsumer(val: arg, consumer: #primDispatch(nid, op), body_work: 1, body_bytes: base_b),
+        );
+      };
+    }.out
+  }
+}
+
+/// Collects static-benefiting dynamic consumer slots on node [nid].
+local collect_consumers(
+  m: ZirModule,
+  nid: NodeId,
+  kind: NodeKind,
+  seeds: BtaSeeds,
+  region_work: [int],
+  region_bytes: [int],
+) -> [RawConsumer] {
+  ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+  base_b = trick_clone_base_bytes();
+  match kind {
+    #gamma(branches) -> if ins.len == 0 { [] } else {
+      scrut = ins[0] else #outOfBounds -> -1;
+      brs: [int] = match zir_region_pool_slice(m, branches) { #none -> [], #some(xs) -> xs };
+      cost = loop i {
+        initial .bw = 1;
+        initial .bm = base_b;
+        while i < brs.len;
+        br = brs[i] else #outOfBounds -> -1;
+        bw' = sat_add_u64(bw, get_int_or(region_work, br, 0));
+        bm' = sat_add_u64(bm, get_int_or(region_bytes, br, 0));
+      };
+      [
+        RawConsumer(
+          val: scrut,
+          consumer: #gammaScrutinee(nid, brs.len),
+          body_work: cost.bw,
+          body_bytes: cost.bm,
+        ),
+      ]
+    },
+    #apply(#direct(callee)) -> match seeds.spec_masks.get(callee) {
+      #notFound -> [],
+      mask -> {
+        def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+        body_rid = if callee >= 0 && callee < m.funcs.len {
+          (m.funcs[callee] else #outOfBounds -> def_f).body
+        } else { -1 };
+        bw = if body_rid >= 0 then get_int_or(region_work, body_rid, 1) else 1;
+        bm = if body_rid >= 0 then get_int_or(region_bytes, body_rid, base_b) else base_b;
+        loop i {
+          initial .out: [RawConsumer] = [];
+          while i < mask.params.len;
+          slot = mask.params[i] else #outOfBounds -> -1;
+          if slot >= 0 && slot < ins.len {
+            arg = ins[slot] else #outOfBounds -> -1;
+            c: TrickConsumerKind = #applyStaticParam(nid, #some(callee), slot);
+            out' = out.push(RawConsumer(val: arg, consumer: c, body_work: bw, body_bytes: bm));
+          };
+        }.out
+      },
+    },
+    #apply(#indirect) -> if ins.len == 0 { [] } else {
+      [
+        RawConsumer(
+          val: ins[0] else #outOfBounds -> -1,
+          consumer: #applyStaticParam(nid, #none, 0),
+          body_work: 2,
+          body_bytes: base_b,
+        ),
+      ]
+    },
+    #prim(op) -> collect_prim_consumers(nid, op, ins, base_b),
+    _ -> [],
+  }
+}
+
+/// Returns `true` when [op] is a dispatch-sensitive primitive (`AtomIs`, `AtomTag`, comparisons).
+local is_dispatch_prim(op: PrimOp) -> bool = match op {
+  #atomIs(_) -> true,
+  #atomTag -> true,
+  #isAnyAtom -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  _ -> false,
+};
+
+/// Computes owning `FuncId` and subtree `(work, bytes)` estimates per region iteratively.
+local compute_region_owners_and_costs(m: ZirModule) -> ([int], [int], [int]) {
+  r_count = m.regions.len;
+  base_b = trick_clone_base_bytes();
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  init_c = loop rid {
+    initial .rw: [int] = [];
+    initial .rb: [int] = [];
+    while rid < r_count;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    rw' = rw.push(max_int(reg.nodes.len, 1));
+    rb' = rb.push(sat_add_u64(sat_mul_u64(reg.nodes.len, 64), base_b));
+  };
+  res = loop fid {
+    initial .vis = fill_bools(r_count, false);
+    initial .owners = fill_ints(r_count, u32_sentinel());
+    initial .rw = init_c.rw;
+    initial .rb = init_c.rb;
+    while fid < m.funcs.len;
+    body = (m.funcs[fid] else #outOfBounds -> def_f).body;
+    if body >= 0 && body < r_count && !get_bool_or(vis, body, true) {
+      vis1 = set_bool(vis, body, true);
+      dfs = loop {
+        initial stk: [(int, int, bool)] = [(body, -1, false)];
+        initial .v2 = vis1;
+        initial .ow2 = owners;
+        initial .w2 = rw;
+        initial .b2 = rb;
+        while stk.len > 0;
+        (cur, parent, expanded) = stk[stk.len - 1] else #outOfBounds -> (-1, -1, true);
+        rest = stk.slice(0, stk.len - 1);
+        if expanded {
+          if parent >= 0 {
+            w2' = set_int(w2, parent, sat_add_u64(get_int_or(w2, parent, 0), get_int_or(w2, cur, 0)));
+            b2' = set_int(b2, parent, sat_add_u64(get_int_or(b2, parent, 0), get_int_or(b2, cur, 0)));
+          };
+          stk' = rest;
+        } else {
+          ow2' = set_int(ow2, cur, fid);
+          reg = m.regions[cur] else #outOfBounds -> def_reg;
+          pushed = loop i {
+            initial .s3 = rest.push((cur, parent, true));
+            initial .v3 = v2;
+            while i < reg.nodes.len;
+            nid = reg.nodes[i] else #outOfBounds -> -1;
+            if nid >= 0 && nid < m.nodes.len {
+              nd = m.nodes[nid] else #outOfBounds -> def_n;
+              kids = push_child_regions(m, nd.kind, []);
+              inner = loop j {
+                initial .s4 = s3;
+                initial .v4 = v3;
+                while j < kids.len;
+                ch = kids[j] else #outOfBounds -> -1;
+                if ch >= 0 && ch < r_count && !get_bool_or(v4, ch, true) {
+                  v4' = set_bool(v4, ch, true);
+                  s4' = s4.push((ch, cur, false));
+                };
+              };
+              s3' = inner.s4;
+              v3' = inner.v4;
+            };
+          };
+          v2' = pushed.v3;
+          stk' = pushed.s3;
+        };
+      };
+      vis' = dfs.v2;
+      owners' = dfs.ow2;
+      rw' = dfs.w2;
+      rb' = dfs.b2;
+    };
+  };
+  (res.owners, res.rw, res.rb)
+}

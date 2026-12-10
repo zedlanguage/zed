@@ -1,0 +1,308 @@
+//! Single-semantic `zed/selfhost/kernel` primitive evaluator bridge for direct partial evaluation (`mix`,
+//! `zed/selfhost/stage/mix/eval_kernel.zed`, `design/05-02 §3.3`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/eval_kernel.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner};
+
+import kernel.coll_prims.{eval_coll_prim};
+
+import kernel.coll_store.{coll_store_from_vals};
+
+import kernel.error.{builtin_atoms_from_interner, opt_interner_some};
+
+import kernel.prim.{eval_prim_scalar};
+
+import kernel.prim_cast.{f64_bits_to_f32_bits};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{
+  ValArena,
+  ValId,
+  val_arena_new,
+  val_atom,
+  val_bool,
+  val_bytes,
+  val_f64,
+  val_get,
+  val_int,
+  val_rat,
+  val_str,
+  val_unit,
+};
+
+import num.float.{canon_f64_new, canon_f64_to_bits, f32_bits_to_f64};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
+
+import num.int.{int_from_zed, int_is_negative, int_to_zed};
+
+import num.int.convert.{int_pow_checked};
+
+import stage.core_arr.{max_int, sat_mul_u64};
+
+import stage.mix.eval_cast_const.{KernelPrimOutcome, finish_const_outcome, try_eval_cast_or_str_ext};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Checks whether [val] is a compile-time integer constant equal to [expected].
+is_const_int(val: ConstVal, expected: int) -> bool = match val { #int(n) -> n == expected, _ -> false };
+
+/// Converts a ZIR `ConstVal` into a `ValArena` value matching `eval_ops::const_to_kernel_value`.
+const_to_kernel_val(va: ValArena, val: ConstVal) -> (ValArena, ValId) {
+  match val {
+    #unit -> val_unit(va),
+    #bool(b) -> val_bool(va, b),
+    #int(n) -> val_int(va, int_from_zed(n)),
+    #rat(r) -> val_rat(va, r),
+    #f64(f) -> val_f64(va, f),
+    #f32(f) -> val_f64(va, canon_f64_new(f32_bits_to_f64(canon_f32_to_bits(f)))),
+    #str(s) -> val_str(va, s),
+    #bytes(bs) -> val_bytes(va, bs),
+    #atom(sym) -> val_atom(va, sym),
+  }
+}
+
+/// Converts a `ValArena` value back to a ZIR `ConstVal` when representable.
+kernel_val_to_const(va: ValArena, id: ValId) -> ConstVal | #none {
+  match val_get(va, id) {
+    #unit -> #unit,
+    #bool(b) -> #bool(b),
+    #int(n) -> #int(int_to_zed(n)),
+    #rat(r) -> #rat(r),
+    #f64(f) -> #f64(f),
+    #str(s) -> #str(s),
+    #bytes(bs) -> #bytes(bs),
+    #atom(sym, payload) -> if payload.len == 0 then #atom(sym) else #none,
+    _ -> #none,
+  }
+}
+
+/// Evaluates a pure static ZIR `PrimOp` against concrete `ConstVal` operands using the single shared
+/// `zed/selfhost/kernel` evaluator under remaining `(W, M)`.
+eval_static_prim_via_kernel(
+  op: PrimOp,
+  args: [ConstVal],
+  interner: StringInterner,
+  remaining_work: int,
+  remaining_mem: int,
+) -> (StringInterner, KernelPrimOutcome) {
+  if remaining_work <= 0 { (interner, #workLimitExceeded) } else {
+    match try_eval_non_kernel_scalar_prim(op, args, remaining_mem) {
+      #none -> match map_zir_prim_to_kernel(op, args) {
+        #none -> (interner, #residualize),
+        k_prim -> {
+          (it1, atoms) = builtin_atoms_from_interner(interner);
+          fuel_need = 1 + args.len + match op { #atomIs(_) -> 1, _ -> 0 };
+          if remaining_work < fuel_need { (it1, #workLimitExceeded) } else {
+            built = loop i {
+              initial .va = val_arena_new();
+              initial .vids: [ValId] = [];
+              while i < args.len;
+              (va2, vid) = const_to_kernel_val(va, args[i] else #outOfBounds -> #unit);
+              va' = va2;
+              vids' = vids.push(vid);
+            };
+            (va_in, arg_ids) = match op {
+              #atomIs(sym) -> {
+                (va2, av) = val_atom(built.va, sym);
+                (va2, built.vids.push(av))
+              },
+              _ -> (built.va, built.vids),
+            };
+            out_val: (ValArena, ValId) | #none = if is_coll_kernel_prim(k_prim) {
+              store0 = coll_store_from_vals(va_in);
+              match eval_coll_prim(store0, k_prim, arg_ids, atoms, opt_interner_some(it1)) {
+                #ok(st_out, vid) -> (st_out.vals, vid),
+                #err(_) -> #none,
+              }
+            } else {
+              match eval_prim_scalar(va_in, k_prim, arg_ids, atoms) {
+                #ok(va_out, vid) -> (va_out, vid),
+                #err(_) -> #none,
+              }
+            };
+            outcome = match out_val {
+              #none -> #residualize,
+              (va_res, vid) -> {
+                is_at = match val_get(va_res, vid) { #atom(_, _) -> true, _ -> false };
+                not_atom_tag = match op { #atomTag -> false, _ -> true };
+                if is_at && not_atom_tag { #residualize } else {
+                  match kernel_val_to_const(va_res, vid) {
+                    #none -> #residualize,
+                    c -> finish_const_outcome(c, remaining_mem),
+                  }
+                }
+              },
+            };
+            (it1, outcome)
+          }
+        },
+      },
+      outcome -> (interner, outcome),
+    }
+  }
+}
+
+/// Evaluates casts, `f32` scalar ops, `Xor`, `IsAnyAtom`, `AtomTag`, and memory-bounded integer `Pow`.
+local try_eval_non_kernel_scalar_prim(op: PrimOp, args: [ConstVal], remaining_mem: int) -> KernelPrimOutcome
+  | #none {
+  match try_eval_cast_or_str_ext(op, args, remaining_mem) {
+    #none -> {
+      has_f32 = loop i {
+        initial .hit = false;
+        while i < args.len && !hit;
+        hit' = match args[i] else #outOfBounds -> #unit { #f32(_) -> true, _ -> hit };
+      }.hit;
+      if has_f32 { eval_f32_prim(op, args, remaining_mem) } else {
+        match op {
+          #xor -> if args.len == 2 {
+            match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
+              (#bool(a), #bool(b)) -> finish_const_outcome(#bool(a != b), remaining_mem),
+              _ -> #none,
+            }
+          } else { #none },
+          #isAnyAtom -> if args.len == 1 {
+            is_a = match args[0] else #outOfBounds -> #unit { #atom(_) -> true, _ -> false };
+            finish_const_outcome(#bool(is_a), remaining_mem)
+          } else { #none },
+          #atomTag -> if args.len == 1 {
+            match args[0] else #outOfBounds -> #unit {
+              #atom(sym) -> finish_const_outcome(#atom(sym), remaining_mem),
+              _ -> #none,
+            }
+          } else { #none },
+          #pow -> if args.len == 2 {
+            match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
+              (#int(a), #int(b)) -> {
+                bi = int_from_zed(b);
+                if int_is_negative(bi) { #none } else {
+                  max_bits = max_int(sat_mul_u64(remaining_mem, 8), 64);
+                  match int_pow_checked(int_from_zed(a), bi, max_bits) {
+                    (#divByZero
+                    | #nonPositiveModulus
+                    | #negativeExponent
+                    | #negativeRoot
+                    | #nonPositiveDegree
+                    | #exponentOverflow(_)
+                    | #modulusOverflow(_)
+                    | #invalidFloat) -> #memoryLimitExceeded,
+                    n -> finish_const_outcome(#int(int_to_zed(n)), remaining_mem),
+                  }
+                }
+              },
+              _ -> #none,
+            }
+          } else { #none },
+          _ -> #none,
+        }
+      }
+    },
+    res -> res,
+  }
+}
+
+/// Evaluates IEEE-754 single-precision (`#f32`) arithmetic and comparisons via canonical rounding.
+local eval_f32_prim(op: PrimOp, args: [ConstVal], remaining_mem: int) -> KernelPrimOutcome {
+  round_f32 = (x: f64) -> #f32(
+    canon_f32_from_bits(f64_bits_to_f32_bits(canon_f64_to_bits(canon_f64_new(x)))),
+  );
+  res: ConstVal | #none = if args.len == 1 {
+    match args[0] else #outOfBounds -> #unit {
+      #f32(f) -> {
+        v = f32_bits_to_f64(canon_f32_to_bits(f));
+        match op { #neg -> round_f32(0.0 - v), #abs -> round_f32(if v < 0.0 then 0.0 - v else v), _ -> #none }
+      },
+      _ -> #none,
+    }
+  } else if args.len == 2 {
+    match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
+      (#f32(fa), #f32(fb)) -> {
+        a = f32_bits_to_f64(canon_f32_to_bits(fa));
+        b = f32_bits_to_f64(canon_f32_to_bits(fb));
+        match op {
+          #add -> round_f32(a + b),
+          #sub -> round_f32(a - b),
+          #mul -> round_f32(a * b),
+          #div -> round_f32(a / b),
+          #eq -> #bool(a == b),
+          #ne -> #bool(a != b),
+          #lt -> #bool(a < b),
+          #le -> #bool(a <= b),
+          #gt -> #bool(a > b),
+          #ge -> #bool(a >= b),
+          _ -> #none,
+        }
+      },
+      _ -> #none,
+    }
+  } else { #none };
+  match res { #none -> #residualize, c -> finish_const_outcome(c, remaining_mem) }
+}
+
+/// Returns `true` when [p] routes through `kernel.coll_prims.eval_coll_prim`.
+local is_coll_kernel_prim(p: Prim) -> bool = match p {
+  #bytesLen -> true,
+  #bytesGet -> true,
+  #bytesConcat -> true,
+  #strFromCodepoint -> true,
+  #strCharAt -> true,
+  #strSlice -> true,
+  #strByteAt -> true,
+  #strByteLen -> true,
+  #strBytes -> true,
+  #strFromBytes -> true,
+  _ -> false,
+};
+
+/// Maps a ZIR `PrimOp` and argument shapes onto its single-semantic `kernel.term_prim.Prim`.
+map_zir_prim_to_kernel(op: PrimOp, args: [ConstVal]) -> Prim | #none {
+  match op {
+    #add -> if args.len == 2 {
+      match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
+        (#str(_), #str(_)) -> #concat,
+        _ -> #add,
+      }
+    } else { #add },
+    #sub -> #sub,
+    #mul -> #mul,
+    #div -> if args.len == 2 {
+      match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
+        (#f64(_), #f64(_)) -> #fDiv,
+        (#rat(_), #rat(_)) -> #fDiv,
+        _ -> #div,
+      }
+    } else { #div },
+    #mod -> #mod,
+    #neg -> #neg,
+    #abs -> #abs,
+    #pow -> #pow,
+    #eq -> #eq,
+    #ne -> #ne,
+    #lt -> #lt,
+    #le -> #le,
+    #gt -> #gt,
+    #ge -> #ge,
+    #and -> #and,
+    #or -> #or,
+    #not -> #not,
+    #bitAnd -> #bitAnd,
+    #bitOr -> #bitOr,
+    #bitXor -> #bitXor,
+    #bitNot -> #bitNot,
+    #atomIs(_) -> #isAtom,
+    #bytesLen -> #bytesLen,
+    #bytesGet -> #bytesGet,
+    #bytesConcat -> #bytesConcat,
+    #strFromCodepoint -> #strFromCodepoint,
+    #strCharAt -> #strCharAt,
+    #strSlice -> #strSlice,
+    #strByteAt -> #strByteAt,
+    #strLen -> #strLen,
+    #strByteLen -> #strByteLen,
+    #strBytes -> #strBytes,
+    #strFromBytes -> #strFromBytes,
+    _ -> #none,
+  }
+}

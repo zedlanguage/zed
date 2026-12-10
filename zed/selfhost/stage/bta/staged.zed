@@ -1,0 +1,414 @@
+//! Integration bridge extracting `BtaSeeds` from a staged unit descriptor and running `analyze_bta` over its
+//! elaborated `PreSpecZir` (`zed/selfhost/stage/bta/staged.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/staged.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve, sym_id};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_decl_def};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import stage.ast_walk.{push_expr_children, unwrap_decl_id};
+
+import stage.bta.{analyze_bta};
+
+import stage.bta.shape.{augment_spec_mask_with_shape_triggers, scan_shape_triggers};
+
+import stage.bta.types.{BtaConfig, BtaError, BtaSeeds, BtaSummary, bta_seeds_default};
+
+import stage.core_types.{SpecMask, spec_mask_from_indices, spec_mask_is_empty};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import syntax.ast.ty_pat.{ArrowParam, TypeArg, TypeFacet, TypeField};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_node_span};
+
+import zir.ir_ids.{FuncId};
+
+/// Per-definition checker effect/taint/fuel metadata fed into [extract_staged_bta_seeds].
+struct StagedDefFacts { is_pure: bool, has_fuel_limit: bool, taints: [SymId], base_mask: SpecMask | #none }
+
+/// Staged unit view pairing parsed AST, resolution tables, elaborated `ZirModule`, and per-def facts.
+struct StagedBtaUnit {
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  module: ZirModule | #none,
+  func_ids: Map(int, FuncId),
+  def_facts: Map(int, StagedDefFacts),
+}
+
+/// Extracts `BtaSeeds` from a staged unit (`@hash`-pinned imports, `@cryptosafe`, `#secret`, `#untrusted`,
+/// impure effects, shape-augmented `SpecMask`s, and AST hint reads).
+extract_staged_bta_seeds(unit: StagedBtaUnit, interner: StringInterner) -> BtaSeeds {
+  triggers = scan_shape_triggers(unit.ast, unit.top_decls, unit.resolved, interner);
+  seeds0 = bta_seeds_default() with { shape_triggers = triggers };
+  match unit.module {
+    #none -> seeds0,
+    m -> {
+      seeds1 = loop i {
+        initial .s = seeds0;
+        while i < unit.top_decls.len;
+        s' = scan_decl_seeds(unit.ast, unit.top_decls[i] else #outOfBounds -> 0, unit, interner, s);
+      }.s;
+      def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+      def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+      def_keys = unit.func_ids.keys();
+      seeds2 = loop i {
+        initial .s = seeds1;
+        while i < def_keys.len;
+        def_raw = def_keys[i] else #outOfBounds -> -1;
+        fid = unit.func_ids.get(def_raw) else #notFound -> -1;
+        if fid >= 0 {
+          s1 = s with { func_defs = s.func_defs.set(fid, DefId(raw: def_raw)) };
+          body_rid = if fid < m.funcs.len then (m.funcs[fid] else #outOfBounds -> def_f).body else -1;
+          has_reg = body_rid >= 0 && body_rid < m.regions.len;
+          reg = if has_reg then (m.regions[body_rid] else #outOfBounds -> def_reg) else def_reg;
+          (s2, base_mask) = match unit.def_facts.get(def_raw) {
+            #notFound -> (s1, spec_mask_from_indices(reg.params.len, [])),
+            df -> {
+              sa = if !df.is_pure || df.has_fuel_limit {
+                s1 with { impure_funcs = s1.impure_funcs.set(fid, true) }
+              } else { s1 };
+              sb = if has_reg { apply_result_taints(sa, reg.results, df.taints, interner) } else { sa };
+              bm = match df.base_mask { #none -> spec_mask_from_indices(reg.params.len, []), bm0 -> bm0 };
+              (sb, bm)
+            },
+          };
+          aug = augment_spec_mask_with_shape_triggers(DefId(raw: def_raw), base_mask, s2.shape_triggers);
+          s' = if !spec_mask_is_empty(aug) { s2 with { spec_masks = s2.spec_masks.set(fid, aug) } } else {
+            s2
+          };
+        };
+      }.s;
+      if seeds2.shape_triggers.hint_reads.len == 0 { seeds2 } else {
+        hint_spans = loop i {
+          initial .mp: Map((int, int, int), bool) = Map();
+          while i < seeds2.shape_triggers.hint_reads.len;
+          mp' = match seeds2.shape_triggers.hint_reads[i] {
+            #outOfBounds -> mp,
+            hr -> mp.set((hr.span.file.raw, hr.span.start.raw, hr.span.end.raw), true),
+          };
+        }.mp;
+        hn = loop nid {
+          initial .mp = seeds2.hint_nodes;
+          while nid < m.nodes.len;
+          mp' = match zir_node_span(m, nid) {
+            #none -> mp,
+            #some(sp) -> if hint_spans.contains((sp.file.raw, sp.start.raw, sp.end.raw)) {
+              mp.set(nid, true)
+            } else { mp },
+          };
+        }.mp;
+        seeds2 with { hint_nodes = hn }
+      }
+    },
+  }
+}
+
+/// Applies `#untrusted` and `#secret` taints onto function body result values.
+local apply_result_taints(
+  seeds0: BtaSeeds,
+  results: [int],
+  taints: [SymId],
+  interner: StringInterner,
+) -> BtaSeeds {
+  loop i {
+    initial .s = seeds0;
+    while i < taints.len;
+    sym = taints[i] else #outOfBounds -> sym_id(0);
+    s' = match interner_resolve(interner, sym) {
+      "untrusted" -> {
+        uv = loop j {
+          initial .mp = s.untrusted_values;
+          while j < results.len;
+          mp' = mp.set(results[j] else #outOfBounds -> -1, true);
+        }.mp;
+        s with { untrusted_values = uv }
+      },
+      "secret" -> {
+        sv = loop j {
+          initial .mp = s.secret_values;
+          while j < results.len;
+          mp' = mp.set(results[j] else #outOfBounds -> -1, true);
+        }.mp;
+        s with { secret_values = sv }
+      },
+      _ -> s,
+    };
+  }.s
+}
+
+/// Runs `analyze_bta` directly over a staged unit's elaborated `PreSpecZir`.
+analyze_staged_bta(unit: StagedBtaUnit, interner: StringInterner, config: BtaConfig) -> #ok(
+  BtaSummary | #none,
+)
+  | #err(BtaError) {
+  match unit.module {
+    #none -> #ok(#none),
+    m -> {
+      seeds = extract_staged_bta_seeds(unit, interner);
+      match analyze_bta(m, seeds, interner, config) { #err(e) -> #err(e), #ok(sum) -> #ok(sum) }
+    },
+  }
+}
+
+/// Scans one top-level declaration for `@cryptosafe`, pinned `@hash` imports, and parameter taints.
+local scan_decl_seeds(
+  ast: AstArena,
+  raw_id: DeclId,
+  unit: StagedBtaUnit,
+  interner: StringInterner,
+  seeds0: BtaSeeds,
+) -> BtaSeeds {
+  def_an = Annot(name: sym_id(0), args: [], has_parens: false, span: span_synthetic());
+  unwrapped = loop {
+    initial .cur = raw_id;
+    initial .is_cs = false;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        has_cs = loop i {
+          initial .hit = false;
+          while i < an.annots.len && !hit;
+          a = an.annots[i] else #outOfBounds -> def_an;
+          if interner_resolve(interner, a.name) == "cryptosafe" {
+            hit' = true;
+          };
+        }.hit;
+        if has_cs {
+          is_cs' = true;
+        };
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  inner = unwrap_decl_id(ast, unwrapped.cur);
+  seeds1 = match arena_decl(ast, inner) {
+    #import(imp) -> match imp.pin {
+      #none -> seeds0,
+      _ -> if imp.path.len > 0 {
+        last = imp.path[imp.path.len - 1] else #outOfBounds -> sym_id(0);
+        seeds0 with { pinned_ports = seeds0.pinned_ports.set(last.raw, true) }
+      } else { seeds0 },
+    },
+    _ -> seeds0,
+  };
+  match lookup_decl_def(unit.resolved.tables, inner) {
+    #none -> seeds1,
+    def -> match unit.func_ids.get(def.raw) {
+      #notFound -> seeds1,
+      fid -> match arena_decl(ast, inner) {
+        #function(f) -> apply_callable_seeds(
+          ast,
+          interner,
+          fid,
+          0,
+          f.params,
+          f.body,
+          unwrapped.is_cs,
+          seeds1,
+        ),
+        #method(m) -> apply_callable_seeds(ast, interner, fid, 1, m.params, m.body, unwrapped.is_cs, seeds1),
+        _ -> seeds1,
+      },
+    },
+  }
+}
+
+/// Applies `@cryptosafe` and parameter `#secret`/`#untrusted` seeds for one callable declaration.
+local apply_callable_seeds(
+  ast: AstArena,
+  interner: StringInterner,
+  fid: FuncId,
+  offset: int,
+  params: [Param],
+  body: ExprId,
+  is_cs: bool,
+  seeds0: BtaSeeds,
+) -> BtaSeeds {
+  s1 = if is_cs || expr_has_cryptosafe(ast, body, interner) {
+    seeds0 with { cryptosafe_funcs = seeds0.cryptosafe_funcs.set(fid, true) }
+  } else { seeds0 };
+  def_p = Param(name: sym_id(0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .s = s1;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    s' = match p.ty {
+      #none -> s,
+      tid -> {
+        slot = i + offset;
+        sa = if ast_type_has_taint(ast, tid, interner, "secret") {
+          s with { secret_params = s.secret_params.set((fid, slot), true) }
+        } else { s };
+        if ast_type_has_taint(ast, tid, interner, "untrusted") {
+          sa with { untrusted_params = sa.untrusted_params.set((fid, slot), true) }
+        } else { sa }
+      },
+    };
+  }.s
+}
+
+/// Returns `true` when [root] contains a `@cryptosafe` annotation or `with cryptosafe` facet.
+local expr_has_cryptosafe(ast: AstArena, root: ExprId, interner: StringInterner) -> bool {
+  def_an = Annot(name: sym_id(0), args: [], has_parens: false, span: span_synthetic());
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    eid = stack[stack.len - 1] else #outOfBounds -> 0;
+    rest = stack.slice(0, stack.len - 1);
+    hit = match arena_expr(ast, eid) {
+      #withFacet(wf) -> interner_resolve(interner, wf.facet) == "cryptosafe",
+      #annotated(an) -> loop i {
+        initial .h = false;
+        while i < an.annots.len && !h;
+        a = an.annots[i] else #outOfBounds -> def_an;
+        if interner_resolve(interner, a.name) == "cryptosafe" {
+          h' = true;
+        };
+      }.h,
+      _ -> false,
+    };
+    if hit {
+      found' = true;
+    } else {
+      stack' = push_expr_children(ast, eid, rest);
+    };
+  }.found
+}
+
+/// Returns `true` when AST type [root] carries a facet matching [target_label].
+local ast_type_has_taint(
+  ast: AstArena,
+  root: TypeId,
+  interner: StringInterner,
+  target_label: Utf8String,
+) -> bool {
+  def_tf = TypeFacet(facet: sym_id(0), args: [], span: span_synthetic());
+  def_fld = TypeField(name: sym_id(0), ty: 0, span: span_synthetic());
+  def_ta = TypeArg(name: #none, ty: 0);
+  def_ap = ArrowParam(name: #none, ty: 0);
+  loop {
+    initial stack: [TypeId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    tid = stack[stack.len - 1] else #outOfBounds -> 0;
+    rest = stack.slice(0, stack.len - 1);
+    f_hit = match arena_type_facets(ast, tid) {
+      #none -> false,
+      fs -> loop i {
+        initial .h = false;
+        while i < fs.len && !h;
+        f = fs[i] else #outOfBounds -> def_tf;
+        if facet_matches_taint(ast, f.facet, f.args, interner, target_label) {
+          h' = true;
+        };
+      }.h,
+    };
+    if f_hit {
+      found' = true;
+    } else {
+      stack' = match arena_ty(ast, tid) {
+        #array(inner) -> rest.push(inner),
+        #not(inner) -> rest.push(inner),
+        #range(r) -> rest.push(r.base),
+        #tuple(ts) -> push_tids(ts, rest),
+        #and(ts) -> push_tids(ts, rest),
+        #or(ts) -> push_tids(ts, rest),
+        #diff(d) -> rest.push(d.base).push(d.without_ty),
+        #record(fs) -> loop i {
+          initial .s = rest;
+          while i < fs.len;
+          s' = s.push((fs[i] else #outOfBounds -> def_fld).ty);
+        }.s,
+        #apply(a) -> loop i {
+          initial .s = rest;
+          while i < a.args.len;
+          s' = s.push((a.args[i] else #outOfBounds -> def_ta).ty);
+        }.s,
+        #atomApply(a) -> loop i {
+          initial .s = rest;
+          while i < a.args.len;
+          s' = s.push((a.args[i] else #outOfBounds -> def_ta).ty);
+        }.s,
+        #arrow(ar) -> loop i {
+          initial .s = rest.push(ar.ret);
+          while i < ar.params.len;
+          s' = s.push((ar.params[i] else #outOfBounds -> def_ap).ty);
+        }.s,
+        _ -> rest,
+      };
+    };
+  }.found
+}
+
+/// Appends `[TypeId]` items onto [stk].
+local push_tids(ts: [TypeId], stk: [TypeId]) -> [TypeId] {
+  loop i {
+    initial .s = stk;
+    while i < ts.len;
+    s' = s.push(ts[i] else #outOfBounds -> 0);
+  }.s
+}
+
+/// Checks whether facet `(facet, args)` names [target_label] directly or inside `taint(#label)`.
+local facet_matches_taint(
+  ast: AstArena,
+  facet: SymId,
+  args: [CallArg],
+  interner: StringInterner,
+  target_label: Utf8String,
+) -> bool {
+  fname = interner_resolve(interner, facet);
+  if fname == target_label { true } else if fname != "taint" { false } else {
+    def_arg = CallArg(label: #none, value: #none, span: span_synthetic());
+    loop i {
+      initial .hit = false;
+      while i < args.len && !hit;
+      a = args[i] else #outOfBounds -> def_arg;
+      matched = match a.value {
+        #none -> false,
+        eid -> match arena_expr(ast, eid) {
+          #atom(s) -> interner_resolve(interner, s) == target_label,
+          #name(s) -> interner_resolve(interner, s) == target_label,
+          #string(s) -> match interner_resolve(interner, s) {
+            #none -> false,
+            raw -> strip_outer_quotes(raw) == target_label,
+          },
+          _ -> false,
+        },
+      };
+      if matched {
+        hit' = true;
+      };
+    }.hit
+  }
+}
+
+/// Strips matching outer ASCII `"` quotes from [raw] when present.
+local strip_outer_quotes(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  if n >= 2
+    && (raw.byte_at(0) else #outOfBounds -> 0) == 34
+    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { raw.slice(1, raw.len - 1) } else { raw }
+}

@@ -1,0 +1,216 @@
+//! Strictly iterative AST expression pattern matcher for `$A..$Z` metavariable structural rewrites
+//! (`zed/selfhost/stage/mix/rewrite_match.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/rewrite_match.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Matches [target_root] against pattern [pat_root] iteratively, returning bound metavariable expressions
+/// (`"$A" -> ExprId`) or `#none` on mismatch.
+match_expr_pattern(
+  target_ast: AstArena,
+  target_root: ExprId,
+  pat_ast: AstArena,
+  pat_root: ExprId,
+  metavars: Map(int, Utf8String),
+  interner: StringInterner,
+) -> Map(Utf8String, ExprId) | #none {
+  res = loop {
+    initial .binds: Map(Utf8String, ExprId) = Map();
+    initial stack: [(ExprId, ExprId)] = [(target_root, pat_root)];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (tid, pid) = stack[stack.len - 1] else #outOfBounds -> (-1, -1);
+    rest = stack.slice(0, stack.len - 1);
+    match arena_expr(pat_ast, pid) {
+      #none -> {
+        ok' = false;
+      },
+      p_expr -> {
+        mv_opt: Utf8String | #none = match p_expr {
+          #name(psym) -> match metavars.get(psym.raw) { #notFound -> #none, raw -> raw },
+          _ -> #none,
+        };
+        match mv_opt {
+          #none -> match arena_expr(target_ast, tid) {
+            #none -> {
+              ok' = false;
+            },
+            t_expr -> {
+              (step_ok, next_stk) = step_match_pair(t_expr, p_expr, interner, rest);
+              if !step_ok {
+                ok' = false;
+              } else {
+                stack' = next_stk;
+              };
+            },
+          },
+          raw_mv -> match binds.get(raw_mv) {
+            #notFound -> {
+              binds' = binds.set(raw_mv, tid);
+              stack' = rest;
+            },
+            prev -> if !exprs_structurally_equal(target_ast, prev, tid, interner) {
+              ok' = false;
+            } else {
+              stack' = rest;
+            },
+          },
+        };
+      },
+    };
+  };
+  if res.ok then res.binds else #none
+}
+
+/// Checks structural compatibility of one `(target, pattern)` AST node pair and pushes children.
+local step_match_pair(t_expr: Expr, p_expr: Expr, interner: StringInterner, stack: [(ExprId, ExprId)]) -> (
+  bool,
+  [(ExprId, ExprId)],
+) {
+  match (t_expr, p_expr) {
+    (#int(a), #int(b)) -> (interner_resolve(interner, a) == interner_resolve(interner, b), stack),
+    (#rat(a), #rat(b)) -> (interner_resolve(interner, a) == interner_resolve(interner, b), stack),
+    (#float(a), #float(b)) -> (interner_resolve(interner, a) == interner_resolve(interner, b), stack),
+    (#string(a), #string(b)) -> (interner_resolve(interner, a) == interner_resolve(interner, b), stack),
+    (#name(a), #name(b)) -> (interner_resolve(interner, a) == interner_resolve(interner, b), stack),
+    (#atom(a), #atom(b)) -> (interner_resolve(interner, a) == interner_resolve(interner, b), stack),
+    (#bool(a), #bool(b)) -> (a == b, stack),
+    (#this, #this) -> (true, stack),
+    (#opFunc(a), #opFunc(b)) -> (a == b, stack),
+    (#unary(ua), #unary(ub)) -> if ua.op == ub.op { (true, stack.push((ua.operand, ub.operand))) } else {
+      (false, stack)
+    },
+    (#binary(ba), #binary(bb)) -> if ba.op == bb.op {
+      (true, stack.push((ba.rhs, bb.rhs)).push((ba.lhs, bb.lhs)))
+    } else { (false, stack) },
+    (#call(ca), #call(cb)) -> {
+      (ok, s1) = match_call_args(ca.args, cb.args, stack);
+      if ok then (true, s1.push((ca.callee, cb.callee))) else (false, stack)
+    },
+    (#methodCall(ma), #methodCall(mb)) -> if ma.method.raw == mb.method.raw {
+      (ok, s1) = match_call_args(ma.args, mb.args, stack);
+      if ok then (true, s1.push((ma.receiver, mb.receiver))) else (false, stack)
+    } else { (false, stack) },
+    _ -> match_compound_pair(t_expr, p_expr, stack),
+  }
+}
+
+/// Checks label equality and pushes argument value pairs onto [stack] in reverse order.
+local match_call_args(aa: [CallArg], ab: [CallArg], stack: [(ExprId, ExprId)]) -> (bool, [(ExprId, ExprId)]) {
+  if aa.len != ab.len { (false, stack) } else {
+    def_arg = CallArg(label: #none, value: #none, span: span_synthetic());
+    res = loop i {
+      initial .ok = true;
+      initial .s = stack;
+      while i < aa.len && ok;
+      idx = aa.len - 1 - i;
+      x = aa[idx] else #outOfBounds -> def_arg;
+      y = ab[idx] else #outOfBounds -> def_arg;
+      lbl_eq = match x.label {
+        #none -> match y.label { #none -> true, _ -> false },
+        lx -> match y.label { #none -> false, ly -> lx.raw == ly.raw },
+      };
+      if !lbl_eq {
+        ok' = false;
+      } else {
+        (nok, ns) = match x.value {
+          #none -> match y.value { #none -> (ok, s), _ -> (false, s) },
+          vx -> match y.value { #none -> (false, s), vy -> (ok, s.push((vx, vy))) },
+        };
+        ok' = nok;
+        s' = ns;
+      };
+    };
+    (res.ok, res.s)
+  }
+}
+
+/// Matches field, index, tuple, array, `if`, and empty-stmt block expression pairs.
+local match_compound_pair(t_expr: Expr, p_expr: Expr, stack: [(ExprId, ExprId)]) -> (
+  bool,
+  [(ExprId, ExprId)],
+) {
+  match (t_expr, p_expr) {
+    (#field(fa), #field(fb)) -> if fa.field.raw == fb.field.raw {
+      (true, stack.push((fa.receiver, fb.receiver)))
+    } else { (false, stack) },
+    (#index(ia), #index(ib)) -> (true, stack.push((ia.index, ib.index)).push((ia.receiver, ib.receiver))),
+    (#tuple(aa), #tuple(ab)) -> match_expr_slices(aa, ab, stack),
+    (#array(aa), #array(ab)) -> match_expr_slices(aa, ab, stack),
+    (#if(ia), #if(ib)) -> {
+      (ok, s1) = match_opt_expr(ia.else_branch, ib.else_branch, stack);
+      if ok { (true, s1.push((ia.then_branch, ib.then_branch)).push((ia.cond, ib.cond))) } else {
+        (false, stack)
+      }
+    },
+    (#block(ba), #block(bb)) -> if ba.stmts.len == 0 && bb.stmts.len == 0 {
+      match_opt_expr(ba.tail, bb.tail, stack)
+    } else { (false, stack) },
+    _ -> (false, stack),
+  }
+}
+
+/// Matches equal-length `[ExprId]` lists in reverse stack order.
+local match_expr_slices(aa: [ExprId], ab: [ExprId], stack: [(ExprId, ExprId)]) -> (bool, [(ExprId, ExprId)]) {
+  if aa.len != ab.len { (false, stack) } else {
+    s1 = loop i {
+      initial .s = stack;
+      while i < aa.len;
+      idx = aa.len - 1 - i;
+      s' = s.push((aa[idx] else #outOfBounds -> 0, ab[idx] else #outOfBounds -> 0));
+    }.s;
+    (true, s1)
+  }
+}
+
+/// Matches two optional `ExprId | #none` children.
+local match_opt_expr(a: ExprId | #none, b: ExprId | #none, stack: [(ExprId, ExprId)]) -> (
+  bool,
+  [(ExprId, ExprId)],
+) {
+  match a {
+    #none -> match b { #none -> (true, stack), _ -> (false, stack) },
+    xa -> match b { #none -> (false, stack), xb -> (true, stack.push((xa, xb))) },
+  }
+}
+
+/// Iterative structural equality check between two expressions in [arena] (zero metavariables).
+local exprs_structurally_equal(arena: AstArena, a: ExprId, b: ExprId, interner: StringInterner) -> bool {
+  res = loop {
+    initial stk: [(ExprId, ExprId)] = [(a, b)];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    (ea, eb) = stk[stk.len - 1] else #outOfBounds -> (-1, -1);
+    rest = stk.slice(0, stk.len - 1);
+    match arena_expr(arena, ea) {
+      #none -> {
+        ok' = false;
+      },
+      xa -> match arena_expr(arena, eb) {
+        #none -> {
+          ok' = false;
+        },
+        xb -> {
+          (mok, next_s) = step_match_pair(xa, xb, interner, rest);
+          if !mok {
+            ok' = false;
+          } else {
+            stk' = next_s;
+          };
+        },
+      },
+    };
+  };
+  res.ok
+}

@@ -1,0 +1,484 @@
+//! Structured parallel-region partial evaluation (`ParBool`, `ParFork`, and `DagSchedule`), conservative
+//! total non-atom scalar checking, and spec signature compatibility (`stage/mix/structured_par.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/structured_par.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{sym_id};
+
+import span.types.{Span, span_synthetic};
+
+import stage.mix.env.{
+  eng_bind_entry,
+  eng_bind_node_outs,
+  eng_create_mapped_region,
+  eng_get_const,
+  eng_is_security_isolated,
+  eng_latch_zir,
+  eng_materialize_val,
+  eng_materialize_vals,
+  eng_topo_nodes,
+};
+
+import stage.mix.types.{
+  DagScheduleFinish,
+  MixEngine,
+  MixRegionWork,
+  MixWorkItem,
+  ParBoolFinish,
+  ParForkFinish,
+  mix_budget_charge_mem,
+  mix_region_work_normal,
+  node_arena_bytes,
+};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.builder_emit.{builder_emit_dag_schedule, builder_emit_par_bool, builder_emit_par_fork};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_unknown};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  RegionKind,
+  ValueDef,
+  ZirModule,
+  zir_const_val,
+  zir_dag_schedule_plan,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_par_fork_plan_for,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind, ParBoolOp, PrimOp};
+
+import zir.par_fork.{DagChunkMeta, DagScheduleEmitSpec, ParForkEmitSpec};
+
+/// Maps a list of branch regions onto fresh child regions and work items for `MixEngine`.
+eng_map_branch_work(
+  eng0: MixEngine,
+  kind: RegionKind,
+  br_ids: [RegionId],
+  old_fwd: [ValueId],
+  func_id: FuncId,
+) -> (MixEngine, [RegionId], [MixWorkItem]) {
+  res = loop i {
+    initial .e = eng0;
+    initial .nbrs: [RegionId] = [];
+    initial .frames: [MixWorkItem] = [];
+    while i < br_ids.len;
+    br_rid = br_ids[i] else #outOfBounds -> 0;
+    (e2, new_br) = eng_create_mapped_region(e, kind, br_rid, old_fwd, true);
+    nodes = eng_topo_nodes(e2, br_rid);
+    e' = e2;
+    nbrs' = nbrs.push(new_br);
+    frames' = frames.push(#regionItem(mix_region_work_normal(br_rid, new_br, func_id, nodes)));
+  };
+  (res.e, res.nbrs, res.frames)
+}
+
+/// Pushes [frames] in reverse onto `eng.stack`.
+eng_push_frames_rev(eng: MixEngine, frames: [MixWorkItem]) -> MixEngine {
+  stk = loop i {
+    initial .s = eng.stack;
+    while i < frames.len;
+    idx = frames.len - 1 - i;
+    s' = match frames[idx] { #outOfBounds -> s, fr -> s.push(fr) };
+  }.s;
+  eng with { stack = stk }
+}
+
+/// Dispatches `#parBool`, `#parFork`, and `#dagSchedule` nodes during `mix`.
+eng_step_par_node(
+  eng: MixEngine,
+  rw: MixRegionWork,
+  nid: NodeId,
+  kind: NodeKind,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (MixEngine, bool) {
+  match kind {
+    #parBool(op, full_scan, branches) -> {
+      out0 = if old_outs.len > 0 then (old_outs[0] else #outOfBounds -> 0) else 0;
+      f0 = if out_facts.len > 0 { out_facts[0] else #outOfBounds -> edge_fact_unknown() } else {
+        edge_fact_unknown()
+      };
+      (step_par_bool(eng, rw, op, full_scan, branches, old_ins, out0, f0, span), true)
+    },
+    #parFork(jm, fm, sm, branches) -> (
+      step_par_fork(eng, rw, nid, jm, fm, sm, branches, old_ins, old_outs, out_facts, span),
+      true,
+    ),
+    #dagSchedule(fm, chunks, si) -> (
+      step_dag_schedule(eng, rw, fm, chunks, si, old_ins, old_outs, out_facts, span),
+      true,
+    ),
+    _ -> (eng, false),
+  }
+}
+
+/// Enters a `#parBool` node pushing branch work frames and deferred `ParBoolFinish`.
+local step_par_bool(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  op: ParBoolOp,
+  full_scan: bool,
+  branches: IdSpan,
+  old_fwd: [ValueId],
+  old_out: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+) -> MixEngine {
+  (e1, new_fwd) = eng_materialize_vals(eng0, old_fwd, rw.dst_region, span);
+  br_ids: [int] = match zir_region_pool_slice(e1.src, branches) { #none -> [], #some(xs) -> xs };
+  (e2, new_branches, frames) = eng_map_branch_work(e1, #parBoolBranch, br_ids, old_fwd, rw.func_id);
+  fin = ParBoolFinish(
+    dst_region: rw.dst_region,
+    op:,
+    full_scan:,
+    new_fwd:,
+    new_branches:,
+    old_out:,
+    out_fact:,
+    span:,
+  );
+  e3 = e2 with { stack = e2.stack.push(#regionItem(rw)).push(#finishItem(#parBoolFin(fin))) };
+  eng_push_frames_rev(e3, frames)
+}
+
+/// Emits a finished `#parBool` node onto `eng.builder`.
+eng_finish_par_bool(eng: MixEngine, p: ParBoolFinish) -> MixEngine {
+  (b1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
+  e1 = eng with { budget = b1 };
+  match builder_emit_par_bool(
+    e1.builder,
+    p.dst_region,
+    p.op,
+    p.full_scan,
+    p.new_fwd,
+    p.new_branches,
+    p.out_fact,
+    p.span,
+  ) {
+    #err(err) -> eng_latch_zir(e1, err),
+    (b2, _, out) -> eng_bind_entry(e1 with { builder = b2 }, p.old_out, out, #none),
+  }
+}
+
+/// Enters a `#parFork` node preserving guard, quanta, headroom, and cryptosafe metadata.
+local step_par_fork(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  nid: NodeId,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  branches: IdSpan,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> MixEngine {
+  (e1, new_guard, old_fwd) = if fork_mode == #guarded && old_ins.len > 0 {
+    (ea, ng) = eng_materialize_val(eng0, old_ins[0] else #outOfBounds -> 0, rw.dst_region, span);
+    (ea, #some(ng), old_ins.slice(1, old_ins.len))
+  } else { (eng0, #none, old_ins) };
+  (e2, new_fwd) = eng_materialize_vals(e1, old_fwd, rw.dst_region, span);
+  br_ids: [int] = match zir_region_pool_slice(e2.src, branches) { #none -> [], #some(xs) -> xs };
+  (e3, new_branches, frames) = eng_map_branch_work(e2, #parForkBranch, br_ids, old_fwd, rw.func_id);
+  (branch_quanta, spec_mem_headroom_pct, cryptosafe) = match zir_par_fork_plan_for(e3.src, nid) {
+    #none -> ([], 0, false),
+    #some(p) -> (p.branch_quanta, p.spec_mem_headroom_pct, p.cryptosafe),
+  };
+  fin = ParForkFinish(
+    dst_region: rw.dst_region,
+    join_mode:,
+    fork_mode:,
+    spec_arm_mask:,
+    new_guard:,
+    new_fwd:,
+    new_branches:,
+    branch_quanta:,
+    spec_mem_headroom_pct:,
+    cryptosafe:,
+    old_outs:,
+    out_facts:,
+    span:,
+  );
+  e4 = e3 with { stack = e3.stack.push(#regionItem(rw)).push(#finishItem(#parForkFin(fin))) };
+  eng_push_frames_rev(e4, frames)
+}
+
+/// Emits a finished `#parFork` node onto `eng.builder`.
+eng_finish_par_fork(eng: MixEngine, p: ParForkFinish) -> MixEngine {
+  (b1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
+  e1 = eng with { budget = b1 };
+  spec = ParForkEmitSpec(
+    join_mode: p.join_mode,
+    fork_mode: p.fork_mode,
+    spec_arm_mask: p.spec_arm_mask,
+    guard: p.new_guard,
+    forwarded_inputs: p.new_fwd,
+    branches: p.new_branches,
+    branch_quanta: p.branch_quanta,
+    out_facts: p.out_facts,
+    spec_mem_headroom_pct: p.spec_mem_headroom_pct,
+    cryptosafe: p.cryptosafe,
+  );
+  match builder_emit_par_fork(e1.builder, p.dst_region, spec, p.span) {
+    #err(err) -> eng_latch_zir(e1, err),
+    (b2, _, outs) -> eng_bind_node_outs(e1 with { builder = b2 }, p.old_outs, outs),
+  }
+}
+
+/// Enters a `#dagSchedule` node remapping every chunk region and preserving schedule metadata.
+local step_dag_schedule(
+  eng0: MixEngine,
+  rw: MixRegionWork,
+  fork_mode: ForkMode,
+  chunks_span: IdSpan,
+  schedule_idx: int,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> MixEngine {
+  match zir_dag_schedule_plan(eng0.src, schedule_idx) {
+    #none -> eng0 with { stack = eng0.stack.push(#regionItem(rw)) },
+    #some(plan) -> {
+      (e1, new_guard, old_outer) = if fork_mode == #guarded && old_ins.len > 0 {
+        (ea, ng) = eng_materialize_val(eng0, old_ins[0] else #outOfBounds -> 0, rw.dst_region, span);
+        (ea, #some(ng), old_ins.slice(1, old_ins.len))
+      } else { (eng0, #none, old_ins) };
+      (e2, new_outer) = eng_materialize_vals(e1, old_outer, rw.dst_region, span);
+      old_chunks: [int] = match zir_region_pool_slice(e2.src, chunks_span) { #none -> [], #some(xs) -> xs };
+      mapped = loop i {
+        initial .e = e2;
+        initial .cmetas: [DagChunkMeta] = [];
+        initial .frames: [MixWorkItem] = [];
+        while i < plan.chunks.len && i < old_chunks.len;
+        old_rid = old_chunks[i] else #outOfBounds -> 0;
+        (ea, new_rid) = eng_create_mapped_region(e, #dagChunk, old_rid, [], false);
+        nodes = eng_topo_nodes(ea, old_rid);
+        e' = ea;
+        cmetas' = match plan.chunks[i] {
+          #outOfBounds -> cmetas,
+          cm -> cmetas.push(cm with { region = new_rid }),
+        };
+        frames' = frames.push(#regionItem(mix_region_work_normal(old_rid, new_rid, rw.func_id, nodes)));
+      };
+      fin = DagScheduleFinish(
+        dst_region: rw.dst_region,
+        fork_mode:,
+        new_guard:,
+        new_outer:,
+        chunks: mapped.cmetas,
+        edges: plan.edges,
+        output_sources: plan.output_sources,
+        old_outs:,
+        out_facts:,
+        span:,
+      );
+      e3 = mapped.e with {
+        stack = mapped.e.stack.push(#regionItem(rw)).push(#finishItem(#dagScheduleFin(fin))),
+      };
+      eng_push_frames_rev(e3, mapped.frames)
+    },
+  }
+}
+
+/// Emits a finished `#dagSchedule` node onto `eng.builder`.
+eng_finish_dag_schedule(eng: MixEngine, d: DagScheduleFinish) -> MixEngine {
+  (b1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
+  e1 = eng with { budget = b1 };
+  spec = DagScheduleEmitSpec(
+    fork_mode: d.fork_mode,
+    guard: d.new_guard,
+    outer_inputs: d.new_outer,
+    chunks: d.chunks,
+    edges: d.edges,
+    output_sources: d.output_sources,
+    out_facts: d.out_facts,
+  );
+  match builder_emit_dag_schedule(e1.builder, d.dst_region, spec, d.span) {
+    #err(err) -> eng_latch_zir(e1, err),
+    (b2, _, outs) -> eng_bind_node_outs(e1 with { builder = b2 }, d.old_outs, outs),
+  }
+}
+
+/// Conservatively checks whether [root] is guaranteed to evaluate to a non-atom scalar without trapping
+/// (iterative, bounded at 64 SSA nodes).
+eng_is_definitely_total_non_atom(eng: MixEngine, root: ValueId) -> bool {
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  loop {
+    initial stack: [ValueId] = [root];
+    initial seen: Set(int) = Set();
+    initial visited = 0;
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    vid = stack[stack.len - 1] else #outOfBounds -> -1;
+    rest = stack.slice(0, stack.len - 1);
+    if seen.contains(vid) {
+      stack' = rest;
+    } else {
+      seen' = seen.insert(vid);
+      v1 = visited + 1;
+      if v1 > 64 {
+        ok' = false;
+      } else {
+        visited' = v1;
+        match eng_get_const(eng, vid) {
+          #atom(_) -> {
+            ok' = false;
+          },
+          #none -> if vid < 0 || vid >= eng.src.values.len {
+            ok' = false;
+          } else {
+            vdef = eng.src.values[vid] else #outOfBounds -> def_v;
+            match vdef.origin {
+              #regionParam(region, _) -> {
+                is_fn = region >= 0
+                  && region < eng.src.regions.len
+                  && (eng.src.regions[region] else #outOfBounds -> def_reg).kind == #function;
+                scalar_ty = match zir_edge_fact(eng.src, vid) {
+                  #none -> false,
+                  #some(ef) -> match ef.ty { (#int | #bool) -> true, _ -> false },
+                };
+                if !is_fn || !scalar_ty || eng_is_security_isolated(eng, vid) {
+                  ok' = false;
+                } else {
+                  stack' = rest;
+                };
+              },
+              #nodeOutput(nid, _) -> {
+                (tok, next_s) = push_total_node_deps(eng.src, nid, rest);
+                if !tok {
+                  ok' = false;
+                } else {
+                  stack' = next_s;
+                };
+              },
+            };
+          },
+          _ -> {
+            stack' = rest;
+          },
+        };
+      };
+    };
+  }.ok
+}
+
+/// Checks whether node [nid] is a total non-atom scalar producer and pushes its inputs onto [stack].
+local push_total_node_deps(src: ZirModule, nid: NodeId, stack: [ValueId]) -> (bool, [ValueId]) {
+  if nid < 0 || nid >= src.nodes.len { (false, stack) } else {
+    def_n = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    nd = src.nodes[nid] else #outOfBounds -> def_n;
+    match nd.kind {
+      #constVal(cid) -> match zir_const_val(src, cid) {
+        #some(#atom(_)) -> (false, stack),
+        _ -> (true, stack),
+      },
+      #loadParam(index) -> if nd.region >= 0 && nd.region < src.regions.len {
+        reg = src.regions[nd.region] else #outOfBounds -> def_reg;
+        if index >= 0 && index < reg.params.len {
+          (true, stack.push(reg.params[index] else #outOfBounds -> -1))
+        } else { (false, stack) }
+      } else { (false, stack) },
+      #prim(op) -> match total_scalar_prim_input_ty(op) {
+        #none -> (false, stack),
+        exp_ty -> match zir_node_inputs(src, nid) {
+          #none -> (false, stack),
+          #some(ins) -> {
+            step = loop i {
+              initial .s = stack;
+              initial .ok = true;
+              while i < ins.len && ok;
+              iv = ins[i] else #outOfBounds -> -1;
+              matched = match zir_edge_fact(src, iv) {
+                #none -> false,
+                #some(ef) -> zir_type_eq(ef.ty, exp_ty),
+              };
+              if !matched {
+                ok' = false;
+              } else {
+                s' = s.push(iv);
+              };
+            };
+            (step.ok, step.s)
+          },
+        },
+      },
+      _ -> (false, stack),
+    }
+  }
+}
+
+/// Expected scalar operand type for total non-atom arithmetic/boolean `PrimOp`s.
+local total_scalar_prim_input_ty(op: PrimOp) -> ZirType | #none = match op {
+  #add -> #int,
+  #sub -> #int,
+  #mul -> #int,
+  #neg -> #int,
+  #abs -> #int,
+  #bitAnd -> #int,
+  #bitOr -> #int,
+  #bitXor -> #int,
+  #bitNot -> #int,
+  #lt -> #int,
+  #le -> #int,
+  #gt -> #int,
+  #ge -> #int,
+  #and -> #bool,
+  #or -> #bool,
+  #not -> #bool,
+  #xor -> #bool,
+  _ -> #none,
+};
+
+/// Verifies that deduplicated candidate [cand_fid] shares the exact param/result `ZirType` and `Purity`
+/// signature of [emitted_body].
+spec_signatures_compatible(m: ZirModule, cand_fid: FuncId, emitted_body: RegionId) -> bool {
+  if cand_fid < 0 || cand_fid >= m.funcs.len || emitted_body < 0 || emitted_body >= m.regions.len {
+    false
+  } else {
+    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    cand_body = (m.funcs[cand_fid] else #outOfBounds -> def_f).body;
+    if cand_body < 0 || cand_body >= m.regions.len { false } else {
+      cr = m.regions[cand_body] else #outOfBounds -> def_reg;
+      er = m.regions[emitted_body] else #outOfBounds -> def_reg;
+      facts_eq = (xs: [ValueId], ys: [ValueId]) -> if xs.len != ys.len { false } else {
+        loop i {
+          initial .ok = true;
+          while i < xs.len && ok;
+          eq = match (
+            zir_edge_fact(m, xs[i] else #outOfBounds -> -1),
+            zir_edge_fact(m, ys[i] else #outOfBounds -> -1),
+          ) {
+            (#none, #none) -> true,
+            (#some(a), #some(b)) -> zir_type_eq(a.ty, b.ty) && a.purity == b.purity,
+            _ -> false,
+          };
+          if !eq {
+            ok' = false;
+          };
+        }.ok
+      };
+      facts_eq(cr.params, er.params) && facts_eq(cr.results, er.results)
+    }
+  }
+}

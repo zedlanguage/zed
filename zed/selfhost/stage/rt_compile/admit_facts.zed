@@ -1,0 +1,255 @@
+//! Transitive `#secret`/`@cryptosafe` callee auditing and `SpecArg::Const` static `ZirType` + `DomainSummary`
+//! refinement validation for `rt_compile` (`zed/selfhost/stage/rt_compile/admit_facts.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/rt_compile/admit_facts.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{sym_id};
+
+import num.error.{int_dec_str};
+
+import span.types.{span_synthetic};
+
+import stage.bta.types.{BtaSeeds};
+
+import stage.core_arr.{ints_contain};
+
+import stage.core_topo.{push_child_regions};
+
+import stage.rt_compile.policy.{RtCompileError, StaticInput};
+
+import zir.facts.{DomainSummary, ZirType};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{ConstVal, IdSpan};
+
+/// Returns `true` if [root_fid] or any transitively reachable direct callee is marked `@cryptosafe` or
+/// touches `#secret` values/parameters.
+has_transitive_secret_or_cryptosafe(pre_spec: ZirModule, root_fid: FuncId, seeds: BtaSeeds) -> bool {
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  loop {
+    initial visited: Set(int) = Set();
+    initial fstack: [FuncId] = [root_fid];
+    initial .found = false;
+    while fstack.len > 0 && !found;
+    fid = fstack[fstack.len - 1] else #outOfBounds -> -1;
+    rest = fstack.slice(0, fstack.len - 1);
+    if visited.contains(fid) {
+      fstack' = rest;
+    } else {
+      visited' = visited.insert(fid);
+      if seeds.cryptosafe_funcs.contains(fid) {
+        found' = true;
+      } else if fid >= 0 && fid < pre_spec.funcs.len {
+        body = (pre_spec.funcs[fid] else #outOfBounds -> def_f).body;
+        (hit, next_f) = scan_func_body_for_secrets(pre_spec, fid, body, fid != root_fid, seeds, rest);
+        if hit {
+          found' = true;
+        } else {
+          fstack' = next_f;
+        };
+      } else {
+        fstack' = rest;
+      };
+    };
+  }.found
+}
+
+/// Scans one function's nested region tree for secret params/values and direct callees.
+local scan_func_body_for_secrets(
+  pre_spec: ZirModule,
+  fid: FuncId,
+  body: RegionId,
+  is_callee: bool,
+  seeds: BtaSeeds,
+  fstack0: [FuncId],
+) -> (bool, [FuncId]) {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  res = loop {
+    initial rstack: [RegionId] = [body];
+    initial .fstack = fstack0;
+    initial .found = false;
+    while rstack.len > 0 && !found;
+    rid = rstack[rstack.len - 1] else #outOfBounds -> -1;
+    rest = rstack.slice(0, rstack.len - 1);
+    if rid < 0 || rid >= pre_spec.regions.len {
+      rstack' = rest;
+    } else {
+      reg = pre_spec.regions[rid] else #outOfBounds -> def_reg;
+      p_hit = loop pi {
+        initial .hit = false;
+        while pi < reg.params.len && !hit;
+        pv = reg.params[pi] else #outOfBounds -> -1;
+        if is_callee && rid == body && seeds.secret_params.contains((fid, pi))
+          || (is_callee || rid != body) && seeds.secret_values.contains(pv) {
+          hit' = true;
+        };
+      }.hit;
+      if p_hit {
+        found' = true;
+      } else {
+        step = loop i {
+          initial .rs = rest;
+          initial .fs = fstack;
+          initial .hit = false;
+          while i < reg.nodes.len && !hit;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          if nid >= 0 && nid < pre_spec.nodes.len {
+            nd = pre_spec.nodes[nid] else #outOfBounds -> def_n;
+            is_lp = match nd.kind { #loadParam(_) -> true, _ -> false };
+            outs: [int] = match zir_node_outputs(pre_spec, nid) { #none -> [], #some(xs) -> xs };
+            o_hit = (is_callee || !is_lp)
+              && loop j {
+                initial .h = false;
+                while j < outs.len && !h;
+                if seeds.secret_values.contains(outs[j] else #outOfBounds -> -1) {
+                  h' = true;
+                };
+              }.h;
+            if o_hit {
+              hit' = true;
+            } else {
+              fs' = match nd.kind { #apply(#direct(cal)) -> fs.push(cal), _ -> fs };
+              rs' = push_child_regions(pre_spec, nd.kind, rs);
+            };
+          };
+        };
+        if step.hit {
+          found' = true;
+        } else {
+          rstack' = step.rs;
+          fstack' = step.fs;
+        };
+      };
+    };
+  };
+  (res.found, res.fstack)
+}
+
+/// Validates every supplied `#constArg` against parameter static `ZirType` and `DomainSummary` bounds.
+validate_static_arg_facts(pre_spec: ZirModule, fid: FuncId, static_inputs: [StaticInput]) -> #ok
+  | #err(RtCompileError) {
+  if fid < 0 || fid >= pre_spec.funcs.len { #ok } else {
+    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    body = (pre_spec.funcs[fid] else #outOfBounds -> def_f).body;
+    if body < 0 || body >= pre_spec.regions.len { #ok } else {
+      reg = pre_spec.regions[body] else #outOfBounds -> def_reg;
+      loop idx {
+        initial .res: #ok | #err(RtCompileError) = #ok;
+        while idx < static_inputs.len && match res { #ok -> true, #err(_) -> false };
+        res' = match static_inputs[idx] {
+          #outOfBounds -> res,
+          si -> match si.arg {
+            #constArg(cv) -> if idx < reg.params.len {
+              match zir_edge_fact(pre_spec, reg.params[idx] else #outOfBounds -> -1) {
+                #none -> res,
+                #some(ef) -> if !const_matches_zir_type(cv, ef.ty) {
+                  #err(
+                    #refused(
+                      #invalidTarget(
+                        "static constant at parameter "
+                          ++ int_dec_str(idx)
+                          ++ " does not match expected type",
+                      ),
+                    ),
+                  )
+                } else {
+                  match cv {
+                    #int(n) -> match ef.domain {
+                      #none -> res,
+                      dom -> if !int_satisfies_domain(n, dom) {
+                        #err(
+                          #refused(
+                            #invalidTarget(
+                              "static integer constant "
+                                ++ int_dec_str(n)
+                                ++ " at parameter "
+                                ++ int_dec_str(idx)
+                                ++ " violates domain refinement",
+                            ),
+                          ),
+                        )
+                      } else { res },
+                    },
+                    _ -> res,
+                  }
+                },
+              }
+            } else { res },
+            _ -> res,
+          },
+        };
+      }.res
+    }
+  }
+}
+
+/// Checks iteratively whether constant [cv] inhabits `ZirType` [root].
+local const_matches_zir_type(cv: ConstVal, root: ZirType) -> bool {
+  loop {
+    initial stack: [ZirType] = [root];
+    initial .matched = false;
+    while stack.len > 0 && !matched;
+    ty = stack[stack.len - 1] else #outOfBounds -> #unknown;
+    rest = stack.slice(0, stack.len - 1);
+    hit = match (cv, ty) {
+      (_, #unknown) -> true,
+      (#unit, #unit) -> true,
+      (#bool(_), #bool) -> true,
+      (#int(_), #int) -> true,
+      (#rat(_), #rat) -> true,
+      (#f64(_), #f64) -> true,
+      (#f32(_), #f32) -> true,
+      (#str(_), #str) -> true,
+      (#bytes(_), #bytes) -> true,
+      (#atom(_), #atomAny) -> true,
+      (#atom(s), #atomSym(exp)) -> s.raw == exp.raw,
+      _ -> false,
+    };
+    if hit {
+      matched' = true;
+    } else {
+      stack' = match ty {
+        #union(alts) -> loop i {
+          initial .s = rest;
+          while i < alts.len;
+          s' = s.push(alts[i] else #outOfBounds -> #unknown);
+        }.s,
+        _ -> rest,
+      };
+    };
+  }.matched
+}
+
+/// Returns `true` when integer [n] satisfies [dom]'s interval, congruence, and finite-set constraints.
+local int_satisfies_domain(n: int, dom: DomainSummary) -> bool {
+  if dom.is_bottom { false } else {
+    iv_ok = match dom.interval {
+      #none -> true,
+      iv -> {
+        lo_ok = match iv.lo { #none -> true, #some(lo) -> n >= lo };
+        hi_ok = match iv.hi { #none -> true, #some(hi) -> n <= hi };
+        lo_ok && hi_ok
+      },
+    };
+    if !iv_ok { false } else {
+      cong_ok = match dom.congruence {
+        #none -> true,
+        c -> if c.modulus == 0 { n == c.rem } else if c.modulus > 0 {
+          r0 = n mod c.modulus else #divByZero -> 0;
+          (if r0 < 0 then r0 + c.modulus else r0) == c.rem
+        } else { true },
+      };
+      if !cong_ok { false } else { match dom.finite_set { #none -> true, #some(fs) -> ints_contain(fs, n) } }
+    }
+  }
+}

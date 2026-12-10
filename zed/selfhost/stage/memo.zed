@@ -1,0 +1,477 @@
+//! Two-level content-addressed BLAKE3 residual cache (`MixResidualCache`) for direct memoized partial
+//! evaluation (`zed/selfhost/stage/memo.zed`, `design/05-02 §2.10, §3.3`).
+//!
+//! Mirrors: crates/zed-stage/src/memo.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import stage.core_arr.{max_int, sat_add_u64, sat_sub_u64};
+
+import stage.core_types.{
+  CanonicalSpecHash,
+  CanonicalSpecId,
+  SpecArg,
+  SpecDedupTable,
+  SpecMask,
+  StageError,
+  StageLimits,
+  canon_spec_hash_eq,
+  stage_limits_default,
+  stage_limits_eq,
+};
+
+import stage.memo_hash.{
+  L2DigestView,
+  MixCacheTelemetry,
+  compute_mix_cache_state_digest,
+  dom_mix_l1_key_tag,
+  hash_l1_key_parts,
+  hash_projected_args,
+  mix_cache_telemetry_zero,
+};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{ConstVal};
+
+/// Explicit BLAKE3 domain-separation tag for `MixL1Key` digests (`0x7A`).
+dom_mix_l1_key() -> int = dom_mix_l1_key_tag();
+
+/// Per-L1 link byte overhead accounted against `mem_limit_bytes`.
+local l1_link_overhead_bytes() -> int = 64;
+
+/// Level-1 pre-evaluation memoization key.
+struct MixL1Key {
+  func: FuncId,
+  def: DefId | #none,
+  args_hash: Digest,
+  bta_digest: Digest,
+  limits: StageLimits,
+}
+
+/// Computes an interning-order-independent [MixL1Key] in $O(|\text{args}|)$ time.
+mix_l1_key_compute(
+  func: FuncId,
+  def: DefId | #none,
+  mask: #none | #some(SpecMask),
+  args: [SpecArg],
+  bta_digest: Digest,
+  limits: StageLimits,
+  interner: StringInterner,
+) -> MixL1Key = MixL1Key(
+  func:,
+  def:,
+  args_hash: hash_projected_args(mask, args, interner),
+  bta_digest:,
+  limits:,
+);
+
+/// Exact equality of two [MixL1Key] values.
+mix_l1_key_eq(a: MixL1Key, b: MixL1Key) -> bool {
+  def_eq = match a.def {
+    #none -> match b.def { #none -> true, _ -> false },
+    x -> match b.def { #none -> false, y -> x.raw == y.raw },
+  };
+  a.func == b.func
+    && def_eq
+    && digest_eq(a.args_hash, b.args_hash)
+    && digest_eq(a.bta_digest, b.bta_digest)
+    && stage_limits_eq(a.limits, b.limits)
+}
+
+/// Computes the canonical 32-byte BLAKE3 digest for [key].
+mix_l1_key_digest(key: MixL1Key) -> Digest = hash_l1_key_parts(
+  key.func,
+  key.def,
+  key.args_hash,
+  key.bta_digest,
+  key.limits,
+);
+
+/// Canonical hex map key for indexing [MixL1Key].
+mix_l1_key_hex(key: MixL1Key) -> Utf8String = mix_l1_key_digest(key).to_hex;
+
+/// Settled Level-2 residual specialization stored inside [MixResidualCache].
+struct CachedResidual {
+  canonical_id: CanonicalSpecId,
+  canonical_hash: CanonicalSpecHash,
+  specialized_func: FuncId,
+  surviving_params: [int],
+  folded_const: ConstVal | #none,
+  estimated_bytes: int,
+  hit_count: int,
+}
+
+/// Insertion payload for [mix_cache_insert].
+struct CacheInsertRequest {
+  key: MixL1Key,
+  canonical_hash: CanonicalSpecHash,
+  specialized_func: FuncId,
+  surviving_params: [int],
+  folded_const: ConstVal | #none,
+  estimated_bytes: int,
+}
+
+/// Two-level content-addressed BLAKE3 residual cache with `O(1)` lookup and deterministic FIFO eviction.
+struct MixResidualCache {
+  l1: Map(Utf8String, CanonicalSpecHash),
+  l1_digests: Map(Utf8String, Digest),
+  l1_order: [Utf8String],
+  l1_head: int,
+  l2: Map(Utf8String, CachedResidual),
+  l2_refs: Map(Utf8String, int),
+  next_shared_id: int,
+  mem_limit_bytes: int,
+  total_bytes: int,
+  telemetry: MixCacheTelemetry,
+}
+
+/// Creates an empty [MixResidualCache] governed strictly by [mem_limit_bytes] (`M`).
+mix_cache_new(mem_limit_bytes: int) -> MixResidualCache = MixResidualCache(
+  l1: Map(),
+  l1_digests: Map(),
+  l1_order: [],
+  l1_head: 0,
+  l2: Map(),
+  l2_refs: Map(),
+  next_shared_id: 0,
+  mem_limit_bytes:,
+  total_bytes: 0,
+  telemetry: mix_cache_telemetry_zero(),
+);
+
+/// Creates an empty [MixResidualCache] sized to `limits.mem_limit_bytes`.
+mix_cache_with_limits(limits: StageLimits) -> MixResidualCache = mix_cache_new(limits.mem_limit_bytes);
+
+/// Creates a default [MixResidualCache] sized to `DEFAULT_MEM_LIMIT_BYTES`.
+mix_cache_default() -> MixResidualCache = mix_cache_with_limits(stage_limits_default());
+
+/// Strictly `O(1)` read-only Level-1 lookup on [cache].
+mix_cache_peek_l1(cache: MixResidualCache, key: MixL1Key) -> CachedResidual | #none {
+  khex = mix_l1_key_hex(key);
+  match cache.l1.get(khex) {
+    #notFound -> #none,
+    ch -> match cache.l2.get(ch.digest.to_hex) { #notFound -> #none, entry -> entry },
+  }
+}
+
+/// Strictly `O(1)` Level-1 lookup updating hit/miss telemetry.
+mix_cache_lookup_l1(cache: MixResidualCache, key: MixL1Key) -> (MixResidualCache, CachedResidual | #none) {
+  khex = mix_l1_key_hex(key);
+  match cache.l1.get(khex) {
+    #notFound -> {
+      t = cache.telemetry with { misses = sat_add_u64(cache.telemetry.misses, 1) };
+      (cache with { telemetry = t }, #none)
+    },
+    ch -> {
+      chex = ch.digest.to_hex;
+      t = cache.telemetry with { l1_hits = sat_add_u64(cache.telemetry.l1_hits, 1) };
+      match cache.l2.get(chex) {
+        #notFound -> (cache with { telemetry = t }, #none),
+        entry -> {
+          upd = entry with { hit_count = sat_add_u64(entry.hit_count, 1) };
+          (cache with { l2 = cache.l2.set(chex, upd), telemetry = t }, upd)
+        },
+      }
+    },
+  }
+}
+
+/// Strictly `O(1)` read-only Level-2 lookup by [hash].
+mix_cache_lookup_l2(cache: MixResidualCache, hash: CanonicalSpecHash) -> CachedResidual | #none {
+  match cache.l2.get(hash.digest.to_hex) { #notFound -> #none, entry -> entry }
+}
+
+/// Synchronizes live byte and entry-count telemetry fields on [cache].
+local sync_telemetry(cache: MixResidualCache) -> MixResidualCache = cache with {
+  telemetry = cache.telemetry with {
+    total_bytes = cache.total_bytes,
+    l1_entries = cache.l1.len,
+    l2_entries = cache.l2.len,
+  },
+};
+
+/// Computes incremental bytes needed to bind [chex] with [entry_bytes].
+local live_need(cache: MixResidualCache, chex: Utf8String, entry_bytes: int) -> int {
+  l2_extra = if cache.l2.contains(chex) then 0 else entry_bytes;
+  sat_add_u64(l1_link_overhead_bytes(), l2_extra)
+}
+
+/// Decrements the reference count for L2 entry [chex], dropping it when it hits `0`.
+local decrement_l2_ref(cache: MixResidualCache, chex: Utf8String) -> MixResidualCache {
+  match cache.l2_refs.get(chex) {
+    #notFound -> cache,
+    rc -> {
+      next_rc = sat_sub_u64(rc, 1);
+      if next_rc == 0 {
+        refs2 = cache.l2_refs.remove(chex);
+        match cache.l2.get(chex) {
+          #notFound -> cache with { l2_refs = refs2 },
+          evicted -> cache with {
+            l2_refs = refs2,
+            l2 = cache.l2.remove(chex),
+            total_bytes = sat_sub_u64(cache.total_bytes, evicted.estimated_bytes),
+          },
+        }
+      } else { cache with { l2_refs = cache.l2_refs.set(chex, next_rc) } }
+    },
+  }
+}
+
+/// Unlinks an existing L1 binding [khex] before re-binding it.
+local unlink_l1_key(cache: MixResidualCache, khex: Utf8String) -> MixResidualCache {
+  match cache.l1.get(khex) {
+    #notFound -> cache,
+    old_ch -> {
+      c1 = cache with {
+        l1 = cache.l1.remove(khex),
+        l1_digests = cache.l1_digests.remove(khex),
+        total_bytes = sat_sub_u64(cache.total_bytes, l1_link_overhead_bytes()),
+      };
+      decrement_l2_ref(c1, old_ch.digest.to_hex)
+    },
+  }
+}
+
+/// Evicts the oldest live L1 entry in FIFO order, returning `(updated_cache, evicted)`.
+local evict_oldest_l1(cache0: MixResidualCache) -> (MixResidualCache, bool) {
+  res = loop {
+    initial .c = cache0;
+    initial .evicted = false;
+    while !evicted && c.l1_head < c.l1_order.len;
+    oldest = c.l1_order[c.l1_head] else #outOfBounds -> "";
+    c1 = c with { l1_head = c.l1_head + 1 };
+    match c1.l1.get(oldest) {
+      #notFound -> {
+        c' = c1;
+      },
+      ch -> {
+        c2 = c1 with {
+          l1 = c1.l1.remove(oldest),
+          l1_digests = c1.l1_digests.remove(oldest),
+          total_bytes = sat_sub_u64(c1.total_bytes, l1_link_overhead_bytes()),
+          telemetry = c1.telemetry with { evictions = sat_add_u64(c1.telemetry.evictions, 1) },
+        };
+        c' = sync_telemetry(decrement_l2_ref(c2, ch.digest.to_hex));
+        evicted' = true;
+      },
+    };
+  };
+  (res.c, res.evicted)
+}
+
+/// Inserts or merges a specialized residual entry under exact `M` accounting.
+mix_cache_insert(cache0: MixResidualCache, req: CacheInsertRequest) -> #ok(
+  (MixResidualCache, CanonicalSpecId),
+)
+  | #err(StageError) {
+  entry_bytes = max_int(req.estimated_bytes, 1);
+  kd = mix_l1_key_digest(req.key);
+  khex = kd.to_hex;
+  chex = req.canonical_hash.digest.to_hex;
+  already_same = match cache0.l1.get(khex) {
+    #notFound -> false,
+    ch -> canon_spec_hash_eq(ch, req.canonical_hash),
+  };
+  if already_same {
+    match cache0.l2.get(chex) {
+      #notFound -> insert_fresh_or_evict(cache0, req, kd, khex, chex, entry_bytes),
+      existing -> {
+        upd = existing with { hit_count = sat_add_u64(existing.hit_count, 1) };
+        t = cache0.telemetry with { l2_hits = sat_add_u64(cache0.telemetry.l2_hits, 1) };
+        #ok((cache0 with { l2 = cache0.l2.set(chex, upd), telemetry = t }, existing.canonical_id))
+      },
+    }
+  } else { insert_fresh_or_evict(cache0, req, kd, khex, chex, entry_bytes) }
+}
+
+/// Performs FIFO eviction loop and inserts or shares the L2 entry for [req].
+local insert_fresh_or_evict(
+  cache0: MixResidualCache,
+  req: CacheInsertRequest,
+  kd: Digest,
+  khex: Utf8String,
+  chex: Utf8String,
+  entry_bytes: int,
+) -> #ok((MixResidualCache, CanonicalSpecId)) | #err(StageError) {
+  if live_need(cache0, chex, entry_bytes) > cache0.mem_limit_bytes {
+    #err(#memoryLimitExceeded(cache0.mem_limit_bytes))
+  } else {
+    c1 = if cache0.l1.contains(khex) then unlink_l1_key(cache0, khex) else cache0;
+    ev = loop {
+      initial .c = c1;
+      initial .failed = false;
+      initial done = false;
+      while !done && !failed;
+      need = live_need(c, chex, entry_bytes);
+      if need > c.mem_limit_bytes {
+        c' = sync_telemetry(c);
+        failed' = true;
+      } else if sat_add_u64(c.total_bytes, need) <= c.mem_limit_bytes {
+        done' = true;
+      } else {
+        (c_next, ok_ev) = evict_oldest_l1(c);
+        if !ok_ev {
+          c' = sync_telemetry(c_next);
+          failed' = true;
+        } else {
+          c' = c_next;
+        };
+      };
+    };
+    if ev.failed { #err(#memoryLimitExceeded(cache0.mem_limit_bytes)) } else {
+      (c2, cid) = match ev.c.l2.get(chex) {
+        #notFound -> {
+          cid_new: CanonicalSpecId = #shared(ev.c.next_shared_id);
+          ent = CachedResidual(
+            canonical_id: cid_new,
+            canonical_hash: req.canonical_hash,
+            specialized_func: req.specialized_func,
+            surviving_params: req.surviving_params,
+            folded_const: req.folded_const,
+            estimated_bytes: entry_bytes,
+            hit_count: 0,
+          );
+          (
+            ev.c with {
+              next_shared_id = sat_add_u64(ev.c.next_shared_id, 1),
+              l2 = ev.c.l2.set(chex, ent),
+              total_bytes = sat_add_u64(ev.c.total_bytes, entry_bytes),
+            },
+            cid_new,
+          )
+        },
+        existing -> {
+          upd = existing with { hit_count = sat_add_u64(existing.hit_count, 1) };
+          t = ev.c.telemetry with { l2_hits = sat_add_u64(ev.c.telemetry.l2_hits, 1) };
+          (ev.c with { l2 = ev.c.l2.set(chex, upd), telemetry = t }, existing.canonical_id)
+        },
+      };
+      rc_prev = c2.l2_refs.get(chex) else #notFound -> 0;
+      c3 = sync_telemetry(
+        c2 with {
+          l1 = c2.l1.set(khex, req.canonical_hash),
+          l1_digests = c2.l1_digests.set(khex, kd),
+          l1_order = c2.l1_order.push(khex),
+          l2_refs = c2.l2_refs.set(chex, rc_prev + 1),
+          total_bytes = sat_add_u64(c2.total_bytes, l1_link_overhead_bytes()),
+        },
+      );
+      #ok((c3, cid))
+    }
+  }
+}
+
+/// Seeds Level-2 entries from an existing `SpecDedupTable`.
+mix_cache_absorb_spec_dedup(
+  cache0: MixResidualCache,
+  table: SpecDedupTable,
+  bta_digest: Digest,
+  limits: StageLimits,
+) -> #ok((MixResidualCache, int)) | #err(StageError) {
+  res = loop i {
+    initial .c = cache0;
+    initial .imported = 0;
+    initial .err: StageError | #none = #none;
+    while i < table.shared_entries.len && match err { #none -> true, _ -> false };
+    (nc, nimp, nerr) = match table.shared_entries[i] {
+      #outOfBounds -> (c, imported, err),
+      entry -> match entry.zir_func {
+        #none -> (c, imported, err),
+        #some(fid) -> {
+          est = sat_add_u64(128, entry.surviving_params.len * 16);
+          step = loop j {
+            initial .c2 = c;
+            initial .imp2 = imported;
+            initial .e2: StageError | #none = #none;
+            while j < entry.merged_keys.len && match e2 { #none -> true, _ -> false };
+            (c3, i3, e3) = match entry.merged_keys[j] {
+              #outOfBounds -> (c2, imp2, e2),
+              mk -> {
+                l1_key = MixL1Key(func: fid, def: mk.def, args_hash: mk.args_hash, bta_digest:, limits:);
+                req = CacheInsertRequest(
+                  key: l1_key,
+                  canonical_hash: entry.hash,
+                  specialized_func: fid,
+                  surviving_params: entry.surviving_params,
+                  folded_const: #none,
+                  estimated_bytes: est,
+                );
+                match mix_cache_insert(c2, req) {
+                  #err(e) -> (c2, imp2, e),
+                  #ok((cx, _)) -> (cx, imp2 + 1, e2),
+                }
+              },
+            };
+            c2' = c3;
+            imp2' = i3;
+            e2' = e3;
+          };
+          (step.c2, step.imp2, step.e2)
+        },
+      },
+    };
+    c' = nc;
+    imported' = nimp;
+    err' = nerr;
+  };
+  match res.err { #none -> #ok((res.c, res.imported)), e -> #err(e) }
+}
+
+/// Empties all cached entries and resets tracked bytes while retaining `mem_limit_bytes`.
+mix_cache_clear(cache: MixResidualCache) -> MixResidualCache = sync_telemetry(
+  cache with {
+    l1 = Map(),
+    l1_digests = Map(),
+    l1_order = [],
+    l1_head = 0,
+    l2 = Map(),
+    l2_refs = Map(),
+    total_bytes = 0,
+  },
+);
+
+/// Computes a canonical, insertion-order-independent BLAKE3 digest of live cache state.
+mix_cache_state_digest(cache: MixResidualCache) -> Digest {
+  l2_vals = cache.l2.values();
+  l2_views = loop i {
+    initial .out: [L2DigestView] = [];
+    while i < l2_vals.len;
+    out' = match l2_vals[i] {
+      #outOfBounds -> out,
+      e -> out.push(
+        L2DigestView(
+          canonical_id: e.canonical_id,
+          canonical_hash: e.canonical_hash,
+          surviving_params: e.surviving_params,
+          estimated_bytes: e.estimated_bytes,
+        ),
+      ),
+    };
+  }.out;
+  l1_keys = cache.l1.keys();
+  l1_raw = loop i {
+    initial .out: [(Digest, Digest)] = [];
+    while i < l1_keys.len;
+    kh = l1_keys[i] else #outOfBounds -> "";
+    out' = match cache.l1_digests.get(kh) {
+      #notFound -> out,
+      kd -> match cache.l1.get(kh) { #notFound -> out, ch -> out.push((kd, ch.digest)) },
+    };
+  }.out;
+  t = cache.telemetry;
+  compute_mix_cache_state_digest(
+    cache.mem_limit_bytes,
+    cache.total_bytes,
+    t.l1_hits,
+    t.l2_hits,
+    t.misses,
+    t.evictions,
+    l2_views,
+    l1_raw,
+  )
+}

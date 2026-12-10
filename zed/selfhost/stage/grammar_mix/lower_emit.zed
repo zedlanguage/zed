@@ -1,0 +1,382 @@
+//! Parser and printer ZIR function emitters for `grammar_mix.lower`
+//! (`zed/selfhost/stage/grammar_mix/lower_emit.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix/lower_emit.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_intern, sym_id};
+
+import num.float.{canon_f64_new};
+
+import num.float32.{canon_f32_from_bits};
+
+import span.types.{Span, span_synthetic};
+
+import stage.core_arr.{min_int, sat_add_u64};
+
+import stage.core_types.{StageLimits};
+
+import stage.grammar_mix.digest.{emit_max_int, emit_unpack_pos_far, emit_utf8_cp_offset};
+
+import stage.grammar_mix.lower_scan_leaf.{gm_emit_i, gm_nth_or};
+
+import stage.grammar_mix.types.{
+  FieldDesc,
+  GrammarMixError,
+  GrammarStageBudget,
+  LitDesc,
+  ZirEmitter,
+  bytes_per_zir_node,
+  em_charge,
+  em_create_region,
+  em_emit_apply,
+  em_emit_const,
+  em_emit_gamma,
+  em_emit_prim,
+  em_finish,
+  em_set_results,
+  zir_emitter_new,
+};
+
+import syntax.user_grammar.ir.{GrammarMode, RuleKind};
+
+import zir.builder.{ModuleBuilder, builder_begin_function, param_spec_new};
+
+import zir.facts.{
+  ZirRecordField,
+  ZirType,
+  domain_summary_from_interval,
+  edge_fact_typed,
+  edge_fact_with_domain,
+  int_interval_at_least,
+};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal};
+
+/// Emits one exported specialized parser function (`<rule>__parse_text` / `<rule>__parse_bytes`).
+emit_parser_func(
+  b0: ModuleBuilder,
+  interner0: StringInterner,
+  syntax_err_sym: SymId,
+  rname: Utf8String,
+  scan_fid: FuncId,
+  rule_count: int,
+  kind: RuleKind,
+  mode: GrammarMode,
+  fields: [FieldDesc],
+  fixed_bit_width: int | #none,
+  limits: StageLimits,
+  budget0: GrammarStageBudget,
+) -> #ok((ModuleBuilder, StringInterner, GrammarStageBudget, FuncId)) | #err(GrammarMixError) {
+  sp = span_synthetic();
+  suffix = match mode { #text -> "parse_text", #binary -> "parse_bytes" };
+  (it1, fn_sym) = interner_intern(interner0, rname ++ "__" ++ suffix);
+  match builder_begin_function(b0, fn_sym, [param_spec_new(edge_fact_typed(#bytes))], true, sp) {
+    #err(ze) -> #err(#zirErr(ze)),
+    (b1, fid, rid, params) -> {
+      input_val = gm_nth_or(params, 0, 0);
+      em0 = zir_emitter_new(b1, limits, budget0);
+      (em1, it2, ok_val) = emit_parser_ok_value(em0, it1, rid, input_val, kind, mode, fields);
+      (em2, cond, err_byte) = emit_parser_scan_cond(
+        em1,
+        rid,
+        input_val,
+        scan_fid,
+        rule_count,
+        fixed_bit_width,
+      );
+      em3 = finish_parser_gamma(em2, rid, input_val, ok_val, cond, err_byte, mode, syntax_err_sym);
+      match em_finish(em3) { #err(e) -> #err(e), #ok((b_fin, bud_fin)) -> #ok((b_fin, it2, bud_fin, fid)) }
+    },
+  }
+}
+
+/// Calls `<rule>__scan`, unpacks `(end_pos, far_pos)`, and builds the exact match condition.
+local emit_parser_scan_cond(
+  em0: ZirEmitter,
+  rid: RegionId,
+  input_val: ValueId,
+  scan_fid: FuncId,
+  rule_count: int,
+  fixed_bit_width: int | #none,
+) -> (ZirEmitter, ValueId, ValueId) {
+  sp = span_synthetic();
+  int_f = edge_fact_typed(#int);
+  nonneg_int = edge_fact_with_domain(int_f, domain_summary_from_interval(int_interval_at_least(0)));
+  bool_f = edge_fact_typed(#bool);
+  (e1, zero_v) = gm_emit_i(em0, rid, 0);
+  (e2, one_v) = gm_emit_i(e1, rid, 1);
+  (e3, blen) = em_emit_prim(e2, rid, #bytesLen, [input_val], nonneg_int, sp);
+  (e4, blen1) = em_emit_prim(e3, rid, #add, [blen, one_v], int_f, sp);
+  (e5, rmul) = gm_emit_i(e4, rid, sat_add_u64(rule_count, 1));
+  (e6, depth_v) = em_emit_prim(e5, rid, #mul, [blen1, rmul], int_f, sp);
+  (e7, packed_outs) = em_emit_apply(
+    e6,
+    rid,
+    #direct(scan_fid),
+    [input_val, zero_v, depth_v, zero_v],
+    [int_f],
+    sp,
+  );
+  packed = gm_nth_or(packed_outs, 0, zero_v);
+  (e8, end_pos, far_pos) = emit_unpack_pos_far(e7, rid, packed);
+  (e9, err_byte) = emit_max_int(e8, rid, far_pos, end_pos);
+  (e10, cond0) = em_emit_prim(e9, rid, #eq, [end_pos, blen], bool_f, sp);
+  e11 = em_charge(e10, 6, bytes_per_zir_node() * 6);
+  match fixed_bit_width {
+    #none -> (e11, cond0, err_byte),
+    bits -> {
+      (ea, min_v) = gm_emit_i(e11, rid, bits div 8);
+      (eb, ge_v) = em_emit_prim(ea, rid, #ge, [blen, min_v], bool_f, sp);
+      (ec, cond1) = em_emit_prim(eb, rid, #and, [cond0, ge_v], bool_f, sp);
+      (em_charge(ec, 2, bytes_per_zir_node() * 2), cond1, err_byte)
+    },
+  }
+}
+
+/// Emits the parser result `Gamma` selecting `#syntaxError(pos)` (branch 0) vs `ok_val` (branch 1).
+local finish_parser_gamma(
+  em0: ZirEmitter,
+  rid: RegionId,
+  input_val: ValueId,
+  ok_val: ValueId,
+  cond: ValueId,
+  err_byte: ValueId,
+  mode: GrammarMode,
+  syntax_err_sym: SymId,
+) -> ZirEmitter {
+  sp = span_synthetic();
+  int_f = edge_fact_typed(#int);
+  bytes_f = edge_fact_typed(#bytes);
+  err_f = edge_fact_typed(#atomAny);
+  ok_ty: ZirType = if ok_val >= 0 && ok_val < em0.builder.module.edge_facts.len {
+    (em0.builder.module.edge_facts[ok_val] else #outOfBounds -> edge_fact_typed(#unknown)).ty
+  } else { #unknown };
+  ok_f = edge_fact_typed(ok_ty);
+  res_f = edge_fact_typed(#union([ok_ty, #atomAny]));
+  branch_params = [param_spec_new(ok_f), param_spec_new(bytes_f), param_spec_new(int_f)];
+  (e1, br_err, bp_err) = em_create_region(em0, #gammaBranch, branch_params);
+  b_in = gm_nth_or(bp_err, 1, input_val);
+  b_err_byte = gm_nth_or(bp_err, 2, err_byte);
+  (e2, err_pos) = match mode {
+    #text -> emit_utf8_cp_offset(e1, br_err, b_in, b_err_byte),
+    #binary -> (e1, b_err_byte),
+  };
+  (e3, wrapped_err) = em_emit_prim(e2, br_err, #atomWrap(syntax_err_sym), [err_pos], err_f, sp);
+  e4 = em_set_results(e3, br_err, [wrapped_err]);
+  (e5, br_ok, bp_ok) = em_create_region(e4, #gammaBranch, branch_params);
+  e6 = em_set_results(e5, br_ok, [gm_nth_or(bp_ok, 0, ok_val)]);
+  (e7, gamma_outs) = em_emit_gamma(
+    e6,
+    rid,
+    cond,
+    [ok_val, input_val, err_byte],
+    [br_err, br_ok],
+    [res_f],
+    sp,
+  );
+  em_charge(em_set_results(e7, rid, gamma_outs), 4, bytes_per_zir_node() * 4)
+}
+
+/// Sorts `[ZirRecordField]` by ascending `field.raw`.
+local sort_rec_fields(xs: [ZirRecordField]) -> [ZirRecordField] {
+  n = xs.len;
+  def_f = ZirRecordField(field: sym_id(0), ty: #unknown);
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [ZirRecordField] = [];
+        while pos < n;
+        mid = min_int(pos + width, n);
+        hi = min_int(pos + width * 2, n);
+        acc' = loop {
+          initial i = pos;
+          initial j = mid;
+          initial .o = acc;
+          while i < mid || j < hi;
+          if i < mid && j < hi {
+            a = cur[i] else #outOfBounds -> def_f;
+            b = cur[j] else #outOfBounds -> def_f;
+            if a.field.raw <= b.field.raw {
+              o' = o.push(a);
+              i' = i + 1;
+            } else {
+              o' = o.push(b);
+              j' = j + 1;
+            };
+          } else if i < mid {
+            o' = o.push(cur[i] else #outOfBounds -> def_f);
+            i' = i + 1;
+          } else {
+            o' = o.push(cur[j] else #outOfBounds -> def_f);
+            j' = j + 1;
+          };
+        }.o;
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Builds the typed record (or passthrough input for tokens/unions) returned on parser match.
+local emit_parser_ok_value(
+  em0: ZirEmitter,
+  interner0: StringInterner,
+  rid: RegionId,
+  input_val: ValueId,
+  kind: RuleKind,
+  mode: GrammarMode,
+  fields: [FieldDesc],
+) -> (ZirEmitter, StringInterner, ValueId) {
+  sp = span_synthetic();
+  if kind == #token || kind == #union || fields.len == 0 { (em0, interner0, input_val) } else {
+    def_fd = FieldDesc(name: "", zir_type: #unknown, is_list: false);
+    res = loop i {
+      initial .em = em0;
+      initial .it = interner0;
+      initial .rec_ins: [ValueId] = [];
+      initial .rec_tys: [ZirRecordField] = [];
+      while i < fields.len;
+      f = fields[i] else #outOfBounds -> def_fd;
+      ea = em_charge(em, 2, bytes_per_zir_node() * 2);
+      (it2, fsym) = interner_intern(it, f.name);
+      (eb, k_atom) = em_emit_const(ea, rid, #atom(fsym), edge_fact_typed(#atomSym(fsym)), sp);
+      (ec, fv) = emit_default_field_val(eb, rid, f, mode, sp);
+      em' = ec;
+      it' = it2;
+      rec_ins' = rec_ins.push(k_atom).push(fv);
+      rec_tys' = rec_tys.push(ZirRecordField(field: fsym, ty: f.zir_type));
+    };
+    rec_fact = edge_fact_typed(#record(sort_rec_fields(res.rec_tys)));
+    (em_f, rec_v) = em_emit_prim(res.em, rid, #recordMake, res.rec_ins, rec_fact, sp);
+    (em_f, res.it, rec_v)
+  }
+}
+
+/// Emits the typed default initializer for one struct field descriptor [field].
+local emit_default_field_val(
+  em: ZirEmitter,
+  rid: RegionId,
+  field: FieldDesc,
+  mode: GrammarMode,
+  sp: Span,
+) -> (ZirEmitter, ValueId) {
+  if field.is_list { em_emit_prim(em, rid, #arrayMake, [], edge_fact_typed(field.zir_type), sp) } else {
+    cv: ConstVal = match field.zir_type {
+      #int -> #int(0),
+      #bool -> #bool(false),
+      #f64 -> #f64(canon_f64_new(0.0)),
+      #f32 -> #f32(canon_f32_from_bits(0)),
+      #bytes -> #bytes([]),
+      #str -> #str(""),
+      _ -> match mode { #text -> #str(""), #binary -> #bytes([]) },
+    };
+    em_emit_const(em, rid, cv, edge_fact_typed(field.zir_type), sp)
+  }
+}
+
+/// Emits one exported specialized printer function (`<rule>__serialize_text` / `<rule>__serialize_bytes`).
+emit_printer_func(
+  b0: ModuleBuilder,
+  interner0: StringInterner,
+  rname: Utf8String,
+  kind: RuleKind,
+  mode: GrammarMode,
+  fields: [FieldDesc],
+  literals: [LitDesc],
+  limits: StageLimits,
+  budget0: GrammarStageBudget,
+) -> #ok((ModuleBuilder, StringInterner, GrammarStageBudget, FuncId)) | #err(GrammarMixError) {
+  sp = span_synthetic();
+  suffix = match mode { #text -> "serialize_text", #binary -> "serialize_bytes" };
+  (it1, fn_sym) = interner_intern(interner0, rname ++ "__" ++ suffix);
+  out_ty: ZirType = match mode { #text -> #str, #binary -> #bytes };
+  def_fd = FieldDesc(name: "", zir_type: #unknown, is_list: false);
+  rf = loop i {
+    initial .it = it1;
+    initial .fs: [ZirRecordField] = [];
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> def_fd;
+    (it2, sym) = interner_intern(it, f.name);
+    it' = it2;
+    fs' = fs.push(ZirRecordField(field: sym, ty: f.zir_type));
+  };
+  is_struct = kind == #structPhrase || kind == #binaryStruct;
+  param_ty: ZirType = if is_struct && rf.fs.len > 0 { #record(sort_rec_fields(rf.fs)) } else { out_ty };
+  match builder_begin_function(b0, fn_sym, [param_spec_new(edge_fact_typed(param_ty))], true, sp) {
+    #err(ze) -> #err(#zirErr(ze)),
+    (b1, fid, rid, params) -> {
+      val_param = gm_nth_or(params, 0, 0);
+      em0 = zir_emitter_new(b1, limits, budget0);
+      (em1, it2) = if is_struct {
+        proj = loop i {
+          initial .em = em0;
+          initial .it = rf.it;
+          while i < fields.len;
+          f = fields[i] else #outOfBounds -> def_fd;
+          (it_n, fsym) = interner_intern(it, f.name);
+          ea = em_charge(em, 1, bytes_per_zir_node());
+          (eb, _) = em_emit_prim(ea, rid, #recordGet(fsym), [val_param], edge_fact_typed(f.zir_type), sp);
+          em' = eb;
+          it' = it_n;
+        };
+        (proj.em, proj.it)
+      } else { (em0, rf.it) };
+      (em2, out_val) = emit_printer_scaffolding(em1, rid, val_param, kind, mode, literals, out_ty);
+      em3 = em_set_results(em2, rid, [out_val]);
+      match em_finish(em3) { #err(e) -> #err(e), #ok((b_fin, bud_fin)) -> #ok((b_fin, it2, bud_fin, fid)) }
+    },
+  }
+}
+
+/// Emits static text/binary literal scaffolding for one printer function.
+local emit_printer_scaffolding(
+  em0: ZirEmitter,
+  rid: RegionId,
+  val_param: ValueId,
+  kind: RuleKind,
+  mode: GrammarMode,
+  literals: [LitDesc],
+  out_ty: ZirType,
+) -> (ZirEmitter, ValueId) {
+  sp = span_synthetic();
+  if (kind == #token || kind == #union) && literals.len == 0 { (em0, val_param) } else {
+    out_fact = edge_fact_typed(out_ty);
+    match mode {
+      #text -> {
+        lit_buf = loop i {
+          initial .s = "";
+          while i < literals.len;
+          s' = match literals[i] else #outOfBounds -> #litText("") { #litText(t) -> s ++ t, _ -> s };
+        }.s;
+        em_emit_const(em0, rid, #str(lit_buf), out_fact, sp)
+      },
+      #binary -> {
+        (e1, cur0) = em_emit_const(em0, rid, #bytes([]), out_fact, sp);
+        res = loop i {
+          initial .em = e1;
+          initial .cur = cur0;
+          while i < literals.len;
+          (nem, ncur) = match literals[i] else #outOfBounds -> #litBytes([]) {
+            #litBytes(bs) -> {
+              ea = em_charge(em, 2, bytes_per_zir_node() * 2);
+              (eb, bv) = em_emit_const(ea, rid, #bytes(bs), out_fact, sp);
+              em_emit_prim(eb, rid, #bytesConcat, [cur, bv], out_fact, sp)
+            },
+            _ -> (em, cur),
+          };
+          em' = nem;
+          cur' = ncur;
+        };
+        (res.em, res.cur)
+      },
+    }
+  }
+}

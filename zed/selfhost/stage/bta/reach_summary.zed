@@ -1,0 +1,307 @@
+//! Interprocedural function BTA summaries and post-order region subtree purity/effect summaries for
+//! `bta.reach` (`zed/selfhost/stage/bta/reach_summary.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/reach.rs (function SCC and region subtree summary passes split for
+//! `<= 500` LOC compliance).
+
+import ds.graph.{
+  DiGraph,
+  DiGraphBuilder,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id.{NodeId, node_id};
+
+import ds.scc.{tarjan_scc};
+
+import stage.bta.hints.{RegionSubtreeSummary, RegionTreeMeta, region_subtree_merge, region_subtree_pure};
+
+import stage.bta.types.{
+  BtaSeeds,
+  FuncBtaSummary,
+  func_bta_summary_default,
+  stage_level_join,
+  value_bta_normalized,
+  value_bta_static,
+};
+
+import stage.core_arr.{get_int_or, u32_sentinel};
+
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Perceus `RC=1` replacement on `[RegionSubtreeSummary]`.
+local set_rsum(
+  xs: [RegionSubtreeSummary],
+  idx: int,
+  val: RegionSubtreeSummary,
+) -> [RegionSubtreeSummary] = if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else {
+  xs
+};
+
+/// Perceus `RC=1` replacement on `[FuncBtaSummary]`.
+local set_fsum(xs: [FuncBtaSummary], idx: int, val: FuncBtaSummary) -> [FuncBtaSummary] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Returns `true` when [kind] is a read on a `@hash`-pinned port.
+local is_pinned_read(kind: NodeKind, seeds: BtaSeeds) -> bool = match kind {
+  #portCall(port, #read) -> seeds.pinned_ports.contains(port.raw),
+  _ -> false,
+};
+
+/// Computes interprocedural per-function purity, recursion, and taint summaries via Tarjan SCCs.
+compute_func_summaries(m: ZirModule, rmeta: RegionTreeMeta, seeds: BtaSeeds) -> [FuncBtaSummary] {
+  f_count = m.funcs.len;
+  loc0 = loop fid {
+    initial .out: [FuncBtaSummary] = [];
+    while fid < f_count;
+    s = func_bta_summary_default() with {
+      is_pure_static_callable = !seeds.impure_funcs.contains(fid),
+      introduces_secret = seeds.cryptosafe_funcs.contains(fid),
+    };
+    out' = out.push(s);
+  }.out;
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  scan = loop nid {
+    initial .loc = loc0;
+    initial .cg = digraph_builder_with_nodes(f_count);
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_n;
+    fid = get_int_or(rmeta.owner_func, nd.region, u32_sentinel());
+    in_lam = if nd.region >= 0 && nd.region < rmeta.enclosing_lambda.len {
+      match rmeta.enclosing_lambda[nd.region] else #outOfBounds -> #none { #none -> false, _ -> true }
+    } else { false };
+    if fid >= 0 && fid < f_count && !in_lam {
+      cur = loc[fid] else #outOfBounds -> func_bta_summary_default();
+      (upd, cg2) = record_func_node_summary(m, nid, nd.kind, fid, seeds, cur, cg);
+      loc' = set_fsum(loc, fid, upd);
+      cg' = cg2;
+    };
+  };
+  solve_func_sccs(digraph_builder_build(scan.cg), scan.loc)
+}
+
+/// Incorporates one node's effects and direct call edge into function summary [s0] and call graph [cg0].
+local record_func_node_summary(
+  m: ZirModule,
+  nid: int,
+  kind: NodeKind,
+  fid: FuncId,
+  seeds: BtaSeeds,
+  s0: FuncBtaSummary,
+  cg0: DiGraphBuilder,
+) -> (FuncBtaSummary, DiGraphBuilder) {
+  h0 = s0.introduces_hint || seeds.hint_nodes.contains(nid) || seeds.proof_nodes.contains(nid);
+  ms0 = match seeds.stage_lifts.get(nid) {
+    #notFound -> s0.min_stage,
+    lvl -> stage_level_join(s0.min_stage, lvl),
+  };
+  pinned = is_pinned_read(kind, seeds);
+  outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  ost = loop i {
+    initial .pure = s0.is_pure_static_callable;
+    initial .unt = s0.introduces_untrusted;
+    initial .sec = s0.introduces_secret;
+    initial .hint = h0;
+    while i < outs.len;
+    ov = outs[i] else #outOfBounds -> -1;
+    unt' = unt || seeds.untrusted_values.contains(ov);
+    sec' = sec || seeds.secret_values.contains(ov);
+    hint' = hint || seeds.hint_values.contains(ov) || seeds.proof_values.contains(ov);
+    is_imp_ef = match zir_edge_fact(m, ov) { #none -> false, #some(ef) -> ef.purity == #impure };
+    if !pinned && is_imp_ef {
+      pure' = false;
+    };
+  };
+  (pure2, cg2) = match kind {
+    #portCall(_, _) -> if !pinned then (false, cg0) else (ost.pure, cg0),
+    #prim(#boxAllocZeroed) -> (false, cg0),
+    #prim(#writeHoleSlot) -> (false, cg0),
+    #apply(#indirect) -> (false, cg0),
+    #apply(#direct(c)) -> if c >= 0 && c < m.funcs.len {
+      (ost.pure, digraph_builder_add_edge(cg0, node_id(fid), node_id(c)))
+    } else { (ost.pure, cg0) },
+    _ -> (ost.pure, cg0),
+  };
+  upd = FuncBtaSummary(
+    is_pure_static_callable: pure2,
+    is_recursive: s0.is_recursive,
+    introduces_untrusted: ost.unt,
+    introduces_secret: ost.sec,
+    introduces_hint: ost.hint,
+    min_stage: ms0,
+  );
+  (upd, cg2)
+}
+
+/// Merges two [FuncBtaSummary] records monotonically.
+local merge_func_summary(a: FuncBtaSummary, b: FuncBtaSummary) -> FuncBtaSummary = FuncBtaSummary(
+  is_pure_static_callable: a.is_pure_static_callable && b.is_pure_static_callable,
+  is_recursive: a.is_recursive || b.is_recursive,
+  introduces_untrusted: a.introduces_untrusted || b.introduces_untrusted,
+  introduces_secret: a.introduces_secret || b.introduces_secret,
+  introduces_hint: a.introduces_hint || b.introduces_hint,
+  min_stage: stage_level_join(a.min_stage, b.min_stage),
+);
+
+/// Propagates function summaries across call-graph Tarjan SCCs.
+local solve_func_sccs(cg: DiGraph, settled0: [FuncBtaSummary]) -> [FuncBtaSummary] {
+  sccs = tarjan_scc(cg);
+  loop ci {
+    initial .settled = settled0;
+    while ci < sccs.components.len;
+    empty_c: [NodeId] = [];
+    comp = sccs.components[ci] else #outOfBounds -> empty_c;
+    is_rec = comp.len > 1 || comp.len == 1 && has_self_succ(cg, comp[0] else #outOfBounds -> node_id(0));
+    acc0 = func_bta_summary_default() with { is_pure_static_callable = true, is_recursive = is_rec };
+    acc = loop i {
+      initial .a = acc0;
+      while i < comp.len;
+      u = comp[i] else #outOfBounds -> node_id(0);
+      a1 = merge_func_summary(a, settled[u.raw] else #outOfBounds -> func_bta_summary_default());
+      succs = digraph_successors(cg, u);
+      a' = loop j {
+        initial .a2 = a1;
+        while j < succs.len;
+        cal = (succs[j] else #outOfBounds -> node_id(0)).raw;
+        a2' = merge_func_summary(a2, settled[cal] else #outOfBounds -> func_bta_summary_default());
+      }.a2;
+    }.a;
+    final_acc = acc with { is_recursive = is_rec };
+    settled' = loop i {
+      initial .s = settled;
+      while i < comp.len;
+      s' = set_fsum(s, (comp[i] else #outOfBounds -> node_id(0)).raw, final_acc);
+    }.s;
+  }.settled
+}
+
+/// Returns `true` when [u] has a self-edge in [cg].
+local has_self_succ(cg: DiGraph, u: NodeId) -> bool {
+  succs = digraph_successors(cg, u);
+  loop i {
+    initial .hit = false;
+    while i < succs.len && !hit;
+    if (succs[i] else #outOfBounds -> node_id(-1)).raw == u.raw {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Bottom-up post-order pass aggregating region subtree purity and effect summaries.
+finalize_region_subtree_summaries(
+  m: ZirModule,
+  funcs: [FuncBtaSummary],
+  seeds: BtaSeeds,
+  rmeta0: RegionTreeMeta,
+) -> RegionTreeMeta {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  sums = loop i {
+    initial .ss = rmeta0.subtree_summary;
+    while i < rmeta0.post_order.len;
+    (rid, parent) = rmeta0.post_order[i] else #outOfBounds -> (-1, -1);
+    if rid >= 0 && rid < ss.len {
+      loc = region_local_summary(m, rid, funcs, seeds);
+      cur = ss[rid] else #outOfBounds -> region_subtree_pure();
+      merged = region_subtree_merge(cur, loc);
+      ss1 = set_rsum(ss, rid, merged);
+      is_lam = (m.regions[rid] else #outOfBounds -> def_reg).kind == #lambda;
+      if !is_lam && parent >= 0 && parent < ss1.len {
+        pcur = ss1[parent] else #outOfBounds -> region_subtree_pure();
+        ss' = set_rsum(ss1, parent, region_subtree_merge(pcur, merged));
+      } else {
+        ss' = ss1;
+      };
+    };
+  }.ss;
+  rmeta0 with { subtree_summary = sums }
+}
+
+/// Computes local purity and taint summary for the immediate nodes of region [rid].
+local region_local_summary(
+  m: ZirModule,
+  rid: RegionId,
+  funcs: [FuncBtaSummary],
+  seeds: BtaSeeds,
+) -> RegionSubtreeSummary {
+  if rid < 0 || rid >= m.regions.len { region_subtree_pure() } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    def_n = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    loop i {
+      initial .sum = region_subtree_pure();
+      while i < reg.nodes.len;
+      nid = reg.nodes[i] else #outOfBounds -> -1;
+      if nid >= 0 && nid < m.nodes.len {
+        nd = m.nodes[nid] else #outOfBounds -> def_n;
+        pinned = is_pinned_read(nd.kind, seeds);
+        e0 = value_bta_static() with {
+          is_hint = seeds.hint_nodes.contains(nid),
+          is_proof = seeds.proof_nodes.contains(nid),
+        };
+        e1 = match seeds.stage_lifts.get(nid) {
+          #notFound -> e0,
+          lvl -> e0 with { stage = stage_level_join(e0.stage, lvl) },
+        };
+        (pure1, e2) = match nd.kind {
+          #portCall(_, _) -> (!pinned, e1),
+          #prim(#boxAllocZeroed) -> (false, e1),
+          #prim(#writeHoleSlot) -> (false, e1),
+          #apply(#indirect) -> (false, e1),
+          #apply(#direct(callee)) -> {
+            f = if callee >= 0 && callee < funcs.len {
+              funcs[callee] else #outOfBounds -> func_bta_summary_default()
+            } else { func_bta_summary_default() };
+            (
+              f.is_pure_static_callable,
+              e1 with {
+                is_untrusted = e1.is_untrusted || f.introduces_untrusted,
+                is_secret = e1.is_secret || f.introduces_secret,
+                is_hint = e1.is_hint || f.introduces_hint,
+                stage = stage_level_join(e1.stage, f.min_stage),
+              },
+            )
+          },
+          _ -> (true, e1),
+        };
+        outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+        ost = loop j {
+          initial .p = pure1;
+          initial .ef = e2;
+          while j < outs.len;
+          ov = outs[j] else #outOfBounds -> -1;
+          ef' = ef with {
+            is_untrusted = ef.is_untrusted || seeds.untrusted_values.contains(ov),
+            is_secret = ef.is_secret || seeds.secret_values.contains(ov),
+            is_hint = ef.is_hint || seeds.hint_values.contains(ov),
+            is_proof = ef.is_proof || seeds.proof_values.contains(ov),
+          };
+          imp_ef = match zir_edge_fact(m, ov) { #none -> false, #some(x) -> x.purity == #impure };
+          if !pinned && imp_ef {
+            p' = false;
+          };
+        };
+        sum' = region_subtree_merge(
+          sum,
+          RegionSubtreeSummary(is_pure: ost.p, effects: value_bta_normalized(ost.ef)),
+        );
+      };
+    }.sum
+  }
+}
