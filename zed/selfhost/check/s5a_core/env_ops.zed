@@ -1,0 +1,327 @@
+//! Pure-functional `TypeEnv` construction, domain derivation, `mu`-head peeling, AST unwrapping, and
+//! `TypedUnit` conversion (`s5a_core.env_ops`).
+
+import check.s5a_core.types.{RemapTable, ResolvedUnitView, TrialTx, TypeEnv, TypedUnit};
+
+import check.s5a_core.types_ops.{
+  arrow_shape_table_new,
+  block_table_new,
+  check_config_default,
+  effect_table_new,
+  resolved_view_def,
+};
+
+import diag.bag.{diag_bag_new, diag_bag_push};
+
+import domains.product_scalar.{ScalarDomain, sdom_bf16, sdom_float16, sdom_float32, sdom_float64};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena.{ty_arena_new};
+
+import types.arena_ctors.{arena_array, arena_atom};
+
+import types.arena_node.{
+  RecordField,
+  TypeArena,
+  TypeId,
+  arena_carriers,
+  arena_get,
+  arena_unfolded_mu,
+  type_id_eq,
+};
+
+import types.carrier.{carrier_mask, carrier_mask_eq};
+
+import types.record.{rec_open};
+
+/// Creates a fresh [TypeEnv] seeded with pre-interned failure atoms and standard prelude handles, returning
+/// `(env, updated_interner)`.
+///
+/// ## Params
+/// - [resolved]: Resolved unit view used to seed `def_names` and `binder_defs`.
+/// - [it0]: Active `StringInterner`.
+///
+/// ## Returns
+/// Pair `(TypeEnv, StringInterner)`.
+type_env_new(resolved: ResolvedUnitView, it0: StringInterner) -> (TypeEnv, StringInterner) {
+  (it1, s_dz) = interner_intern(it0, "divByZero");
+  (it2, s_oob) = interner_intern(it1, "outOfBounds");
+  (it3, s_nf) = interner_intern(it2, "notFound");
+  (it4, s_emp) = interner_intern(it3, "empty");
+  (it5, s_be) = interner_intern(it4, "badEncoding");
+  (it6, s_nfin) = interner_intern(it5, "notFinite");
+  (it7, s_errs) = interner_intern(it6, "errs");
+  (it8, s_col) = interner_intern(it7, "collision");
+  (it9, s_wild) = interner_intern(it8, "_");
+  (it10, s_args) = interner_intern(it9, "args");
+  (it11, s_iv_tag) = interner_intern(it10, "__interval_set");
+  ar0 = ty_arena_new();
+  r1 = arena_atom(ar0, s_dz.raw);
+  r2 = arena_atom(r1.arena, s_oob.raw);
+  r3 = arena_atom(r2.arena, s_nf.raw);
+  r4 = arena_atom(r3.arena, s_emp.raw);
+  r5 = arena_atom(r4.arena, s_be.raw);
+  r6 = arena_atom(r5.arena, s_nfin.raw);
+  r7 = arena_atom(r6.arena, s_col.raw);
+  r8 = arena_atom(r7.arena, s_iv_tag.raw);
+  r9 = arena_array(r8.arena, r8.arena.str_ty);
+  r10 = rec_open(r9.arena, [RecordField(name: s_args.raw, ty: r9.id)]);
+  seeded = seed_resolved_defs(resolved);
+  env = TypeEnv(
+    arena: r10.arena,
+    def_types: Map(),
+    narrowed: Map(),
+    domains: Map(),
+    expr_types: Map(),
+    selected_calls: Map(),
+    fn_sigs: Map(),
+    ufcs_by_name: Map(),
+    overload_set_tys: Map(),
+    struct_ast_decls: Map(),
+    struct_by_name: Map(),
+    struct_defs: Map(),
+    ctor_arg_bubbles: Map(),
+    call_arg_bubbles: Map(),
+    coll_ops: Map(),
+    is_test_types: Map(),
+    remaps: RemapTable(plans: Map(), collision_ty: r7.id),
+    resolved_builtin_spans: Set(),
+    effects: effect_table_new(),
+    blocks: block_table_new(),
+    config: check_config_default(),
+    type_aliases: Map(),
+    type_alias_by_name: Map(),
+    lowered_aliases: Map(),
+    user_facet_elem_types: Map(),
+    arrow_shapes: arrow_shape_table_new(s_wild),
+    active_fn_def: #none,
+    binder_defs: seeded.binders,
+    scope_syms: Map(),
+    def_names: seeded.names,
+    narrowed_stack: [],
+    refined_local_stack: [],
+    div_origins: Map(),
+    div_by_zero_sym: s_dz,
+    div_by_zero_ty: r1.id,
+    out_of_bounds_sym: s_oob,
+    out_of_bounds_ty: r2.id,
+    not_found_sym: s_nf,
+    not_found_ty: r3.id,
+    empty_sym: s_emp,
+    empty_ty: r4.id,
+    bad_encoding_sym: s_be,
+    bad_encoding_ty: r5.id,
+    not_finite_sym: s_nfin,
+    not_finite_ty: r6.id,
+    errs_sym: s_errs,
+    interval_set_ty: r8.id,
+    main_args_ty: r10.id,
+    unreachable: false,
+    diags: [],
+    tx: TrialTx(entries: [], depth: 0),
+  );
+  (env, it11)
+}
+
+/// Indexes `def_names` and `(name, span) -> DefId` binders from [resolved].
+///
+/// ## Params
+/// - [resolved]: Resolved unit view.
+///
+/// ## Returns
+/// Record with `names` and `binders` lookup maps.
+local seed_resolved_defs(resolved: ResolvedUnitView) = loop i {
+  initial .names: Map(int, SymId) = Map();
+  initial .binders: Map((int, int, int, int), DefId) = Map();
+  while i < resolved.defs.len;
+  (next_names, next_binders) = match resolved_view_def(resolved, DefId(raw: i)) {
+    #none -> (names, binders),
+    info -> {
+      sym = SymId(raw: info.name.raw);
+      sp = info.span;
+      (names.set(i, sym), binders.set((sym.raw, sp.file.raw, sp.start.raw, sp.end.raw), DefId(raw: i)))
+    },
+  };
+  names' = next_names;
+  binders' = next_binders;
+};
+
+/// Derives a `ScalarDomain` from semantic type [ty] in [arena].
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Semantic `TypeId`.
+///
+/// ## Returns
+/// Corresponding `ScalarDomain`.
+type_to_scalar_domain(arena: TypeArena, ty: TypeId) -> ScalarDomain = match arena_get(arena, ty) {
+  #never -> #bottom,
+  #int(dom) -> #intDom(d: dom),
+  #float(fdom) -> match fdom.kind {
+    #f64 -> sdom_float64(fdom.iv),
+    #f32 -> sdom_float32(fdom.iv),
+    #f16 -> sdom_float16(fdom.iv),
+    #bf16 -> sdom_bf16(fdom.iv),
+  },
+  _ -> #top,
+};
+
+/// Returns `true` when [ty] carries a non-trivial numeric/domain refinement (`diag_constraints.rs`).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Semantic `TypeId`.
+///
+/// ## Returns
+/// `true` for refined scalar domains, diffs, or `never`.
+is_refined_domain_type(arena: TypeArena, ty: TypeId) -> bool {
+  if type_id_eq(ty, arena.never) { true } else {
+    is_diff = match arena_get(arena, ty) { #diff(_, _) -> true, _ -> false };
+    if is_diff { true } else {
+      cm = arena_carriers(arena, ty);
+      carrier_mask_eq(cm, carrier_mask(#int)) && !type_id_eq(ty, arena.int_ty)
+        || carrier_mask_eq(cm, carrier_mask(#f64)) && !type_id_eq(ty, arena.f64_ty)
+        || carrier_mask_eq(cm, carrier_mask(#f32)) && !type_id_eq(ty, arena.f32_ty)
+        || carrier_mask_eq(cm, carrier_mask(#f16)) && !type_id_eq(ty, arena.f16_ty)
+        || carrier_mask_eq(cm, carrier_mask(#bf16)) && !type_id_eq(ty, arena.bf16_ty)
+    }
+  }
+}
+
+/// Peels top-level recursive `#mu` wrappers iteratively until a non-`#mu` head is reached.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Input `TypeId`.
+///
+/// ## Returns
+/// Unfolded head `TypeId`.
+peel_mu_head(arena: TypeArena, ty: TypeId) -> TypeId = loop {
+  initial .cur = ty;
+  initial steps = 0;
+  initial done = false;
+  while !done && steps < 64;
+  steps' = steps + 1;
+  match arena_get(arena, cur) {
+    #mu(_, _) -> match arena_unfolded_mu(arena, cur) {
+      #none -> {
+        done' = true;
+      },
+      nxt -> {
+        cur' = nxt;
+      },
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Unwraps chained `#annotated` wrappers around declaration [did].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [did]: Outermost `DeclId`.
+///
+/// ## Returns
+/// Innermost non-annotated `DeclId`.
+unwrap_annotated_decl(ast: AstArena, did: DeclId) -> DeclId = loop {
+  initial .cur = did;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(ann) -> {
+      cur' = ann.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Unwraps chained `#annotated` wrappers around expression [eid].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [eid]: Outermost `ExprId`.
+///
+/// ## Returns
+/// Innermost non-annotated `ExprId`.
+unwrap_annotated_expr(ast: AstArena, eid: ExprId) -> ExprId = loop {
+  initial .cur = eid;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #annotated(ann) -> {
+      cur' = ann.expr;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Returns `true` when [eid] unconditionally returns via `return` on every execution path.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `true` if every path through [eid] diverges via `return`.
+expr_always_returns(ast: AstArena, eid: ExprId) -> bool {
+  inner = unwrap_annotated_expr(ast, eid);
+  match arena_expr(ast, inner) {
+    #block(blk) -> loop i {
+      initial .hit = false;
+      while i < blk.stmts.len && !hit;
+      sid = blk.stmts[i] else #outOfBounds -> -1;
+      is_ret = match arena_stmt(ast, sid) { #return(_) -> true, _ -> false };
+      if is_ret {
+        hit' = true;
+      };
+    }.hit,
+    _ -> false,
+  }
+}
+
+/// Converts [env] into an immutable [TypedUnit].
+///
+/// ## Params
+/// - [env]: Completed [TypeEnv].
+///
+/// ## Returns
+/// Immutable [TypedUnit].
+type_env_into_typed_unit(env: TypeEnv) -> TypedUnit {
+  bag = loop i {
+    initial .b = diag_bag_new();
+    while i < env.diags.len;
+    b' = match env.diags[i] { #outOfBounds -> b, d -> diag_bag_push(b, d) };
+  }.b;
+  TypedUnit(
+    arena: env.arena,
+    expr_types: env.expr_types,
+    def_types: env.def_types,
+    selected_calls: env.selected_calls,
+    structs: env.struct_defs,
+    ctor_arg_bubbles: env.ctor_arg_bubbles,
+    call_arg_bubbles: env.call_arg_bubbles,
+    indirect_call_arg_order: env.arrow_shapes.indirect_call_arg_order,
+    coll_ops: env.coll_ops,
+    is_test_types: env.is_test_types,
+    remaps: env.remaps.plans,
+    unit_rewrites: Map(),
+    user_facets: Set(),
+    resolved_builtin_spans: env.resolved_builtin_spans,
+    effects: env.effects,
+    blocks: env.blocks,
+    diags: bag,
+  )
+}

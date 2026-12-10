@@ -1,0 +1,430 @@
+//! Unified `O(K)` call-site argument order validation and slot assignment shared across direct, overloaded,
+//! UFCS, indirect, and builtin calls (`R9-04c` `A7`).
+//!
+//! Mirrors: crates/zed-check/src/arrow_names/slots.rs
+
+import check.arrow_names.{E_DUPLICATE_ARG, E_POSITIONAL_AFTER_NAMED};
+
+import check.diag.{E_ARITY_MISMATCH};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.s5a_core.arr.{s5a_int_to_str, s5a_set_int};
+
+import check.s5a_core.slots_aux.{slots_build_unknown_arg_diag};
+
+import check.s5a_core.types.{FnSig, ResolvedCallArg, TypeEnv};
+
+import diag.model.{diag_error, diag_with_secondary_label};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_node.{TypeId};
+
+/// Structured call-site slot assignment error returned by [assign_named_slots].
+///
+/// ## Variants
+/// - [#posAfterNamed]: Unlabeled argument appeared after a named/punned argument `(arg_idx, span)`.
+/// - [#duplicateArg]: Same slot filled twice `(slot, label_opt, first_span, dup_span)`.
+/// - [#unknownArg]: Label matched no parameter `(label, span, unnamed_callee)`.
+/// - [#tooManyArgs]: More arguments than max arity `(max, found, span)`.
+/// - [#missingRequired]: Required parameter omitted `(slot, name_opt)`.
+type SlotAssignError = #posAfterNamed(int, Span)
+  | #duplicateArg(int, SymId | #none, Span, Span)
+  | #unknownArg(SymId, Span, bool)
+  | #tooManyArgs(int, int, Span)
+  | #missingRequired(int, SymId | #none);
+
+/// Callee-independent `$O(K)$` call-argument order and duplicate-label pre-check.
+///
+/// Emits `E_POSITIONAL_AFTER_NAMED` and `E_DUPLICATE_ARG` diagnostics on [env0] when violated.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [args]: Evaluated call arguments.
+///
+/// ## Returns
+/// Pair `(updated_env, is_valid)`.
+validate_call_arg_order(env0: TypeEnv, interner: StringInterner, args: [ResolvedCallArg]) -> (TypeEnv, bool) {
+  st = loop i {
+    initial .env = env0;
+    initial .ok = true;
+    initial seen_named = false;
+    initial labels: Map(int, Span) = Map();
+    while i < args.len;
+    arg = args[i]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env.arena.never, span: span_synthetic());
+    match arg.label {
+      #none -> if seen_named {
+        d = diag_error(
+          E_POSITIONAL_AFTER_NAMED,
+          arg.span,
+          "positional argument cannot follow a named argument",
+        );
+        env' = push_constrained_diag(env, interner, d);
+        ok' = false;
+      },
+      lbl -> {
+        seen_named' = true;
+        match labels.get(lbl.raw) {
+          #notFound -> {
+            labels' = labels.set(lbl.raw, arg.span);
+          },
+          first_sp -> {
+            lname = interner_resolve(interner, lbl) else #none -> "?";
+            d0 = diag_error(E_DUPLICATE_ARG, arg.span, "argument `" ++ lname ++ "` supplied more than once");
+            d1 = diag_with_secondary_label(d0, first_sp, "first supplied here");
+            env' = push_constrained_diag(env, interner, d1);
+            ok' = false;
+          },
+        };
+      },
+    };
+  };
+  (st.env, st.ok)
+}
+
+/// Assigns call [args] (unlabeled prefix followed by optional named suffix) to formal parameter slots in
+/// `$O(K)$` time. Returns an array mapping `slot -> arg_idx` (`-1` when defaulted).
+///
+/// ## Params
+/// - [param_names]: Optional parameter name array (`#none` for unnamed arrows).
+/// - [defaults]: Boolean flag per formal slot (`true` when defaulted).
+/// - [args]: Call arguments.
+/// - [is_method]: `true` to reserve slot `0` for the implicit receiver.
+///
+/// ## Returns
+/// `#ok([int])` slot-to-arg map (`-1` for omitted defaulted slots) or `#err(SlotAssignError)`.
+assign_named_slots(
+  param_names: [SymId] | #none,
+  defaults: [bool],
+  args: [ResolvedCallArg],
+  is_method: bool,
+) -> #ok([int]) | #err(SlotAssignError) {
+  n = defaults.len;
+  init_slots = loop k {
+    initial .acc: [int] = [];
+    while k < n;
+    acc' = acc.push(-1);
+  }.acc;
+  p1 = loop {
+    initial .idx = 0;
+    initial .slots = init_slots;
+    initial .err: SlotAssignError | #none = #none;
+    initial done = false;
+    while idx < args.len && err is #none && !done;
+    arg = args[idx] else #outOfBounds -> dummy_call_arg();
+    match arg.label {
+      #none -> if idx >= n {
+        err' = #tooManyArgs(n, args.len, arg.span);
+      } else {
+        slots' = s5a_set_int(slots, idx, idx);
+        idx' = idx + 1;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match p1.err {
+    #none -> {
+      p2_res = if p1.idx < args.len {
+        assign_named_suffix(param_names, args, p1.idx, is_method, p1.slots)
+      } else { #ok(p1.slots) };
+      match p2_res { #err(e) -> #err(e), #ok(slots2) -> verify_required_slots(param_names, defaults, slots2) }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Assigns the named suffix `args[start..]` using an `$O(1)` symbol-to-slot map.
+local assign_named_suffix(
+  param_names: [SymId] | #none,
+  args: [ResolvedCallArg],
+  start: int,
+  is_method: bool,
+  slots0: [int],
+) -> #ok([int]) | #err(SlotAssignError) {
+  min_slot = if is_method then 1 else 0;
+  slot_map = match param_names {
+    #none -> Map(),
+    names -> loop i {
+      initial .m: Map(int, int) = Map();
+      while i < names.len;
+      if i >= min_slot {
+        s = names[i] else #outOfBounds -> SymId(raw: -1);
+        m' = m.set(s.raw, i);
+      };
+    }.m,
+  };
+  st = loop {
+    initial idx = start;
+    initial .slots = slots0;
+    initial .err: SlotAssignError | #none = #none;
+    while idx < args.len && err is #none;
+    arg = args[idx] else #outOfBounds -> dummy_call_arg();
+    match arg.label {
+      #none -> {
+        err' = #posAfterNamed(idx, arg.span);
+      },
+      lbl -> match param_names {
+        #none -> {
+          err' = #unknownArg(lbl, arg.span, true);
+        },
+        _ -> match slot_map.get(lbl.raw) {
+          #notFound -> {
+            err' = #unknownArg(lbl, arg.span, false);
+          },
+          slot -> {
+            prev = slots[slot] else #outOfBounds -> -1;
+            if prev >= 0 {
+              first_sp = (args[prev] else #outOfBounds -> dummy_call_arg()).span;
+              err' = #duplicateArg(slot, lbl, first_sp, arg.span);
+            } else {
+              slots' = s5a_set_int(slots, slot, idx);
+              idx' = idx + 1;
+            };
+          },
+        },
+      },
+    };
+  };
+  match st.err { #none -> #ok(st.slots), e -> #err(e) }
+}
+
+/// Checks every formal parameter slot is either supplied or defaulted.
+local verify_required_slots(param_names: [SymId] | #none, defaults: [bool], slots: [int]) -> #ok([int])
+  | #err(SlotAssignError) {
+  bad = loop i {
+    initial .err: SlotAssignError | #none = #none;
+    while i < slots.len && err is #none;
+    filled = (slots[i] else #outOfBounds -> -1) >= 0;
+    has_def = defaults[i] else #outOfBounds -> false;
+    if !filled && !has_def {
+      nm: SymId | #none = match param_names {
+        #none -> #none,
+        ps -> if i < ps.len { ps[i] else #outOfBounds -> #none } else { #none },
+      };
+      err' = #missingRequired(i, nm);
+    };
+  }.err;
+  match bad { #none -> #ok(slots), e -> #err(e) }
+}
+
+/// Convenience wrapper assigning [args] against a concrete `FnSig`.
+///
+/// ## Params
+/// - [sig]: Callable signature.
+/// - [args]: Call arguments.
+///
+/// ## Returns
+/// `#ok([int])` slot-to-arg map (`-1` for defaulted slots) or `#err(SlotAssignError)`.
+assign_sig_slots(sig: FnSig, args: [ResolvedCallArg]) -> #ok([int]) | #err(SlotAssignError) {
+  meta = loop i {
+    initial .ns: [SymId] = [];
+    initial .ds: [bool] = [];
+    while i < sig.params.len;
+    (n1, d1) = match sig.params[i] {
+      #outOfBounds -> (ns, ds),
+      p -> (ns.push(p.name), ds.push(p.has_default)),
+    };
+    ns' = n1;
+    ds' = d1;
+  };
+  assign_named_slots(meta.ns, meta.ds, args, sig.is_method)
+}
+
+/// Formats a compact human-readable failure reason for overload mismatch tables.
+///
+/// ## Params
+/// - [interner]: Shared `StringInterner`.
+/// - [err]: [SlotAssignError].
+///
+/// ## Returns
+/// Plain-English explanation string.
+format_slot_error_reason(interner: StringInterner, err: SlotAssignError) -> Utf8String = match err {
+  #posAfterNamed(_, _) -> "positional argument cannot follow a named argument",
+  #duplicateArg(slot, lbl, _, _) -> match lbl {
+    #none -> "parameter #" ++ s5a_int_to_str(slot + 1) ++ " supplied more than once",
+    sym -> "parameter `"
+      ++ (interner_resolve(interner, sym) else #none -> "?")
+      ++ "` supplied more than once",
+  },
+  #unknownArg(lbl, _, unnamed) -> {
+    lname = interner_resolve(interner, lbl) else #none -> "?";
+    if unnamed { "callee has unnamed parameters; cannot pass `" ++ lname ++ ":` by label" } else {
+      "candidate has no parameter named `" ++ lname ++ "`"
+    }
+  },
+  #tooManyArgs(mx, found, _) -> "expected at most "
+    ++ s5a_int_to_str(mx)
+    ++ " argument(s), found "
+    ++ s5a_int_to_str(found),
+  #missingRequired(slot, nm) -> match nm {
+    #none -> "missing required argument #" ++ s5a_int_to_str(slot + 1),
+    sym -> "missing required argument `" ++ (interner_resolve(interner, sym) else #none -> "?") ++ "`",
+  },
+};
+
+/// Emits the exact structured diagnostic for a single-callee [SlotAssignError].
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [callee_name]: Callee display symbol.
+/// - [param_names]: Optional parameter names for spelling suggestions.
+/// - [is_method]: `true` when slot `0` is receiver.
+/// - [err]: [SlotAssignError].
+/// - [call_span]: Call expression span.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+emit_slot_error_diag(
+  env: TypeEnv,
+  interner: StringInterner,
+  callee_name: SymId,
+  param_names: [SymId] | #none,
+  is_method: bool,
+  err: SlotAssignError,
+  call_span: Span,
+) -> TypeEnv {
+  cname = interner_resolve(interner, callee_name) else #none -> "function";
+  doc = match err {
+    #posAfterNamed(_, sp) -> diag_error(
+      E_POSITIONAL_AFTER_NAMED,
+      sp,
+      "positional argument cannot follow a named argument",
+    ),
+    #duplicateArg(slot, lbl, first_sp, dup_sp) -> {
+      msg = match lbl {
+        #none -> "parameter #" ++ s5a_int_to_str(slot + 1) ++ " of `" ++ cname ++ "` supplied more than once",
+        sym -> "parameter `"
+          ++ (interner_resolve(interner, sym) else #none -> "?")
+          ++ "` of `"
+          ++ cname
+          ++ "` supplied more than once",
+      };
+      diag_with_secondary_label(diag_error(E_DUPLICATE_ARG, dup_sp, msg), first_sp, "first supplied here")
+    },
+    #unknownArg(lbl, sp, unnamed) -> slots_build_unknown_arg_diag(
+      interner,
+      cname,
+      param_names,
+      is_method,
+      lbl,
+      sp,
+      unnamed,
+    ),
+    #tooManyArgs(mx, found, _) -> diag_error(
+      E_ARITY_MISMATCH,
+      call_span,
+      "`"
+        ++ cname
+        ++ "` expects at most "
+        ++ s5a_int_to_str(mx)
+        ++ " argument(s), found "
+        ++ s5a_int_to_str(found),
+    ),
+    #missingRequired(slot, nm) -> {
+      msg = match nm {
+        #none -> "missing required argument #" ++ s5a_int_to_str(slot + 1) ++ " for `" ++ cname ++ "`",
+        sym -> "missing required argument `"
+          ++ (interner_resolve(interner, sym) else #none -> "?")
+          ++ "` for `"
+          ++ cname
+          ++ "`",
+      };
+      diag_error(E_ARITY_MISMATCH, call_span, msg)
+    },
+  };
+  push_constrained_diag(env, interner, doc)
+}
+
+/// Emits a uniform `E_UNKNOWN_ARG` or `E_DUPLICATE_ARG` when every overload candidate fails on the exact same
+/// unknown or duplicate label.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [callee_name]: Callee display symbol.
+/// - [call_span]: Call source span.
+/// - [candidates]: Candidate `DefId`s.
+/// - [pure_args]: Stripped call arguments.
+///
+/// ## Returns
+/// Pair `(updated_env, emitted)`.
+emit_uniform_multi_slot_diag(
+  env: TypeEnv,
+  interner: StringInterner,
+  callee_name: SymId,
+  call_span: Span,
+  candidates: [DefId],
+  pure_args: [ResolvedCallArg],
+) -> (TypeEnv, bool) {
+  st = loop i {
+    initial .first: SlotAssignError | #none = #none;
+    initial .uniform = true;
+    while i < candidates.len && uniform;
+    def_id = candidates[i] else #outOfBounds -> DefId(raw: -1);
+    match env.fn_sigs.get(def_id.raw) {
+      #notFound -> {
+        uniform' = false;
+      },
+      sig -> match assign_sig_slots(sig, pure_args) {
+        #ok(_) -> {
+          uniform' = false;
+        },
+        #err(e) -> {
+          (nf, nu) = check_uniform_slot_err(first, e);
+          first' = nf;
+          uniform' = nu;
+        },
+      },
+    };
+  };
+  if st.uniform {
+    match st.first {
+      #none -> (env, false),
+      err -> (emit_slot_error_diag(env, interner, callee_name, #none, false, err, call_span), true),
+    }
+  } else { (env, false) }
+}
+
+/// Checks whether [e] matches the uniform unknown/duplicate label recorded in [first].
+local check_uniform_slot_err(first: SlotAssignError | #none, e: SlotAssignError) -> (
+  SlotAssignError | #none,
+  bool,
+) = match first {
+  #none -> match e {
+    #unknownArg(_, _, _) -> (e, true),
+    #duplicateArg(_, _, _, _) -> (e, true),
+    _ -> (#none, false),
+  },
+  #unknownArg(la, _, _) -> match e {
+    #unknownArg(lb, _, _) -> (first, la.raw == lb.raw),
+    _ -> (first, false),
+  },
+  #duplicateArg(_, la, _, _) -> match e {
+    #duplicateArg(_, lb, _, _) -> {
+      eq = match la {
+        #none -> match lb { #none -> true, _ -> false },
+        sa -> match lb { #none -> false, sb -> sa.raw == sb.raw },
+      };
+      (first, eq)
+    },
+    _ -> (first, false),
+  },
+  _ -> (first, false),
+};
+
+/// Sentinel `ResolvedCallArg` for unreachable `#outOfBounds` fallbacks.
+local dummy_call_arg() -> ResolvedCallArg = ResolvedCallArg(
+  label: #none,
+  ty: TypeId(raw: 0),
+  span: span_synthetic(),
+);

@@ -1,0 +1,211 @@
+//! Extracted `user_eval` operator and pattern helpers (`s5a_core.user_eval_ops`).
+
+import check.s5a_core.arr.{s5a_int_to_str, s5a_join_strs};
+
+import check.s5a_core.bridge.{parse_int_lexeme};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr_span, arena_pat, arena_pat_span};
+
+import syntax.ast.expr_ops.{BinOp, UnaryOp};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+/// A value of the closed checker-side evaluation fragment.
+type UserVal = #int(int) | #bool(bool) | #atom(Utf8String) | #tuple([UserVal]);
+
+/// Structured evaluation error emitted when an expression leaves the fragment or has no value.
+///
+/// ## Fields
+/// - [span]: Offending expression/statement span.
+/// - [msg]: Plain-English reason.
+/// - [no_value]: `true` when in-fragment op had no value (`div` by 0, `mod <= 0`, overflow).
+struct EvalErr { span: Span, msg: Utf8String, no_value: bool }
+
+/// Formats [v] in canonical Zed surface syntax.
+uval_display(v: UserVal) -> Utf8String = match v {
+  #int(i) -> s5a_int_to_str(i),
+  #bool(b) -> if b then "true" else "false",
+  #atom(a) -> "#" ++ a,
+  #tuple(xs) -> {
+    ps = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < xs.len;
+      acc' = acc.push(uval_display(xs[i] else #outOfBounds -> #int(0)));
+    }.acc;
+    "(" ++ s5a_join_strs(ps, ", ") ++ (if xs.len == 1 then ",)" else ")")
+  },
+};
+
+/// Structural equality on [UserVal] (strictly iterative).
+uval_eq(a: UserVal, b: UserVal) -> bool {
+  ep: [(UserVal, UserVal)] = [];
+  loop {
+    initial work: [(UserVal, UserVal)] = [(a, b)];
+    initial .ok = true;
+    while work.len > 0 && ok;
+    (wrest, pair) = work.pop() else #empty -> (ep, (#int(0), #int(0)));
+    (x, y) = pair;
+    (nok, nw) = match x {
+      #int(ix) -> match y { #int(iy) -> (ix == iy, wrest), _ -> (false, wrest) },
+      #bool(bx) -> match y { #bool(by) -> (bx == by, wrest), _ -> (false, wrest) },
+      #atom(ax) -> match y { #atom(ay) -> (ax == ay, wrest), _ -> (false, wrest) },
+      #tuple(tx) -> match y {
+        #tuple(ty) -> if tx.len != ty.len { (false, wrest) } else {
+          w1 = loop i {
+            initial .w = wrest;
+            while i < tx.len;
+            w' = w.push((tx[i] else #outOfBounds -> #int(0), ty[i] else #outOfBounds -> #int(0)));
+          }.w;
+          (true, w1)
+        },
+        _ -> (false, wrest),
+      },
+    };
+    ok' = nok;
+    work' = nw;
+  }.ok
+}
+
+/// Builds a non-value-error [EvalErr] pointing at expression [e].
+uval_outside_err(ast: AstArena, e: ExprId, msg: Utf8String) -> EvalErr = EvalErr(
+  span: arena_expr_span(ast, e) else #none -> span_synthetic(),
+  msg:,
+  no_value: false,
+);
+
+/// Evaluates unary `-` / `!`.
+uval_eval_unary(ast: AstArena, e: ExprId, op: UnaryOp, v: UserVal) -> #ok(UserVal)
+  | #err(EvalErr) = match op {
+  #neg -> match v {
+    #int(i) -> #ok(#int(0 - i)),
+    _ -> #err(uval_outside_err(ast, e, "this operand has the wrong kind of value")),
+  },
+  #not -> match v {
+    #bool(b) -> #ok(#bool(!b)),
+    _ -> #err(uval_outside_err(ast, e, "this operand has the wrong kind of value")),
+  },
+};
+
+/// Evaluates binary arithmetic, comparison, and boolean operators.
+uval_eval_binary(ast: AstArena, e: ExprId, op: BinOp, l: UserVal, r: UserVal) -> #ok(UserVal)
+  | #err(EvalErr) {
+  bad = uval_outside_err(ast, e, "this operator or its operands are outside what the checker evaluates");
+  match op {
+    #eq -> #ok(#bool(uval_eq(l, r))),
+    #ne -> #ok(#bool(!uval_eq(l, r))),
+    #and -> match l { #bool(_) -> match r { #bool(b) -> #ok(#bool(b)), _ -> #err(bad) }, _ -> #err(bad) },
+    #or -> match l { #bool(_) -> match r { #bool(b) -> #ok(#bool(b)), _ -> #err(bad) }, _ -> #err(bad) },
+    _ -> match l {
+      #int(a) -> match r {
+        #int(b) -> match op {
+          #lt -> #ok(#bool(a < b)),
+          #le -> #ok(#bool(a <= b)),
+          #gt -> #ok(#bool(a > b)),
+          #ge -> #ok(#bool(a >= b)),
+          #add -> #ok(#int(a + b)),
+          #sub -> #ok(#int(a - b)),
+          #mul -> #ok(#int(a * b)),
+          #intDiv -> if b == 0 {
+            #err(
+              EvalErr(
+                span: arena_expr_span(ast, e) else #none -> span_synthetic(),
+                msg: "no value",
+                no_value: true,
+              ),
+            )
+          } else { #ok(#int(a div b)) },
+          #mod -> if b <= 0 {
+            #err(
+              EvalErr(
+                span: arena_expr_span(ast, e) else #none -> span_synthetic(),
+                msg: "no value",
+                no_value: true,
+              ),
+            )
+          } else { #ok(#int(a mod b)) },
+          _ -> #err(bad),
+        },
+        _ -> #err(bad),
+      },
+      _ -> #err(bad),
+    },
+  }
+}
+
+/// Iteratively matches [root_val] against [root_pat], extending [env0] on match.
+uval_bind_pat(
+  ast: AstArena,
+  interner: StringInterner,
+  root_pat: PatId,
+  root_val: UserVal,
+  env0: [(SymId, UserVal)],
+) -> #ok(([(SymId, UserVal)], bool)) | #err(EvalErr) {
+  ep: [(PatId, UserVal)] = [];
+  st = loop {
+    initial work: [(PatId, UserVal)] = [(root_pat, root_val)];
+    initial .env = env0;
+    initial .matched = true;
+    initial .err: EvalErr | #none = #none;
+    while work.len > 0 && matched && err is #none;
+    (wrest, item) = work.pop() else #empty -> (ep, (-1, #int(0)));
+    (pid, v) = item;
+    (ne, nm, nw, ner) = step_bind_one_pat(ast, interner, pid, v, env, wrest);
+    env' = ne;
+    matched' = nm;
+    work' = nw;
+    err' = ner;
+  };
+  match st.err { #none -> #ok((st.env, st.matched)), er -> #err(er) }
+}
+
+/// Evaluates one pattern step for [uval_bind_pat].
+local step_bind_one_pat(
+  ast: AstArena,
+  interner: StringInterner,
+  pid: PatId,
+  v: UserVal,
+  env: [(SymId, UserVal)],
+  wrest: [(PatId, UserVal)],
+) -> ([(SymId, UserVal)], bool, [(PatId, UserVal)], EvalErr | #none) {
+  sp = arena_pat_span(ast, pid) else #none -> span_synthetic();
+  match arena_pat(ast, pid) {
+    #wild -> (env, true, wrest, #none),
+    #name(sym) -> (env.push((sym, v)), true, wrest, #none),
+    #bool(b) -> (env, match v { #bool(x) -> b == x, _ -> false }, wrest, #none),
+    #int(pi) -> match interner_resolve(interner, pi.text) {
+      #none -> (env, false, wrest, EvalErr(span: sp, msg: "invalid integer pattern", no_value: false)),
+      raw -> match parse_int_lexeme(raw, pi.neg) {
+        #none -> (env, false, wrest, EvalErr(span: sp, msg: "invalid integer pattern", no_value: false)),
+        n -> (env, match v { #int(x) -> n == x, _ -> false }, wrest, #none),
+      },
+    },
+    #atom(ap) -> if ap.fields.len == 0 && ap.ordered.len == 0 {
+      nm = interner_resolve(interner, ap.name) else #none -> "";
+      (env, uval_eq(v, #atom(nm)), wrest, #none)
+    } else {
+      (env, false, wrest, EvalErr(span: sp, msg: "unsupported pattern in user facet lambda", no_value: false))
+    },
+    #tuple(ps) -> match v {
+      #tuple(vs) -> if ps.len != vs.len { (env, false, wrest, #none) } else {
+        w1 = loop i {
+          initial .w = wrest;
+          while i < ps.len;
+          idx = ps.len - 1 - i;
+          w' = w.push((ps[idx] else #outOfBounds -> -1, vs[idx] else #outOfBounds -> #int(0)));
+        }.w;
+        (env, true, w1, #none)
+      },
+      _ -> (env, false, wrest, #none),
+    },
+    _ -> (
+      env,
+      false,
+      wrest,
+      EvalErr(span: sp, msg: "unsupported pattern in user facet lambda", no_value: false),
+    ),
+  }
+}

@@ -1,0 +1,244 @@
+//! Extracted iterative `ad.surface` kink-detection helpers (`s5a_core.ad_kink`).
+
+import check.s5a_core.env_ops.{unwrap_annotated_decl};
+
+import check.s5a_core.types.{ResolvedUnitView};
+
+import check.s5a_core.types_ops.{resolved_view_expr};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{BinOp, CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Collects explicit value expressions from call arguments.
+ad_collect_call_args(args: [CallArg]) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [];
+  while i < args.len;
+  v_opt = match args[i] { #outOfBounds -> #none, a -> a.value };
+  out' = match v_opt { #none -> out, e -> out.push(e) };
+}.out;
+
+/// Returns `true` when [callee] is a bare identifier named `"jvp"`.
+ad_is_jvp_callee(ast: AstArena, callee: ExprId, interner: StringInterner) -> bool = match arena_expr(
+  ast,
+  callee,
+) {
+  #name(sym) -> (interner_resolve(interner, sym) else #none -> "") == "jvp",
+  _ -> false,
+};
+
+/// Extracts a single resolved `DefId` for [eid], or `#none`.
+ad_single_def_ref(resolved: ResolvedUnitView, eid: ExprId) -> DefId | #none = match resolved_view_expr(
+  resolved,
+  eid,
+) {
+  #resSingle(d) -> d,
+  _ -> #none,
+};
+
+/// Appends top-level expression roots of declaration [raw_did] onto [stk].
+ad_push_decl_roots(ast: AstArena, raw_did: DeclId, stk: [ExprId]) -> [ExprId] {
+  did = unwrap_annotated_decl(ast, raw_did);
+  match arena_decl(ast, did) {
+    #function(f) -> stk.push(f.body),
+    #method(m) -> stk.push(m.body),
+    #bind(b) -> stk.push(b.value),
+    #expr(e) -> stk.push(e),
+    #indexedDef(ix) -> stk.push(ix.value),
+    #push(p) -> stk.push(p.value),
+    _ -> stk,
+  }
+}
+
+/// Appends direct child expressions of [eid] onto [stk].
+ad_push_expr_children(ast: AstArena, eid: ExprId, stk: [ExprId]) -> [ExprId] = match arena_expr(ast, eid) {
+  #none -> stk,
+  #unary(u) -> stk.push(u.operand),
+  #binary(b) -> stk.push(b.lhs).push(b.rhs),
+  #call(c) -> ad_collect_call_args(c.args).concat(stk.push(c.callee)),
+  #methodCall(mc) -> ad_collect_call_args(mc.args).concat(stk.push(mc.receiver)),
+  #lambda(l) -> stk.push(l.body),
+  #if(ie) -> match ie.else_branch {
+    #none -> stk.push(ie.cond).push(ie.then_branch),
+    eb -> stk.push(ie.cond).push(ie.then_branch).push(eb),
+  },
+  #block(blk) -> {
+    s0 = match blk.tail { #none -> stk, t -> stk.push(t) };
+    loop i {
+      initial .acc = s0;
+      while i < blk.stmts.len;
+      sid = blk.stmts[i] else #outOfBounds -> -1;
+      acc' = match arena_stmt(ast, sid) {
+        #bind(b) -> acc.push(b.value),
+        #expr(e) -> acc.push(e),
+        #decl(d) -> ad_push_decl_roots(ast, d, acc),
+        _ -> acc,
+      };
+    }.acc
+  },
+  #annotated(an) -> stk.push(an.expr),
+  #tuple(xs) -> stk.concat(xs),
+  #array(xs) -> stk.concat(xs),
+  _ -> stk,
+};
+
+/// Strictly iterative AST + local call-graph scan detecting non-differentiable kinks.
+ad_callee_may_kink(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  def_to_decl: Map(int, DeclId),
+  fn_expr: ExprId,
+  interner: StringInterner,
+) -> bool {
+  cur = peel_nested_jvp_arg(ast, fn_expr, interner);
+  empty_vis: Set(int) = Set();
+  empty_es: [ExprId] = [];
+  (tag, init_stk, init_vis) = match arena_expr(ast, cur) {
+    #lambda(lam) -> (#ok, empty_es.push(lam.body), empty_vis),
+    _ -> match ad_single_def_ref(resolved, cur) {
+      #none -> if is_smooth_callee_name(ast, cur, interner) { (#ok, empty_es, empty_vis) } else {
+        (#kink, empty_es, empty_vis)
+      },
+      def -> match def_to_decl.get(def.raw) {
+        #notFound -> if is_smooth_callee_name(ast, cur, interner) { (#ok, empty_es, empty_vis) } else {
+          (#kink, empty_es, empty_vis)
+        },
+        did -> (#ok, ad_push_decl_roots(ast, did, empty_es), empty_vis.insert(def.raw)),
+      },
+    },
+  };
+  if tag == #kink { true } else {
+    ee: [ExprId] = [];
+    loop {
+      initial stk: [ExprId] = init_stk;
+      initial vis = init_vis;
+      initial .kink = false;
+      while stk.len > 0 && !kink;
+      (srest, eid) = stk.pop() else #empty -> (ee, -1);
+      if expr_is_kink(ast, eid, interner) {
+        kink' = true;
+      } else {
+        (nk, ns, nv) = step_kink_call(ast, resolved, def_to_decl, eid, interner, srest, vis);
+        kink' = nk;
+        stk' = ad_push_expr_children(ast, eid, ns);
+        vis' = nv;
+      };
+    }.kink
+  }
+}
+
+/// Peels nested `jvp(jvp(f))` wrappers to inspect the underlying callee expression.
+local peel_nested_jvp_arg(ast: AstArena, fn_expr: ExprId, interner: StringInterner) -> ExprId = loop {
+  initial .cur = fn_expr;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #call(c) -> if ad_is_jvp_callee(ast, c.callee, interner) {
+      first_v = match c.args[0] { #outOfBounds -> #none, a -> a.value };
+      match first_v {
+        #none -> {
+          done' = true;
+        },
+        inner -> {
+          cur' = inner;
+        },
+      };
+    } else {
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Checks call edges inside [ad_callee_may_kink].
+local step_kink_call(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  def_to_decl: Map(int, DeclId),
+  eid: ExprId,
+  interner: StringInterner,
+  stk: [ExprId],
+  vis: Set(int),
+) -> (bool, [ExprId], Set(int)) = match arena_expr(ast, eid) {
+  #call(c) -> match ad_single_def_ref(resolved, c.callee) {
+    #none -> (!is_smooth_callee_name(ast, c.callee, interner), stk, vis),
+    def -> match def_to_decl.get(def.raw) {
+      #notFound -> (!is_smooth_callee_name(ast, c.callee, interner), stk, vis),
+      did -> if vis.contains(def.raw) { (false, stk, vis) } else {
+        (false, ad_push_decl_roots(ast, did, stk), vis.insert(def.raw))
+      },
+    },
+  },
+  _ -> (false, stk, vis),
+};
+
+/// Returns `true` for smooth elementary built-in names.
+local is_smooth_callee_name(ast: AstArena, eid: ExprId, interner: StringInterner) -> bool = match arena_expr(
+  ast,
+  eid,
+) {
+  #name(sym) -> match interner_resolve(interner, sym) else #none -> "" {
+    "exp" -> true,
+    "log" -> true,
+    "sqrt" -> true,
+    "sin" -> true,
+    "cos" -> true,
+    "tan" -> true,
+    "tanh" -> true,
+    "sinh" -> true,
+    "cosh" -> true,
+    "atan" -> true,
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Returns `true` for non-smooth built-in names (`abs`, `min`, `max`, rounding).
+local is_kink_name(name: Utf8String) -> bool = match name {
+  "abs" -> true,
+  "min" -> true,
+  "max" -> true,
+  "floor" -> true,
+  "ceil" -> true,
+  "round" -> true,
+  "trunc" -> true,
+  "sign" -> true,
+  "clamp" -> true,
+  "toInt" -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [eid] introduces a non-differentiable branch, comparison, or piecewise op.
+local expr_is_kink(ast: AstArena, eid: ExprId, interner: StringInterner) -> bool = match arena_expr(
+  ast,
+  eid,
+) {
+  #if(_) -> true,
+  #match(_) -> true,
+  #binary(b) -> is_cmp_bin_op(b.op),
+  #call(c) -> match arena_expr(ast, c.callee) {
+    #name(sym) -> is_kink_name(interner_resolve(interner, sym) else #none -> ""),
+    _ -> false,
+  },
+  #methodCall(mc) -> is_kink_name(interner_resolve(interner, mc.method) else #none -> ""),
+  _ -> false,
+};
+
+/// Returns `true` for comparison binary operators.
+local is_cmp_bin_op(op: BinOp) -> bool = match op {
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  _ -> false,
+};

@@ -1,0 +1,472 @@
+//! Integration hooks wiring `ArrowNameShape` checks across bindings, returns, call arguments, defaults, and
+//! struct constructor sites (`R9-04c` `A7`).
+//!
+//! Mirrors: crates/zed-check/src/arrow_names/sites.rs
+
+import check.arrow_names.{
+  arrow_name_mismatch_diag,
+  arrow_shape_is_none,
+  arrow_shape_record_field,
+  check_arrow_name_compat,
+  shape_from_fn_sig,
+};
+
+import check.arrow_names.extract.{bind_targets_arrow_shape};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.{type_env_lookup_scope_sym};
+
+import check.s5a_core.types.{CheckInputs, FnSig, ResolvedCallArg, TypeEnv};
+
+import check.s5a_core.types_aux.{ArrowNameShape, AstTypeId};
+
+import check.s5a_core.types_ops.{resolved_view_expr, span_key};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{ExprId};
+
+/// Records higher-order parameter shapes, return shape, and full callable `ArrowNameShape` for [def_id].
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [def_id]: Callable `DefId`.
+/// - [params]: AST parameters.
+/// - [param_offset]: `1` for methods (skipping receiver), `0` for functions.
+/// - [ret_ty_ast]: Optional return-type `AstTypeId`.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+record_callable_shapes(
+  env0: TypeEnv,
+  def_id: DefId,
+  params: [Param],
+  param_offset: int,
+  ret_ty_ast: AstTypeId | #none,
+) -> TypeEnv {
+  tbl1 = loop i {
+    initial .tbl = env0.arrow_shapes;
+    while i < params.len;
+    ty_opt = match params[i] { #outOfBounds -> #none, p -> p.ty };
+    tbl' = match ty_opt {
+      #none -> tbl,
+      tid -> match tbl.ast_type_shapes.get(tid) {
+        #notFound -> tbl,
+        sh -> if arrow_shape_is_none(sh) then tbl else tbl with {
+          fn_param_shapes = tbl.fn_param_shapes.set((def_id.raw, i + param_offset), sh),
+        },
+      },
+    };
+  }.tbl;
+  tbl2 = match ret_ty_ast {
+    #none -> tbl1,
+    rtid -> match tbl1.ast_type_shapes.get(rtid) {
+      #notFound -> tbl1,
+      rsh -> if arrow_shape_is_none(rsh) then tbl1 else tbl1 with {
+        fn_ret_shapes = tbl1.fn_ret_shapes.set(def_id.raw, rsh),
+      },
+    },
+  };
+  env1 = env0 with { arrow_shapes = tbl2 };
+  match env1.fn_sigs.get(def_id.raw) {
+    #notFound -> env1,
+    sig -> {
+      sh = shape_from_fn_sig(sig, env1);
+      t = env1.arrow_shapes;
+      env1 with { arrow_shapes = t with { def_shapes = t.def_shapes.set(def_id.raw, sh) } }
+    },
+  }
+}
+
+/// Copies parameter [slot]'s `ArrowNameShape` onto parameter binder [pdef].
+bind_param_shape(env: TypeEnv, fn_def: DefId | #none, slot: int, pdef: DefId) -> TypeEnv = match fn_def {
+  #none -> env,
+  fdef -> match env.arrow_shapes.fn_param_shapes.get((fdef.raw, slot)) {
+    #notFound -> env,
+    sh -> {
+      t = env.arrow_shapes;
+      env with { arrow_shapes = t with { def_shapes = t.def_shapes.set(pdef.raw, sh) } }
+    },
+  },
+};
+
+/// Sets expected return `ArrowNameShape` on [expr_id] when [fn_def] declares one.
+set_expected_fn_ret_shape(env: TypeEnv, fn_def: DefId | #none, expr_id: ExprId) -> TypeEnv = match fn_def {
+  #none -> env,
+  d -> match env.arrow_shapes.fn_ret_shapes.get(d.raw) {
+    #notFound -> env,
+    sh -> set_expected_expr_shape(env, expr_id, sh),
+  },
+};
+
+/// Sets expected parameter `ArrowNameShape` on a default expression before checking.
+set_expected_param_default_shape(
+  env: TypeEnv,
+  fn_def: DefId | #none,
+  slot: int,
+  def_expr: ExprId,
+) -> TypeEnv = match fn_def {
+  #none -> env,
+  d -> match env.arrow_shapes.fn_param_shapes.get((d.raw, slot)) {
+    #notFound -> env,
+    sh -> set_expected_expr_shape(env, def_expr, sh),
+  },
+};
+
+/// Records an expected `ArrowNameShape` on expression [id] when non-`#none`.
+set_expected_expr_shape(env: TypeEnv, id: ExprId, sh: ArrowNameShape) -> TypeEnv = if arrow_shape_is_none(
+  sh,
+) { env } else {
+  t = env.arrow_shapes;
+  env with { arrow_shapes = t with { expected_expr_shapes = t.expected_expr_shapes.set(id, sh) } }
+};
+
+/// Checks a parameter default expression's `ArrowNameShape` against its parameter shape.
+check_param_default_shape(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  fn_def: DefId | #none,
+  slot: int,
+  def_expr: ExprId,
+  dspan: Span,
+  annot_span: Span | #none,
+) -> TypeEnv = match fn_def {
+  #none -> env,
+  d -> match env.arrow_shapes.fn_param_shapes.get((d.raw, slot)) {
+    #notFound -> env,
+    exp -> check_expr_arrow_compat(env, inputs, def_expr, exp, dspan, annot_span),
+  },
+};
+
+/// Records the inferred return `ArrowNameShape` of an unannotated function body.
+record_inferred_fn_ret_shape(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  def_id: DefId | #none,
+  body: ExprId,
+) -> TypeEnv = match def_id {
+  #none -> env,
+  d -> {
+    rsh = resolve_expr_shape(env, inputs, body);
+    if arrow_shape_is_none(rsh) { env } else {
+      t0 = env.arrow_shapes;
+      env1 = env with { arrow_shapes = t0 with { fn_ret_shapes = t0.fn_ret_shapes.set(d.raw, rsh) } };
+      match env1.fn_sigs.get(d.raw) {
+        #notFound -> env1,
+        sig -> {
+          sh = shape_from_fn_sig(sig, env1);
+          t1 = env1.arrow_shapes;
+          env1 with { arrow_shapes = t1 with { def_shapes = t1.def_shapes.set(d.raw, sh) } }
+        },
+      }
+    }
+  },
+};
+
+/// Records a cached `ArrowNameShape` for a top-level signature/binding prepass.
+record_def_ast_shape(
+  env: TypeEnv,
+  def_id: DefId,
+  ast_ty: AstTypeId,
+) -> TypeEnv = match env.arrow_shapes.ast_type_shapes.get(ast_ty) {
+  #notFound -> env,
+  sh -> if arrow_shape_is_none(sh) { env } else {
+    t = env.arrow_shapes;
+    env with { arrow_shapes = t with { def_shapes = t.def_shapes.set(def_id.raw, sh) } }
+  },
+};
+
+/// Records the `ArrowNameShape` of a struct field declaration from the lowered cache.
+record_struct_field_shape(
+  env: TypeEnv,
+  struct_def: DefId,
+  field: SymId,
+  ast_ty: AstTypeId,
+) -> TypeEnv = match env.arrow_shapes.ast_type_shapes.get(ast_ty) {
+  #notFound -> env,
+  sh -> if arrow_shape_is_none(sh) { env } else {
+    t = env.arrow_shapes;
+    env with {
+      arrow_shapes = t with {
+        struct_field_shapes = t.struct_field_shapes.set((struct_def.raw, field.raw), sh),
+      },
+    }
+  },
+};
+
+/// Records a local binding's annotated `ArrowNameShape` keyed by `stmt_span`.
+record_bind_shape(
+  env: TypeEnv,
+  tid: AstTypeId,
+  stmt_span: Span,
+  val_expr: ExprId,
+) -> TypeEnv = match env.arrow_shapes.ast_type_shapes.get(tid) {
+  #notFound -> env,
+  sh -> if arrow_shape_is_none(sh) { env } else {
+    t = env.arrow_shapes;
+    env1 = env with { arrow_shapes = t with { bind_shapes = t.bind_shapes.set(span_key(stmt_span), sh) } };
+    set_expected_expr_shape(env1, val_expr, sh)
+  },
+};
+
+/// Iteratively resolves the `ArrowNameShape` of [expr_id] through cached shapes, defs, calls, and field
+/// chains.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [expr_id]: Expression handle.
+///
+/// ## Returns
+/// Resolved `ArrowNameShape`.
+resolve_expr_shape(env: TypeEnv, inputs: CheckInputs, expr_id: ExprId) -> ArrowNameShape {
+  walk = loop {
+    initial cur = expr_id;
+    initial .fields: [SymId] = [];
+    initial .base: ArrowNameShape = #none;
+    initial steps = 0;
+    initial done = false;
+    while !done && steps < 4096;
+    steps' = steps + 1;
+    cached = env.arrow_shapes.expr_shapes.get(cur) else #notFound -> #none;
+    if !arrow_shape_is_none(cached) {
+      base' = cached;
+      done' = true;
+    } else {
+      sel_sh = resolve_selected_call_shape(env, inputs.ast, cur);
+      if !arrow_shape_is_none(sel_sh) {
+        base' = sel_sh;
+        done' = true;
+      } else {
+        match arena_expr(inputs.ast, cur) {
+          #annotated(an) -> {
+            cur' = an.expr;
+          },
+          #field(f) -> {
+            fields' = fields.push(f.field);
+            cur' = f.receiver;
+          },
+          #safeField(sf) -> {
+            fields' = fields.push(sf.field);
+            cur' = sf.receiver;
+          },
+          #name(_) -> {
+            base' = match resolved_view_expr(inputs.resolved, cur) {
+              #resSingle(def_id) -> resolve_def_shape(env, def_id),
+              _ -> #none,
+            };
+            done' = true;
+          },
+          _ -> {
+            done' = true;
+          },
+        };
+      };
+    };
+  };
+  loop i {
+    initial .sh = walk.base;
+    while i < walk.fields.len && !arrow_shape_is_none(sh);
+    f = walk.fields[walk.fields.len - 1 - i] else #outOfBounds -> SymId(raw: -1);
+    sh' = match arrow_shape_record_field(sh, f) { #none -> #none, fsh -> fsh };
+  }.sh
+}
+
+/// Looks up return or callable shape for a `selected_calls` entry.
+local resolve_selected_call_shape(
+  env: TypeEnv,
+  ast: AstArena,
+  cur: ExprId,
+) -> ArrowNameShape = match env.selected_calls.get(cur) {
+  #notFound -> #none,
+  sel -> {
+    is_call = match arena_expr(ast, cur) {
+      #call(_) -> true,
+      #methodCall(_) -> true,
+      #infixCall(_) -> true,
+      _ -> false,
+    };
+    if is_call { env.arrow_shapes.fn_ret_shapes.get(sel.raw) else #notFound -> #none } else {
+      match env.fn_sigs.get(sel.raw) { #notFound -> #none, sig -> shape_from_fn_sig(sig, env) }
+    }
+  },
+};
+
+/// Resolves the `ArrowNameShape` of definition [def_id].
+resolve_def_shape(env: TypeEnv, def_id: DefId) -> ArrowNameShape = match env.arrow_shapes.def_shapes.get(
+  def_id.raw,
+) {
+  #notFound -> match env.fn_sigs.get(def_id.raw) { #notFound -> #none, sig -> shape_from_fn_sig(sig, env) },
+  sh -> sh,
+};
+
+/// Checks [expr_id]'s `ArrowNameShape` against [expected], emitting `E_PARAM_NAME_OVERLAP_MISMATCH` on
+/// misaligned overlap.
+check_expr_arrow_compat(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  expr_id: ExprId,
+  expected: ArrowNameShape,
+  span: Span,
+  annot_span: Span | #none,
+) -> TypeEnv = if arrow_shape_is_none(expected) { env } else {
+  actual = resolve_expr_shape(env, inputs, expr_id);
+  check_actual_arrow_compat(env, inputs, actual, expected, span, annot_span)
+};
+
+/// Checks an already-resolved [actual] shape against [expected].
+check_actual_arrow_compat(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  actual: ArrowNameShape,
+  expected: ArrowNameShape,
+  span: Span,
+  annot_span: Span | #none,
+) -> TypeEnv = if arrow_shape_is_none(actual) || arrow_shape_is_none(expected) { env } else {
+  match check_arrow_name_compat(actual, expected, env.arrow_shapes.wild_sym) {
+    #ok -> env,
+    #err(mm) -> push_constrained_diag(
+      env,
+      inputs.interner,
+      arrow_name_mismatch_diag(inputs.interner, mm, span, annot_span),
+    ),
+  }
+};
+
+/// Checks a function return expression against [def_id]'s declared return shape.
+check_fn_ret_arrow_compat(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  def_id: DefId | #none,
+  expr_id: ExprId,
+  span: Span,
+  ret_span: Span | #none,
+) -> TypeEnv = match def_id {
+  #none -> env,
+  d -> match env.arrow_shapes.fn_ret_shapes.get(d.raw) {
+    #notFound -> env,
+    exp -> check_expr_arrow_compat(env, inputs, expr_id, exp, span, ret_span),
+  },
+};
+
+/// Checks a binding RHS against optional [ann_shape] and binds the final shape onto [targets].
+finish_bind_arrow_shape(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  targets: [BindTarget],
+  ann_shape: ArrowNameShape | #none,
+  val_expr: ExprId,
+  stmt_span: Span,
+  annot_span: Span | #none,
+) -> TypeEnv {
+  vspan = arena_expr_span(inputs.ast, val_expr) else #none -> stmt_span;
+  env1 = match ann_shape {
+    #none -> env,
+    exp -> check_expr_arrow_compat(env, inputs, val_expr, exp, vspan, annot_span),
+  };
+  final_sh = match ann_shape { #none -> resolve_expr_shape(env1, inputs, val_expr), sh -> sh };
+  bind_targets_arrow_shape(env1, targets, final_sh, stmt_span)
+}
+
+/// Checks direct/overloaded call arguments against [sig]'s parameter arrow shapes and propagates return
+/// shape.
+check_direct_call_arrow_shapes(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  sig: FnSig,
+  assigned: [int],
+  args: [ResolvedCallArg],
+) -> TypeEnv {
+  ast_args = call_ast_args(inputs.ast, call_id);
+  offset = match arena_expr(inputs.ast, call_id) { #methodCall(_) -> 1, _ -> 0 };
+  env1 = loop slot {
+    initial .cur_env = env;
+    while slot < assigned.len;
+    arg_idx = assigned[slot] else #outOfBounds -> -1;
+    cur_env' = if arg_idx < 0 { cur_env } else {
+      match cur_env.arrow_shapes.fn_param_shapes.get((sig.def_id.raw, slot)) {
+        #notFound -> cur_env,
+        exp -> {
+          asp = match args[arg_idx] { #outOfBounds -> span_synthetic(), a -> a.span };
+          psp = match sig.params[slot] { #outOfBounds -> #none, p -> p.span };
+          check_call_arg_arrow_compat(cur_env, inputs, call_id, ast_args, arg_idx, offset, exp, asp, psp)
+        },
+      }
+    };
+  }.cur_env;
+  match env1.arrow_shapes.fn_ret_shapes.get(sig.def_id.raw) {
+    #notFound -> env1,
+    rsh -> {
+      t = env1.arrow_shapes;
+      env1 with { arrow_shapes = t with { expr_shapes = t.expr_shapes.set(call_id, rsh) } }
+    },
+  }
+}
+
+/// Returns AST call arguments for a `#call` or `#methodCall` expression.
+call_ast_args(ast: AstArena, call_id: ExprId) -> [CallArg] = match arena_expr(ast, call_id) {
+  #call(c) -> c.args,
+  #methodCall(mc) -> mc.args,
+  _ -> [],
+};
+
+/// Resolves explicit or punned call argument [ast_idx]'s `ArrowNameShape`.
+resolve_call_arg_shape(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  ast_args: [CallArg],
+  ast_idx: int,
+) -> ArrowNameShape = match ast_args[ast_idx] {
+  #outOfBounds -> #none,
+  arg -> match arg.value {
+    #none -> match arg.label {
+      #none -> #none,
+      lbl -> match resolve_pun_arg_def(env, inputs, call_id, ast_idx, lbl) {
+        #none -> #none,
+        d -> resolve_def_shape(env, d),
+      },
+    },
+    eid -> resolve_expr_shape(env, inputs, eid),
+  },
+};
+
+/// Checks explicit or punned call argument [arg_idx] against expected arrow shape [expected].
+check_call_arg_arrow_compat(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  ast_args: [CallArg],
+  arg_idx: int,
+  offset: int,
+  expected: ArrowNameShape,
+  span: Span,
+  annot_span: Span | #none,
+) -> TypeEnv = if arrow_shape_is_none(expected) || arg_idx < offset { env } else {
+  actual = resolve_call_arg_shape(env, inputs, call_id, ast_args, arg_idx - offset);
+  check_actual_arrow_compat(env, inputs, actual, expected, span, annot_span)
+};
+
+/// Resolves a punned call argument definition from the resolver pun table or active lexical scope.
+local resolve_pun_arg_def(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  ast_idx: int,
+  lbl: SymId,
+) -> DefId | #none = match inputs.resolved.call_arg_puns.get((call_id, ast_idx)) {
+  #resSingle(d) -> d,
+  _ -> type_env_lookup_scope_sym(env, lbl),
+};

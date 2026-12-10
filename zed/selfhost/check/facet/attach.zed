@@ -1,0 +1,415 @@
+//! Facet attachment validation, curried function-result forwarding (§2.3.2), duplicate/derived conflict
+//! protection (§2.3.3), `@export` repeatable set validation, and `without` removal checks (§2.3.5).
+//!
+//! Mirrors: crates/zed-check/src/facet/attach.rs
+
+import check.s5a_core.arr.{s5a_int_to_str, s5a_str_cmp};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_atom};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.facet.arg.{FacetArg, facet_arg_display};
+
+import types.facet.defs.{TypeChangeKind};
+
+import types.facet.error.{FacetError, facet_error_display};
+
+import types.facet.facet_set.{
+  AttachOutcome,
+  FacetAttachment,
+  FacetSet,
+  RepeatablePairValidator,
+  facet_set_attach,
+  facet_set_remove_without,
+};
+
+import types.facet.registry.{FacetRegistry, facet_registry_get_by_id};
+
+import types.facet.target.{
+  FacetTarget,
+  facet_target_contains,
+  facet_target_display_list,
+  facet_target_eq,
+  facet_target_function,
+  facet_target_intersects,
+  facet_target_is_empty,
+  facet_target_type,
+  facet_target_union,
+  facet_target_value,
+};
+
+import types.facet.types.{FacetId, facet_id_display};
+
+/// Permanent diagnostic code for attaching a fact to an unsupported target category (`design/04-04 §2.3.2`).
+E_FACET_INVALID_TARGET: Utf8String = "E_FACET_INVALID_TARGET";
+
+/// Permanent diagnostic code for contradictory duplicate, derived, or repeatable facts (`§2.3.3`).
+E_FACET_DUPLICATE_CONFLICT: Utf8String = "E_FACET_DUPLICATE_CONFLICT";
+
+/// Permanent diagnostic code for invalid `without` removal (`design/04-04 §2.3.5`).
+E_FACET_INVALID_WITHOUT: Utf8String = "E_FACET_INVALID_WITHOUT";
+
+/// Resolved attachment destination produced by [validate_and_resolve_attachment].
+///
+/// ## Variants
+/// - [#direct]: Fact attaches directly to `target`.
+/// - [#forwardedToResult]: Fact on a function forwards through `curried_depth` arrows to `result_type`.
+type AttachmentResolution = #direct(FacetTarget) | #forwardedToResult(int, TypeId);
+
+/// Target site metadata passed to [attach_checked_with_validator].
+///
+/// ## Fields
+/// - [written_target]: Target category where the fact was syntactically written.
+/// - [target_ty]: Optional resolved `TypeId` at the target site.
+/// - [span]: Source span for diagnostics.
+struct AttachmentSite { written_target: FacetTarget, target_ty: TypeId | #none, span: Span }
+
+/// Result record returned by [attach_checked] and [attach_checked_with_validator].
+///
+/// ## Fields
+/// - [set]: Updated `FacetSet`.
+/// - [resolution]: Resolved [AttachmentResolution].
+/// - [outcome]: Underlying `AttachOutcome`.
+struct AttachCheckedOut { set: FacetSet, resolution: AttachmentResolution, outcome: AttachOutcome }
+
+/// Validates target-category compatibility and resolves function-result forwarding across curried arrows
+/// (`design/04-04 §2.3.2`).
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [arena]: Owning `TypeArena`.
+/// - [facet_id]: Target `FacetId`.
+/// - [written_target]: Syntactic target bitmask.
+/// - [target_ty]: Optional resolved type of the target entity.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok(AttachmentResolution)` or `#err(DiagDoc)`.
+validate_and_resolve_attachment(
+  reg: FacetRegistry,
+  arena: TypeArena,
+  facet_id: FacetId,
+  written_target: FacetTarget,
+  target_ty: TypeId | #none,
+  span: Span,
+) -> #ok(AttachmentResolution) | #err(DiagDoc) = match facet_registry_get_by_id(reg, facet_id) {
+  #none -> #err(
+    diag_error(E_FACET_INVALID_TARGET, span, "unknown facet `" ++ facet_id_display(facet_id) ++ "`"),
+  ),
+  def -> if !facet_target_is_empty(written_target) && facet_target_contains(def.targets, written_target) {
+    #ok(#direct(written_target))
+  } else {
+    val_or_ty = facet_target_union(facet_target_type(), facet_target_value());
+    can_fwd = facet_target_eq(written_target, facet_target_function())
+      && facet_target_intersects(def.targets, val_or_ty);
+    fwd = if can_fwd {
+      match target_ty {
+        #none -> #none,
+        ty0 -> {
+          walk = loop {
+            initial .cur = ty0;
+            initial .depth = 0;
+            initial done = false;
+            while !done;
+            match arena_get(arena, cur) {
+              #fnTy(_, ret) -> {
+                cur' = ret;
+                depth' = depth + 1;
+              },
+              _ -> {
+                done' = true;
+              },
+            };
+          };
+          if walk.depth > 0 then #forwardedToResult(walk.depth, walk.cur) else #none
+        },
+      }
+    } else { #none };
+    match fwd {
+      #none -> #err(
+        diag_with_note(
+          diag_error(
+            E_FACET_INVALID_TARGET,
+            span,
+            "facet `"
+              ++ def.name
+              ++ "` cannot attach to `"
+              ++ facet_target_display_list(written_target)
+              ++ "` target (allowed: `"
+              ++ facet_target_display_list(def.targets)
+              ++ "`)",
+          ),
+          "allowed targets for `"
+            ++ def.name
+            ++ "`: "
+            ++ facet_target_display_list(def.targets)
+            ++ "; written target: "
+            ++ facet_target_display_list(written_target),
+        ),
+      ),
+      res -> #ok(res),
+    }
+  },
+};
+
+/// Applies an evaluation-attached facet's `typeChange` transform (`design/04-04 §2.3.1`).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Active `StringInterner`.
+/// - [result_ty]: Base result `TypeId`.
+/// - [type_change]: `TypeChangeKind` rule.
+///
+/// ## Returns
+/// Triple `(updated_arena, updated_interner, transformed_ty)`.
+apply_type_change(
+  arena: TypeArena,
+  interner: StringInterner,
+  result_ty: TypeId,
+  type_change: TypeChangeKind,
+) -> (TypeArena, StringInterner, TypeId) = match type_change {
+  #identity -> (arena, interner, result_ty),
+  #unionAtom(atom_name) -> {
+    (it1, sym) = interner_intern(interner, atom_name);
+    a = arena_atom(arena, sym.raw);
+    u = ty_union(a.arena, [result_ty, a.id]);
+    (u.arena, it1, u.id)
+  },
+};
+
+/// Validates target compatibility and attaches [att] into [set] with rich conflict diagnostics.
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [arena]: Owning `TypeArena`.
+/// - [set]: Current `FacetSet`.
+/// - [att]: Incoming `FacetAttachment`.
+/// - [written_target]: Syntactic target category.
+/// - [target_ty]: Optional resolved target type.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok(AttachCheckedOut)` or `#err(DiagDoc)`.
+attach_checked(
+  reg: FacetRegistry,
+  arena: TypeArena,
+  set: FacetSet,
+  att: FacetAttachment,
+  written_target: FacetTarget,
+  target_ty: TypeId | #none,
+  span: Span,
+) -> #ok(AttachCheckedOut) | #err(DiagDoc) = attach_checked_with_validator(
+  reg,
+  arena,
+  set,
+  att,
+  AttachmentSite(written_target:, target_ty:, span:),
+  #none,
+);
+
+/// Like [attach_checked], with an optional repeatable-pair validator for repeatable facts such as `@export`.
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [arena]: Owning `TypeArena`.
+/// - [set]: Current `FacetSet`.
+/// - [att]: Incoming `FacetAttachment`.
+/// - [site]: [AttachmentSite] metadata.
+/// - [validator]: Optional `RepeatablePairValidator`.
+///
+/// ## Returns
+/// `#ok(AttachCheckedOut)` or `#err(DiagDoc)`.
+attach_checked_with_validator(
+  reg: FacetRegistry,
+  arena: TypeArena,
+  set: FacetSet,
+  att: FacetAttachment,
+  site: AttachmentSite,
+  validator: RepeatablePairValidator,
+) -> #ok(AttachCheckedOut) | #err(DiagDoc) = match validate_and_resolve_attachment(
+  reg,
+  arena,
+  att.facet_id,
+  site.written_target,
+  site.target_ty,
+  site.span,
+) {
+  #err(d) -> #err(d),
+  #ok(resolution) -> match facet_set_attach(set, reg, att, validator) {
+    #ok(out) -> #ok(AttachCheckedOut(set: out.set, resolution:, outcome: out.outcome)),
+    #err(err) -> #err(attach_err_to_diag(err, site.span)),
+  },
+};
+
+/// Formats a `FacetError` attachment conflict into a structured `DiagDoc`.
+local attach_err_to_diag(err: FacetError, span: Span) -> DiagDoc = match err {
+  #contradictoryAttachment(c) -> {
+    ex_s = facet_arg_display(c.existing);
+    in_s = facet_arg_display(c.incoming);
+    d0 = diag_error(
+      E_FACET_DUPLICATE_CONFLICT,
+      span,
+      "conflicting `"
+        ++ c.facet_name
+        ++ "` fact: cannot attach `"
+        ++ in_s
+        ++ "` where `"
+        ++ ex_s
+        ++ "` is already carried",
+    );
+    if c.existing_derived {
+      d1 = diag_with_note(
+        d0,
+        "existing `"
+          ++ c.facet_name
+          ++ "("
+          ++ ex_s
+          ++ ")` was derived from operands; `with` checks equality rather than overwriting",
+      );
+      if c.facet_name == "units" {
+        diag_with_note(d1, "consider converting explicitly via `.to(" ++ in_s ++ ")`")
+      } else { d1 }
+    } else {
+      match c.first_site {
+        #none -> d0,
+        first -> diag_with_note(
+          d0,
+          "first `" ++ c.facet_name ++ "(" ++ ex_s ++ ")` fact attached at site #" ++ s5a_int_to_str(first),
+        ),
+      }
+    }
+  },
+  other -> diag_error(E_FACET_DUPLICATE_CONFLICT, span, facet_error_display(other)),
+};
+
+/// Validates and applies `without facet_id(exact_arg)` on [set] (`design/04-04 §2.3.5`).
+///
+/// ## Params
+/// - [reg]: Facet registry.
+/// - [set]: Current `FacetSet`.
+/// - [facet_id]: Facet to remove.
+/// - [exact_arg]: Exact carried argument.
+/// - [on_type]: `true` when written on a type.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok(FacetSet)` or `#err(DiagDoc)`.
+apply_without_checked(
+  reg: FacetRegistry,
+  set: FacetSet,
+  facet_id: FacetId,
+  exact_arg: FacetArg,
+  on_type: bool,
+  span: Span,
+) -> #ok(FacetSet) | #err(DiagDoc) = match facet_set_remove_without(set, reg, facet_id, exact_arg, on_type) {
+  #ok(next) -> #ok(next),
+  #err(e) -> #err(diag_error(E_FACET_INVALID_WITHOUT, span, facet_error_display(e))),
+};
+
+/// One `@export(...)` entry on a declaration (`design/04-04 §2.3.3`).
+///
+/// ## Fields
+/// - [symbol]: Exported foreign/C symbol name.
+/// - [abi]: ABI/resolution qualifier (e.g. `"c"`).
+struct ExportEntry { symbol: Utf8String, abi: Utf8String }
+
+/// Validates an unordered repeatable `@export` set in `$O(m \log m)$` time: identical duplicates collapse
+/// idempotently, while conflicting entries claiming the same exported symbol fail closed.
+///
+/// ## Params
+/// - [entries]: Export entries declared on one item.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok([ExportEntry])` sorted canonically, or `#err(DiagDoc)`.
+validate_export_repeatable_set(entries: [ExportEntry], span: Span) -> #ok([ExportEntry]) | #err(DiagDoc) {
+  def_e = ExportEntry(symbol: "", abi: "");
+  st = loop i {
+    initial seen_exact: Set((Utf8String, Utf8String)) = Set();
+    initial seen_syms: Set(Utf8String) = Set();
+    initial .out: [ExportEntry] = [];
+    initial .err: DiagDoc | #none = #none;
+    while i < entries.len && err is #none;
+    e = entries[i] else #outOfBounds -> def_e;
+    key = (e.symbol, e.abi);
+    if !seen_exact.contains(key) {
+      if seen_syms.contains(e.symbol) {
+        err' = diag_with_note(
+          diag_error(
+            E_FACET_DUPLICATE_CONFLICT,
+            span,
+            "contradictory `@export` facts: symbol `"
+              ++ e.symbol
+              ++ "` is exported more than once with conflicting resolutions",
+          ),
+          "each distinct `@export` on a declaration must export a unique target symbol",
+        );
+      } else {
+        seen_exact' = seen_exact.insert(key);
+        seen_syms' = seen_syms.insert(e.symbol);
+        out' = out.push(e);
+      };
+    };
+  };
+  match st.err { #none -> #ok(sort_export_entries(st.out)), d -> #err(d) }
+}
+
+/// Sorts [entries] canonically by `(symbol, abi)` via iterative merge sort (`O(m log m)`).
+local sort_export_entries(entries: [ExportEntry]) -> [ExportEntry] = if entries.len <= 1 { entries } else {
+  n = entries.len;
+  loop {
+    initial .arr = entries;
+    initial width = 1;
+    while width < n;
+    arr' = merge_export_pass(arr, width);
+    width' = width * 2;
+  }.arr
+};
+
+/// One merge pass over [arr] with run size [width].
+local merge_export_pass(arr: [ExportEntry], width: int) -> [ExportEntry] {
+  n = arr.len;
+  def_e = ExportEntry(symbol: "", abi: "");
+  loop {
+    initial start = 0;
+    initial .out: [ExportEntry] = [];
+    while start < n;
+    mid = min(start + width, n);
+    end = min(start + width * 2, n);
+    out' = loop {
+      initial i = start;
+      initial j = mid;
+      initial .acc = out;
+      while i < mid || j < end;
+      if i >= mid {
+        acc' = acc.push(arr[j] else #outOfBounds -> def_e);
+        j' = j + 1;
+      } else if j >= end {
+        acc' = acc.push(arr[i] else #outOfBounds -> def_e);
+        i' = i + 1;
+      } else {
+        ea = arr[i] else #outOfBounds -> def_e;
+        eb = arr[j] else #outOfBounds -> def_e;
+        c1 = s5a_str_cmp(ea.symbol, eb.symbol);
+        le = c1 < 0 || c1 == 0 && s5a_str_cmp(ea.abi, eb.abi) <= 0;
+        if le {
+          acc' = acc.push(ea);
+          i' = i + 1;
+        } else {
+          acc' = acc.push(eb);
+          j' = j + 1;
+        };
+      };
+    }.acc;
+    start' = end;
+  }.out
+}

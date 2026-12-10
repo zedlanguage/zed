@@ -1,0 +1,486 @@
+//! Exhaustive finite-lattice monotonicity and soundness law_k verifier for `Facet(E, V)` and
+//! `Reduction(E, R, V)` (`design/04-04 §2.2`).
+//!
+//! Mirrors: crates/zed-check/src/facet/laws.rs
+
+import check.facet.laws_sound.{
+  check_meet_and_shares_sound,
+  check_project_sound,
+  check_top_sound,
+  check_transfer_sound,
+  spec_eval_project1,
+  spec_eval_project2,
+};
+
+import check.facet.stage.{ProofGrade};
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.facet_sound_aux.{
+  E_FACET_LAW_VIOLATION,
+  FacetLawKind,
+  FiniteFacetSpec,
+  LawCounterexample,
+};
+
+import types.facet.defs.{ReductionDef, reduction_def_apply};
+
+import types.facet.error.{FacetError, facet_error_display};
+
+import types.facet.lattice.{FiniteLattice, lattice_le, lattice_len, lattice_top};
+
+import types.facet.lattice_verify.{lattice_verify_laws};
+
+import types.facet.target.{
+  facet_op_binary_all,
+  facet_op_binary_as_str,
+  facet_op_unary_all,
+  facet_op_unary_as_str,
+};
+
+import types.facet.types.{facet_id_eq, facet_kind_as_str};
+
+/// Exhaustively verifies all `Lattice`, transfer/projection monotonicity, and (for `#evidence`)
+/// concretization soundness laws on [spec] (`design/04-04 §2.2`).
+///
+/// ## Params
+/// - [spec]: Finite facet specification.
+///
+/// ## Returns
+/// `#ok(ProofGrade)` or `#err(LawCounterexample)`.
+verify_facet_laws(spec: FiniteFacetSpec) -> #ok(ProofGrade) | #err(LawCounterexample) {
+  match lattice_verify_laws(spec.def.lattice) {
+    #err(e) -> #err(lattice_err_to_ce(e)),
+    #ok -> {
+      expect_holds = spec.def.kind == #evidence;
+      has_holds = spec.holds is not #none;
+      if has_holds != expect_holds {
+        #err(
+          LawCounterexample(
+            law_k: #topSound,
+            op: #none,
+            elements: [],
+            values: [],
+            detail: "`holds` presence disagrees with facet kind " ++ facet_kind_as_str(spec.def.kind),
+          ),
+        )
+      } else {
+        match check_transfer_mono(spec) {
+          #err(ce) -> #err(ce),
+          #ok -> match check_project_mono(spec) {
+            #err(ce) -> #err(ce),
+            #ok -> match spec.holds {
+              #none -> #ok(#checkedExhaustive),
+              holds -> verify_evidence_soundness(spec, holds),
+            },
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Runs all concretization soundness checks on an `#evidence` facet [spec].
+local verify_evidence_soundness(spec: FiniteFacetSpec, holds: (int, int) -> bool) -> #ok(ProofGrade)
+  | #err(LawCounterexample) = if spec.values.len == 0 {
+  #err(
+    LawCounterexample(
+      law_k: #topSound,
+      op: #none,
+      elements: [lattice_top(spec.def.lattice)],
+      values: [],
+      detail: "evidence facet soundness requires a non-empty witness value domain",
+    ),
+  )
+} else {
+  match check_top_sound(spec, holds) {
+    #err(ce) -> #err(ce),
+    #ok -> match check_transfer_sound(spec, holds) {
+      #err(ce) -> #err(ce),
+      #ok -> match check_project_sound(spec, holds) {
+        #err(ce) -> #err(ce),
+        #ok -> match check_meet_and_shares_sound(spec, holds) {
+          #err(ce) -> #err(ce),
+          #ok -> if spec.domain_complete then #ok(#checkedExhaustive) else #ok(#unproved),
+        },
+      },
+    },
+  }
+};
+
+/// Exhaustively verifies `reduceMono` and (when both facets are `#evidence`) `reduceSound` on [red].
+///
+/// ## Params
+/// - [red]: Validated `ReductionDef`.
+/// - [of_spec]: Target facet specification.
+/// - [from_spec]: Source facet specification.
+///
+/// ## Returns
+/// `#ok(ProofGrade)` or `#err(LawCounterexample)`.
+verify_reduction_laws(red: ReductionDef, of_spec: FiniteFacetSpec, from_spec: FiniteFacetSpec) -> #ok(
+  ProofGrade,
+)
+  | #err(LawCounterexample) {
+  e_n = lattice_len(of_spec.def.lattice);
+  r_n = lattice_len(from_spec.def.lattice);
+  if !facet_id_eq(red.of, of_spec.def.id)
+    || !facet_id_eq(red.from, from_spec.def.id)
+    || red.of_len != e_n
+    || red.from_len != r_n {
+    #err(
+      LawCounterexample(
+        law_k: #reduceMono,
+        op: #none,
+        elements: [red.of_len, red.from_len],
+        values: [],
+        detail: "reduction target/source facet ids or lattice sizes do not match",
+      ),
+    )
+  } else {
+    match check_reduce_mono(red, of_spec, from_spec, e_n, r_n) {
+      #err(ce) -> #err(ce),
+      #ok -> match of_spec.holds {
+        #none -> #ok(#checkedExhaustive),
+        h -> match from_spec.holds {
+          #none -> #ok(#checkedExhaustive),
+          g -> check_reduce_sound(red, of_spec, from_spec, h, g, e_n, r_n),
+        },
+      },
+    }
+  }
+}
+
+/// Checks `reduceSound` over all witness values of [of_spec] and [from_spec].
+local check_reduce_sound(
+  red: ReductionDef,
+  of_spec: FiniteFacetSpec,
+  from_spec: FiniteFacetSpec,
+  h: (int, int) -> bool,
+  g: (int, int) -> bool,
+  e_n: int,
+  r_n: int,
+) -> #ok(ProofGrade) | #err(LawCounterexample) {
+  all_vals = of_spec.values.concat(from_spec.values);
+  if all_vals.len == 0 {
+    #err(
+      LawCounterexample(
+        law_k: #reduceSound,
+        op: #none,
+        elements: [],
+        values: [],
+        detail: "evidence reduction soundness requires a non-empty witness value domain",
+      ),
+    )
+  } else {
+    err = loop idx {
+      initial .bad: LawCounterexample | #none = #none;
+      while idx < e_n * r_n && bad is #none;
+      e = idx div r_n else #divByZero -> 0;
+      r = idx mod r_n else #divByZero -> 0;
+      step = match eval_reduce_checked(red, e, r, #reduceSound) {
+        #err(ce) -> ce,
+        #ok(out) -> loop vi {
+          initial .vbad: LawCounterexample | #none = #none;
+          while vi < all_vals.len && vbad is #none;
+          x = all_vals[vi] else #outOfBounds -> 0;
+          if h(e, x) && g(r, x) && !h(out, x) {
+            xs = s5a_int_to_str(x);
+            vbad' = LawCounterexample(
+              law_k: #reduceSound,
+              op: #none,
+              elements: [e, r, out],
+              values: [xs],
+              detail: "holds("
+                ++ s5a_int_to_str(e)
+                ++ ", "
+                ++ xs
+                ++ ") && from.holds("
+                ++ s5a_int_to_str(r)
+                ++ ", "
+                ++ xs
+                ++ ") but !holds("
+                ++ s5a_int_to_str(out)
+                ++ ", "
+                ++ xs
+                ++ ")",
+            );
+          };
+        }.vbad,
+      };
+      if step is not #none {
+        bad' = step;
+      };
+    }.bad;
+    match err {
+      #none -> if of_spec.domain_complete && from_spec.domain_complete { #ok(#checkedExhaustive) } else {
+        #ok(#unproved)
+      },
+      ce -> #err(ce),
+    }
+  }
+}
+
+/// Evaluates `reduction_def_apply(red, e, r)` with bounds checking.
+local eval_reduce_checked(red: ReductionDef, e: int, r: int, law_k: FacetLawKind) -> #ok(int)
+  | #err(LawCounterexample) = match reduction_def_apply(red, e, r) {
+  #none -> #err(
+    LawCounterexample(
+      law_k:,
+      op: #none,
+      elements: [e, r],
+      values: [],
+      detail: "reduction `" ++ red.name ++ "` table missing entry",
+    ),
+  ),
+  out -> if out >= red.of_len {
+    #err(
+      LawCounterexample(
+        law_k:,
+        op: #none,
+        elements: [e, r, out],
+        values: [],
+        detail: "reduction `" ++ red.name ++ "` output out of range",
+      ),
+    )
+  } else { #ok(out) },
+};
+
+/// Verifies `reduceMono` across all comparable `(e <= e2, r <= r2)` pairs.
+local check_reduce_mono(
+  red: ReductionDef,
+  of_spec: FiniteFacetSpec,
+  from_spec: FiniteFacetSpec,
+  e_n: int,
+  r_n: int,
+) -> #ok | #err(LawCounterexample) {
+  epairs = comparable_pairs(of_spec.def.lattice, e_n);
+  rpairs = comparable_pairs(from_spec.def.lattice, r_n);
+  err = loop idx {
+    initial .bad: LawCounterexample | #none = #none;
+    while idx < epairs.len * rpairs.len && bad is #none;
+    (e, e2) = epairs[idx div rpairs.len else #divByZero -> 0] else #outOfBounds -> (0, 0);
+    (r, r2) = rpairs[idx mod rpairs.len else #divByZero -> 0] else #outOfBounds -> (0, 0);
+    step = match eval_reduce_checked(red, e, r, #reduceMono) {
+      #err(ce) -> ce,
+      #ok(o1) -> match eval_reduce_checked(red, e2, r2, #reduceMono) {
+        #err(ce) -> ce,
+        #ok(o2) -> if lattice_le(of_spec.def.lattice, o1, o2) { #none } else {
+          LawCounterexample(
+            law_k: #reduceMono,
+            op: #none,
+            elements: [e, e2, r, r2],
+            values: [],
+            detail: "reduce("
+              ++ s5a_int_to_str(e)
+              ++ ", "
+              ++ s5a_int_to_str(r)
+              ++ ") not <= reduce("
+              ++ s5a_int_to_str(e2)
+              ++ ", "
+              ++ s5a_int_to_str(r2)
+              ++ ")",
+          )
+        },
+      },
+    };
+    if step is not #none {
+      bad' = step;
+    };
+  }.bad;
+  match err { #none -> #ok, ce -> #err(ce) }
+}
+
+/// Collects all ordered pairs `(a, b)` with `le(a, b)` in a lattice of size [n].
+local comparable_pairs(lat: FiniteLattice, n: int) -> [(int, int)] = loop idx {
+  initial .out: [(int, int)] = [];
+  while idx < n * n;
+  a = idx div n else #divByZero -> 0;
+  b = idx mod n else #divByZero -> 0;
+  if lattice_le(lat, a, b) {
+    out' = out.push((a, b));
+  };
+}.out;
+
+/// Verifies `transferMono1` and `transferMono2`.
+local check_transfer_mono(spec: FiniteFacetSpec) -> #ok | #err(LawCounterexample) {
+  lat = spec.def.lattice;
+  n = lattice_len(lat);
+  pairs = comparable_pairs(lat, n);
+  uops = facet_op_unary_all();
+  err1 = loop oi {
+    initial .bad: LawCounterexample | #none = #none;
+    while oi < uops.len && bad is #none;
+    op = uops[oi] else #outOfBounds -> #neg;
+    sub = loop pi {
+      initial .pbad: LawCounterexample | #none = #none;
+      while pi < pairs.len && pbad is #none;
+      (a, c) = pairs[pi] else #outOfBounds -> (0, 0);
+      ta = (spec.transfer_unary)(op, a);
+      tc = (spec.transfer_unary)(op, c);
+      if !lattice_le(lat, ta, tc) {
+        pbad' = LawCounterexample(
+          law_k: #transferMono1,
+          op: facet_op_unary_as_str(op),
+          elements: [a, c],
+          values: [],
+          detail: "transfer("
+            ++ s5a_int_to_str(a)
+            ++ ")="
+            ++ s5a_int_to_str(ta)
+            ++ " not <= transfer("
+            ++ s5a_int_to_str(c)
+            ++ ")="
+            ++ s5a_int_to_str(tc),
+        );
+      };
+    }.pbad;
+    if sub is not #none {
+      bad' = sub;
+    };
+  }.bad;
+  match err1 { #none -> check_transfer_mono2(spec, pairs), ce -> #err(ce) }
+}
+
+/// Verifies `transferMono2` across all binary operators.
+local check_transfer_mono2(spec: FiniteFacetSpec, pairs: [(int, int)]) -> #ok | #err(LawCounterexample) {
+  lat = spec.def.lattice;
+  bops = facet_op_binary_all();
+  m = pairs.len;
+  err = loop oi {
+    initial .bad: LawCounterexample | #none = #none;
+    while oi < bops.len && bad is #none;
+    op = bops[oi] else #outOfBounds -> #add;
+    sub = loop idx {
+      initial .sbad: LawCounterexample | #none = #none;
+      while idx < m * m && sbad is #none;
+      (a, c) = pairs[idx div m else #divByZero -> 0] else #outOfBounds -> (0, 0);
+      (b, d) = pairs[idx mod m else #divByZero -> 0] else #outOfBounds -> (0, 0);
+      t1 = (spec.transfer_binary)(op, a, b);
+      t2 = (spec.transfer_binary)(op, c, d);
+      if !lattice_le(lat, t1, t2) {
+        sbad' = LawCounterexample(
+          law_k: #transferMono2,
+          op: facet_op_binary_as_str(op),
+          elements: [a, b, c, d],
+          values: [],
+          detail: "transfer("
+            ++ s5a_int_to_str(a)
+            ++ ", "
+            ++ s5a_int_to_str(b)
+            ++ ") not <= transfer("
+            ++ s5a_int_to_str(c)
+            ++ ", "
+            ++ s5a_int_to_str(d)
+            ++ ")",
+        );
+      };
+    }.sbad;
+    if sub is not #none {
+      bad' = sub;
+    };
+  }.bad;
+  match err { #none -> #ok, ce -> #err(ce) }
+}
+
+/// Verifies `projectMono1` and `projectMono2` when custom projections are supplied.
+local check_project_mono(spec: FiniteFacetSpec) -> #ok | #err(LawCounterexample) {
+  lat = spec.def.lattice;
+  pairs = comparable_pairs(lat, lattice_len(lat));
+  err1 = if spec.project1 is #none { #none } else { check_proj1_mono(spec, pairs) };
+  match err1 {
+    #none -> if spec.project2 is #none { #ok } else { check_proj2_mono(spec, pairs) },
+    ce -> #err(ce),
+  }
+}
+
+/// Checks `projectMono1` over comparable pairs.
+local check_proj1_mono(spec: FiniteFacetSpec, pairs: [(int, int)]) -> LawCounterexample | #none {
+  lat = spec.def.lattice;
+  uops = facet_op_unary_all();
+  m = pairs.len;
+  loop oi {
+    initial .bad: LawCounterexample | #none = #none;
+    while oi < uops.len && bad is #none;
+    op = uops[oi] else #outOfBounds -> #neg;
+    sub = loop idx {
+      initial .sbad: LawCounterexample | #none = #none;
+      while idx < m * m * 2 && sbad is #none;
+      slot = idx mod 2;
+      q = idx div 2;
+      (a, c) = pairs[q div m else #divByZero -> 0] else #outOfBounds -> (0, 0);
+      (r, s) = pairs[q mod m else #divByZero -> 0] else #outOfBounds -> (0, 0);
+      p1 = spec_eval_project1(spec, op, a, r, slot);
+      p2 = spec_eval_project1(spec, op, c, s, slot);
+      if !lattice_le(lat, p1, p2) {
+        sbad' = LawCounterexample(
+          law_k: #projectMono1,
+          op: facet_op_unary_as_str(op),
+          elements: [a, r, c, s, slot],
+          values: [],
+          detail: "project1 monotonicity violated",
+        );
+      };
+    }.sbad;
+    if sub is not #none {
+      bad' = sub;
+    };
+  }.bad
+}
+
+/// Checks `projectMono2` over comparable pairs.
+local check_proj2_mono(spec: FiniteFacetSpec, pairs: [(int, int)]) -> #ok | #err(LawCounterexample) {
+  lat = spec.def.lattice;
+  bops = facet_op_binary_all();
+  m = pairs.len;
+  err = loop oi {
+    initial .bad: LawCounterexample | #none = #none;
+    while oi < bops.len && bad is #none;
+    op = bops[oi] else #outOfBounds -> #add;
+    sub = loop idx {
+      initial .sbad: LawCounterexample | #none = #none;
+      while idx < m * m * m * 3 && sbad is #none;
+      slot = idx mod 3;
+      q0 = idx div 3;
+      (r, s) = pairs[q0 mod m else #divByZero -> 0] else #outOfBounds -> (0, 0);
+      q1 = q0 div m else #divByZero -> 0;
+      (b, d) = pairs[q1 mod m else #divByZero -> 0] else #outOfBounds -> (0, 0);
+      (a, c) = pairs[q1 div m else #divByZero -> 0] else #outOfBounds -> (0, 0);
+      p1 = spec_eval_project2(spec, op, a, b, r, slot);
+      p2 = spec_eval_project2(spec, op, c, d, s, slot);
+      if !lattice_le(lat, p1, p2) {
+        sbad' = LawCounterexample(
+          law_k: #projectMono2,
+          op: facet_op_binary_as_str(op),
+          elements: [a, b, r, c, d, s, slot],
+          values: [],
+          detail: "project2 monotonicity violated",
+        );
+      };
+    }.sbad;
+    if sub is not #none {
+      bad' = sub;
+    };
+  }.bad;
+  match err { #none -> #ok, ce -> #err(ce) }
+}
+
+/// Converts a `FacetError` lattice violation into a [LawCounterexample].
+local lattice_err_to_ce(err: FacetError) -> LawCounterexample = match err {
+  #latticeLawViolation(v) -> LawCounterexample(
+    law_k: #lattice(v.law_kind),
+    op: #none,
+    elements: v.witness,
+    values: [],
+    detail: v.detail,
+  ),
+  other -> LawCounterexample(
+    law_k: #lattice(#reflexive),
+    op: #none,
+    elements: [],
+    values: [],
+    detail: facet_error_display(other),
+  ),
+};
+
+/// Re-exports `E_FACET_LAW_VIOLATION` and `law_counterexample_to_diag` for facade linkage.
+facet_laws_code() -> Utf8String = E_FACET_LAW_VIOLATION;

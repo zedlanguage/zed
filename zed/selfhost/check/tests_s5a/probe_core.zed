@@ -1,0 +1,318 @@
+//! Pure-Zed behavioral probes for Shard 5A subsystems: `ad`, `codec*`, `compat`, `call_bound`, `atom_bubble`,
+//! `atom_split_policy`, `group_parse`, and `group_as_into`.
+
+import check.ad.{ad_classify, ad_tangent_space};
+
+import check.atom_bubble.{merge_operand_atoms, split_arg_atoms};
+
+import check.atom_split_policy.{conservative_bubble_all_atoms, has_any_atom_carrier};
+
+import check.call_bound.{
+  CallBound,
+  FnBodyAnalysis,
+  MemoryVerdict,
+  SizeChangeEdge,
+  SizeChangeGraph,
+  static_frame_bytes,
+  synthesize_call_and_memory_bounds,
+};
+
+import check.codec.{
+  codec_class_meet,
+  codec_class_rank,
+  codec_class_satisfies,
+  codec_err_mask_bad_encoding,
+  codec_err_mask_contains,
+  codec_err_mask_syntax_error,
+  codec_err_mask_union,
+  codec_spec_new,
+  codec_spec_with_errors,
+  invertibility_meet,
+  invertibility_rank,
+};
+
+import check.codec.compose.{check_codec_class_requirement, compose_codec_chain};
+
+import check.codec.offset.{
+  OffsetSegment,
+  layer_offset_affine,
+  layer_offset_piecewise,
+  offset_stack_map_to_base,
+  offset_stack_new,
+  offset_stack_push,
+};
+
+import check.codec.surface.{codec_surface_constructor};
+
+import check.codec.via.{PortStreamType, ViaViewCheck, check_port_via_codec};
+
+import check.compat.{check_session_check_expr, check_session_new};
+
+import check.group_as_into.{check_as_into_source};
+
+import check.group_parse.{parse_as_into_clause};
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.env_ops.{type_env_new};
+
+import check.s5a_core.types.{FnSig, ParamSig};
+
+import check.s5a_core.types_aux.{PortSpec};
+
+import check.s5a_core.types_ops.{resolved_view_empty};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, file_id_new, span_synthetic};
+
+import syntax.compat.{ExprBinary, compat_arena_alloc_expr, compat_arena_new};
+
+import types.arena.{ty_arena_new};
+
+import types.arena_ctors.{arena_atom, arena_morphism, arena_tuple};
+
+import types.arena_node.{TypeArena};
+
+import types.arena_ops.{ty_union};
+
+import types.print.{format_type};
+
+/// Probes `ad` differentiability classification and tangent-space synthesis.
+probe_ad_tangent() -> Utf8String {
+  ar0 = ty_arena_new();
+  (ar1, c_f64) = ad_classify(ar0, ar0.f64_ty);
+  (ar2, c_int) = ad_classify(ar1, ar1.int_ty);
+  tp = arena_tuple(ar2, [ar2.f64_ty, ar2.int_ty]);
+  (ar3, c_tup) = ad_classify(tp.arena, tp.id);
+  t_str = match ad_tangent_space(ar3, tp.id) {
+    #ok(res) -> {
+      (ar4, tty) = res;
+      format_type(ar4, interner_new(), tty.raw)
+    },
+    #err(_) -> "err",
+  };
+  cls_s = (if c_f64 == #continuous then "continuous" else "other")
+    ++ "|"
+    ++ (if c_int == #discrete then "discrete" else "other")
+    ++ "|"
+    ++ (if c_tup == #continuous then "continuous" else "other");
+  cls_s ++ "|" ++ t_str
+}
+
+/// Probes `codec` lattice, `compose_codec_chain`, `offset_stack`, `surface`, and `via`.
+probe_codec_all() -> Utf8String {
+  sp = span_synthetic();
+  it0 = interner_new();
+  (it1, s_utf8) = interner_intern(it0, "utf8Text");
+  (it2, s_lines) = interner_intern(it1, "lines");
+  (it3, s_port) = interner_intern(it2, "inPort");
+  (env0, it4) = type_env_new(resolved_view_empty(), it3);
+  (env1, c1_opt) = codec_surface_constructor(env0, "utf8Text", s_utf8, sp);
+  (env2, c2_opt) = codec_surface_constructor(env1, "lines", s_lines, sp);
+  comp_ok = match c1_opt {
+    #none -> "none",
+    c1 -> match c2_opt {
+      #none -> "none",
+      c2 -> match compose_codec_chain([c1, c2], env2.arena, it4, sp) {
+        #err(_) -> "err",
+        #ok(res) -> {
+          (ar1, comp) = res;
+          req_ok = match check_codec_class_requirement(comp, #codec, sp, it4) {
+            #ok -> "ok",
+            #err(_) -> "no",
+          };
+          port = PortSpec(
+            name: s_port,
+            direction: #inStream,
+            commutes: #none,
+            commit: #immediate,
+            failure: #bubble,
+            overflow: #block,
+            nonblocking: false,
+            span: sp,
+          );
+          ps = PortStreamType(port:, wire_ty: ar1.bytes_ty);
+          via_chk = ViaViewCheck(
+            port_stream: ps,
+            codec: comp,
+            required_class: #none,
+            enclosing_pure_regions: [],
+            in_nonblocking_fn: false,
+            handled_decode_atoms: [],
+            must_handle_decode_errors: true,
+            via_span: sp,
+          );
+          via_s = match check_port_via_codec(via_chk, ar1, it4) {
+            #ok(_) -> "via_ok",
+            #err(err_res) -> {
+              (_, _, ds) = err_res;
+              "via_err:" ++ s5a_int_to_str(ds.len)
+            },
+          };
+          req_ok ++ "|" ++ via_s
+        },
+      },
+    },
+  };
+  probe_codec_offset_and_lattice(s_utf8, env2.arena, sp) ++ "|" ++ comp_ok
+}
+
+/// Probes `codec/offset` affine + piecewise stack mapping and `codec` lattice operations.
+local probe_codec_offset_and_lattice(s_utf8: SymId, ar: TypeArena, sp: Span) -> Utf8String {
+  st0 = offset_stack_push(offset_stack_new(), layer_offset_affine(10, 2));
+  seg = OffsetSegment(local_start: 0, base_start: 100, byte_stride: 1);
+  off_s = match layer_offset_piecewise([seg]) {
+    #err(_) -> "off_err",
+    #ok(pw) -> match offset_stack_map_to_base(offset_stack_push(st0, pw), 3) {
+      #err(_) -> "map_err",
+      #ok(pos) -> s5a_int_to_str(pos),
+    },
+  };
+  m = codec_err_mask_union(codec_err_mask_bad_encoding(), codec_err_mask_syntax_error());
+  ok_lat = codec_class_satisfies(#canonicalCodec, #codec)
+    && codec_err_mask_contains(m, codec_err_mask_bad_encoding());
+  lat_s = s5a_int_to_str(codec_class_rank(codec_class_meet(#canonicalCodec, #codec)))
+    ++ ":"
+    ++ s5a_int_to_str(invertibility_rank(invertibility_meet(#bijective, #injective)))
+    ++ ":"
+    ++ (if ok_lat then "1" else "0");
+  _spec = codec_spec_with_errors(
+    codec_spec_new(s_utf8, #codec, #preludeLibraryProof, ar.bytes_ty, ar.str_ty, ar, sp),
+    ar.never,
+    m,
+  );
+  lat_s ++ "|" ++ off_s
+}
+
+/// Probes `call_bound` recurrence synthesis for constant, linear, and logarithmic endings.
+probe_call_bounds() -> Utf8String {
+  sp = span_synthetic();
+  it0 = interner_new();
+  (it1, s_f) = interner_intern(it0, "f");
+  (_, s_n) = interner_intern(it1, "n");
+  ar = ty_arena_new();
+  sig = FnSig(
+    def_id: DefId(raw: 0),
+    name: s_f,
+    params: [ParamSig(name: s_n, ty: ar.int_ty, has_default: false, span: sp)],
+    ret_ty: ar.int_ty,
+    is_method: false,
+    is_prelude: false,
+    span: sp,
+    ret_span: #none,
+  );
+  ana = FnBodyAnalysis(
+    max_loop_depth: 0,
+    max_branch_rec_calls: 1,
+    measure_origins: [],
+    local_binding_count: 2,
+    has_heap_alloc: false,
+  );
+  edge = SizeChangeEdge(src_param: 0, dst_param: 0, rel: #strict, origin: #numericDiv(2));
+  g = SizeChangeGraph(edges: [edge], is_tail_call: true);
+  (cb_log, mv_log) = synthesize_call_and_memory_bounds(
+    #alwaysEnds(#numericDescent(0, s_n)),
+    sig,
+    ana,
+    [g],
+    false,
+    0,
+  );
+  (cb_lin, _mv_lin) = synthesize_call_and_memory_bounds(
+    #alwaysEnds(#structuralDescent(s_n)),
+    sig,
+    ana,
+    [],
+    false,
+    #none,
+  );
+  fb = static_frame_bytes(sig, ana);
+  fmt_cb(cb_log) ++ "|" ++ fmt_mv(mv_log) ++ "|" ++ fmt_cb(cb_lin) ++ "|" ++ s5a_int_to_str(fb)
+}
+
+/// Probes `atom_bubble` and `atom_split_policy` splitting and merging.
+probe_atom_bubble() -> Utf8String {
+  it0 = interner_new();
+  (it1, s_dz) = interner_intern(it0, "divByZero");
+  (it2, s_oob) = interner_intern(it1, "outOfBounds");
+  (it3, s_errs) = interner_intern(it2, "errs");
+  ar0 = ty_arena_new();
+  a1 = arena_atom(ar0, s_dz.raw);
+  a2 = arena_atom(a1.arena, s_oob.raw);
+  u1 = ty_union(a2.arena, [a2.arena.int_ty, a1.id]);
+  has = !has_any_atom_carrier(u1.arena, u1.id) && has_any_atom_carrier(u1.arena, u1.arena.any_atom);
+  sp_res = match split_arg_atoms(u1.arena, u1.id, u1.arena.int_ty) {
+    #none -> "none",
+    out -> format_type(out.arena, it3, out.kept.raw) ++ "/" ++ format_type(out.arena, it3, out.bubbled.raw),
+  };
+  cons_ok = conservative_bubble_all_atoms(u1.arena, u1.id) is not #none;
+  (ar_m, merged) = merge_operand_atoms(u1.arena, s_errs, [a1.id, a2.id]);
+  (if has && cons_ok then "1" else "0") ++ "|" ++ sp_res ++ "|" ++ format_type(ar_m, it3, merged.raw)
+}
+
+/// Probes `compat` legacy session and `group_parse` / `group_as_into` remapping.
+probe_compat_and_group() -> Utf8String {
+  sp = span_synthetic();
+  it0 = interner_new();
+  ca0 = compat_arena_new();
+  (ca1, e1) = compat_arena_alloc_expr(ca0, #int(20), sp);
+  (ca2, e2) = compat_arena_alloc_expr(ca1, #int(22), sp);
+  (ca3, e3) = compat_arena_alloc_expr(ca2, #binary(ExprBinary(op: #add, lhs: e1, rhs: e2)), sp);
+  c_str = match check_session_check_expr(check_session_new(), ca3, it0, e3) {
+    #err(_) -> "err",
+    #ok(o) -> format_type(o.session.types, o.interner, o.checked.ty.raw),
+  };
+  f0 = file_id_new(0);
+  clause_src = "m as k -> v into v -> k";
+  p_str = match parse_as_into_clause(f0, clause_src, it0) {
+    #err(_) -> "parse_err",
+    #ok(r) -> {
+      (it1, cl) = r;
+      (env0, it2) = type_env_new(resolved_view_empty(), it1);
+      m_ty = arena_morphism(env0.arena, env0.arena.int_ty, env0.arena.str_ty, true);
+      g_s = match check_as_into_source(f0, clause_src, m_ty.id, env0 with { arena = m_ty.arena }, it2) {
+        #err(_) -> "as_err",
+        #ok(gr) -> {
+          (e_g, it3, out) = gr;
+          format_type(e_g.arena, it3, out.result_ty.raw)
+        },
+      };
+      s5a_int_to_str(cl.key_binders.len) ++ ":" ++ g_s
+    },
+  };
+  c_str ++ "|" ++ p_str
+}
+
+/// Formats `CallBound` deterministically.
+local fmt_cb(cb: CallBound) -> Utf8String = match cb {
+  #constant -> "O(1)",
+  #log -> "O(log n)",
+  #linear -> "O(n)",
+  #linearLog -> "O(n log n)",
+  #poly(k) -> "O(n^" ++ s5a_int_to_str(k) ++ ")",
+  #lexBound -> "lex",
+  #unbounded -> "unbounded",
+};
+
+/// Formats `MemoryVerdict` deterministically.
+local fmt_mv(mv: MemoryVerdict) -> Utf8String = match mv {
+  #staticBytes(b) -> "static:" ++ s5a_int_to_str(b),
+  #linearIn(_) -> "linear",
+  #bounded -> "bounded",
+  #unbounded -> "unbounded",
+};
+
+/// Standalone summary entry for `probe_core`.
+main() -> int {
+  _ = (
+    probe_ad_tangent(),
+    probe_codec_all(),
+    probe_call_bounds(),
+    probe_atom_bubble(),
+    probe_compat_and_group(),
+  );
+  1
+}

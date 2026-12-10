@@ -1,0 +1,178 @@
+//! Iterative lambda, direct call, UFCS method call, and payload atom constructor helpers for `check.infer`.
+//!
+//! Mirrors: crates/zed-check/src/infer_call.rs
+
+import check.arrow_names.expr_shapes.{enter_lambda_shapes, finish_lambda_shape};
+
+import check.calls.{resolve_call_with_source};
+
+import check.coll_ops.{is_builtin_coll_ctor_name};
+
+import check.env.{type_env_bind_scope_sym, type_env_binder_def};
+
+import check.env.tx_ops.{
+  type_env_begin_tx,
+  type_env_rollback_branch_narrowings,
+  type_env_set_def_type,
+  type_env_set_expr_type,
+};
+
+import check.s5a_core.bridge_lower.{lower_ast_type};
+
+import check.s5a_core.env_ops.{peel_mu_head};
+
+import check.s5a_core.types.{
+  CallSite,
+  CallableFrame,
+  CheckInputs,
+  CheckMode,
+  FnContext,
+  ResolvedCallArg,
+  TxMark,
+  TypeEnv,
+};
+
+import check.s5a_core.types_ops.{callable_frame_new};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_func};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+/// Returns the interned constructor symbol when [callee] names a built-in collection constructor.
+resolve_builtin_coll_ctor(inputs: CheckInputs, callee: ExprId) -> SymId | #none = match arena_expr(
+  inputs.ast,
+  callee,
+) {
+  #name(sym) -> match interner_resolve(inputs.interner, sym) {
+    #none -> #none,
+    nm -> if is_builtin_coll_ctor_name(nm) then sym else #none,
+  },
+  _ -> #none,
+};
+
+/// Result of entering a lambda expression scope.
+///
+/// ## Fields
+/// - [env]: Updated `TypeEnv` with lambda parameters bound inside a transaction.
+/// - [param_tys]: Lowered/inferred parameter `TypeId`s.
+/// - [body_mode]: Bidirectional `CheckMode` for the lambda body.
+/// - [frame]: New `CallableFrame` pushed onto the callable stack.
+/// - [mark]: Transaction `TxMark` rolled back on lambda exit.
+struct EnterLambdaOut {
+  env: TypeEnv,
+  param_tys: [TypeId],
+  body_mode: CheckMode,
+  frame: CallableFrame,
+  mark: TxMark,
+}
+
+/// Binds lambda parameters from annotations or expected arrow [mode] and prepares the lambda body frame.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [id]: Lambda expression handle.
+/// - [params]: Lambda AST parameters.
+/// - [body]: Lambda body expression handle.
+/// - [mode]: Bidirectional `CheckMode`.
+/// - [this_ty]: Enclosing `this` type if inside a method.
+///
+/// ## Returns
+/// [EnterLambdaOut].
+enter_lambda_env(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  params: [Param],
+  body: ExprId,
+  mode: CheckMode,
+  this_ty: TypeId | #none,
+) -> EnterLambdaOut {
+  (env1, mark) = type_env_begin_tx(env0);
+  empty_tys: [TypeId] = [];
+  (exp_ps, exp_ret) = match mode {
+    #check(exp) -> match arena_get(env1.arena, peel_mu_head(env1.arena, exp)) {
+      #fnTy(ps, ret) -> (ps, ret),
+      _ -> (empty_tys, #none),
+    },
+    #synth -> (empty_tys, #none),
+  };
+  st = loop i {
+    initial .env = env1;
+    initial .ptys: [TypeId] = [];
+    while i < params.len;
+    (e1, pt) = match params[i] {
+      #outOfBounds -> (env, env.arena.any),
+      p -> {
+        (e_lo, pty) = match p.ty {
+          #none -> (
+            env,
+            if i < exp_ps.len { exp_ps[i] else #outOfBounds -> env.arena.any } else { env.arena.any },
+          ),
+          tid -> lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
+        };
+        e_b = match type_env_binder_def(e_lo, p.name, p.span) {
+          #none -> e_lo,
+          def_id -> type_env_bind_scope_sym(type_env_set_def_type(e_lo, def_id, pty), p.name, def_id),
+        };
+        (e_b, pty)
+      },
+    };
+    env' = e1;
+    ptys' = ptys.push(pt);
+  };
+  env2 = enter_lambda_shapes(st.env, id, params, body);
+  body_mode: CheckMode = match exp_ret { #none -> #synth, r -> #check(r) };
+  frame = callable_frame_new(FnContext(ret_ty: exp_ret, ret_span: #none, this_ty:), #none);
+  EnterLambdaOut(env: env2, param_tys: st.ptys, body_mode:, frame:, mark:)
+}
+
+/// Finishes a lambda expression: unions explicit returns with [body_ty], records lambda arrow shape, rolls
+/// back parameter bindings, and interns the function `TypeId`.
+finish_lambda_env(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  param_tys: [TypeId],
+  body_ty: TypeId,
+  frame: CallableFrame,
+  mark: TxMark,
+) -> (TypeEnv, TypeId) {
+  (ar1, actual_ret) = if frame.return_tys.len > 0 {
+    u = ty_union(env0.arena, frame.return_tys.push(body_ty));
+    (u.arena, u.id)
+  } else { (env0.arena, body_ty) };
+  env1 = finish_lambda_shape(env0 with { arena = ar1 }, inputs, id);
+  env2 = type_env_rollback_branch_narrowings(env1, mark);
+  fr = arena_func(env2.arena, param_tys, actual_ret);
+  env3 = type_env_set_expr_type(env2 with { arena = fr.arena }, id, fr.id);
+  (env3, fr.id)
+}
+
+/// Finishes a direct, UFCS, or indirect call using `resolve_call_with_source` and records `expr_types[id]`.
+finish_call_step(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  callee: ExprId | #none,
+  callee_ty: TypeId | #none,
+  callee_name: SymId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  site = CallSite(call_id: id, callee_expr: callee, callee_ty:, callee_name:, span:);
+  (env1, res) = resolve_call_with_source(env0, inputs, site, args);
+  (type_env_set_expr_type(env1, id, res), res)
+}

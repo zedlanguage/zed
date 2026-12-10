@@ -1,0 +1,384 @@
+//! User-declared facets (`design/04-04 §2.2`) and unknown-facet rejection (`§2.3`).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/user_facets.rs
+
+import check.facet.{E_FACET_ARG_INVALID, E_FACET_DECL_INVALID, E_FACET_UNKNOWN};
+
+import check.facet_wire.user_spec.{DeclForm, UserFacet, build_user_facet};
+
+import check.s5a_core.user_facets_use.{ufacets_check_expr_uses, ufacets_check_type_uses};
+
+import check.s5a_core.bridge_lower.{lower_ast_type};
+
+import check.s5a_core.types.{CheckInputs, TypeEnv};
+
+import check.s5a_core.types_aux.{AstTypeId};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_ty};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.facet.{language_defined_facts, prelude_facet_defs};
+
+import types.facet.types.{FacetKind};
+
+/// Facets specified outside the prelude registry and language-defined facts.
+local SPECIFIED_FACETS: [Utf8String] = [
+  "align",
+  "alt",
+  "at",
+  "bitorder",
+  "bound",
+  "brand",
+  "cancel",
+  "cap",
+  "capability",
+  "check",
+  "clock",
+  "coalesce",
+  "commit",
+  "commitMode",
+  "commutes",
+  "consumes",
+  "countedIn",
+  "dropsHeld",
+  "failure",
+  "finite",
+  "grants",
+  "handedBack",
+  "handles",
+  "held",
+  "idempotencyKey",
+  "inStream",
+  "join",
+  "keeps",
+  "length",
+  "notPassed",
+  "onAbort",
+  "orderIndependent",
+  "outStream",
+  "overflow",
+  "portKind",
+  "priority",
+  "pull",
+  "push",
+  "reducer",
+  "release",
+  "restrict",
+  "secret",
+  "store",
+  "tagged",
+  "terminated",
+  "transfer",
+];
+
+/// Returns `true` iff [ty] is the prelude type `Facet(E, V)`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [ty]: Surface `AstTypeId`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` when [ty] is `Facet(...)`.
+is_facet_type(ast: AstArena, ty: AstTypeId, interner: StringInterner) -> bool = match arena_ty(ast, ty) {
+  #apply(ap) -> ap.path.len == 1
+    && (interner_resolve(interner, ap.path[0] else #outOfBounds -> SymId(raw: -1)) else #none -> "")
+      == "Facet",
+  _ -> false,
+};
+
+/// Records the declared element type `E` of a top-level `name: Facet(E, V) = Facet(...)` binding on [env].
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [decl_id]: Top-level declaration handle.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+register_user_facet_decl_type(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  decl_id: DeclId,
+) -> TypeEnv = match arena_decl(inputs.ast, decl_id) {
+  #bind(b) -> match b.ty {
+    #none -> env,
+    tid -> if b.targets.len == 1 && is_facet_type(inputs.ast, tid, inputs.interner) {
+      match b.targets[0] {
+        #name(nm) -> match arena_ty(inputs.ast, tid) {
+          #apply(ap) -> match ap.args[0] {
+            #outOfBounds -> env,
+            elem_arg -> {
+              (env1, elem_ty) = lower_ast_type(
+                env,
+                inputs.ast,
+                inputs.resolved,
+                inputs.interner,
+                elem_arg.ty,
+              );
+              env1 with { user_facet_elem_types = env1.user_facet_elem_types.set(nm.raw, elem_ty) }
+            },
+          },
+          _ -> env,
+        },
+        _ -> env,
+      }
+    } else { env },
+  },
+  _ -> env,
+};
+
+/// Checks user facet declarations and every `with`/`without`/`::` facet reference in the unit.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Pair `(accepted_facets_map, diagnostics)`.
+check_user_facets(ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> (
+  Map(int, UserFacet),
+  [DiagDoc],
+) {
+  (names, facets, d0) = scan_user_facet_decls(ast, top_decls, interner);
+  known = build_known_facet_names();
+  d1 = check_type_facet_uses(ast, interner, known, names, facets, d0);
+  d2 = check_expr_facet_uses(ast, interner, known, names, facets, d1);
+  (facets, d2)
+}
+
+/// Builds the set of all built-in known facet names (specified + language-defined + 24 prelude).
+local build_known_facet_names() -> Set(Utf8String) {
+  s0 = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < SPECIFIED_FACETS.len;
+    s' = s.insert(SPECIFIED_FACETS[i] else #outOfBounds -> "");
+  }.s;
+  lfs = language_defined_facts();
+  s1 = loop i {
+    initial .s = s0;
+    while i < lfs.len;
+    s' = match lfs[i] { #outOfBounds -> s, lf -> s.insert(lf.name) };
+  }.s;
+  pds = prelude_facet_defs();
+  loop i {
+    initial .s = s1;
+    while i < pds.len;
+    s' = match pds[i] { #outOfBounds -> s, pd -> s.insert(pd.name) };
+  }.s
+}
+
+/// Scans top-level bindings `name: Facet(E, V) = Facet(...)` and builds/law-checks each user facet.
+local scan_user_facet_decls(ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> (
+  Set(int),
+  Map(int, UserFacet),
+  [DiagDoc],
+) {
+  st = loop i {
+    initial .names: Set(int) = Set();
+    initial .facets: Map(int, UserFacet) = Map();
+    initial .diags: [DiagDoc] = [];
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    sp = arena_decl_span(ast, did) else #none -> span_synthetic();
+    (nn, nf, nd) = match arena_decl(ast, did) {
+      #bind(b) -> match b.ty {
+        #none -> (names, facets, diags),
+        tid -> if b.targets.len == 1 && is_facet_type(ast, tid, interner) {
+          match b.targets[0] {
+            #name(sym) -> {
+              n1 = names.insert(sym.raw);
+              match parse_decl_form(ast, interner, sym, tid, b.value, sp) {
+                #err(d) -> (n1, facets, diags.push(d)),
+                #ok(form) -> match build_user_facet(ast, interner, form) {
+                  #err(ds) -> (n1, facets, diags.concat(ds)),
+                  #ok(uf) -> (n1, facets.set(sym.raw, uf), diags),
+                },
+              }
+            },
+            _ -> (names, facets, diags),
+          }
+        } else { (names, facets, diags) },
+      },
+      _ -> (names, facets, diags),
+    };
+    names' = nn;
+    facets' = nf;
+    diags' = nd;
+  };
+  (st.names, st.facets, st.diags)
+}
+
+/// Parses `Facet(kind: #..., lattice: flat([...], top: #...), ...)` into a `DeclForm`.
+local parse_decl_form(
+  ast: AstArena,
+  interner: StringInterner,
+  name: SymId,
+  ty_id: AstTypeId,
+  val_id: ExprId,
+  span: Span,
+) -> #ok(DeclForm) | #err(DiagDoc) = match arena_expr(ast, val_id) {
+  #call(c) -> {
+    v_int = match arena_ty(ast, ty_id) {
+      #apply(ap) -> match ap.args[1] {
+        #outOfBounds -> false,
+        a -> match arena_ty(ast, a.ty) {
+          #name(p) -> p.len == 1
+            && (interner_resolve(interner, p[0] else #outOfBounds -> SymId(raw: -1)) else #none -> "")
+              == "int",
+          _ -> false,
+        },
+      },
+      _ -> false,
+    };
+    fields = loop i {
+      initial .fs: [(Utf8String, ExprId, Span)] = [];
+      while i < c.args.len;
+      fs' = match c.args[i] {
+        #outOfBounds -> fs,
+        a -> match a.label {
+          #none -> fs,
+          lbl -> match a.value {
+            #none -> fs,
+            ve -> fs.push((interner_resolve(interner, lbl) else #none -> "", ve, a.span)),
+          },
+        },
+      };
+    }.fs;
+    kind_opt = extract_facet_kind(ast, interner, fields);
+    atoms_opt = extract_flat_lattice_atoms(ast, interner, fields);
+    match kind_opt {
+      #none -> #err(
+        diag_error(E_FACET_DECL_INVALID, span, "user facet requires `kind: #semantic | #evidence | #hint`"),
+      ),
+      kind -> match atoms_opt {
+        #none -> #err(
+          diag_error(E_FACET_DECL_INVALID, span, "user facet requires `lattice: flat([...], top: #t)`"),
+        ),
+        atoms -> #ok(DeclForm(name:, kind:, atoms:, fields:, v_int:, span:)),
+      },
+    }
+  },
+  _ -> #err(diag_error(E_FACET_DECL_INVALID, span, "user facet initializer must call `Facet(...)`")),
+};
+
+/// Extracts `kind: #semantic | #evidence | #hint` from `Facet(...)` named fields.
+local extract_facet_kind(
+  ast: AstArena,
+  interner: StringInterner,
+  fields: [(Utf8String, ExprId, Span)],
+) -> FacetKind | #none = loop i {
+  initial .found: FacetKind | #none = #none;
+  while i < fields.len && found is #none;
+  (fnm, ve, _) = fields[i] else #outOfBounds -> ("", -1, span_synthetic());
+  if fnm == "kind" {
+    found' = match arena_expr(ast, ve) {
+      #atom(s) -> match interner_resolve(interner, s) else #none -> "" {
+        "semantic" -> #semantic,
+        "evidence" -> #evidence,
+        "hint" -> #hint,
+        _ -> #none,
+      },
+      _ -> #none,
+    };
+  };
+}.found;
+
+/// Extracts lattice atoms `[a0, ..., top]` from `lattice: flat([#a, ...], top: #t)`.
+local extract_flat_lattice_atoms(
+  ast: AstArena,
+  interner: StringInterner,
+  fields: [(Utf8String, ExprId, Span)],
+) -> [SymId] | #none {
+  lat_e = loop i {
+    initial .e: ExprId | #none = #none;
+    while i < fields.len && e is #none;
+    (fnm, ve, _) = fields[i] else #outOfBounds -> ("", -1, span_synthetic());
+    if fnm == "lattice" {
+      e' = ve;
+    };
+  }.e;
+  match lat_e {
+    #none -> #none,
+    le -> match arena_expr(ast, le) {
+      #call(c) -> if c.args.len != 2 { #none } else {
+        arr_e = match c.args[0] { #outOfBounds -> -1, a -> a.value else #none -> -1 };
+        top_e = match c.args[1] { #outOfBounds -> -1, a -> a.value else #none -> -1 };
+        _ = interner;
+        match arena_expr(ast, arr_e) {
+          #array(items) -> match arena_expr(ast, top_e) {
+            #atom(top_sym) -> {
+              st = loop i {
+                initial .syms: [SymId] = [];
+                initial .seen: Set(int) = Set();
+                initial .ok = true;
+                while i < items.len && ok;
+                match arena_expr(ast, items[i] else #outOfBounds -> -1) {
+                  #atom(s) -> if seen.contains(s.raw) || s.raw == top_sym.raw {
+                    ok' = false;
+                  } else {
+                    seen' = seen.insert(s.raw);
+                    syms' = syms.push(s);
+                  },
+                  _ -> {
+                    ok' = false;
+                  },
+                };
+              };
+              if st.ok then st.syms.push(top_sym) else #none
+            },
+            _ -> #none,
+          },
+          _ -> #none,
+        }
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Checks every type-level `T with facet(...)` clause in [ast].
+local check_type_facet_uses(
+  ast: AstArena,
+  interner: StringInterner,
+  known: Set(Utf8String),
+  declared_names: Set(int),
+  facets: Map(int, UserFacet),
+  diags0: [DiagDoc],
+) -> [DiagDoc] = ufacets_check_type_uses(
+  ast,
+  interner,
+  known,
+  declared_names,
+  facets,
+  E_FACET_UNKNOWN,
+  E_FACET_ARG_INVALID,
+  diags0,
+);
+
+/// Checks every expression-level `with`, `without`, and `::` facet reference in [ast].
+local check_expr_facet_uses(
+  ast: AstArena,
+  interner: StringInterner,
+  known: Set(Utf8String),
+  declared_names: Set(int),
+  facets: Map(int, UserFacet),
+  diags0: [DiagDoc],
+) -> [DiagDoc] = ufacets_check_expr_uses(
+  ast,
+  interner,
+  known,
+  declared_names,
+  facets,
+  E_FACET_UNKNOWN,
+  E_FACET_ARG_INVALID,
+  diags0,
+);

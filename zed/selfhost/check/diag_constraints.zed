@@ -1,0 +1,186 @@
+//! Canonical surface-syntax `active_constraints` extraction from live `TypeEnv` narrowing and scalar-domain
+//! premises (`design/04-07 §7`).
+//!
+//! Invoked strictly on diagnostic emission paths, scanning bounded `TrialTx`-tracked stacks in strict `O(1)`
+//! time per diagnostic regardless of module size or local binding count.
+//!
+//! Mirrors: crates/zed-check/src/diag_constraints.rs
+
+import check.s5a_core.arr.{s5a_contains_str, s5a_str_cmp};
+
+import check.s5a_core.env_ops.{is_refined_domain_type};
+
+import check.s5a_core.types.{TypeEnv};
+
+import diag.model.{DiagDoc, diag_with_active_constraint};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import types.arena_node.{TypeArena, TypeId, type_id_eq};
+
+import types.print.{format_type};
+
+/// Maximum number of active domain/narrowing premises attached to one diagnostic (`8`).
+MAX_ACTIVE_CONSTRAINTS: int = 8;
+
+/// Hard per-stack scan window guaranteeing strict `O(1)` work per diagnostic (`32`).
+local MAX_CONSTRAINT_SCAN: int = 32;
+
+/// Re-exports `is_refined_domain_type` for callers of `diag_constraints`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Semantic `TypeId`.
+///
+/// ## Returns
+/// `true` for refined scalar domains, diffs, or `never`.
+diag_is_refined_domain_type(arena: TypeArena, ty: TypeId) -> bool = is_refined_domain_type(arena, ty);
+
+/// Active constraint candidate entry `(is_declared, name, def_raw, ty)`.
+local struct ConstraintCand { is_declared: bool, name: Utf8String, def_raw: int, ty: TypeId }
+
+/// Collects active branch-narrowed types and function-local refined scalar-domain premises from [env] in
+/// strict `O(1)` time, sorted deterministically with live narrowings before declared refinements.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Up to `MAX_ACTIVE_CONSTRAINTS` canonical `"name: type"` constraint strings.
+collect_active_constraints(env: TypeEnv, interner: StringInterner) -> [Utf8String] {
+  if env.narrowed_stack.len == 0 && env.refined_local_stack.len == 0 { [] } else {
+    c1 = collect_narrowed_cands(env, interner);
+    c2 = collect_refined_cands(env, interner, c1);
+    sorted = sort_constraint_cands(c2);
+    lim = min(sorted.len, MAX_ACTIVE_CONSTRAINTS);
+    def_c = ConstraintCand(is_declared: true, name: "", def_raw: -1, ty: env.arena.never);
+    loop i {
+      initial .out: [Utf8String] = [];
+      while i < lim;
+      c = sorted[i] else #outOfBounds -> def_c;
+      out' = out.push(c.name ++ ": " ++ format_type(env.arena, interner, c.ty.raw));
+    }.out
+  }
+}
+
+/// Scans up to `MAX_CONSTRAINT_SCAN` entries from the top of `env.narrowed_stack`.
+local collect_narrowed_cands(env: TypeEnv, interner: StringInterner) -> [ConstraintCand] {
+  n = env.narrowed_stack.len;
+  take_n = min(n, MAX_CONSTRAINT_SCAN);
+  loop i {
+    initial .out: [ConstraintCand] = [];
+    while i < take_n;
+    def = env.narrowed_stack[n - 1 - i] else #outOfBounds -> DefId(raw: -1);
+    cand = match env.narrowed.get(def.raw) {
+      #notFound -> #none,
+      nty -> match env.def_names.get(def.raw) {
+        #notFound -> #none,
+        sym -> {
+          diff_base = match env.def_types.get(def.raw) { #notFound -> true, bty -> !type_id_eq(bty, nty) };
+          in_scope = match env.scope_syms.get(sym.raw) { #notFound -> false, sd -> sd.raw == def.raw };
+          if diff_base && in_scope {
+            match interner_resolve(interner, sym) {
+              #none -> #none,
+              nm -> ConstraintCand(is_declared: false, name: nm, def_raw: def.raw, ty: nty),
+            }
+          } else { #none }
+        },
+      },
+    };
+    out' = match cand { #none -> out, c -> out.push(c) };
+  }.out
+}
+
+/// Scans up to `MAX_CONSTRAINT_SCAN` entries from `env.refined_local_stack`.
+local collect_refined_cands(
+  env: TypeEnv,
+  interner: StringInterner,
+  existing: [ConstraintCand],
+) -> [ConstraintCand] {
+  n = env.refined_local_stack.len;
+  take_n = min(n, MAX_CONSTRAINT_SCAN);
+  loop i {
+    initial .out = existing;
+    while i < take_n;
+    (sym, def) = env.refined_local_stack[n - 1 - i] else #outOfBounds -> (SymId(raw: -1), DefId(raw: -1));
+    in_scope = match env.scope_syms.get(sym.raw) { #notFound -> false, sd -> sd.raw == def.raw };
+    dup = has_def_cand(out, def.raw);
+    eff_opt: TypeId | #none = match env.narrowed.get(def.raw) {
+      #notFound -> env.def_types.get(def.raw) else #notFound -> #none,
+      t -> t,
+    };
+    out' = if in_scope && !dup {
+      match eff_opt {
+        #none -> out,
+        eff_ty -> match interner_resolve(interner, sym) {
+          #none -> out,
+          nm -> out.push(ConstraintCand(is_declared: true, name: nm, def_raw: def.raw, ty: eff_ty)),
+        },
+      }
+    } else { out };
+  }.out
+}
+
+/// Returns `true` when [cands] already records an entry for [def_raw].
+local has_def_cand(cands: [ConstraintCand], def_raw: int) -> bool {
+  def_c = ConstraintCand(is_declared: true, name: "", def_raw: -1, ty: TypeId(raw: 0));
+  loop i {
+    initial .hit = false;
+    while i < cands.len && !hit;
+    if (cands[i] else #outOfBounds -> def_c).def_raw == def_raw {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Sorts [cands] by `(is_declared, name)` using insertion sort over the bounded `<= 64` window.
+local sort_constraint_cands(cands: [ConstraintCand]) -> [ConstraintCand] = if cands.len <= 1 { cands } else {
+  def_c = ConstraintCand(is_declared: true, name: "", def_raw: -1, ty: TypeId(raw: 0));
+  loop i {
+    initial .acc: [ConstraintCand] = [];
+    while i < cands.len;
+    cur = cands[i] else #outOfBounds -> def_c;
+    acc' = insert_cand_sorted(acc, cur);
+  }.acc
+};
+
+/// Inserts [cur] into sorted [xs] preserving `(is_declared, name)` ascending order.
+local insert_cand_sorted(xs: [ConstraintCand], cur: ConstraintCand) -> [ConstraintCand] {
+  def_c = ConstraintCand(is_declared: true, name: "", def_raw: -1, ty: TypeId(raw: 0));
+  pos = loop i {
+    initial .idx = xs.len;
+    while i < xs.len && idx == xs.len;
+    el = xs[i] else #outOfBounds -> def_c;
+    lt = !cur.is_declared && el.is_declared
+      || cur.is_declared == el.is_declared && s5a_str_cmp(cur.name, el.name) < 0;
+    if lt {
+      idx' = i;
+    };
+  }.idx;
+  xs.slice(0, pos).push(cur).concat(xs.slice(pos, xs.len))
+}
+
+/// Attaches live [env] constraints (deduplicated) to [diag] and appends it onto `env.diags`.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [diag]: Diagnostic document to enrich and push.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+push_constrained_diag(env: TypeEnv, interner: StringInterner, diag: DiagDoc) -> TypeEnv {
+  live = collect_active_constraints(env, interner);
+  enriched = loop i {
+    initial .d = diag;
+    while i < live.len && d.active_constraints.len < MAX_ACTIVE_CONSTRAINTS;
+    premise = live[i] else #outOfBounds -> "";
+    if !s5a_contains_str(d.active_constraints, premise) {
+      d' = diag_with_active_constraint(d, premise);
+    };
+  }.d;
+  env with { diags = env.diags.push(enriched) }
+}

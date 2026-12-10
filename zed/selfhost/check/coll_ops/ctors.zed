@@ -1,0 +1,199 @@
+//! Collection constructor type-checking (`Map`, `Set`, `Bytes`, `Seq`, `IntervalSet`).
+//!
+//! Mirrors: crates/zed-check/src/coll_ops/ctors.rs
+
+import check.atom_bubble.{merge_operand_atoms};
+
+import check.coll_ops.{check_key_type, coll_with_atoms};
+
+import check.diag.{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import check.s5a_core.types_ops.{span_key};
+
+import domains.interval.{iv_from_i64};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array_exact_len, arena_int_interval, arena_map, arena_set, arena_tuple};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{arena_is_subtype};
+
+import types.union_project.{project_tuple_elem};
+
+/// Checks a built-in collection constructor call `Map(...)`, `Set(...)`, `Bytes(...)`, `Seq(...)`, or
+/// `IntervalSet(...)`.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [call_id]: Call expression handle.
+/// - [callee_span]: Callee name span.
+/// - [name]: Constructor name.
+/// - [args]: Evaluated call arguments.
+/// - [span]: Full call span.
+///
+/// ## Returns
+/// Pair `(updated_env, constructed_ty)`.
+check_coll_ctor(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  callee_span: Span,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  env = env0 with {
+    resolved_builtin_spans = env0.resolved_builtin_spans.insert(span_key(callee_span)).insert(span_key(span)),
+  };
+  match name {
+    "Map" -> check_map_ctor(env, interner, call_id, args),
+    "Set" -> check_set_ctor(env, interner, call_id, args),
+    "Bytes" -> check_bytes_ctor(env, interner, call_id, args),
+    "Seq" -> check_seq_ctor(env, call_id, args),
+    "IntervalSet" -> (
+      env with { coll_ops = env.coll_ops.set(call_id, #intervalSetMake) },
+      env.interval_set_ty,
+    ),
+    _ -> (env, env.arena.never),
+  }
+}
+
+/// Checks `Seq(e0, e1, ...)`.
+local check_seq_ctor(env: TypeEnv, call_id: ExprId, args: [ResolvedCallArg]) -> (TypeEnv, TypeId) {
+  tys = loop i {
+    initial .acc: [TypeId] = [];
+    while i < args.len;
+    acc' = acc.push(match args[i] { #outOfBounds -> env.arena.never, a -> a.ty });
+  }.acc;
+  u = ty_union(env.arena, tys);
+  arr = arena_array_exact_len(u.arena, u.id, args.len);
+  (env with { arena = arr.arena, coll_ops = env.coll_ops.set(call_id, #seqMake) }, arr.id)
+}
+
+/// Checks `Map((k0, v0), (k1, v1), ...)`.
+local check_map_ctor(env0: TypeEnv, interner: StringInterner, call_id: ExprId, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId,
+) {
+  pt = arena_tuple(env0.arena, [env0.arena.any, env0.arena.any]);
+  pair_any = pt.id;
+  st = loop i {
+    initial .env = env0 with { arena = pt.arena };
+    initial .keys: [TypeId] = [];
+    initial .vals: [TypeId] = [];
+    initial .atoms: [TypeId] = [];
+    while i < args.len;
+    arg = args[i]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env.arena.never, span: span_synthetic());
+    ea = extract_atoms(env.arena, arg.ty);
+    pu = without_atoms(ea.arena, arg.ty);
+    a_next = if !type_id_eq(ea.id, pu.arena.never) { atoms.push(ea.id) } else { atoms };
+    env1 = env with { arena = pu.arena };
+    if type_id_eq(pu.id, env1.arena.never) {
+      env' = env1;
+      atoms' = a_next;
+    } else if arena_is_subtype(env1.arena, pu.id.raw, pair_any.raw) {
+      pk = project_tuple_elem(env1.arena, pu.id.raw, 2, 0);
+      pv = project_tuple_elem(pk.arena, pu.id.raw, 2, 1);
+      k_ty = TypeId(raw: pk.id);
+      v_ty = TypeId(raw: pv.id);
+      env2 = check_key_type(env1 with { arena = pv.arena }, interner, k_ty, arg.span);
+      env' = env2;
+      keys' = keys.push(k_ty);
+      vals' = vals.push(v_ty);
+      atoms' = a_next;
+    } else {
+      d = invalid_op_diag(
+        env1.arena,
+        interner,
+        arg.span,
+        "Map",
+        [pu.id],
+        "`Map(...)` entries must be `(key, value)` 2-tuples",
+      );
+      env' = push_constrained_diag(env1, interner, d);
+      atoms' = a_next;
+    };
+  };
+  ku = ty_union(st.env.arena, st.keys);
+  vu = ty_union(ku.arena, st.vals);
+  mr = arena_map(vu.arena, ku.id, vu.id);
+  (ar_m, bub) = merge_operand_atoms(mr.arena, st.env.errs_sym, st.atoms);
+  (ar_f, res) = coll_with_atoms(ar_m, mr.id, bub);
+  (st.env with { arena = ar_f, coll_ops = st.env.coll_ops.set(call_id, #mapMake) }, res)
+}
+
+/// Checks `Set(e0, e1, ...)`.
+local check_set_ctor(env0: TypeEnv, interner: StringInterner, call_id: ExprId, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId,
+) {
+  st = loop i {
+    initial .env = env0;
+    initial .elems: [TypeId] = [];
+    while i < args.len;
+    arg = args[i]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env.arena.never, span: span_synthetic());
+    env' = check_key_type(env, interner, arg.ty, arg.span);
+    elems' = elems.push(arg.ty);
+  };
+  eu = ty_union(st.env.arena, st.elems);
+  sr = arena_set(eu.arena, eu.id);
+  (st.env with { arena = sr.arena, coll_ops = st.env.coll_ops.set(call_id, #setMake) }, sr.id)
+}
+
+/// Checks `Bytes(b0, b1, ...)` verifying every byte element lies in `int[0..=255]`.
+local check_bytes_ctor(env0: TypeEnv, interner: StringInterner, call_id: ExprId, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId,
+) {
+  br = arena_int_interval(env0.arena, iv_from_i64(0, 255));
+  byte_ty = br.id;
+  st = loop i {
+    initial .env = env0 with { arena = br.arena };
+    initial .atoms: [TypeId] = [];
+    while i < args.len;
+    arg = args[i]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env.arena.never, span: span_synthetic());
+    ea = extract_atoms(env.arena, arg.ty);
+    pu = without_atoms(ea.arena, arg.ty);
+    a_next = if !type_id_eq(ea.id, pu.arena.never) { atoms.push(ea.id) } else { atoms };
+    env1 = env with { arena = pu.arena };
+    env2 = if !type_id_eq(pu.id, env1.arena.never) && !arena_is_subtype(env1.arena, pu.id.raw, byte_ty.raw) {
+      d = type_mismatch_diag(
+        env1.arena,
+        interner,
+        MismatchDiag(
+          code: E_TYPE_MISMATCH,
+          span: arg.span,
+          expected: byte_ty,
+          found: pu.id,
+          context: "`Bytes(...)` element must be in `0..=255`",
+          expected_span: #none,
+          repairs: [],
+        ),
+      );
+      push_constrained_diag(env1, interner, d)
+    } else { env1 };
+    env' = env2;
+    atoms' = a_next;
+  };
+  (ar_m, bub) = merge_operand_atoms(st.env.arena, st.env.errs_sym, st.atoms);
+  (ar_f, res) = coll_with_atoms(ar_m, ar_m.bytes_ty, bub);
+  (st.env with { arena = ar_f, coll_ops = st.env.coll_ops.set(call_id, #bytesMake) }, res)
+}

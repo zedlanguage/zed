@@ -1,0 +1,229 @@
+//! Surface type-checking, rank-level `#insert`/`#delete` guard, `(L, U)` domain pruning, and sticky
+//! failure-atom synthesis for `m.patch(delta)`, `xs.patch(delta)`, and `f.patch(delta)`
+//! (`design/03-04 §4.5`).
+//!
+//! Mirrors: crates/zed-check/src/coll_ops/patch_splice.rs
+
+import check.coll_ops.{check_key_type};
+
+import check.coll_ops.splice.{
+  analyze_edit_type,
+  check_rank_int_keys,
+  collect_edit_out_vals,
+  prune_rank_oob,
+  unpack_delta_map,
+};
+
+import check.coll_seq.{expect_arity, split_arg};
+
+import check.diag.{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import domains.product.{IntDomain};
+
+import intern.interner.{StringInterner, interner_get};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_array_len, arena_atom, arena_func, arena_map};
+
+import types.arena_node.{TypeArena, TypeId, type_id_eq};
+
+import types.arena_ops.{ty_inter, ty_union};
+
+import types.empty.{is_empty};
+
+import types.subtype.{arena_is_subtype};
+
+/// Checks `m.patch(delta)` on `Map` / `Morphism` (`design/03-04 §4.5`).
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [call_id]: Call expression handle.
+/// - [recv_ty]: Receiver `TypeId`.
+/// - [guarantee]: Receiver guaranteed domain `L`.
+/// - [perm]: Receiver permitted domain `U`.
+/// - [val]: Receiver value codomain `V`.
+/// - [args]: Explicit arguments (excluding receiver).
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Triple `(updated_env, bubbled_atoms, result_ty)`.
+check_map_patch(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  recv_ty: TypeId,
+  guarantee: TypeId,
+  perm: TypeId,
+  val: TypeId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, [TypeId], TypeId) {
+  (env1, ok) = expect_arity(env0, "patch", 1, args.len, span);
+  if !ok { (env1, [], recv_ty) } else {
+    a0 = args[0]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env1.arena.never, span: span_synthetic());
+    (env2, atoms, delta_ty) = split_arg(env1, a0.ty);
+    (env3, sh_opt) = unpack_delta_map(env2, interner, "patch", delta_ty, false, a0.span);
+    match sh_opt {
+      #none -> (env3, atoms, recv_ty),
+      shape -> {
+        env4 = check_key_type(env3, interner, shape.key_ty, a0.span);
+        (env5, summary) = analyze_edit_type(env4, interner, shape.edit_ty, a0.span, "patch");
+        (env6, out0) = collect_edit_out_vals(env5, interner, val, summary, a0.span);
+        (ar_ov, key_disj) = if type_id_eq(shape.key_ty, env6.arena.never)
+          || type_id_eq(perm, env6.arena.never) { (env6.arena, true) } else {
+          ov = ty_inter(env6.arena, [shape.key_ty, perm]);
+          emp = match is_empty(ov.arena, ov.id.raw) { #ok(b) -> b, #refusal(_) -> false };
+          (ov.arena, emp)
+        };
+        key_guar = !type_id_eq(shape.key_ty, ar_ov.never)
+          && !type_id_eq(guarantee, ar_ov.never)
+          && arena_is_subtype(ar_ov, shape.key_ty.raw, guarantee.raw);
+        can_exists = summary.has_insert && (shape.ranked || !key_disj);
+        (ar1, out1) = maybe_push_atom(ar_ov, interner, "exists", can_exists, out0);
+        can_missing = if key_guar { shape.ranked && summary.has_delete } else {
+          summary.has_delete || summary.has_update
+        };
+        (ar2, out2) = maybe_push_atom(ar1, interner, "missing", can_missing, out1);
+        ku = ty_union(ar2, [perm, shape.key_ty]);
+        vu = ty_union(ku.arena, out2);
+        mr = arena_map(vu.arena, ku.id, vu.id);
+        env7 = env6 with { arena = mr.arena, coll_ops = env6.coll_ops.set(call_id, #mapPatch(shape.ranked)) };
+        (env7, atoms, mr.id)
+      },
+    }
+  }
+}
+
+/// Checks `xs.patch(delta)` on rank-level arrays `[V]`, rejecting `#insert` and `#delete`.
+check_array_patch(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  elem: TypeId,
+  len: IntDomain | #none,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, [TypeId], TypeId) {
+  fb = match len { #none -> arena_array(env0.arena, elem), d -> arena_array_len(env0.arena, elem, d) };
+  env_fb = env0 with { arena = fb.arena };
+  (env1, ok) = expect_arity(env_fb, "patch", 1, args.len, span);
+  if !ok { (env1, [], fb.id) } else {
+    a0 = args[0]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env1.arena.never, span: span_synthetic());
+    (env2, atoms, delta_ty) = split_arg(env1, a0.ty);
+    (env3, sh_opt) = unpack_delta_map(env2, interner, "patch", delta_ty, false, a0.span);
+    match sh_opt {
+      #none -> (env3, atoms, fb.id),
+      shape -> {
+        env4 = check_rank_int_keys(env3, interner, "patch", shape.key_ty, a0.span);
+        (env5, summary) = analyze_edit_type(env4, interner, shape.edit_ty, a0.span, "patch");
+        env6 = if summary.has_insert || summary.has_delete {
+          d = invalid_op_diag(
+            env5.arena,
+            interner,
+            span,
+            "patch",
+            [fb.id, delta_ty],
+            "rank-level array `patch` forbids `#insert` and `#delete` because rank "
+              ++ "shifts renumber keys; use `xs.splice(delta)` instead",
+          );
+          push_constrained_diag(env5, interner, d)
+        } else { env5 };
+        (env7, out_elems) = collect_edit_out_vals(env6, interner, elem, summary, a0.span);
+        eu = ty_union(env7.arena, out_elems);
+        ar_r = match len { #none -> arena_array(eu.arena, eu.id), d -> arena_array_len(eu.arena, eu.id, d) };
+        (env8, check_oob, res_ty) = prune_rank_oob(
+          env7 with { arena = ar_r.arena },
+          interner,
+          "patch",
+          shape.key_ty,
+          len,
+          false,
+          false,
+          ar_r.id,
+          a0.span,
+        );
+        env9 = env8 with { coll_ops = env8.coll_ops.set(call_id, #arrayPatch(shape.ranked, check_oob)) };
+        (env9, atoms, res_ty)
+      },
+    }
+  }
+}
+
+/// Checks `f.patch(delta)` on unary functions `K -> V` (`design/03-04 §4.5`).
+check_fn_patch(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  param_ty: TypeId,
+  ret_ty: TypeId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, [TypeId], TypeId) {
+  fb = arena_func(env0.arena, [param_ty], ret_ty);
+  env_fb = env0 with { arena = fb.arena };
+  (env1, ok) = expect_arity(env_fb, "patch", 1, args.len, span);
+  if !ok { (env1, [], fb.id) } else {
+    a0 = args[0]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env1.arena.never, span: span_synthetic());
+    (env2, atoms, delta_ty) = split_arg(env1, a0.ty);
+    (env3, sh_opt) = unpack_delta_map(env2, interner, "patch", delta_ty, false, a0.span);
+    match sh_opt {
+      #none -> (env3, atoms, fb.id),
+      shape -> {
+        env4 = check_key_type(env3, interner, shape.key_ty, a0.span);
+        env5 = if !type_id_eq(shape.key_ty, env4.arena.never)
+          && !arena_is_subtype(env4.arena, shape.key_ty.raw, param_ty.raw) {
+          d = type_mismatch_diag(
+            env4.arena,
+            interner,
+            MismatchDiag(
+              code: E_TYPE_MISMATCH,
+              span: a0.span,
+              expected: param_ty,
+              found: shape.key_ty,
+              context: "function `patch` delta keys must be a subtype of the function's parameter type",
+              expected_span: #none,
+              repairs: [],
+            ),
+          );
+          push_constrained_diag(env4, interner, d)
+        } else { env4 };
+        (env6, summary) = analyze_edit_type(env5, interner, shape.edit_ty, a0.span, "patch");
+        (env7, out0) = collect_edit_out_vals(env6, interner, ret_ty, summary, a0.span);
+        (ar1, out1) = maybe_push_atom(env7.arena, interner, "exists", summary.has_insert, out0);
+        (ar2, out2) = maybe_push_atom(ar1, interner, "missing", summary.has_delete, out1);
+        ru = ty_union(ar2, out2);
+        fr = arena_func(ru.arena, [param_ty], ru.id);
+        env8 = env7 with { arena = fr.arena, coll_ops = env7.coll_ops.set(call_id, #fnPatch(shape.ranked)) };
+        (env8, atoms, fr.id)
+      },
+    }
+  }
+}
+
+/// Conditionally appends `#name` atom `TypeId` onto [out] when [cond] is `true` and [name] is interned.
+local maybe_push_atom(
+  arena: TypeArena,
+  interner: StringInterner,
+  name: Utf8String,
+  cond: bool,
+  out: [TypeId],
+) -> (TypeArena, [TypeId]) = if !cond { (arena, out) } else {
+  match interner_get(interner, name) {
+    #none -> (arena, out),
+    sym -> {
+      r = arena_atom(arena, sym.raw);
+      (r.arena, out.push(r.id))
+    },
+  }
+};

@@ -1,0 +1,161 @@
+//! Fail-closed atom-split and refusal-propagation helpers.
+//!
+//! Ensures solver `TypeRefusal` errors during atom bubbling never silently drop failure atoms into
+//! `AtomBubblePolicy::None`.
+//!
+//! Mirrors: crates/zed-check/src/atom_split_policy.rs
+
+import check.diag.{refusal_diag};
+
+import check.env.{type_env_push_diag};
+
+import check.s5a_core.types.{TypeEnv};
+
+import check.s5a_core.types_aux.{AtomBubblePolicy};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_atom, arena_atom_any_payload};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.carrier.{carrier_mask_contains};
+
+import types.empty.{BoolRes, is_empty};
+
+import types.error.{TypeRefusal};
+
+/// Returns `true` when [ty] may carry an open-ended atom carrier (`AnyAtom`, `Any`, or negated types).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// `true` if open-ended atom carrier is reachable.
+has_any_atom_carrier(arena: TypeArena, ty: TypeId) -> bool {
+  ei: [TypeId] = [];
+  loop {
+    initial stk: [TypeId] = [ty];
+    initial seen: Set(int) = Set();
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (srest, cur) = stk.pop() else #empty -> (ei, arena.never);
+    if seen.contains(cur.raw) || !carrier_mask_contains(arena_carriers(arena, cur), #atom) {
+      stk' = srest;
+    } else {
+      seen' = seen.insert(cur.raw);
+      match arena_get(arena, cur) {
+        #anyAtom -> {
+          hit' = true;
+          stk' = srest;
+        },
+        #any -> {
+          hit' = true;
+          stk' = srest;
+        },
+        #neg(_) -> {
+          hit' = true;
+          stk' = srest;
+        },
+        #union(items) -> {
+          stk' = srest.concat(items);
+        },
+        #inter(items) -> {
+          stk' = srest.concat(items);
+        },
+        #diff(lhs, _) -> {
+          stk' = srest.push(lhs);
+        },
+        _ -> {
+          stk' = srest;
+        },
+      };
+    };
+  }.hit
+}
+
+/// Computes the union of bare `#tag` and payload-carrying `#tag(..)` for [tag].
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [tag]: Atom tag symbol.
+///
+/// ## Returns
+/// Pair `(updated_arena, union_ty)`.
+atom_tag_universe(arena: TypeArena, tag: SymId) -> (TypeArena, TypeId) {
+  r1 = arena_atom(arena, tag.raw);
+  r2 = arena_atom_any_payload(r1.arena, tag.raw);
+  u = ty_union(r2.arena, [r1.id, r2.id]);
+  (u.arena, u.id)
+}
+
+/// Checks whether [at_tag] is non-empty, propagating solver `TypeRefusal` rather than treating refusal as
+/// empty.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [at_tag]: Type intersected with `#tag | #tag(..)`.
+///
+/// ## Returns
+/// `#ok(true)` iff non-empty, `#ok(false)` iff empty, or `#refusal(TypeRefusal)`.
+tag_present(arena: TypeArena, at_tag: TypeId) -> BoolRes = match is_empty(arena, at_tag.raw) {
+  #ok(emp) -> #ok(!emp),
+  #refusal(r) -> #refusal(r),
+};
+
+/// Result of a conservative or exact atom split `(arena, kept_ty, bubbled_atoms, policy)`.
+///
+/// ## Fields
+/// - [arena]: Updated `TypeArena`.
+/// - [kept]: Non-bubbled argument type passed into callee.
+/// - [bubbled]: Disallowed atom union bubbling out of call.
+/// - [policy]: Runtime [AtomBubblePolicy].
+struct AtomSplitOut { arena: TypeArena, kept: TypeId, bubbled: TypeId, policy: AtomBubblePolicy }
+
+/// Conservative fail-closed split used when a non-diagnostic fallback encounters a solver refusal: bubbles
+/// every atom carried by [arg_ty].
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [arg_ty]: Argument `TypeId`.
+///
+/// ## Returns
+/// [AtomSplitOut], or `#none` when [arg_ty] carries no atoms.
+conservative_bubble_all_atoms(arena: TypeArena, arg_ty: TypeId) -> AtomSplitOut | #none {
+  ex = extract_atoms(arena, arg_ty);
+  if type_id_eq(ex.id, ex.arena.never) { #none } else {
+    pure = without_atoms(ex.arena, arg_ty);
+    AtomSplitOut(arena: pure.arena, kept: pure.id, bubbled: ex.id, policy: #allExcept([]))
+  }
+}
+
+/// Records `refusal_diag` on [env] and returns `(updated_env, disallowed_atoms, policy)` so failure atoms are
+/// never silently dropped on solver refusal.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [span]: Source span.
+/// - [arg_ty]: Argument `TypeId`.
+/// - [refusal]: Solver `TypeRefusal`.
+///
+/// ## Returns
+/// Triple `(updated_env, disallowed_atoms, AtomBubblePolicy)`.
+bubble_on_refusal(env: TypeEnv, span: Span, arg_ty: TypeId, refusal: TypeRefusal) -> (
+  TypeEnv,
+  TypeId,
+  AtomBubblePolicy,
+) {
+  env1 = type_env_push_diag(env, refusal_diag(span, refusal));
+  ex = extract_atoms(env1.arena, arg_ty);
+  env2 = env1 with { arena = ex.arena };
+  if type_id_eq(ex.id, ex.arena.never) { (env2, ex.arena.never, #none) } else {
+    (env2, ex.id, #allExcept([]))
+  }
+}

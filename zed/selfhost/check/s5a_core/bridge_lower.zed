@@ -1,0 +1,458 @@
+//! Strictly iterative surface AST type lowering (`s5a_core.bridge_lower`).
+//!
+//! Splits AST-to-`TypeArena` lowering out of `s5a_core.bridge` so every file stays well under 500 LOC.
+
+import check.s5a_core.bridge.{parse_int_lexeme};
+
+import check.s5a_core.types.{ResolvedUnitView, TypeEnv};
+
+import check.s5a_core.types_aux.{AstTypeId};
+
+import check.s5a_core.types_ops.{resolved_view_type};
+
+import domains.bound.{Bound};
+
+import domains.interval.{iv_closed, iv_from_i64};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.ty_pat.{ArrowParam, TypeArg, TypeField};
+
+import types.arena_ctors.{
+  arena_array,
+  arena_atom,
+  arena_atom_any_payload,
+  arena_atom_payload,
+  arena_func,
+  arena_int_interval,
+  arena_int_singleton,
+  arena_map,
+  arena_morphism,
+  arena_set,
+  arena_tuple,
+};
+
+import types.arena_node.{RecordField, TypeArena, TypeId};
+
+import types.arena_ops.{ty_diff, ty_inter, ty_neg, ty_union};
+
+import types.record.{rec_open};
+
+/// Lowers a built-in primitive type name [name] directly into a `TypeArena` handle.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [name]: Type identifier spelling.
+///
+/// ## Returns
+/// Pair `(updated_arena, TypeId | #none)`.
+lower_builtin_type_name(arena: TypeArena, name: Utf8String) -> (TypeArena, TypeId | #none) = match name {
+  "int" -> (arena, arena.int_ty),
+  "rat" -> (arena, arena.rat_ty),
+  "f16" -> (arena, arena.f16_ty),
+  "bf16" -> (arena, arena.bf16_ty),
+  "f32" -> (arena, arena.f32_ty),
+  "f64" -> (arena, arena.f64_ty),
+  "bool" -> (arena, arena.bool_ty),
+  "Utf8String" -> (arena, arena.str_ty),
+  "Bytes" -> (arena, arena.bytes_ty),
+  "Unit" -> (arena, arena.unit),
+  "Never" -> (arena, arena.never),
+  "Any" -> (arena, arena.any),
+  "u8" -> {
+    r = arena_int_interval(arena, iv_from_i64(0, 255));
+    (r.arena, r.id)
+  },
+  "u16" -> {
+    r = arena_int_interval(arena, iv_from_i64(0, 65535));
+    (r.arena, r.id)
+  },
+  "u32" -> {
+    r = arena_int_interval(arena, iv_from_i64(0, 4294967295));
+    (r.arena, r.id)
+  },
+  "i8" -> {
+    r = arena_int_interval(arena, iv_from_i64(-128, 127));
+    (r.arena, r.id)
+  },
+  "i16" -> {
+    r = arena_int_interval(arena, iv_from_i64(-32768, 32767));
+    (r.arena, r.id)
+  },
+  "i32" -> {
+    r = arena_int_interval(arena, iv_from_i64(-2147483648, 2147483647));
+    (r.arena, r.id)
+  },
+  "Float" -> {
+    r = ty_union(arena, [arena.f16_ty, arena.bf16_ty, arena.f32_ty, arena.f64_ty]);
+    (r.arena, r.id)
+  },
+  _ -> (arena, #none),
+};
+
+/// Iterative worklist frame for [lower_ast_type].
+local type LowerStep = #enter(AstTypeId)
+  | #finishArray
+  | #finishSet
+  | #finishMap
+  | #finishTuple(int)
+  | #finishRecord([int])
+  | #finishNot
+  | #finishAnd(int)
+  | #finishOr(int)
+  | #finishDiff
+  | #finishArrow(int, bool)
+  | #finishAtomApply(int, int);
+
+/// Iteratively lowers surface AST type [root] into a canonical `TypeId` on [env].
+///
+/// ## Params
+/// - [env]: Active [TypeEnv].
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved unit view.
+/// - [interner]: Shared `StringInterner`.
+/// - [root]: Surface `AstTypeId`.
+///
+/// ## Returns
+/// Pair `(updated_env, TypeId)`.
+lower_ast_type(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  root: AstTypeId,
+) -> (TypeEnv, TypeId) {
+  ew: [LowerStep] = [];
+  st = loop {
+    initial .ar = env.arena;
+    initial work: [LowerStep] = [#enter(root)];
+    initial .vals: [TypeId] = [];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #enter(-1));
+    match step {
+      #enter(tid) -> {
+        (ar1, w1, v1) = lower_enter(env, ar, ast, resolved, interner, tid, wrest, vals);
+        ar' = ar1;
+        work' = w1;
+        vals' = v1;
+      },
+      fin -> {
+        (ar1, v1) = lower_finish(ar, fin, vals);
+        ar' = ar1;
+        work' = wrest;
+        vals' = v1;
+      },
+    };
+  };
+  res_ty = st.vals[st.vals.len - 1] else #outOfBounds -> st.ar.any;
+  (env with { arena = st.ar }, res_ty)
+}
+
+/// Evaluates one `#enter` frame for [lower_ast_type].
+local lower_enter(
+  env: TypeEnv,
+  ar: TypeArena,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  tid: AstTypeId,
+  work: [LowerStep],
+  vals: [TypeId],
+) -> (TypeArena, [LowerStep], [TypeId]) = match arena_ty(ast, tid) {
+  #none -> (ar, work, vals.push(ar.any)),
+  #infer -> (ar, work, vals.push(ar.any)),
+  #anyAtom -> (ar, work, vals.push(ar.any_atom)),
+  #litBool(b) -> (ar, work, vals.push(if b then ar.bool_true else ar.bool_false)),
+  #litString(_) -> (ar, work, vals.push(ar.str_ty)),
+  #litRat(_) -> (ar, work, vals.push(ar.rat_ty)),
+  #litFloat(_) -> (ar, work, vals.push(ar.f64_ty)),
+  #litInt(li) -> lower_lit_int(ar, interner, li.text, li.neg, work, vals),
+  #atom(sym) -> {
+    r = arena_atom(ar, sym.raw);
+    (r.arena, work, vals.push(r.id))
+  },
+  #atomApply(aa) -> if aa.args.len == 0 {
+    r = arena_atom_any_payload(ar, aa.name.raw);
+    (r.arena, work, vals.push(r.id))
+  } else { (ar, push_type_args_rev(aa.args, work.push(#finishAtomApply(aa.name.raw, aa.args.len))), vals) },
+  #name(path) -> lower_name_type(env, ar, resolved, interner, tid, path, work, vals),
+  #apply(ap) -> lower_apply_type(ar, interner, ap.path, ap.args, work, vals),
+  #array(elem) -> (ar, work.push(#finishArray).push(#enter(elem)), vals),
+  #tuple(items) -> (ar, push_tids_rev(items, work.push(#finishTuple(items.len))), vals),
+  #record(fields) -> lower_record_enter(ar, fields, work, vals),
+  #not(inner) -> (ar, work.push(#finishNot).push(#enter(inner)), vals),
+  #and(items) -> (ar, push_tids_rev(items, work.push(#finishAnd(items.len))), vals),
+  #or(items) -> (ar, push_tids_rev(items, work.push(#finishOr(items.len))), vals),
+  #diff(df) -> (ar, work.push(#finishDiff).push(#enter(df.without_ty)).push(#enter(df.base)), vals),
+  #arrow(aw) -> lower_arrow_enter(ar, aw.params, aw.partial, aw.ret, work, vals),
+  #range(rg) -> lower_range_type(ar, ast, interner, rg.low, rg.kind, rg.high, work, vals),
+  #error -> (ar, work, vals.push(ar.never)),
+};
+
+/// Lowers a signed integer literal type `#litInt`.
+local lower_lit_int(
+  ar: TypeArena,
+  interner: StringInterner,
+  text: SymId,
+  neg: bool,
+  work: [LowerStep],
+  vals: [TypeId],
+) -> (TypeArena, [LowerStep], [TypeId]) = match interner_resolve(interner, text) {
+  #none -> (ar, work, vals.push(ar.int_ty)),
+  raw -> match parse_int_lexeme(raw, neg) {
+    #none -> (ar, work, vals.push(ar.int_ty)),
+    n -> {
+      r = arena_int_singleton(ar, n);
+      (r.arena, work, vals.push(r.id))
+    },
+  },
+};
+
+/// Schedules lowering of record fields for `#record`.
+local lower_record_enter(ar: TypeArena, fields: [TypeField], work: [LowerStep], vals: [TypeId]) -> (
+  TypeArena,
+  [LowerStep],
+  [TypeId],
+) {
+  def_tf = TypeField(name: SymId(raw: 0), ty: -1, span: span_synthetic());
+  names = loop i {
+    initial .ns: [int] = [];
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> def_tf;
+    ns' = ns.push(f.name.raw);
+  }.ns;
+  w1 = loop i {
+    initial .acc = work.push(#finishRecord(names));
+    while i < fields.len;
+    f = fields[fields.len - 1 - i] else #outOfBounds -> def_tf;
+    acc' = acc.push(#enter(f.ty));
+  }.acc;
+  (ar, w1, vals)
+}
+
+/// Schedules lowering of arrow parameters and return type.
+local lower_arrow_enter(
+  ar: TypeArena,
+  params: [ArrowParam],
+  partial: bool,
+  ret: AstTypeId,
+  work: [LowerStep],
+  vals: [TypeId],
+) -> (TypeArena, [LowerStep], [TypeId]) {
+  w0 = work.push(#finishArrow(params.len, partial)).push(#enter(ret));
+  w1 = loop i {
+    initial .acc = w0;
+    while i < params.len;
+    p_ty = match params[params.len - 1 - i] { #outOfBounds -> -1, p -> p.ty };
+    acc' = acc.push(#enter(p_ty));
+  }.acc;
+  (ar, w1, vals)
+}
+
+/// Lowers a `#name` path type via builtins, aliases, or struct definitions.
+local lower_name_type(
+  env: TypeEnv,
+  ar: TypeArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  tid: AstTypeId,
+  path: [SymId],
+  work: [LowerStep],
+  vals: [TypeId],
+) -> (TypeArena, [LowerStep], [TypeId]) {
+  last_sym = path[path.len - 1] else #outOfBounds -> SymId(raw: -1);
+  name = interner_resolve(interner, last_sym) else #none -> "";
+  (ar1, b_opt) = lower_builtin_type_name(ar, name);
+  match b_opt {
+    #none -> match resolved_view_type(resolved, tid) {
+      #resSingle(def_id) -> {
+        ty_opt: TypeId | #none = match env.lowered_aliases.get(def_id.raw) {
+          #notFound -> match env.struct_defs.get(def_id.raw) { #notFound -> #none, si -> si.record_ty },
+          t -> t,
+        };
+        match ty_opt { #none -> (ar1, work, vals.push(ar1.any)), t -> (ar1, work, vals.push(t)) }
+      },
+      _ -> if name == "MainArgs" { (ar1, work, vals.push(env.main_args_ty)) } else if name == "IntervalSet" {
+        (ar1, work, vals.push(env.interval_set_ty))
+      } else { (ar1, work, vals.push(ar1.any)) },
+    },
+    bt -> (ar1, work, vals.push(bt)),
+  }
+}
+
+/// Lowers `#apply` types (`Map(K, V)`, `Set(T)`).
+local lower_apply_type(
+  ar: TypeArena,
+  interner: StringInterner,
+  path: [SymId],
+  args: [TypeArg],
+  work: [LowerStep],
+  vals: [TypeId],
+) -> (TypeArena, [LowerStep], [TypeId]) {
+  last_sym = path[path.len - 1] else #outOfBounds -> SymId(raw: -1);
+  name = interner_resolve(interner, last_sym) else #none -> "";
+  if name == "Set" && args.len == 1 {
+    t0 = match args[0] { #outOfBounds -> -1, a -> a.ty };
+    (ar, work.push(#finishSet).push(#enter(t0)), vals)
+  } else if name == "Map" && args.len == 2 {
+    t0 = match args[0] { #outOfBounds -> -1, a -> a.ty };
+    t1 = match args[1] { #outOfBounds -> -1, a -> a.ty };
+    (ar, work.push(#finishMap).push(#enter(t1)).push(#enter(t0)), vals)
+  } else { (ar, work, vals.push(ar.any)) }
+}
+
+/// Lowers an integer range refinement type `int[lo..=hi]` / `int[lo..<hi]` / `int[lo..]`.
+local lower_range_type(
+  ar: TypeArena,
+  ast: AstArena,
+  interner: StringInterner,
+  low: ExprId | #none,
+  kind: RangeKind,
+  high: ExprId | #none,
+  work: [LowerStep],
+  vals: [TypeId],
+) -> (TypeArena, [LowerStep], [TypeId]) {
+  lo_b: Bound = match eval_const_bound_int(ast, interner, low) { #none -> #negInf, n -> #finite(v: n) };
+  hi_b: Bound = match eval_const_bound_int(ast, interner, high) {
+    #none -> #posInf,
+    n -> match kind { #below -> #finite(v: n - 1), #through -> #finite(v: n), #open -> #posInf },
+  };
+  r = arena_int_interval(ar, iv_closed(lo_b, hi_b));
+  (r.arena, work, vals.push(r.id))
+}
+
+/// Extracts a constant integer literal from an optional bound expression.
+local eval_const_bound_int(ast: AstArena, interner: StringInterner, opt: ExprId | #none) -> int
+  | #none = match opt {
+  #none -> #none,
+  eid -> match arena_expr(ast, eid) {
+    #int(sym) -> match interner_resolve(interner, sym) {
+      #none -> #none,
+      raw -> parse_int_lexeme(raw, false),
+    },
+    #unary(u) -> match u.op {
+      #neg -> match arena_expr(ast, u.operand) {
+        #int(sym) -> match interner_resolve(interner, sym) {
+          #none -> #none,
+          raw -> parse_int_lexeme(raw, true),
+        },
+        _ -> #none,
+      },
+      #not -> #none,
+    },
+    _ -> #none,
+  },
+};
+
+/// Pushes type IDs in reverse order as `#enter` frames.
+local push_tids_rev(ids: [AstTypeId], work: [LowerStep]) -> [LowerStep] = loop i {
+  initial .acc = work;
+  while i < ids.len;
+  acc' = acc.push(#enter(ids[ids.len - 1 - i] else #outOfBounds -> -1));
+}.acc;
+
+/// Pushes type arguments in reverse order as `#enter` frames.
+local push_type_args_rev(args: [TypeArg], work: [LowerStep]) -> [LowerStep] = loop i {
+  initial .acc = work;
+  while i < args.len;
+  t = match args[args.len - 1 - i] { #outOfBounds -> -1, a -> a.ty };
+  acc' = acc.push(#enter(t));
+}.acc;
+
+/// Evaluates one compound completion frame for [lower_ast_type].
+local lower_finish(ar: TypeArena, step: LowerStep, vals: [TypeId]) -> (TypeArena, [TypeId]) = match step {
+  #finishArray -> {
+    (rest, el) = pop_tid(vals, ar.any);
+    r = arena_array(ar, el);
+    (r.arena, rest.push(r.id))
+  },
+  #finishSet -> {
+    (rest, el) = pop_tid(vals, ar.any);
+    r = arena_set(ar, el);
+    (r.arena, rest.push(r.id))
+  },
+  #finishMap -> {
+    (r1, v) = pop_tid(vals, ar.any);
+    (r2, k) = pop_tid(r1, ar.any);
+    res = arena_map(ar, k, v);
+    (res.arena, r2.push(res.id))
+  },
+  #finishTuple(n) -> {
+    (rest, items) = pop_n_tids(vals, n);
+    r = arena_tuple(ar, items);
+    (r.arena, rest.push(r.id))
+  },
+  #finishRecord(names) -> {
+    (rest, ftys) = pop_n_tids(vals, names.len);
+    pairs = loop i {
+      initial .ps: [RecordField] = [];
+      while i < names.len;
+      ps' = ps.push(
+        RecordField(name: names[i] else #outOfBounds -> 0, ty: ftys[i] else #outOfBounds -> ar.any),
+      );
+    }.ps;
+    r = rec_open(ar, pairs);
+    (r.arena, rest.push(r.id))
+  },
+  #finishNot -> {
+    (rest, inner) = pop_tid(vals, ar.never);
+    r = ty_neg(ar, inner);
+    (r.arena, rest.push(r.id))
+  },
+  #finishAnd(n) -> {
+    (rest, items) = pop_n_tids(vals, n);
+    r = ty_inter(ar, items);
+    (r.arena, rest.push(r.id))
+  },
+  #finishOr(n) -> {
+    (rest, items) = pop_n_tids(vals, n);
+    r = ty_union(ar, items);
+    (r.arena, rest.push(r.id))
+  },
+  #finishDiff -> {
+    (r1, rhs) = pop_tid(vals, ar.never);
+    (r2, lhs) = pop_tid(r1, ar.never);
+    res = ty_diff(ar, lhs, rhs);
+    (res.arena, r2.push(res.id))
+  },
+  #finishArrow(arity, partial) -> {
+    (r1, ret) = pop_tid(vals, ar.any);
+    (r2, ps) = pop_n_tids(r1, arity);
+    res = if partial && ps.len == 1 {
+      arena_morphism(ar, ps[0] else #outOfBounds -> ar.any, ret, true)
+    } else { arena_func(ar, ps, ret) };
+    (res.arena, r2.push(res.id))
+  },
+  #finishAtomApply(tag, n) -> {
+    (rest, items) = pop_n_tids(vals, n);
+    if n == 1 {
+      r = arena_atom_payload(ar, tag, items[0] else #outOfBounds -> ar.any);
+      (r.arena, rest.push(r.id))
+    } else {
+      t = arena_tuple(ar, items);
+      r = arena_atom_payload(t.arena, tag, t.id);
+      (r.arena, rest.push(r.id))
+    }
+  },
+  #enter(_) -> (ar, vals),
+};
+
+/// Pops one `TypeId` from [vals], returning [fallback] if empty.
+local pop_tid(vals: [TypeId], fallback: TypeId) -> ([TypeId], TypeId) = match vals.pop() {
+  #empty -> ([], fallback),
+  pair -> pair,
+};
+
+/// Pops the last [n] `TypeId`s from [vals] preserving left-to-right order.
+local pop_n_tids(vals: [TypeId], n: int) -> ([TypeId], [TypeId]) {
+  start = max(0, vals.len - n);
+  (vals.slice(0, start), vals.slice(start, vals.len))
+}

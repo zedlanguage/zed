@@ -1,0 +1,178 @@
+//! Public facade for `Facet(E, V)` and `Reduction(E, R, V)` checking, stage enforcement, finite-lattice law
+//! verification, attachment forwarding, `without` validation, and deterministic reduction fixpoints
+//! (`design/04-04 §2` & `§3`).
+//!
+//! Mirrors: crates/zed-check/src/facet.rs
+
+import check.facet.attach.{
+  AttachCheckedOut,
+  AttachmentResolution,
+  AttachmentSite,
+  E_FACET_DUPLICATE_CONFLICT,
+  E_FACET_INVALID_TARGET,
+  E_FACET_INVALID_WITHOUT,
+  ExportEntry,
+  apply_type_change,
+  apply_without_checked,
+  attach_checked,
+  attach_checked_with_validator,
+  validate_and_resolve_attachment,
+  validate_export_repeatable_set,
+};
+
+import check.facet.laws.{facet_laws_code, verify_facet_laws, verify_reduction_laws};
+
+import check.facet.laws_sound.{law_counterexample_to_diag};
+
+import check.s5a_core.facet_sound_aux.{E_FACET_LAW_VIOLATION, FiniteFacetSpec, LawCounterexample};
+
+import check.facet.reduce.{
+  E_FACET_REDUCTION_NON_MONOTONE,
+  FacetStateEntry,
+  ReductionReport,
+  apply_reductions,
+  is_reduction_monotone,
+};
+
+import check.facet.stage.{
+  CheckerStageProfile,
+  E_FACET_CHECKER_STAGE,
+  ProofGrade,
+  check_extension_stage,
+  evidence_licenses_rewrite,
+};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.facet.arg.{FacetArg};
+
+import types.facet.defs.{ReductionDef, TypeChangeKind};
+
+import types.facet.facet_set.{FacetAttachment, FacetSet, RepeatablePairValidator};
+
+import types.facet.lattice.{FiniteLattice};
+
+import types.facet.registry.{FacetRegistry};
+
+import types.facet.target.{FacetTarget};
+
+import types.facet.types.{FacetId};
+
+/// Permanent diagnostic code for an unknown `with name(...)` facet (`design/04-04 §2.3`).
+E_FACET_UNKNOWN: Utf8String = "E_FACET_UNKNOWN";
+
+/// Permanent diagnostic code for a malformed user `Facet(E, V)` declaration (`design/04-04 §2.2`).
+E_FACET_DECL_INVALID: Utf8String = "E_FACET_DECL_INVALID";
+
+/// Permanent diagnostic code for a user facet requiring unsupported check-time evaluation (`§2.2`).
+E_FACET_UNCHECKABLE: Utf8String = "E_FACET_UNCHECKABLE";
+
+/// Permanent diagnostic code for an invalid user facet argument outside the facet's lattice (`§2.2`).
+E_FACET_ARG_INVALID: Utf8String = "E_FACET_ARG_INVALID";
+
+/// Returns all 10 normative facet diagnostic codes for facade linkage and verification.
+///
+/// ## Returns
+/// 10-element `[Utf8String]` array of facet diagnostic codes.
+facet_diag_codes() -> [Utf8String] = [
+  E_FACET_CHECKER_STAGE,
+  E_FACET_LAW_VIOLATION,
+  E_FACET_INVALID_TARGET,
+  E_FACET_DUPLICATE_CONFLICT,
+  E_FACET_INVALID_WITHOUT,
+  E_FACET_REDUCTION_NON_MONOTONE,
+  E_FACET_UNKNOWN,
+  E_FACET_DECL_INVALID,
+  E_FACET_UNCHECKABLE,
+  E_FACET_ARG_INVALID,
+];
+
+/// Facade entry for `check_extension_stage`.
+facet_check_stage(profile: CheckerStageProfile) -> #ok(ProofGrade) | #err([DiagDoc]) = check_extension_stage(
+  profile,
+);
+
+/// Facade entry for `evidence_licenses_rewrite`.
+facet_licenses_rewrite(grade: ProofGrade) -> bool = evidence_licenses_rewrite(grade);
+
+/// Facade entry for `verify_facet_laws`.
+facet_verify_laws(spec: FiniteFacetSpec) -> #ok(ProofGrade) | #err(LawCounterexample) = verify_facet_laws(
+  spec,
+);
+
+/// Facade entry for `verify_reduction_laws`.
+facet_verify_reduction(red: ReductionDef, of_spec: FiniteFacetSpec, from_spec: FiniteFacetSpec) -> #ok(
+  ProofGrade,
+)
+  | #err(LawCounterexample) = verify_reduction_laws(red, of_spec, from_spec);
+
+/// Facade entry for `validate_and_resolve_attachment`.
+facet_validate_attachment(
+  reg: FacetRegistry,
+  arena: TypeArena,
+  facet_id: FacetId,
+  written_target: FacetTarget,
+  target_ty: TypeId | #none,
+  span: Span,
+) -> #ok(AttachmentResolution) | #err(DiagDoc) = validate_and_resolve_attachment(
+  reg,
+  arena,
+  facet_id,
+  written_target,
+  target_ty,
+  span,
+);
+
+/// Facade entry for `apply_type_change`.
+facet_apply_type_change(
+  arena: TypeArena,
+  interner: StringInterner,
+  result_ty: TypeId,
+  type_change: TypeChangeKind,
+) -> (TypeArena, StringInterner, TypeId) = apply_type_change(arena, interner, result_ty, type_change);
+
+/// Facade entry for `attach_checked_with_validator`.
+facet_attach_checked(
+  reg: FacetRegistry,
+  arena: TypeArena,
+  set: FacetSet,
+  att: FacetAttachment,
+  site: AttachmentSite,
+  validator: RepeatablePairValidator,
+) -> #ok(AttachCheckedOut) | #err(DiagDoc) {
+  _ = (attach_checked, facet_laws_code, law_counterexample_to_diag);
+  attach_checked_with_validator(reg, arena, set, att, site, validator)
+}
+
+/// Facade entry for `apply_without_checked`.
+facet_apply_without(
+  reg: FacetRegistry,
+  set: FacetSet,
+  facet_id: FacetId,
+  exact_arg: FacetArg,
+  on_type: bool,
+  span: Span,
+) -> #ok(FacetSet) | #err(DiagDoc) = apply_without_checked(reg, set, facet_id, exact_arg, on_type, span);
+
+/// Facade entry for `validate_export_repeatable_set`.
+facet_validate_exports(entries: [ExportEntry], span: Span) -> #ok([ExportEntry])
+  | #err(DiagDoc) = validate_export_repeatable_set(entries, span);
+
+/// Facade entry for `is_reduction_monotone`.
+facet_reduction_monotone(
+  red: ReductionDef,
+  of_lat: FiniteLattice,
+  from_lat: FiniteLattice,
+) -> bool = is_reduction_monotone(red, of_lat, from_lat);
+
+/// Facade entry for `apply_reductions`.
+facet_apply_reductions(reg: FacetRegistry, initial_entries: [FacetStateEntry], span: Span) -> #ok(
+  ReductionReport,
+)
+  | #err(DiagDoc) = apply_reductions(reg, initial_entries, span);

@@ -1,0 +1,194 @@
+//! Checks the physical units of every function, method, and top-level binding body and records the runtime
+//! `UnitRewrite`s the checked plans need (`design/04-04 §4.1`, `§4.6`, `§4.7`, `§4.9`–`§4.11`).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower.rs
+
+import check.facet_wire.units_lower.rewrites.{
+  CheckedUnitTables,
+  UnitOutcome,
+  translate_unit_rewrites,
+  unit_outcome_new,
+};
+
+import check.facet_wire.units_lower.sigs.{FnBody, UnitWalkShared, all_fn_decls, carrier_ty, shared_def_sym};
+
+import check.facet_wire.units_lower.walk.{walk_lower_body};
+
+import check.s5a_core.env_ops.{unwrap_annotated_decl};
+
+import check.s5a_core.types.{ResolvedUnitView, TypedUnit};
+
+import check.s5a_core.types_aux.{UnitCheckEnv, UnitRewrite};
+
+import check.s5a_core.types_ops.{quantity_unitless, resolved_view_def};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units_affine.types.{NumericKind};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Diagnostic code emitted when `.to(...)` or `::units` targets an operand with unknown unit.
+E_UNIT_CONVERSION_REJECTED: Utf8String = "E_UNIT_CONVERSION_REJECTED";
+
+/// Checks the units of every body in the unit, stores the runtime rewrites in [typed0], and returns
+/// `(updated_typed, updated_interner, diagnostics)`.
+///
+/// ## Params
+/// - [env]: Physical-unit checking environment.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Resolved unit view.
+/// - [typed0]: Checked `TypedUnit`.
+/// - [it0]: Active `StringInterner`.
+///
+/// ## Returns
+/// Triple `(TypedUnit, StringInterner, [DiagDoc])`.
+check_unit_bodies(
+  env: UnitCheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitView,
+  typed0: TypedUnit,
+  it0: StringInterner,
+) -> (TypedUnit, StringInterner, [DiagDoc]) {
+  _ = env;
+  (it1, hole_sym) = interner_intern(it0, "%u_");
+  binders = build_binder_index(resolved);
+  sh0 = UnitWalkShared(
+    ast:,
+    resolved:,
+    typed: typed0,
+    interner: it1,
+    binders:,
+    values: Map(),
+    callees: Map(),
+    def_syms: Map(),
+    hole_sym:,
+  );
+  fn_decls = all_fn_decls(ast, sh0.interner);
+  bodies = collect_unit_bodies(ast, fn_decls, top_decls);
+  run = loop i {
+    initial .sh = sh0;
+    initial .out = unit_outcome_new();
+    while i < bodies.len;
+    fb = bodies[i] else #outOfBounds -> FnBody(body: -1, params: [], ret: #none);
+    (sh1, out1) = check_one_unit_body(sh, fb, out);
+    sh' = sh1;
+    out' = out1;
+  };
+  typed1 = apply_widenings(typed0, run.out.widen);
+  typed2 = merge_unit_rewrites(typed1, run.out.rewrites);
+  (typed2, run.sh.interner, run.out.diags)
+}
+
+/// Builds `(sym_raw, file, start, end) -> DefId` binder lookup from [resolved].
+local build_binder_index(resolved: ResolvedUnitView) -> Map((int, int, int, int), DefId) = loop i {
+  initial .m: Map((int, int, int, int), DefId) = Map();
+  while i < resolved.defs.len;
+  m' = match resolved_view_def(resolved, DefId(raw: i)) {
+    #none -> m,
+    info -> {
+      sp = info.span;
+      m.set((info.name.raw, sp.file.raw, sp.start.raw, sp.end.raw), DefId(raw: i))
+    },
+  };
+}.m;
+
+/// Collects callable and top-level binding/expression bodies to lower and check.
+local collect_unit_bodies(
+  ast: AstArena,
+  fn_decls: [(DeclId, Utf8String | #none)],
+  top_decls: [DeclId],
+) -> [FnBody] {
+  b1 = loop i {
+    initial .acc: [FnBody] = [];
+    while i < fn_decls.len;
+    (did, _) = fn_decls[i] else #outOfBounds -> (-1, #none);
+    acc' = match arena_decl(ast, did) {
+      #function(f) -> acc.push(FnBody(body: f.body, params: [], ret: #none)),
+      #method(m) -> acc.push(FnBody(body: m.body, params: [], ret: #none)),
+      _ -> acc,
+    };
+  }.acc;
+  loop i {
+    initial .acc = b1;
+    while i < top_decls.len;
+    did = unwrap_annotated_decl(ast, top_decls[i] else #outOfBounds -> -1);
+    acc' = match arena_decl(ast, did) {
+      #bind(b) -> acc.push(FnBody(body: b.value, params: [], ret: #none)),
+      #expr(e) -> acc.push(FnBody(body: e, params: [], ret: #none)),
+      _ -> acc,
+    };
+  }.acc
+}
+
+/// Lowers one body via [walk_lower_body], emits unknown-receiver diagnostics, and translates rewrites.
+local check_one_unit_body(sh0: UnitWalkShared, fb: FnBody, out0: UnitOutcome) -> (
+  UnitWalkShared,
+  UnitOutcome,
+) {
+  seeded = loop i {
+    initial .sh = sh0;
+    initial .known: Map(int, SymId) = Map();
+    while i < fb.params.len;
+    (def_id, _) = fb.params[i] else #outOfBounds -> (DefId(raw: -1), quantity_unitless(#int));
+    (sh1, sym) = shared_def_sym(sh, def_id);
+    sh' = sh1;
+    known' = known.set(def_id.raw, sym);
+  };
+  low = walk_lower_body(seeded.sh, seeded.known, fb.ret, fb.body);
+  out1 = loop i {
+    initial .o = out0;
+    while i < low.unknown_recv.len;
+    (sp, what) = low.unknown_recv[i] else #outOfBounds -> (span_synthetic(), "");
+    o' = o with { diags = o.diags.push(unknown_recv_diag(sp, what)) };
+  }.o;
+  empty_tbl = CheckedUnitTables(
+    conversions: [],
+    comparisons: [],
+    point_scales: [],
+    unit_reads: [],
+    rescales: [],
+  );
+  out2 = translate_unit_rewrites(low.sh.ast, low.sh.typed.arena, low.sites, empty_tbl, out1);
+  (low.sh, out2)
+}
+
+/// Applies numeric carrier widenings onto `typed.expr_types`.
+local apply_widenings(typed0: TypedUnit, widen: [(ExprId, NumericKind)]) -> TypedUnit = loop i {
+  initial .t = typed0;
+  while i < widen.len;
+  (eid, nk) = widen[i] else #outOfBounds -> (-1, #int);
+  cty = carrier_ty(t.arena, nk);
+  t' = t with { expr_types = t.expr_types.set(eid, cty) };
+}.t;
+
+/// Merges new unit rewrites into `typed.unit_rewrites`.
+local merge_unit_rewrites(typed0: TypedUnit, rewrites: Map(ExprId, UnitRewrite)) -> TypedUnit {
+  ks = rewrites.keys();
+  loop i {
+    initial .t = typed0;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    t' = match rewrites.get(k) {
+      #notFound -> t,
+      rw -> t with { unit_rewrites = t.unit_rewrites.set(k, rw) },
+    };
+  }.t
+}
+
+/// Builds the diagnostic for `.to(...)` / `::units` on a value with unknown unit.
+local unknown_recv_diag(span: Span, what: Utf8String) -> DiagDoc = diag_error(
+  E_UNIT_CONVERSION_REJECTED,
+  span,
+  what ++ " needs the receiver's unit, which is not known here; annotate it with `with units(...)`",
+);

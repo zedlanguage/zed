@@ -1,0 +1,222 @@
+//! Backwards-compatible minimal checking session retained for legacy callers (`CheckSession`, `CheckError`,
+//! `CheckedExpr`).
+//!
+//! Mirrors: crates/zed-check/src/compat.rs
+
+import diag.bag.{DiagBag, diag_bag_new, diag_bag_push};
+
+import diag.model.{diag_error};
+
+import domains.interval.{iv_singleton};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import kernel.term.{TermArena, term_alloc, term_arena_new};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, ValArena, val_arena_new, val_atom, val_bool, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.compat.{AstArena, BinOp, Expr, ExprId, compat_arena_expr, compat_arena_expr_span};
+
+import types.arena.{ty_arena_new};
+
+import types.arena_ctors.{arena_atom, arena_int_interval};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+/// Errors emitted when checking or elaborating a legacy compat expression fails fatally.
+///
+/// ## Variants
+/// - [#missingExpr]: Missing AST expression handle.
+type CheckError = #missingExpr(ExprId);
+
+/// Result of checking and elaborating a single legacy compat expression.
+///
+/// ## Fields
+/// - [ty]: Inferred semantic `TypeId`.
+/// - [term]: Elaborated kernel `TermId`.
+struct CheckedExpr { ty: TypeId, term: TermId }
+
+/// Explicit pure-functional checking session owning type, kernel-term, value, and diagnostic arenas.
+///
+/// ## Fields
+/// - [types]: Interned semantic `TypeArena`.
+/// - [terms]: Elaborated kernel `TermArena`.
+/// - [vals]: Kernel `ValArena` backing literal values.
+/// - [diagnostics]: Collected `DiagBag`.
+/// - [env]: Bound symbol environment (`SymId.raw -> TypeId`).
+struct CheckSession {
+  types: TypeArena,
+  terms: TermArena,
+  vals: ValArena,
+  diagnostics: DiagBag,
+  env: Map(int, TypeId),
+}
+
+/// Creates an empty legacy [CheckSession].
+///
+/// ## Returns
+/// Fresh [CheckSession].
+check_session_new() -> CheckSession = CheckSession(
+  types: ty_arena_new(),
+  terms: term_arena_new(),
+  vals: val_arena_new(),
+  diagnostics: diag_bag_new(),
+  env: Map(),
+);
+
+/// Binds [name] to known semantic type [ty] in [sess].
+///
+/// ## Params
+/// - [sess]: Current [CheckSession].
+/// - [name]: Variable `SymId`.
+/// - [ty]: Semantic `TypeId`.
+///
+/// ## Returns
+/// Updated [CheckSession].
+check_session_bind(sess: CheckSession, name: SymId, ty: TypeId) -> CheckSession = sess with {
+  env = sess.env.set(name.raw, ty),
+};
+
+/// Iterative worklist frame for [check_session_check_expr].
+local type CompatStep = #enter(ExprId) | #finishBin(BinOp);
+
+/// Result record of [check_session_check_expr].
+///
+/// ## Fields
+/// - [session]: Updated [CheckSession].
+/// - [interner]: Updated `StringInterner`.
+/// - [checked]: Elaborated [CheckedExpr].
+struct CompatCheckOut { session: CheckSession, interner: StringInterner, checked: CheckedExpr }
+
+/// Iteratively checks and elaborates compat AST expression [expr_id] into a kernel term and inferred type.
+///
+/// ## Params
+/// - [sess0]: Active [CheckSession].
+/// - [ast]: Compat `AstArena`.
+/// - [it0]: Active `StringInterner`.
+/// - [expr_id]: Root expression handle.
+///
+/// ## Returns
+/// `#ok(CompatCheckOut)` or `#err(CheckError)`.
+check_session_check_expr(sess0: CheckSession, ast: AstArena, it0: StringInterner, expr_id: ExprId) -> #ok(
+  CompatCheckOut,
+)
+  | #err(CheckError) {
+  es: [CompatStep] = [];
+  st = loop {
+    initial .sess = sess0;
+    initial .it = it0;
+    initial work: [CompatStep] = [#enter(expr_id)];
+    initial .stack: [CheckedExpr] = [];
+    initial .err: CheckError | #none = #none;
+    while work.len > 0 && err is #none;
+    (wrest, step) = work.pop() else #empty -> (es, #enter(-1));
+    match step {
+      #enter(eid) -> match compat_arena_expr(ast, eid) {
+        #none -> {
+          err' = #missingExpr(eid);
+        },
+        expr -> {
+          sp = compat_arena_expr_span(ast, eid) else #none -> span_synthetic();
+          (s1, w1, stk1) = compat_enter_expr(sess, it, expr, sp, wrest, stack);
+          sess' = s1;
+          work' = w1;
+          stack' = stk1;
+        },
+      },
+      #finishBin(op) -> {
+        (s1, it1, stk1) = compat_finish_bin(sess, it, op, stack);
+        sess' = s1;
+        it' = it1;
+        work' = wrest;
+        stack' = stk1;
+      },
+    };
+  };
+  match st.err {
+    #none -> {
+      def_c = CheckedExpr(ty: st.sess.types.never, term: TermId(raw: 0));
+      checked = st.stack[st.stack.len - 1] else #outOfBounds -> def_c;
+      #ok(CompatCheckOut(session: st.sess, interner: st.it, checked:))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Processes one compat leaf or schedules binary children.
+local compat_enter_expr(
+  sess: CheckSession,
+  it: StringInterner,
+  expr: Expr,
+  span: Span,
+  work: [CompatStep],
+  stack: [CheckedExpr],
+) -> (CheckSession, [CompatStep], [CheckedExpr]) = match expr {
+  #int(n) -> {
+    r = arena_int_interval(sess.types, iv_singleton(n));
+    (va1, vid) = val_int(sess.vals, int_from_zed(n));
+    (ta1, tid) = term_alloc(sess.terms, #lit(vid));
+    s1 = sess with { types = r.arena, vals = va1, terms = ta1 };
+    (s1, work, stack.push(CheckedExpr(ty: r.id, term: tid)))
+  },
+  #bool(b) -> {
+    (va1, vid) = val_bool(sess.vals, b);
+    (ta1, tid) = term_alloc(sess.terms, #lit(vid));
+    s1 = sess with { vals = va1, terms = ta1 };
+    (s1, work, stack.push(CheckedExpr(ty: sess.types.bool_ty, term: tid)))
+  },
+  #atom(sym) -> {
+    r = arena_atom(sess.types, sym.raw);
+    (va1, vid) = val_atom(sess.vals, sym);
+    (ta1, tid) = term_alloc(sess.terms, #lit(vid));
+    s1 = sess with { types = r.arena, vals = va1, terms = ta1 };
+    (s1, work, stack.push(CheckedExpr(ty: r.id, term: tid)))
+  },
+  #name(sym) -> {
+    (ty, d1) = match sess.env.get(sym.raw) {
+      #notFound -> {
+        nm = interner_resolve(it, sym) else #none -> "?";
+        d = diag_error("E_UNBOUND", span, "unknown name `" ++ nm ++ "`");
+        (sess.types.never, diag_bag_push(sess.diagnostics, d))
+      },
+      t -> (t, sess.diagnostics),
+    };
+    (ta1, tid) = term_alloc(sess.terms, #var(sym));
+    s1 = sess with { terms = ta1, diagnostics = d1 };
+    (s1, work, stack.push(CheckedExpr(ty:, term: tid)))
+  },
+  #binary(b) -> (sess, work.push(#finishBin(b.op)).push(#enter(b.rhs)).push(#enter(b.lhs)), stack),
+};
+
+/// Completes a compat binary arithmetic expression.
+local compat_finish_bin(sess: CheckSession, it: StringInterner, op: BinOp, stack: [CheckedExpr]) -> (
+  CheckSession,
+  StringInterner,
+  [CheckedExpr],
+) {
+  empty_c: [CheckedExpr] = [];
+  def_c = CheckedExpr(ty: sess.types.never, term: TermId(raw: 0));
+  (s1, right) = match stack.pop() { #empty -> (empty_c, def_c), p -> p };
+  (s2, left) = match s1.pop() { #empty -> (empty_c, def_c), p -> p };
+  prim: Prim = match op { #add -> #add, #sub -> #sub, #mul -> #mul, #div -> #div };
+  (ar1, it1, ty) = match op {
+    #div -> {
+      (it_next, dz) = interner_intern(it, "divByZero");
+      a = arena_atom(sess.types, dz.raw);
+      u = ty_union(a.arena, [a.arena.int_ty, a.id]);
+      (u.arena, it_next, u.id)
+    },
+    _ -> (sess.types, it, sess.types.int_ty),
+  };
+  (ta1, tid) = term_alloc(sess.terms, #prim(prim, [left.term, right.term]));
+  s_next = sess with { types = ar1, terms = ta1 };
+  (s_next, it1, s2.push(CheckedExpr(ty:, term: tid)))
+}

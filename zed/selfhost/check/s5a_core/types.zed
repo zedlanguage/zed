@@ -1,0 +1,384 @@
+//! Core checking environment, call/signature, transaction, and resolved-view types (`s5a_core.types`).
+//!
+//! Splits auxiliary models into `s5a_core.types_aux` so every file stays well under 500 LOC
+//! (`PortCaps = []`).
+
+import check.s5a_core.types_aux.{
+  ArrowShapeTable,
+  AstTypeId,
+  AtomBubblePolicy,
+  BlockTable,
+  CheckConfig,
+  CollectionOp,
+  DeadBranchEntry,
+  EffectTable,
+  UnitRewrite,
+};
+
+import diag.bag.{DiagBag};
+
+import diag.model.{DiagDoc};
+
+import domains.product_scalar.{ScalarDomain};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId, DefInfo, OverloadSet, Resolution};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import zir.keypath.{LineageTransform};
+
+import zir.remap.{EmptyLevelPolicy, ZirClassesMode};
+
+/// Single parameter signature metadata stored on a callable definition.
+///
+/// ## Fields
+/// - [name]: Interned parameter name.
+/// - [ty]: Lowered semantic parameter `TypeId`.
+/// - [has_default]: `true` when a default expression was supplied.
+/// - [span]: Parameter declaration source span.
+struct ParamSig { name: SymId, ty: TypeId, has_default: bool, span: Span }
+
+/// Lowered callable signature metadata for functions, methods, and prelude funcs.
+///
+/// ## Fields
+/// - [def_id]: Definition handle of this callable.
+/// - [name]: Interned function or method name.
+/// - [params]: Ordered parameter signatures.
+/// - [ret_ty]: Declared or inferred return `TypeId`.
+/// - [is_method]: `true` for `Type.method(...)`.
+/// - [is_prelude]: `true` for standard prelude callables.
+/// - [span]: Declaration source span.
+/// - [ret_span]: Optional return-type annotation span.
+struct FnSig {
+  def_id: DefId,
+  name: SymId,
+  params: [ParamSig],
+  ret_ty: TypeId,
+  is_method: bool,
+  is_prelude: bool,
+  span: Span,
+  ret_span: Span | #none,
+}
+
+/// Lowered metadata for a single `struct` field.
+///
+/// ## Fields
+/// - [name]: Interned field name.
+/// - [ty]: Lowered field `TypeId`.
+/// - [has_default]: `true` when a default expression was supplied.
+/// - [is_local]: `true` when marked `local`.
+/// - [span]: Field declaration span.
+struct StructFieldInfo { name: SymId, ty: TypeId, has_default: bool, is_local: bool, span: Span }
+
+/// Lowered structural `struct` metadata stored on [TypeEnv] and [TypedUnit].
+///
+/// ## Fields
+/// - [def_id]: Struct definition handle.
+/// - [name]: Interned struct name.
+/// - [fields]: Ordered [StructFieldInfo] list.
+/// - [field_index]: Map from field `SymId.raw` to zero-based slot index.
+/// - [record_ty]: Lowered structural record `TypeId`.
+/// - [span]: Struct declaration span.
+struct StructInfo {
+  def_id: DefId,
+  name: SymId,
+  fields: [StructFieldInfo],
+  field_index: Map(int, int),
+  record_ty: TypeId,
+  span: Span,
+}
+
+/// Summarized argument passed into call resolution.
+///
+/// ## Fields
+/// - [label]: Optional argument label written at the call site.
+/// - [ty]: Synthesized semantic `TypeId` of the argument.
+/// - [span]: Source span of the argument.
+struct ResolvedCallArg { label: SymId | #none, ty: TypeId, span: Span }
+
+/// Call-site metadata packed for call resolution.
+///
+/// ## Fields
+/// - [call_id]: Call/UFCS/infix expression handle.
+/// - [callee_expr]: Optional callee expression handle (`#none` for UFCS/infix).
+/// - [callee_ty]: Optional synthesized callee `TypeId`.
+/// - [callee_name]: Display name symbol of the callee or method.
+/// - [span]: Source span of the call expression.
+struct CallSite {
+  call_id: ExprId,
+  callee_expr: ExprId | #none,
+  callee_ty: TypeId | #none,
+  callee_name: SymId,
+  span: Span,
+}
+
+/// Matched overload candidate returned by overload resolution.
+///
+/// ## Fields
+/// - [sig]: Candidate [FnSig].
+/// - [assigned]: Formal-slot to argument-index mapping (`-1` when defaulted).
+struct MatchedCandidate { sig: FnSig, assigned: [int] }
+
+/// Bidirectional checking mode.
+type CheckMode = #synth | #check(TypeId);
+
+/// Enclosing callable context for `return` verification and `this`.
+///
+/// ## Fields
+/// - [ret_ty]: Optional expected return `TypeId`.
+/// - [ret_span]: Optional return-type annotation span.
+/// - [this_ty]: Optional `this` receiver `TypeId` inside a method body.
+struct FnContext { ret_ty: TypeId | #none, ret_span: Span | #none, this_ty: TypeId | #none }
+
+/// Site of a punned argument or record field (`f(x:)` / `{ x: }`).
+type PunSite = #callArg(ExprId, int) | #recordField(ExprId, int);
+
+/// Active callable frame tracked during iterative checking.
+///
+/// ## Fields
+/// - [ctx]: Enclosing [FnContext].
+/// - [def_id]: Optional callable `DefId`.
+/// - [return_tys]: Collected types from explicit `return` statements.
+struct CallableFrame { ctx: FnContext, def_id: DefId | #none, return_tys: [TypeId] }
+
+/// Structural remap operation kind recorded on [RemapPlan].
+type RemapOpKind = #group(bool, bool) | #classes(ZirClassesMode) | #rekey | #filter;
+
+/// Checked remap plan recorded per expression.
+///
+/// ## Fields
+/// - [op]: [RemapOpKind].
+/// - [lineage]: `LineageTransform`.
+/// - [empty_level_policy]: `EmptyLevelPolicy`.
+/// - [may_collide]: `true` when `#collision` may surface at runtime.
+/// - [source_key_ty]: Source key domain `TypeId`.
+/// - [target_key_ty]: Target key domain `TypeId`.
+/// - [val_ty]: Value codomain `TypeId`.
+struct RemapPlan {
+  op: RemapOpKind,
+  lineage: LineageTransform,
+  empty_level_policy: EmptyLevelPolicy,
+  may_collide: bool,
+  source_key_ty: TypeId,
+  target_key_ty: TypeId,
+  val_ty: TypeId,
+}
+
+/// Remap side-table carried on [TypeEnv].
+///
+/// ## Fields
+/// - [plans]: Map from `ExprId` to [RemapPlan].
+/// - [collision_ty]: Pre-interned `#collision` atom `TypeId`.
+struct RemapTable { plans: Map(ExprId, RemapPlan), collision_ty: TypeId }
+
+/// Division-by-zero provenance stored for verified repair synthesis.
+///
+/// ## Fields
+/// - [divisor_span]: Source span of the divisor expression.
+/// - [op_span]: Source span of the division expression.
+struct DivZeroOrigin { divisor_span: Span, op_span: Span }
+
+/// Nested undo-log checkpoint returned by `type_env_begin_tx`.
+///
+/// ## Fields
+/// - [log_len]: Length of undo trail at transaction entry.
+/// - [diag_len]: Length of diagnostic array at transaction entry.
+/// - [narrowed_stack_len]: Length of `narrowed_stack` at entry.
+/// - [refined_stack_len]: Length of `refined_local_stack` at entry.
+/// - [depth]: Nesting depth at transaction entry.
+struct TxMark { log_len: int, diag_len: int, narrowed_stack_len: int, refined_stack_len: int, depth: int }
+
+/// Single undo log entry recorded by [TrialTx].
+type UndoEntry = #defType(int, TypeId | #none)
+  | #narrowedType(int, TypeId | #none)
+  | #scalarDom(int, ScalarDomain | #none)
+  | #exprType(ExprId, TypeId | #none)
+  | #selectedCall(ExprId, DefId | #none)
+  | #scopeSym(int, DefId | #none)
+  | #unreachableFlag(bool)
+  | #deadBranch(ExprId, DeadBranchEntry | #none);
+
+/// Flat undo-log transaction manager (`O(edits)` rollback).
+///
+/// ## Fields
+/// - [entries]: Recorded [UndoEntry] trail.
+/// - [depth]: Active transaction nesting depth (`0` when outside any transaction).
+struct TrialTx { entries: [UndoEntry], depth: int }
+
+/// Read-only view of resolved names, declarations, patterns, and overload sets.
+///
+/// ## Fields
+/// - [defs]: Arena of `DefInfo` indexed by `DefId.raw`.
+/// - [overloads]: Arena of `OverloadSet` indexed by `OverloadSetId.raw`.
+/// - [expr_res]: Map from `ExprId` to `Resolution`.
+/// - [type_res]: Map from `AstTypeId` to `Resolution`.
+/// - [pat_res]: Map from `PatId` to `Resolution`.
+/// - [decl_defs]: Map from `DeclId` to primary `DefId`.
+/// - [call_arg_puns]: Map from `(ExprId, arg_idx)` to `Resolution`.
+/// - [rec_field_puns]: Map from `(ExprId, field_idx)` to `Resolution`.
+struct ResolvedUnitView {
+  defs: [DefInfo],
+  overloads: [OverloadSet],
+  expr_res: Map(ExprId, Resolution),
+  type_res: Map(AstTypeId, Resolution),
+  pat_res: Map(PatId, Resolution),
+  decl_defs: Map(DeclId, DefId),
+  call_arg_puns: Map((ExprId, int), Resolution),
+  rec_field_puns: Map((ExprId, int), Resolution),
+}
+
+/// Shared read-only front-end inputs threaded through iterative checking.
+///
+/// ## Fields
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved name table [ResolvedUnitView].
+/// - [interner]: Shared `StringInterner`.
+/// - [source]: Optional raw source text for verified repair edits.
+struct CheckInputs {
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  source: Utf8String | #none,
+}
+
+/// Immutable checking result produced for elaboration and diagnostics (`TypedUnit`).
+///
+/// ## Fields
+/// - [arena]: Interned semantic `TypeArena`.
+/// - [expr_types]: Map from `ExprId` to synthesized/checked `TypeId`.
+/// - [def_types]: Map from `DefId.raw` to `TypeId`.
+/// - [selected_calls]: Map from `ExprId` to selected `DefId`.
+/// - [structs]: Map from `DefId.raw` to [StructInfo].
+/// - [ctor_arg_bubbles]: Map from `(ExprId, field_sym_raw)` to `AtomBubblePolicy`.
+/// - [call_arg_bubbles]: Map from `ExprId` to per-slot `[AtomBubblePolicy]`.
+/// - [indirect_call_arg_order]: Map from `ExprId` to argument permutation.
+/// - [coll_ops]: Map from `ExprId` to `CollectionOp`.
+/// - [is_test_types]: Map from `ExprId` to lowered `is` target `TypeId`.
+/// - [remaps]: Map from `ExprId` to [RemapPlan].
+/// - [unit_rewrites]: Map from `ExprId` to `UnitRewrite`.
+/// - [user_facets]: Set of accepted user facet `SymId.raw` handles.
+/// - [resolved_builtin_spans]: Set of resolved built-in span keys `(file, start, end)`.
+/// - [effects]: Inferred `EffectTable`.
+/// - [blocks]: Four-form `BlockTable`.
+/// - [diags]: Collected `DiagBag`.
+struct TypedUnit {
+  arena: TypeArena,
+  expr_types: Map(ExprId, TypeId),
+  def_types: Map(int, TypeId),
+  selected_calls: Map(ExprId, DefId),
+  structs: Map(int, StructInfo),
+  ctor_arg_bubbles: Map((ExprId, int), AtomBubblePolicy),
+  call_arg_bubbles: Map(ExprId, [AtomBubblePolicy]),
+  indirect_call_arg_order: Map(ExprId, [int]),
+  coll_ops: Map(ExprId, CollectionOp),
+  is_test_types: Map(ExprId, TypeId),
+  remaps: Map(ExprId, RemapPlan),
+  unit_rewrites: Map(ExprId, UnitRewrite),
+  user_facets: Set(int),
+  resolved_builtin_spans: Set((int, int, int)),
+  effects: EffectTable,
+  blocks: BlockTable,
+  diags: DiagBag,
+}
+
+/// Explicit pure-functional checking environment mirroring `zed_check::TypeEnv`.
+///
+/// ## Fields
+/// - [arena]: Hash-consed semantic `TypeArena`.
+/// - [def_types]: Base definition types (`DefId.raw -> TypeId`).
+/// - [narrowed]: Branch-narrowed type overrides (`DefId.raw -> TypeId`).
+/// - [domains]: Active scalar domains (`DefId.raw -> ScalarDomain`).
+/// - [expr_types]: Expression types (`ExprId -> TypeId`).
+/// - [selected_calls]: Selected overload/UFCS call targets (`ExprId -> DefId`).
+/// - [fn_sigs]: Callable signatures (`DefId.raw -> FnSig`).
+/// - [ufcs_by_name]: Map from method/fn `SymId.raw` to candidate `[DefId]`.
+/// - [overload_set_tys]: Cached intersection types (`OverloadSetId.raw -> TypeId`).
+/// - [struct_ast_decls]: Struct declaration handles (`DefId.raw -> DeclId`).
+/// - [struct_by_name]: Struct name lookup (`SymId.raw -> DefId`).
+/// - [struct_defs]: Lowered struct metadata (`DefId.raw -> StructInfo`).
+/// - [ctor_arg_bubbles]: Per-constructor-field bubbling policies.
+/// - [call_arg_bubbles]: Per-call-slot bubbling policies.
+/// - [coll_ops]: Recorded built-in collection ops.
+/// - [is_test_types]: Lowered `is` test target types.
+/// - [remaps]: [RemapTable].
+/// - [resolved_builtin_spans]: Set of resolved built-in span keys.
+/// - [effects]: `EffectTable`.
+/// - [blocks]: `BlockTable`.
+/// - [config]: `CheckConfig`.
+/// - [type_aliases]: Map from alias `DefId.raw` to `AstTypeId`.
+/// - [type_alias_by_name]: Map from alias `SymId.raw` to `DefId`.
+/// - [lowered_aliases]: Cached lowered alias types (`DefId.raw -> TypeId`).
+/// - [user_facet_elem_types]: Map from user facet `SymId.raw` to declared element `TypeId`.
+/// - [arrow_shapes]: Orthogonal `ArrowShapeTable`.
+/// - [active_fn_def]: Optional enclosing callable `DefId`.
+/// - [binder_defs]: Map from `(sym_raw, file, start, end)` to binder `DefId`.
+/// - [scope_syms]: Active lexical symbol map (`SymId.raw -> DefId`).
+/// - [def_names]: Map from `DefId.raw` to `SymId`.
+/// - [narrowed_stack]: Ordered stack of narrowed `DefId`s (`O(1)` constraint extraction).
+/// - [refined_local_stack]: Ordered stack of `(SymId, DefId)` refined locals.
+/// - [div_origins]: Map from `ExprId` to [DivZeroOrigin].
+/// - [div_by_zero_sym]..[main_args_ty]: Pre-interned built-in failure atoms and prelude types.
+/// - [unreachable]: `true` when current branch is statically unreachable.
+/// - [diags]: Flat diagnostic log (`O(1)` tx truncation).
+/// - [tx]: [TrialTx] undo log.
+struct TypeEnv {
+  arena: TypeArena,
+  def_types: Map(int, TypeId),
+  narrowed: Map(int, TypeId),
+  domains: Map(int, ScalarDomain),
+  expr_types: Map(ExprId, TypeId),
+  selected_calls: Map(ExprId, DefId),
+  fn_sigs: Map(int, FnSig),
+  ufcs_by_name: Map(int, [DefId]),
+  overload_set_tys: Map(int, TypeId),
+  struct_ast_decls: Map(int, DeclId),
+  struct_by_name: Map(int, DefId),
+  struct_defs: Map(int, StructInfo),
+  ctor_arg_bubbles: Map((ExprId, int), AtomBubblePolicy),
+  call_arg_bubbles: Map(ExprId, [AtomBubblePolicy]),
+  coll_ops: Map(ExprId, CollectionOp),
+  is_test_types: Map(ExprId, TypeId),
+  remaps: RemapTable,
+  resolved_builtin_spans: Set((int, int, int)),
+  effects: EffectTable,
+  blocks: BlockTable,
+  config: CheckConfig,
+  type_aliases: Map(int, AstTypeId),
+  type_alias_by_name: Map(int, DefId),
+  lowered_aliases: Map(int, TypeId),
+  user_facet_elem_types: Map(int, TypeId),
+  arrow_shapes: ArrowShapeTable,
+  active_fn_def: DefId | #none,
+  binder_defs: Map((int, int, int, int), DefId),
+  scope_syms: Map(int, DefId),
+  def_names: Map(int, SymId),
+  narrowed_stack: [DefId],
+  refined_local_stack: [(SymId, DefId)],
+  div_origins: Map(ExprId, DivZeroOrigin),
+  div_by_zero_sym: SymId,
+  div_by_zero_ty: TypeId,
+  out_of_bounds_sym: SymId,
+  out_of_bounds_ty: TypeId,
+  not_found_sym: SymId,
+  not_found_ty: TypeId,
+  empty_sym: SymId,
+  empty_ty: TypeId,
+  bad_encoding_sym: SymId,
+  bad_encoding_ty: TypeId,
+  not_finite_sym: SymId,
+  not_finite_ty: TypeId,
+  errs_sym: SymId,
+  interval_set_ty: TypeId,
+  main_args_ty: TypeId,
+  unreachable: bool,
+  diags: [DiagDoc],
+  tx: TrialTx,
+}

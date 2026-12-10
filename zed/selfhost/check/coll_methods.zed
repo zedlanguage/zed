@@ -1,0 +1,366 @@
+//! Built-in collection methods for `Array`, `Map`/`Morphism`, `Set`, `Bytes`, `Utf8String`, `Range`, and
+//! `IntervalSet`.
+//!
+//! Mirrors: crates/zed-check/src/coll_methods.rs
+
+import check.atom_bubble.{merge_operand_atoms};
+
+import check.coll_ops.patch_splice.{check_array_patch, check_fn_patch};
+
+import check.coll_ops.splice.{check_array_splice};
+
+import check.coll_seq.{
+  check_bytes_method,
+  check_range_method,
+  check_slice_args,
+  classify_homogeneous_coll_union,
+  expect_arity,
+  require_int,
+  split_arg,
+};
+
+import check.coll_str.{check_str_method};
+
+import check.diag.{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.{type_env_push_diag};
+
+import check.s5a_core.coll_map_set.{coll_check_map_method, coll_check_set_method};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import check.s5a_core.types_ops.{span_key};
+
+import domains.interval.{iv_at_least};
+
+import domains.product.{IntDomain, idom_add, idom_singleton};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_array_len, arena_int_domain, arena_int_interval, arena_tuple};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.coll_lookup.{classify_lookup};
+
+import types.subtype.{arena_is_subtype};
+
+/// Checks built-in collection methods when no user UFCS overload matched (`args[0]` is receiver).
+try_check_coll_method(
+  env0: TypeEnv,
+  ast: AstArena,
+  interner: StringInterner,
+  call_id: ExprId,
+  method: SymId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, TypeId | #none) = match interner_resolve(interner, method) {
+  #none -> (env0, #none),
+  mname -> if args.len == 0 { (env0, #none) } else {
+    recv = args[0] else #outOfBounds -> dummy_arg();
+    rest = args.slice(1, args.len);
+    ea = extract_atoms(env0.arena, recv.ty);
+    pu = without_atoms(ea.arena, recv.ty);
+    env1 = env0 with { arena = pu.arena };
+    (env2, res_opt) = dispatch_coll_method(env1, ast, interner, call_id, mname, pu.id, rest, span);
+    match res_opt {
+      #none -> (env2, #none),
+      (atoms0, core) -> {
+        atoms = if !type_id_eq(ea.id, env2.arena.never) { atoms0.push(ea.id) } else { atoms0 };
+        (ar_m, bub) = merge_operand_atoms(env2.arena, env2.errs_sym, atoms);
+        (ar_f, final_ty) = if type_id_eq(bub, ar_m.never) { (ar_m, core) } else {
+          u = ty_union(ar_m, [core, bub]);
+          (u.arena, u.id)
+        };
+        env3 = env2 with {
+          arena = ar_f,
+          resolved_builtin_spans = env2.resolved_builtin_spans.insert(span_key(span)),
+        };
+        (env3, final_ty)
+      },
+    }
+  },
+};
+
+/// Dispatches [mname] based on the stripped receiver carrier [pure_r].
+local dispatch_coll_method(
+  env: TypeEnv,
+  ast: AstArena,
+  interner: StringInterner,
+  call_id: ExprId,
+  mname: Utf8String,
+  pure_r: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) = if type_id_eq(pure_r, env.interval_set_ty) {
+  check_interval_set_method(env, call_id, mname, rest, span)
+} else {
+  match arena_get(env.arena, pure_r) {
+    #array(elem, len) -> check_array_method(env, interner, call_id, mname, elem, len, rest, span),
+    #morphism(g, p, v, _) -> coll_check_map_method(
+      env,
+      interner,
+      call_id,
+      mname,
+      pure_r,
+      g,
+      p,
+      v,
+      rest,
+      span,
+    ),
+    #fnTy(params, ret) -> if mname == "patch" && params.len == 1 {
+      p0 = params[0] else #outOfBounds -> env.arena.any;
+      (e1, ats, ty) = check_fn_patch(env, interner, call_id, p0, ret, rest, span);
+      (e1, (ats, ty))
+    } else { (env, #none) },
+    #set(elem) -> coll_check_set_method(env, interner, call_id, mname, elem, rest, span),
+    #bytes -> check_bytes_method(env, interner, call_id, mname, rest, span),
+    #utf8String -> {
+      (e1, r1) = check_str_method(env, ast, interner, call_id, mname, rest, span);
+      match r1 { #none -> check_utf8_string_extra(e1, interner, mname, rest, span), hit -> (e1, hit) }
+    },
+    #range(elem, _) -> check_range_method(env, interner, call_id, mname, pure_r, elem, rest, span),
+    #union(members) -> if mname == "len" || mname == "count" {
+      (e1, _) = expect_arity(env, mname, 0, rest.len, span);
+      (e2, res) = classify_homogeneous_coll_union(e1, interner, members, mname, span);
+      match res {
+        #none -> (e2, #none),
+        (cop, ty) -> (e2 with { coll_ops = e2.coll_ops.set(call_id, cop) }, ([], ty)),
+      }
+    } else { (env, #none) },
+    _ -> (env, #none),
+  }
+};
+
+/// Checks `IntervalSet` methods (`union`, `intersect`, `diff`, `contains`, `len`, `is_empty`).
+local check_interval_set_method(
+  env0: TypeEnv,
+  call_id: ExprId,
+  mname: Utf8String,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) = match mname {
+  "union" -> {
+    (e1, _) = expect_arity(env0, mname, 1, rest.len, span);
+    (e1 with { coll_ops = e1.coll_ops.set(call_id, #intervalSetUnion) }, ([], e1.interval_set_ty))
+  },
+  "intersect" -> {
+    (e1, _) = expect_arity(env0, mname, 1, rest.len, span);
+    (e1 with { coll_ops = e1.coll_ops.set(call_id, #intervalSetIntersect) }, ([], e1.interval_set_ty))
+  },
+  "diff" -> {
+    (e1, _) = expect_arity(env0, mname, 1, rest.len, span);
+    (e1 with { coll_ops = e1.coll_ops.set(call_id, #intervalSetDiff) }, ([], e1.interval_set_ty))
+  },
+  "contains" -> {
+    (e1, _) = expect_arity(env0, mname, 1, rest.len, span);
+    (e1 with { coll_ops = e1.coll_ops.set(call_id, #intervalSetContains) }, ([], e1.arena.bool_ty))
+  },
+  "is_empty" -> {
+    (e1, _) = expect_arity(env0, mname, 0, rest.len, span);
+    (e1 with { coll_ops = e1.coll_ops.set(call_id, #intervalSetIsEmpty) }, ([], e1.arena.bool_ty))
+  },
+  "len" -> {
+    (e1, _) = expect_arity(env0, mname, 0, rest.len, span);
+    nn = arena_int_interval(e1.arena, iv_at_least(0));
+    (e1 with { arena = nn.arena, coll_ops = e1.coll_ops.set(call_id, #intervalSetLen) }, ([], nn.id))
+  },
+  _ -> (env0, #none),
+};
+
+/// Checks `Utf8String` predicate methods (`contains`, `startsWith`, `endsWith`, `isEmpty`).
+local check_utf8_string_extra(
+  env0: TypeEnv,
+  interner: StringInterner,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) = if name == "contains"
+  || name == "startsWith"
+  || name == "endsWith" {
+  (e1, ok) = expect_arity(env0, name, 1, args.len, span);
+  if !ok { (e1, ([], e1.arena.bool_ty)) } else {
+    a0 = args[0] else #outOfBounds -> dummy_arg();
+    (e2, atoms, pure_a) = split_arg(e1, a0.ty);
+    e3 = if !arena_is_subtype(e2.arena, pure_a.raw, e2.arena.str_ty.raw) {
+      d = type_mismatch_diag(
+        e2.arena,
+        interner,
+        MismatchDiag(
+          code: E_TYPE_MISMATCH,
+          span: a0.span,
+          expected: e2.arena.str_ty,
+          found: pure_a,
+          context: "string method argument type mismatch",
+          expected_span: #none,
+          repairs: [],
+        ),
+      );
+      push_constrained_diag(e2, interner, d)
+    } else { e2 };
+    (e3, (atoms, e3.arena.bool_ty))
+  }
+} else if name == "isEmpty" {
+  (e1, _) = expect_arity(env0, name, 0, args.len, span);
+  (e1, ([], e1.arena.bool_ty))
+} else { (env0, #none) };
+
+/// Checks `Array` methods (`push`, `pop`, `set`, `slice`, `patch`, `splice`, `concat`, `len`/`count`).
+local check_array_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  name: Utf8String,
+  elem: TypeId,
+  len: IntDomain | #none,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) = match name {
+  "push" -> {
+    (e1, ok) = expect_arity(env0, name, 1, args.len, span);
+    if !ok {
+      r = arena_array(e1.arena, elem);
+      (e1 with { arena = r.arena }, ([], r.id))
+    } else {
+      a0 = args[0] else #outOfBounds -> dummy_arg();
+      eu = ty_union(e1.arena, [elem, a0.ty]);
+      ar_r = match len {
+        #none -> arena_array(eu.arena, eu.id),
+        d -> arena_array_len(eu.arena, eu.id, idom_add(d, idom_singleton(1))),
+      };
+      (e1 with { arena = ar_r.arena, coll_ops = e1.coll_ops.set(call_id, #arrayPush) }, ([], ar_r.id))
+    }
+  },
+  "pop" -> {
+    (e1, _) = expect_arity(env0, name, 0, args.len, span);
+    r_arr = arena_array(e1.arena, elem);
+    r_tup = arena_tuple(r_arr.arena, [r_arr.id, elem]);
+    u = ty_union(r_tup.arena, [r_tup.id, e1.empty_ty]);
+    (e1 with { arena = u.arena, coll_ops = e1.coll_ops.set(call_id, #arrayPop) }, ([], u.id))
+  },
+  "set" -> check_array_set_method(env0, interner, call_id, elem, len, args, span),
+  "slice" -> {
+    (e1, atoms) = check_slice_args(env0, interner, args, span);
+    r = arena_array(e1.arena, elem);
+    (e1 with { arena = r.arena, coll_ops = e1.coll_ops.set(call_id, #arraySlice) }, (atoms, r.id))
+  },
+  "patch" -> {
+    (e1, ats, ty) = check_array_patch(env0, interner, call_id, elem, len, args, span);
+    (e1, (ats, ty))
+  },
+  "splice" -> {
+    (e1, ats, ty) = check_array_splice(env0, interner, call_id, elem, len, args, span);
+    (e1, (ats, ty))
+  },
+  "concat" -> check_array_concat(env0, interner, call_id, elem, args, span),
+  "len" -> check_array_len_method(env0, call_id, name, len, args, span),
+  "count" -> check_array_len_method(env0, call_id, name, len, args, span),
+  _ -> (env0, #none),
+};
+
+/// Checks `xs.set(idx, val)` with static totality when `idx` is proved in bounds.
+local check_array_set_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  elem: TypeId,
+  len: IntDomain | #none,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (e1, ok) = expect_arity(env0, "set", 2, args.len, span);
+  if !ok {
+    r = arena_array(e1.arena, elem);
+    (e1 with { arena = r.arena }, ([], r.id))
+  } else {
+    a0 = args[0] else #outOfBounds -> dummy_arg();
+    a1 = args[1] else #outOfBounds -> dummy_arg();
+    (e2, atoms, idx_p) = split_arg(e1, a0.ty);
+    e3 = require_int(e2, interner, "set", idx_p, a0.span);
+    eu = ty_union(e3.arena, [elem, a1.ty]);
+    arr_r = match len { #none -> arena_array(eu.arena, eu.id), d -> arena_array_len(eu.arena, eu.id, d) };
+    orig = match len { #none -> arena_array(arr_r.arena, elem), d -> arena_array_len(arr_r.arena, elem, d) };
+    lo = classify_lookup(orig.arena, orig.id.raw, idx_p.raw);
+    (ar_f, res) = match lo.outcome {
+      #total(_) -> (lo.arena, arr_r.id),
+      _ -> {
+        u = ty_union(lo.arena, [arr_r.id, e3.out_of_bounds_ty]);
+        (u.arena, u.id)
+      },
+    };
+    (e3 with { arena = ar_f, coll_ops = e3.coll_ops.set(call_id, #arraySet) }, (atoms, res))
+  }
+}
+
+/// Checks `xs.concat(ys)`.
+local check_array_concat(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  elem: TypeId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (e1, ok) = expect_arity(env0, "concat", 1, args.len, span);
+  if !ok {
+    r = arena_array(e1.arena, elem);
+    (e1 with { arena = r.arena }, ([], r.id))
+  } else {
+    a0 = args[0] else #outOfBounds -> dummy_arg();
+    (e2, atoms, rhs_p) = split_arg(e1, a0.ty);
+    (e3, rhs_elem) = match arena_get(e2.arena, rhs_p) {
+      #array(el, _) -> (e2, el),
+      _ -> (
+        type_env_push_diag(
+          e2,
+          invalid_op_diag(
+            e2.arena,
+            interner,
+            a0.span,
+            "concat",
+            [rhs_p],
+            "`concat` expects an array argument",
+          ),
+        ),
+        e2.arena.never,
+      ),
+    };
+    eu = ty_union(e3.arena, [elem, rhs_elem]);
+    ar_r = arena_array(eu.arena, eu.id);
+    (e3 with { arena = ar_r.arena, coll_ops = e3.coll_ops.set(call_id, #seqConcat) }, (atoms, ar_r.id))
+  }
+}
+
+/// Checks `xs.len()` / `xs.count()`.
+local check_array_len_method(
+  env0: TypeEnv,
+  call_id: ExprId,
+  name: Utf8String,
+  len: IntDomain | #none,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (e1, _) = expect_arity(env0, name, 0, args.len, span);
+  r = match len { #none -> arena_int_interval(e1.arena, iv_at_least(0)), d -> arena_int_domain(e1.arena, d) };
+  (e1 with { arena = r.arena, coll_ops = e1.coll_ops.set(call_id, #arrayLen) }, ([], r.id))
+}
+
+/// Sentinel `ResolvedCallArg` for unreachable `#outOfBounds` fallbacks.
+local dummy_arg() -> ResolvedCallArg = ResolvedCallArg(
+  label: #none,
+  ty: TypeId(raw: 0),
+  span: span_synthetic(),
+);

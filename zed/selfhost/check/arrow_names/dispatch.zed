@@ -1,0 +1,431 @@
+//! Indirect named/mixed call slot resolution, bidirectional indirect argument typing, and overload-name
+//! disambiguation (`R9-04c` Bucket `A7`).
+//!
+//! Mirrors: crates/zed-check/src/arrow_names/dispatch.rs
+
+import check.arrow_names.{
+  E_AMBIGUOUS_OVERLOAD,
+  arrow_name_mismatch_diag_plain,
+  arrow_shape_is_none,
+  arrow_shape_param_names,
+  check_arrow_name_compat,
+  shape_from_fn_sig,
+};
+
+import check.arrow_names.sites.{call_ast_args, resolve_call_arg_shape, resolve_expr_shape};
+
+import check.arrow_names.slots.{assign_named_slots, emit_slot_error_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.s5a_core.arr.{s5a_set_bool, s5a_set_int};
+
+import check.s5a_core.arrow_ambig.{arrow_emit_ambig_by_names, arrow_sym_lists_eq};
+
+import check.s5a_core.env_ops.{peel_mu_head};
+
+import check.s5a_core.types.{
+  CallSite,
+  CheckInputs,
+  FnSig,
+  MatchedCandidate,
+  ParamSig,
+  ResolvedCallArg,
+  TypeEnv,
+};
+
+import check.s5a_core.types_aux.{ArrowNameMismatch, ArrowNameShape};
+
+import check.s5a_core.types_ops.{resolved_view_overload};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId, OverloadSetId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.subtype.{arena_is_subtype};
+
+/// Resolves slot assignments for a single-arrow indirect call (`cb(b: 2, a: 1)`), recording
+/// `indirect_call_arg_order` when reordered and checking higher-order parameter arrow shapes.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [call_id]: Call expression handle.
+/// - [callee_expr]: Optional callee expression handle.
+/// - [callee_name]: Display name symbol.
+/// - [param_tys]: Expected parameter `TypeId`s.
+/// - [args]: Evaluated call arguments.
+/// - [span]: Call expression span.
+///
+/// ## Returns
+/// Pair `(updated_env, [int] | #none)` mapping formal slot to argument index.
+resolve_indirect_arrow_slots(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  callee_expr: ExprId | #none,
+  callee_name: SymId,
+  param_tys: [TypeId],
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, [int] | #none) {
+  callee_sh = match callee_expr { #none -> #none, ce -> resolve_expr_shape(env, inputs, ce) };
+  (param_names, param_shapes, ret_sh) = match callee_sh {
+    #arrow(pn, ps, rs) -> (pn, ps, rs),
+    _ -> (#none, [], #none),
+  };
+  defaults = loop k {
+    initial .acc: [bool] = [];
+    while k < param_tys.len;
+    acc' = acc.push(false);
+  }.acc;
+  match assign_named_slots(param_names, defaults, args, false) {
+    #err(err) -> (
+      emit_slot_error_diag(env, inputs.interner, callee_name, param_names, false, err, span),
+      #none,
+    ),
+    #ok(slots) -> {
+      valid = loop i {
+        initial .ok = slots.len == param_tys.len;
+        while i < slots.len && ok;
+        if (slots[i] else #outOfBounds -> -1) < 0 {
+          ok' = false;
+        };
+      }.ok;
+      if !valid { (env, #none) } else {
+        env1 = check_indirect_ho_shapes(env, inputs, call_id, param_shapes, slots, args);
+        env2 = if !arrow_shape_is_none(ret_sh) {
+          t = env1.arrow_shapes;
+          env1 with { arrow_shapes = t with { expr_shapes = t.expr_shapes.set(call_id, ret_sh) } }
+        } else { env1 };
+        env3 = record_indirect_reorder(env2, call_id, slots);
+        (env3, slots)
+      }
+    },
+  }
+}
+
+/// Checks higher-order argument shapes for indirect calls.
+local check_indirect_ho_shapes(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  pshapes: [ArrowNameShape],
+  slot_to_arg: [int],
+  args: [ResolvedCallArg],
+) -> TypeEnv {
+  ast_args = call_ast_args(inputs.ast, call_id);
+  loop slot {
+    initial .cur_env = env;
+    while slot < slot_to_arg.len && slot < pshapes.len;
+    exp = pshapes[slot] else #outOfBounds -> #none;
+    arg_idx = slot_to_arg[slot] else #outOfBounds -> -1;
+    cur_env' = if arrow_shape_is_none(exp) || arg_idx < 0 { cur_env } else {
+      asp = match args[arg_idx] { #outOfBounds -> span_synthetic(), a -> a.span };
+      actual = resolve_call_arg_shape(cur_env, inputs, call_id, ast_args, arg_idx);
+      if arrow_shape_is_none(actual) { cur_env } else {
+        match check_arrow_name_compat(actual, exp, cur_env.arrow_shapes.wild_sym) {
+          #ok -> cur_env,
+          #err(mm) -> push_constrained_diag(
+            cur_env,
+            inputs.interner,
+            arrow_name_mismatch_diag_plain(inputs.interner, mm, asp),
+          ),
+        }
+      }
+    };
+  }.cur_env
+}
+
+/// Records `indirect_call_arg_order` on [env] iff arguments were reordered.
+local record_indirect_reorder(env: TypeEnv, call_id: ExprId, slot_to_arg: [int]) -> TypeEnv {
+  needs = loop slot {
+    initial .hit = false;
+    while slot < slot_to_arg.len && !hit;
+    if (slot_to_arg[slot] else #outOfBounds -> slot) != slot {
+      hit' = true;
+    };
+  }.hit;
+  if !needs { env } else {
+    init = loop k {
+      initial .acc: [int] = [];
+      while k < slot_to_arg.len;
+      acc' = acc.push(0);
+    }.acc;
+    perm = loop slot {
+      initial .p = init;
+      while slot < slot_to_arg.len;
+      a = slot_to_arg[slot] else #outOfBounds -> 0;
+      p' = s5a_set_int(p, a, slot);
+    }.p;
+    t = env.arrow_shapes;
+    env with {
+      arrow_shapes = t with { indirect_call_arg_order = t.indirect_call_arg_order.set(call_id, perm) },
+    }
+  }
+}
+
+/// Matches labeled/punned call arguments against a single known callable's parameter slice in `$O(K)$`.
+///
+/// ## Params
+/// - [params]: Formal parameter signatures.
+/// - [args]: AST call arguments.
+/// - [any_ty]: Fallback `TypeId` for unmatched args.
+///
+/// ## Returns
+/// Expected `TypeId` per written argument.
+match_labeled_sig_arg_types(params: [ParamSig], args: [CallArg], any_ty: TypeId) -> [TypeId] {
+  idx_map = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < params.len;
+    m' = match params[i] { #outOfBounds -> m, p -> m.set(p.name.raw, i) };
+  }.m;
+  init_asgn = loop k {
+    initial .acc: [bool] = [];
+    while k < params.len;
+    acc' = acc.push(false);
+  }.acc;
+  loop i {
+    initial assigned = init_asgn;
+    initial next_pos = 0;
+    initial .out: [TypeId] = [];
+    while i < args.len;
+    lbl_opt = match args[i] { #outOfBounds -> #none, a -> a.label };
+    match lbl_opt {
+      #none -> {
+        np = advance_next_free(assigned, next_pos);
+        if np < params.len {
+          assigned' = s5a_set_bool(assigned, np, true);
+          next_pos' = np + 1;
+          ty = match params[np] { #outOfBounds -> any_ty, p -> p.ty };
+          out' = out.push(ty);
+        } else {
+          next_pos' = np;
+          out' = out.push(any_ty);
+        };
+      },
+      lbl -> match idx_map.get(lbl.raw) {
+        #notFound -> {
+          out' = out.push(any_ty);
+        },
+        slot -> {
+          assigned' = s5a_set_bool(assigned, slot, true);
+          ty = match params[slot] { #outOfBounds -> any_ty, p -> p.ty };
+          out' = out.push(ty);
+        },
+      },
+    };
+  }.out
+}
+
+/// Advances [pos] past already-assigned slots in [assigned].
+local advance_next_free(assigned: [bool], pos: int) -> int = loop {
+  initial .p = pos;
+  while p < assigned.len && (assigned[p] else #outOfBounds -> false);
+  p' = p + 1;
+}.p;
+
+/// Computes bidirectional expected parameter types for indirect named/mixed calls.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [callee_expr]: Callee expression handle.
+/// - [callee_ty]: Synthesized callee `TypeId`.
+/// - [args]: AST call arguments.
+///
+/// ## Returns
+/// Expected `[TypeId]` per argument, or `#none`.
+expected_indirect_call_arg_types(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  callee_expr: ExprId,
+  callee_ty: TypeId,
+  args: [CallArg],
+) -> [TypeId] | #none = match arena_get(env.arena, peel_mu_head(env.arena, callee_ty)) {
+  #fnTy(params, _) -> match arrow_shape_param_names(resolve_expr_shape(env, inputs, callee_expr)) {
+    #none -> #none,
+    names -> if names.len != params.len { #none } else {
+      psigs = loop i {
+        initial .acc: [ParamSig] = [];
+        while i < params.len;
+        acc' = acc.push(
+          ParamSig(
+            name: names[i] else #outOfBounds -> SymId(raw: 0),
+            ty: params[i] else #outOfBounds -> env.arena.any,
+            has_default: false,
+            span: span_synthetic(),
+          ),
+        );
+      }.acc;
+      match_labeled_sig_arg_types(psigs, args, env.arena.any)
+    },
+  },
+  _ -> #none,
+};
+
+/// Result of [try_select_overload_arm_by_shape].
+type OverloadSelectRes = #noOpinion(TypeEnv) | #selected(TypeEnv, DefId) | #diagnosed(TypeEnv);
+
+/// Filters/ranks value-position overload candidates using expected `ArrowNameShape`.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [expr_id]: Overload-reference expression handle.
+/// - [sym]: Function name symbol.
+/// - [set_id]: Overload set handle.
+/// - [exp_params]: Expected parameter types.
+/// - [exp_ret]: Expected return type.
+/// - [span]: Reference span.
+///
+/// ## Returns
+/// [OverloadSelectRes].
+try_select_overload_arm_by_shape(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  expr_id: ExprId,
+  sym: SymId,
+  set_id: OverloadSetId,
+  exp_params: [TypeId],
+  exp_ret: TypeId,
+  span: Span,
+) -> OverloadSelectRes = match env.arrow_shapes.expected_expr_shapes.get(expr_id) {
+  #notFound -> #noOpinion(env),
+  exp_shape -> match exp_shape {
+    #arrow(exp_names, pshapes, rsh) -> {
+      all_p_none = loop i {
+        initial .ok = true;
+        while i < pshapes.len && ok;
+        if !arrow_shape_is_none(pshapes[i] else #outOfBounds -> #none) {
+          ok' = false;
+        };
+      }.ok;
+      if exp_names is #none && all_p_none && arrow_shape_is_none(rsh) { #noOpinion(env) } else {
+        select_overload_with_shape(env, inputs, sym, set_id, exp_params, exp_ret, exp_shape, exp_names, span)
+      }
+    },
+    _ -> #noOpinion(env),
+  },
+};
+
+/// Scans overload candidates matching `(exp_params, exp_ret)` and ranks by [exp_shape].
+local select_overload_with_shape(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  sym: SymId,
+  set_id: OverloadSetId,
+  exp_params: [TypeId],
+  exp_ret: TypeId,
+  exp_shape: ArrowNameShape,
+  exp_names: [SymId] | #none,
+  span: Span,
+) -> OverloadSelectRes = match resolved_view_overload(inputs.resolved, set_id) {
+  #none -> #noOpinion(env),
+  ov -> {
+    cands = ov.candidates.defs;
+    wild = env.arrow_shapes.wild_sym;
+    st = loop i {
+      initial .compat: [(DefId, [SymId])] = [];
+      initial .mm: ArrowNameMismatch | #none = #none;
+      while i < cands.len;
+      d = DefId(raw: cands[i] else #outOfBounds -> -1);
+      (nc, nmm) = match env.fn_sigs.get(d.raw) {
+        #notFound -> (compat, mm),
+        sig -> if !sig_matches_arrow_types(env.arena, sig, exp_params, exp_ret) { (compat, mm) } else {
+          csh = shape_from_fn_sig(sig, env);
+          match check_arrow_name_compat(csh, exp_shape, wild) {
+            #ok -> {
+              ns = loop k {
+                initial .acc: [SymId] = [];
+                while k < sig.params.len;
+                acc' = acc.push(match sig.params[k] { #outOfBounds -> SymId(raw: 0), p -> p.name });
+              }.acc;
+              (compat.push((sig.def_id, ns)), mm)
+            },
+            #err(m) -> (compat, m),
+          }
+        },
+      };
+      compat' = nc;
+      mm' = nmm;
+    };
+    if st.compat.len == 0 {
+      match st.mm {
+        #none -> #noOpinion(env),
+        m -> #diagnosed(
+          push_constrained_diag(
+            env,
+            inputs.interner,
+            arrow_name_mismatch_diag_plain(inputs.interner, m, span),
+          ),
+        ),
+      }
+    } else if st.compat.len == 1 {
+      (d0, _) = st.compat[0] else #outOfBounds -> (DefId(raw: 0), []);
+      #selected(env, d0)
+    } else {
+      empty_defs: [DefId] = [];
+      exact = match exp_names {
+        #none -> empty_defs,
+        en -> loop i {
+          initial .acc: [DefId] = [];
+          while i < st.compat.len;
+          (d, ns) = st.compat[i] else #outOfBounds -> (DefId(raw: 0), []);
+          if arrow_sym_lists_eq(ns, en) {
+            acc' = acc.push(d);
+          };
+        }.acc,
+      };
+      if exact.len == 1 { #selected(env, exact[0] else #outOfBounds -> DefId(raw: 0)) } else {
+        nm = interner_resolve(inputs.interner, sym) else #none -> "?";
+        d = diag_error(
+          E_AMBIGUOUS_OVERLOAD,
+          span,
+          "ambiguous overloaded function `" ++ nm ++ "` for expected parameter names",
+        );
+        #diagnosed(push_constrained_diag(env, inputs.interner, d))
+      }
+    }
+  },
+};
+
+/// Returns `true` iff [sig] subtypes `(exp_params) -> exp_ret`.
+local sig_matches_arrow_types(
+  arena: TypeArena,
+  sig: FnSig,
+  exp_params: [TypeId],
+  exp_ret: TypeId,
+) -> bool = if sig.params.len != exp_params.len || !arena_is_subtype(arena, sig.ret_ty.raw, exp_ret.raw) {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while i < exp_params.len && ok;
+    ep = exp_params[i] else #outOfBounds -> arena.never;
+    pt = match sig.params[i] { #outOfBounds -> arena.never, p -> p.ty };
+    if !arena_is_subtype(arena, ep.raw, pt.raw) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Emits `E_AMBIGUOUS_OVERLOAD` with label-insertion repairs when multiple minimal candidates match an
+/// unlabeled/mixed call but differ in parameter names.
+try_emit_ambiguous_overload_by_names(
+  env: TypeEnv,
+  interner: StringInterner,
+  site: CallSite,
+  args: [ResolvedCallArg],
+  minimal: [MatchedCandidate],
+) -> (TypeEnv, bool) = arrow_emit_ambig_by_names(env, interner, site, args, minimal);

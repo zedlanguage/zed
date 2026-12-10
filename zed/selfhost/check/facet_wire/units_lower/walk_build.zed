@@ -1,0 +1,366 @@
+//! Post-order construction of unit-IR nodes in the body walker (`design/04-04 §4.6`, `§4.7`).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower/walk_build.rs
+
+import check.facet_wire.units_lower.sigs.{UnitWalkShared, numeric_of_ty};
+
+import check.s5a_core.types_aux.{QuantityType};
+
+import check.s5a_core.types_ops.{quantity_unitless};
+
+import domains.units_affine.types.{CmpKind, NumericKind};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Unary physical-unit operator (`#neg`).
+type UnaryUnitOp = #neg;
+
+/// Binary physical-unit operator (`#add`, `#sub`, `#mul`, `#div`, `#pow`).
+type BinaryUnitOp = #add | #sub | #mul | #div | #pow;
+
+/// Unit-checking IR node handle.
+type UnitExprId = int;
+
+/// Flat unit-checking IR expression node.
+type UnitExpr = #lit(QuantityType)
+  | #var(SymId)
+  | #unary(UnaryUnitOp, UnitExprId)
+  | #binary(BinaryUnitOp, UnitExprId, UnitExprId)
+  | #cmp(CmpKind, UnitExprId, UnitExprId)
+  | #withUnits(UnitExprId, Utf8String)
+  | #withoutUnits(UnitExprId, Utf8String)
+  | #to(UnitExprId, Utf8String)
+  | #readUnits(UnitExprId)
+  | #ifExpr(UnitExprId, UnitExprId, UnitExprId)
+  | #letExpr(SymId, Utf8String | #none, UnitExprId, UnitExprId)
+  | #callConcrete(SymId, [UnitExprId])
+  | #opaque(QuantityType, [UnitExprId]);
+
+/// Owning arena of [UnitExpr] nodes and parallel spans.
+///
+/// ## Fields
+/// - [nodes]: Allocated [UnitExpr] nodes.
+/// - [spans]: Parallel source `Span`s.
+struct UnitArena { nodes: [UnitExpr], spans: [Span] }
+
+/// Creates an empty [UnitArena].
+unit_arena_new() -> UnitArena = UnitArena(nodes: [], spans: []);
+
+/// Allocates [node] at [sp] in [ua], returning `(updated_arena, UnitExprId)`.
+unit_arena_alloc(ua: UnitArena, node: UnitExpr, sp: Span) -> (UnitArena, UnitExprId) {
+  id = ua.nodes.len;
+  (UnitArena(nodes: ua.nodes.push(node), spans: ua.spans.push(sp)), id)
+}
+
+/// AST landing site for a unit-checker side-table entry.
+type UnitSite = #to(ExprId, ExprId)
+  | #cmp(ExprId, ExprId, ExprId, CmpKind)
+  | #bin(ExprId, NumericKind)
+  | #units(ExprId)
+  | #call([ExprId | #none]);
+
+/// Lowered IR value paired with its unknown-unit flag.
+///
+/// ## Fields
+/// - [id]: Allocated [UnitExprId].
+/// - [unknown]: `true` when the expression's unit is unknown/polymorphic.
+struct UnitVal { id: UnitExprId, unknown: bool }
+
+/// One lowered block `Let` statement entry.
+///
+/// ## Fields
+/// - [name]: Synthetic IR binding name.
+/// - [declared]: Optional declared `units(...)` text.
+/// - [span]: Statement span.
+struct LetEntry { name: SymId, declared: Utf8String | #none, span: Span }
+
+/// Call plan prepared when entering a call to a unit-annotated callee.
+///
+/// ## Fields
+/// - [sym]: Callee synthetic IR symbol.
+/// - [kids]: Count of child expressions pushed on value stack.
+/// - [args]: Per signature parameter, optional `(arg_expr, child_idx)`.
+/// - [params]: Declared `QuantityType` per signature parameter.
+/// - [ret_units]: `true` when callee has a declared return unit.
+struct CallPlan {
+  sym: SymId,
+  kids: int,
+  args: [(ExprId, int) | #none],
+  params: [QuantityType],
+  ret_units: bool,
+}
+
+/// Post-order build action for the unit body walker.
+type UnitWalkNode = #neg
+  | #bin(BinaryUnitOp)
+  | #cmp(CmpKind)
+  | #withUnits(Utf8String)
+  | #withoutUnits(Utf8String)
+  | #to(Utf8String)
+  | #readUnits
+  | #ifNode
+  | #block(int)
+  | #returnNode
+  | #opaque(int)
+  | #call(CallPlan);
+
+/// Mutable state threaded through the iterative unit body walker.
+///
+/// ## Fields
+/// - [sh]: Unit-wide `UnitWalkShared` facts.
+/// - [known]: In-scope definition `DefId.raw -> SymId`.
+/// - [ret]: Expected function return `QuantityType | #none`.
+/// - [lambda_depth]: Enclosing lambda nesting depth.
+/// - [arena]: Output [UnitArena].
+/// - [vals]: Post-order [UnitVal] stack.
+/// - [lets]: Pending block [LetEntry] stack.
+/// - [sites]: Map from `UnitExprId` to [UnitSite].
+/// - [unknown_recv]: Recorded `(span, construct)` diagnostics for unknown `.to`/`::units` receivers.
+struct UnitWalkState {
+  sh: UnitWalkShared,
+  known: Map(int, SymId),
+  ret: QuantityType | #none,
+  lambda_depth: int,
+  arena: UnitArena,
+  vals: [UnitVal],
+  lets: [LetEntry],
+  sites: Map(UnitExprId, UnitSite),
+  unknown_recv: [(Span, Utf8String)],
+}
+
+/// Returns the source span of AST expression [e].
+walk_span(st: UnitWalkState, e: ExprId) -> Span = arena_expr_span(st.sh.ast, e)
+  else #none -> span_synthetic();
+
+/// Returns the `NumericKind` of AST expression [e], or `#none`.
+walk_numeric(st: UnitWalkState, e: ExprId) -> NumericKind | #none = match st.sh.typed.expr_types.get(e) {
+  #notFound -> #none,
+  ty -> numeric_of_ty(st.sh.typed.arena, ty),
+};
+
+/// Returns a unitless placeholder `QuantityType` in [e]'s numeric carrier.
+walk_placeholder(st: UnitWalkState, e: ExprId) -> QuantityType = match walk_numeric(st, e) {
+  #none -> quantity_unitless(#int),
+  nk -> quantity_unitless(nk),
+};
+
+/// Pushes a new [UnitExpr] node onto `st.arena` and `st.vals`.
+walk_push_val(st: UnitWalkState, e: ExprId, node: UnitExpr, unknown: bool) -> (UnitWalkState, UnitVal) {
+  (ar1, id) = unit_arena_alloc(st.arena, node, walk_span(st, e));
+  v = UnitVal(id:, unknown:);
+  (st with { arena = ar1, vals = st.vals.push(v) }, v)
+}
+
+/// Pops the last [n] [UnitVal] items from `st.vals` preserving order.
+walk_pop_n(st: UnitWalkState, n: int) -> (UnitWalkState, [UnitVal]) {
+  start = max(0, st.vals.len - n);
+  (st with { vals = st.vals.slice(0, start) }, st.vals.slice(start, st.vals.len))
+}
+
+/// Pushes an `#opaque` node wrapping [parts], marked unknown iff [e] is numeric.
+walk_opaque(st: UnitWalkState, e: ExprId, parts: [UnitVal]) -> (UnitWalkState, UnitVal) {
+  res_q = walk_placeholder(st, e);
+  ids = loop i {
+    initial .acc: [UnitExprId] = [];
+    while i < parts.len;
+    acc' = acc.push((parts[i] else #outOfBounds -> UnitVal(id: 0, unknown: true)).id);
+  }.acc;
+  unk = walk_numeric(st, e) is not #none;
+  walk_push_val(st, e, #opaque(res_q, ids), unk)
+}
+
+/// Executes one non-call post-order [UnitWalkNode] build step on [st].
+///
+/// ## Params
+/// - [st]: Active [UnitWalkState].
+/// - [e]: Current AST `ExprId`.
+/// - [node]: Post-order [UnitWalkNode] action.
+///
+/// ## Returns
+/// Updated [UnitWalkState].
+walk_build_node(st: UnitWalkState, e: ExprId, node: UnitWalkNode) -> UnitWalkState = match node {
+  #neg -> {
+    (st1, ks) = walk_pop_n(st, 1);
+    v = ks[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+    if v.unknown {
+      (st2, _) = walk_opaque(st1, e, [v]);
+      st2
+    } else {
+      (st2, _) = walk_push_val(st1, e, #unary(#neg, v.id), false);
+      st2
+    }
+  },
+  #bin(op) -> build_bin(st, e, op),
+  #cmp(op) -> build_cmp(st, e, op),
+  #withUnits(txt) -> {
+    (st1, ks) = walk_pop_n(st, 1);
+    v = ks[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+    (st2, _) = walk_push_val(st1, e, #withUnits(v.id, txt), false);
+    st2
+  },
+  #withoutUnits(txt) -> {
+    (st1, ks) = walk_pop_n(st, 1);
+    v = ks[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+    if v.unknown {
+      (st2, o) = walk_opaque(st1, e, [v]);
+      n = st2.vals.len;
+      vs = if n > 0 { st2.vals.slice(0, n - 1).push(UnitVal(id: o.id, unknown: false)) } else { st2.vals };
+      st2 with { vals = vs }
+    } else {
+      (st2, _) = walk_push_val(st1, e, #withoutUnits(v.id, txt), false);
+      st2
+    }
+  },
+  #to(txt) -> build_to(st, e, txt),
+  #readUnits -> build_read_units(st, e),
+  #ifNode -> build_if(st, e),
+  #block(n) -> build_block(st, n),
+  #returnNode -> build_return(st, e),
+  #opaque(n) -> {
+    (st1, parts) = walk_pop_n(st, n);
+    (st2, _) = walk_opaque(st1, e, parts);
+    st2
+  },
+  #call(_) -> st,
+};
+
+/// Returns `true` when both operands of binary expression [e] have numeric carriers.
+local operands_numeric(st: UnitWalkState, e: ExprId) -> bool = match arena_expr(st.sh.ast, e) {
+  #binary(b) -> walk_numeric(st, b.lhs) is not #none && walk_numeric(st, b.rhs) is not #none,
+  _ -> false,
+};
+
+/// Builds `#binary` unit-IR node and records `#bin` site metadata.
+local build_bin(st: UnitWalkState, e: ExprId, op: BinaryUnitOp) -> UnitWalkState {
+  (st1, ks) = walk_pop_n(st, 2);
+  v0 = ks[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  v1 = ks[1] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  match walk_numeric(st1, e) {
+    #none -> {
+      (st2, _) = walk_opaque(st1, e, ks);
+      st2
+    },
+    nk -> if v0.unknown || v1.unknown || !operands_numeric(st1, e) {
+      (st2, _) = walk_opaque(st1, e, ks);
+      st2
+    } else {
+      (st2, v) = walk_push_val(st1, e, #binary(op, v0.id, v1.id), false);
+      st2 with { sites = st2.sites.set(v.id, #bin(e, nk)) }
+    },
+  }
+}
+
+/// Builds `#cmp` unit-IR node and records `#cmp` site metadata.
+local build_cmp(st: UnitWalkState, e: ExprId, op: CmpKind) -> UnitWalkState {
+  (st1, ks) = walk_pop_n(st, 2);
+  v0 = ks[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  v1 = ks[1] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  match arena_expr(st1.sh.ast, e) {
+    #binary(b) -> if v0.unknown || v1.unknown || !operands_numeric(st1, e) {
+      (st2, _) = walk_opaque(st1, e, ks);
+      st2
+    } else {
+      (st2, v) = walk_push_val(st1, e, #cmp(op, v0.id, v1.id), false);
+      st2 with { sites = st2.sites.set(v.id, #cmp(e, b.lhs, b.rhs, op)) }
+    },
+    _ -> {
+      (st2, _) = walk_opaque(st1, e, ks);
+      st2
+    },
+  }
+}
+
+/// Builds `#to` conversion node or records unknown-receiver diagnostic.
+local build_to(st: UnitWalkState, e: ExprId, target_text: Utf8String) -> UnitWalkState {
+  (st1, ks) = walk_pop_n(st, 1);
+  v = ks[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  recv = match arena_expr(st1.sh.ast, e) { #methodCall(mc) -> mc.receiver, _ -> e };
+  if v.unknown {
+    st2 = st1 with { unknown_recv = st1.unknown_recv.push((walk_span(st1, e), "`.to(...)`")) };
+    (st3, o) = walk_opaque(st2, e, [v]);
+    st4 = st3 with { vals = st3.vals.slice(0, max(0, st3.vals.len - 1)) };
+    (st5, _) = walk_push_val(st4, e, #withUnits(o.id, target_text), false);
+    st5
+  } else {
+    (st2, out) = walk_push_val(st1, e, #to(v.id, target_text), false);
+    st2 with { sites = st2.sites.set(out.id, #to(e, recv)) }
+  }
+}
+
+/// Builds `#readUnits` node for `x::units`.
+local build_read_units(st: UnitWalkState, e: ExprId) -> UnitWalkState {
+  (st1, ks) = walk_pop_n(st, 1);
+  v = ks[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  if v.unknown {
+    st2 = st1 with { unknown_recv = st1.unknown_recv.push((walk_span(st1, e), "`::units`")) };
+    (st3, _) = walk_opaque(st2, e, [v]);
+    st3
+  } else {
+    (st2, out) = walk_push_val(st1, e, #readUnits(v.id), false);
+    st2 with { sites = st2.sites.set(out.id, #units(e)) }
+  }
+}
+
+/// Builds `#ifExpr` unit-IR node when numeric and all operands carry known units.
+local build_if(st: UnitWalkState, e: ExprId) -> UnitWalkState {
+  (st1, ks) = walk_pop_n(st, 3);
+  v0 = ks[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  v1 = ks[1] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  v2 = ks[2] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  if v0.unknown || v1.unknown || v2.unknown || walk_numeric(st1, e) is #none {
+    (st2, _) = walk_opaque(st1, e, ks);
+    st2
+  } else {
+    (st2, _) = walk_push_val(st1, e, #ifExpr(v0.id, v1.id, v2.id), false);
+    st2
+  }
+}
+
+/// Checks `return v` against the enclosing function's declared return unit.
+local build_return(st: UnitWalkState, e: ExprId) -> UnitWalkState {
+  (st1, ks) = walk_pop_n(st, 1);
+  v = ks[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  if st1.lambda_depth > 0 || v.unknown || walk_numeric(st1, e) is #none {
+    st1 with { vals = st1.vals.push(v) }
+  } else {
+    match st1.ret {
+      #none -> st1 with { vals = st1.vals.push(v) },
+      expected -> {
+        sp = walk_span(st1, e);
+        (ar1, cond) = unit_arena_alloc(st1.arena, #lit(quantity_unitless(#int)), sp);
+        (ar2, other) = unit_arena_alloc(ar1, #opaque(expected, []), sp);
+        (st2, _) = walk_push_val(st1 with { arena = ar2 }, e, #ifExpr(cond, v.id, other), false);
+        st2
+      },
+    }
+  }
+}
+
+/// Folds `{ s1; ...; sn; tail }` into nested `#letExpr` nodes, innermost first.
+local build_block(st: UnitWalkState, n: int) -> UnitWalkState {
+  (st1, bs) = walk_pop_n(st, 1);
+  body0 = bs[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  (st2, inits) = walk_pop_n(st1, n);
+  lstart = max(0, st2.lets.len - n);
+  entries = st2.lets.slice(lstart, st2.lets.len);
+  st3 = st2 with { lets = st2.lets.slice(0, lstart) };
+  def_e = LetEntry(name: st3.sh.hole_sym, declared: #none, span: span_synthetic());
+  res = loop i {
+    initial .ar = st3.arena;
+    initial .body = body0;
+    while i < entries.len && i < inits.len;
+    idx = min(entries.len, inits.len) - 1 - i;
+    ent = entries[idx] else #outOfBounds -> def_e;
+    ini = inits[idx] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+    (ar1, nid) = unit_arena_alloc(ar, #letExpr(ent.name, ent.declared, ini.id, body.id), ent.span);
+    ar' = ar1;
+    body' = UnitVal(id: nid, unknown: body.unknown);
+  };
+  st3 with { arena = res.ar, vals = st3.vals.push(res.body) }
+}

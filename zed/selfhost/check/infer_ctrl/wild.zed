@@ -1,0 +1,397 @@
+//! Wildcard and bare-expression discard failure-atom preservation (`design/03-01`, `design/06-04 §4.3`).
+//!
+//! Discarding an expression via `_ = e;`, `a, _ = e;`, or bare `e;` never drops unhandled loose failure
+//! atoms: inside blocks they propagate into the block result type; at module top level they are diagnosed
+//! immediately via `E_UNHANDLED_FAILURE`.
+//!
+//! Mirrors: crates/zed-check/src/infer_ctrl/wild.rs
+
+import check.failure.{CheckExpectation, check_subtype_with_repairs};
+
+import check.infer_ctrl.wild_memo.{has_explicit_loose_atoms_memo};
+
+import check.s5a_core.env_ops.{expr_always_returns, unwrap_annotated_decl};
+
+import check.s5a_core.types.{CheckInputs, TypeEnv};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, arena_unfolded_mu, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{atom_tags, extract_atoms, has_atoms, without_atoms};
+
+import types.carrier.{carrier_mask_contains};
+
+import types.union_project.{project_tuple_elem};
+
+/// Returns `true` when [ty] may hold loose failure atoms (concrete atom tags, `#_`, `Any`, or atom-admitting
+/// negations such as `!int`), excluding pure non-atom types such as `!#_`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// `true` when explicit loose failure atoms are present.
+has_explicit_loose_atoms(arena: TypeArena, ty: TypeId) -> bool = if !has_atoms(arena, ty) {
+  false
+} else if atom_tags(arena, ty).len > 0 { true } else {
+  ei: [TypeId] = [];
+  loop {
+    initial stk: [TypeId] = [ty];
+    initial vis: Set(int) = Set();
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (srest, cur) = stk.pop() else #empty -> (ei, arena.never);
+    if !carrier_mask_contains(arena_carriers(arena, cur), #atom) || vis.contains(cur.raw) {
+      stk' = srest;
+    } else {
+      vis' = vis.insert(cur.raw);
+      match arena_get(arena, cur) {
+        #anyAtom -> {
+          hit' = true;
+          stk' = srest;
+        },
+        #any -> {
+          hit' = true;
+          stk' = srest;
+        },
+        #neg(_) -> {
+          hit' = true;
+          stk' = srest;
+        },
+        #union(items) -> {
+          stk' = srest.concat(items);
+        },
+        #inter(items) -> {
+          stk' = srest.concat(items);
+        },
+        #diff(lhs, _) -> {
+          stk' = srest.push(lhs);
+        },
+        #mu(_, _) -> {
+          stk' = match arena_unfolded_mu(arena, cur) { #none -> srest, u -> srest.push(u) };
+        },
+        _ -> {
+          stk' = srest;
+        },
+      };
+    };
+  }.hit
+};
+
+/// Extracts explicit loose atoms from [ty] (`never` when none are present).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Input `TypeId`.
+///
+/// ## Returns
+/// Pair `(updated_arena, loose_atoms_ty)`.
+loose_atoms_of(arena: TypeArena, ty: TypeId) -> (TypeArena, TypeId) = if !has_explicit_loose_atoms(
+  arena,
+  ty,
+) { (arena, arena.never) } else {
+  ex = extract_atoms(arena, ty);
+  (ex.arena, ex.id)
+};
+
+/// Iterative worklist step for [tuple_slot_has_loose_atoms].
+local type SlotAtomStep = #enter(TypeId)
+  | #finishUnion(TypeId, int)
+  | #finishInter(TypeId, int)
+  | #finishPass(TypeId);
+
+/// Returns `true` when tuple slot [slot_idx] of [ty] (of tuple length [arity]) may carry explicit loose
+/// failure atoms across `Tuple`, `Union`, `Inter`, `Diff`, `Mu`, `Any`, and `Neg`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Scrutinee `TypeId`.
+/// - [arity]: Target tuple length.
+/// - [slot_idx]: Zero-based tuple slot index.
+///
+/// ## Returns
+/// `true` iff slot [slot_idx] may carry loose failure atoms.
+tuple_slot_has_loose_atoms(arena: TypeArena, ty: TypeId, arity: int, slot_idx: int) -> bool {
+  es: [SlotAtomStep] = [];
+  st = loop {
+    initial memo: Map(int, bool) = Map();
+    initial elem_memo: Map(int, bool) = Map();
+    initial visiting: Set(int) = Set();
+    initial work: [SlotAtomStep] = [#enter(ty)];
+    initial .vals: [bool] = [];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (es, #enter(arena.never));
+    match step {
+      #enter(id) -> {
+        (m1, em1, v1, w1, vs1) = enter_slot_atom(
+          arena,
+          id,
+          arity,
+          slot_idx,
+          memo,
+          elem_memo,
+          visiting,
+          wrest,
+          vals,
+        );
+        memo' = m1;
+        elem_memo' = em1;
+        visiting' = v1;
+        work' = w1;
+        vals' = vs1;
+      },
+      #finishUnion(id, count) -> {
+        start = max(0, vals.len - count);
+        r = any_true(vals, start);
+        visiting' = visiting.remove(id.raw);
+        memo' = memo.set(id.raw, r);
+        work' = wrest;
+        vals' = vals.slice(0, start).push(r);
+      },
+      #finishInter(id, count) -> {
+        start = max(0, vals.len - count);
+        r = all_true(vals, start);
+        visiting' = visiting.remove(id.raw);
+        memo' = memo.set(id.raw, r);
+        work' = wrest;
+        vals' = vals.slice(0, start).push(r);
+      },
+      #finishPass(id) -> {
+        r = vals[vals.len - 1] else #outOfBounds -> false;
+        visiting' = visiting.remove(id.raw);
+        memo' = memo.set(id.raw, r);
+        work' = wrest;
+      },
+    };
+  };
+  st.vals[st.vals.len - 1] else #outOfBounds -> false
+}
+
+/// Processes one `#enter` frame for [tuple_slot_has_loose_atoms].
+local enter_slot_atom(
+  arena: TypeArena,
+  id: TypeId,
+  arity: int,
+  slot_idx: int,
+  memo: Map(int, bool),
+  elem_memo: Map(int, bool),
+  visiting: Set(int),
+  work: [SlotAtomStep],
+  vals: [bool],
+) -> (Map(int, bool), Map(int, bool), Set(int), [SlotAtomStep], [bool]) = match memo.get(id.raw) {
+  #notFound -> if visiting.contains(id.raw) { (memo, elem_memo, visiting, work, vals.push(false)) } else {
+    v1 = visiting.insert(id.raw);
+    match arena_get(arena, id) {
+      #tuple(elems) -> if elems.len == arity {
+        el = elems[slot_idx] else #outOfBounds -> arena.never;
+        (em1, res) = has_explicit_loose_atoms_memo(arena, el, elem_memo);
+        (memo.set(id.raw, res), em1, v1.remove(id.raw), work, vals.push(res))
+      } else { (memo.set(id.raw, false), elem_memo, v1.remove(id.raw), work, vals.push(false)) },
+      #union(arms) -> (memo, elem_memo, v1, push_slot_rev(arms, work.push(#finishUnion(id, arms.len))), vals),
+      #inter(arms) -> {
+        pos = loop i {
+          initial .acc: [TypeId] = [];
+          while i < arms.len;
+          a = arms[i] else #outOfBounds -> arena.never;
+          is_neg = match arena_get(arena, a) { #neg(_) -> true, _ -> false };
+          if !is_neg {
+            acc' = acc.push(a);
+          };
+        }.acc;
+        if pos.len == 0 {
+          r = carrier_mask_contains(arena_carriers(arena, id), #tuple);
+          (memo.set(id.raw, r), elem_memo, v1.remove(id.raw), work, vals.push(r))
+        } else { (memo, elem_memo, v1, push_slot_rev(pos, work.push(#finishInter(id, pos.len))), vals) }
+      },
+      #diff(lhs, _) -> (memo, elem_memo, v1, work.push(#finishPass(id)).push(#enter(lhs)), vals),
+      #mu(_, _) -> match arena_unfolded_mu(arena, id) {
+        #none -> (memo.set(id.raw, false), elem_memo, v1.remove(id.raw), work, vals.push(false)),
+        u -> (memo, elem_memo, v1, work.push(#finishPass(id)).push(#enter(u)), vals),
+      },
+      #neg(_) -> {
+        r = carrier_mask_contains(arena_carriers(arena, id), #tuple);
+        (memo.set(id.raw, r), elem_memo, v1.remove(id.raw), work, vals.push(r))
+      },
+      #any -> (memo.set(id.raw, true), elem_memo, v1.remove(id.raw), work, vals.push(true)),
+      _ -> (memo.set(id.raw, false), elem_memo, v1.remove(id.raw), work, vals.push(false)),
+    }
+  },
+  cached -> (memo, elem_memo, visiting, work, vals.push(cached)),
+};
+
+/// Pushes `#enter` slot-atom frames in reverse order.
+local push_slot_rev(arms: [TypeId], work: [SlotAtomStep]) -> [SlotAtomStep] = loop i {
+  initial .w = work;
+  while i < arms.len;
+  w' = w.push(#enter(arms[arms.len - 1 - i] else #outOfBounds -> TypeId(raw: 0)));
+}.w;
+
+/// Returns `true` iff any entry in `vals[start..]` is `true`.
+local any_true(vals: [bool], start: int) -> bool = loop i {
+  initial .hit = false;
+  while start + i < vals.len && !hit;
+  if vals[start + i] else #outOfBounds -> false {
+    hit' = true;
+  };
+}.hit;
+
+/// Returns `true` iff every entry in `vals[start..]` is `true`.
+local all_true(vals: [bool], start: int) -> bool = loop i {
+  initial .ok = true;
+  while start + i < vals.len && ok;
+  if !(vals[start + i] else #outOfBounds -> false) {
+    ok' = false;
+  };
+}.ok;
+
+/// Collects all loose failure atoms discarded by direct statements of [block_id] up to the first
+/// unconditionally diverging statement.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [block_id]: Block expression handle.
+///
+/// ## Returns
+/// Pair `(updated_env, discarded_atoms_ty)`.
+collect_discarded_block_atoms(env0: TypeEnv, inputs: CheckInputs, block_id: ExprId) -> (
+  TypeEnv,
+  TypeId,
+) = match arena_expr(inputs.ast, block_id) {
+  #block(blk) -> {
+    st = loop i {
+      initial .env = env0;
+      initial .acc = env0.arena.never;
+      initial done = false;
+      while i < blk.stmts.len && !done;
+      sid = blk.stmts[i] else #outOfBounds -> -1;
+      (ne, na, nd) = match arena_stmt(inputs.ast, sid) {
+        #return(_) -> (env, acc, true),
+        #break -> (env, acc, true),
+        #expr(e) -> {
+          (e1, a1) = union_expr_loose_atoms(env, e, acc);
+          (e1, a1, expr_always_returns(inputs.ast, e))
+        },
+        #bind(b) -> {
+          (e1, a1) = union_bind_discard_atoms(env, b.targets, b.value, acc);
+          (e1, a1, false)
+        },
+        #decl(raw_did) -> {
+          inner = unwrap_annotated_decl(inputs.ast, raw_did);
+          match arena_decl(inputs.ast, inner) {
+            #expr(e) -> {
+              (e1, a1) = union_expr_loose_atoms(env, e, acc);
+              (e1, a1, expr_always_returns(inputs.ast, e))
+            },
+            #bind(b) -> {
+              (e1, a1) = union_bind_discard_atoms(env, b.targets, b.value, acc);
+              (e1, a1, false)
+            },
+            _ -> (env, acc, false),
+          }
+        },
+        _ -> (env, acc, false),
+      };
+      env' = ne;
+      acc' = na;
+      done' = nd;
+    };
+    (st.env, st.acc)
+  },
+  _ -> (env0, env0.arena.never),
+};
+
+/// Unions loose atoms of [e] into [acc].
+local union_expr_loose_atoms(env: TypeEnv, e: ExprId, acc: TypeId) -> (
+  TypeEnv,
+  TypeId,
+) = match env.expr_types.get(e) {
+  #notFound -> (env, acc),
+  ty -> {
+    (ar1, atoms) = loose_atoms_of(env.arena, ty);
+    if type_id_eq(atoms, ar1.never) { (env with { arena = ar1 }, acc) } else {
+      u = ty_union(ar1, [acc, atoms]);
+      (env with { arena = u.arena }, u.id)
+    }
+  },
+};
+
+/// Unions loose atoms discarded by wildcard binding targets of `targets = val_expr;`.
+local union_bind_discard_atoms(env: TypeEnv, targets: [BindTarget], val_expr: ExprId, acc: TypeId) -> (
+  TypeEnv,
+  TypeId,
+) = match env.expr_types.get(val_expr) {
+  #notFound -> (env, acc),
+  val_ty -> if targets.len == 1 {
+    is_wild = match targets[0] { #wild -> true, _ -> false };
+    if is_wild { union_expr_loose_atoms(env, val_expr, acc) } else { (env, acc) }
+  } else {
+    res = loop idx {
+      initial .cur_env = env;
+      initial .cur_acc = acc;
+      while idx < targets.len;
+      is_wild = match targets[idx] { #wild -> true, _ -> false };
+      (ne, na) = if is_wild && tuple_slot_has_loose_atoms(cur_env.arena, val_ty, targets.len, idx) {
+        proj = project_tuple_elem(cur_env.arena, val_ty.raw, targets.len, idx);
+        (ar2, atoms) = loose_atoms_of(proj.arena, TypeId(raw: proj.id));
+        if type_id_eq(atoms, ar2.never) { (cur_env with { arena = ar2 }, cur_acc) } else {
+          u = ty_union(ar2, [cur_acc, atoms]);
+          (cur_env with { arena = u.arena }, u.id)
+        }
+      } else { (cur_env, cur_acc) };
+      cur_env' = ne;
+      cur_acc' = na;
+    };
+    (res.cur_env, res.cur_acc)
+  },
+};
+
+/// Diagnoses top-level wildcard discards (`_ = e;` or `a, _ = e;`) that drop unhandled loose failure atoms.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [targets]: Top-level binding targets.
+/// - [val_expr]: Initializer expression handle.
+/// - [span]: Binding source span.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+check_top_level_discard_atoms(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  targets: [BindTarget],
+  val_expr: ExprId,
+  span: Span,
+) -> TypeEnv {
+  (env1, disc) = union_bind_discard_atoms(env, targets, val_expr, env.arena.never);
+  if type_id_eq(disc, env1.arena.never) { env1 } else {
+    na = without_atoms(env1.arena, env1.arena.any);
+    env2 = env1 with { arena = na.arena };
+    (env3, _) = check_subtype_with_repairs(
+      env2,
+      inputs.interner,
+      inputs.source,
+      disc,
+      CheckExpectation(
+        expected: na.id,
+        expr_id: val_expr,
+        span:,
+        annot_span: #none,
+        context: "discarded top-level failure atom",
+        is_return: false,
+      ),
+    );
+    env3
+  }
+}

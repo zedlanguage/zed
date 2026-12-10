@@ -1,0 +1,220 @@
+//! Built-in `Utf8String` methods (`char_at`, `slice`, `byte_at`, `bytes`, `split`, `lower`, `upper`, `trim`,
+//! `len`/`count`, `byte_len`) with static totality proofs on constant string literals.
+//!
+//! Mirrors: crates/zed-check/src/coll_str.rs
+
+import check.coll_seq.{check_slice_args, expect_arity, require_int, split_arg};
+
+import check.diag.{E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
+
+import check.env.{type_env_push_diag};
+
+import check.s5a_core.bridge.{unescape_string_lit};
+
+import check.s5a_core.env_ops.{unwrap_annotated_expr};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import check.s5a_core.types_aux.{CollectionOp};
+
+import domains.interval.{iv_at_least, iv_from_i64};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_int_interval};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.subtype.{arena_is_subtype};
+
+/// Checks built-in `Utf8String` methods, proving static totality on constant string literals when the index
+/// interval is proved in `0..<len`.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [ast]: Parsed `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [call_id]: Method-call expression handle.
+/// - [name]: Method name.
+/// - [args]: Explicit arguments (excluding receiver).
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Pair `(updated_env, ([TypeId], TypeId) | #none)`.
+check_str_method(
+  env0: TypeEnv,
+  ast: AstArena,
+  interner: StringInterner,
+  call_id: ExprId,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) = match name {
+  "char_at" -> {
+    (env1, atoms, total) = check_str_indexed(env0, ast, interner, call_id, name, args, span, true);
+    (ar2, res) = if total { (env1.arena, env1.arena.str_ty) } else {
+      u = ty_union(env1.arena, [env1.arena.str_ty, env1.out_of_bounds_ty]);
+      (u.arena, u.id)
+    };
+    (env1 with { arena = ar2, coll_ops = env1.coll_ops.set(call_id, #strCharAt) }, (atoms, res))
+  },
+  "byte_at" -> {
+    (env1, atoms, total) = check_str_indexed(env0, ast, interner, call_id, name, args, span, false);
+    br = arena_int_interval(env1.arena, iv_from_i64(0, 255));
+    (ar2, res) = if total { (br.arena, br.id) } else {
+      u = ty_union(br.arena, [br.id, env1.out_of_bounds_ty]);
+      (u.arena, u.id)
+    };
+    (env1 with { arena = ar2, coll_ops = env1.coll_ops.set(call_id, #strByteAt) }, (atoms, res))
+  },
+  "slice" -> {
+    (env1, atoms) = check_slice_args(env0, interner, args, span);
+    (env1 with { coll_ops = env1.coll_ops.set(call_id, #strSlice) }, (atoms, env1.arena.str_ty))
+  },
+  "bytes" -> {
+    (env1, _) = expect_arity(env0, name, 0, args.len, span);
+    (env1 with { coll_ops = env1.coll_ops.set(call_id, #strBytes) }, ([], env1.arena.bytes_ty))
+  },
+  "split" -> check_str_split(env0, interner, call_id, name, args, span),
+  "lower" -> check_str_zero_arg(env0, call_id, name, #strLower, args, span),
+  "upper" -> check_str_zero_arg(env0, call_id, name, #strUpper, args, span),
+  "trim" -> check_str_zero_arg(env0, call_id, name, #strTrim, args, span),
+  "len" -> check_str_len_method(env0, call_id, name, #strLen, args, span),
+  "count" -> check_str_len_method(env0, call_id, name, #strLen, args, span),
+  "byte_len" -> check_str_len_method(env0, call_id, name, #strByteLen, args, span),
+  _ -> (env0, #none),
+};
+
+/// Checks zero-arg string transforms (`lower`, `upper`, `trim`).
+local check_str_zero_arg(
+  env0: TypeEnv,
+  call_id: ExprId,
+  name: Utf8String,
+  cop: CollectionOp,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (env1, _) = expect_arity(env0, name, 0, args.len, span);
+  (env1 with { coll_ops = env1.coll_ops.set(call_id, cop) }, ([], env1.arena.str_ty))
+}
+
+/// Checks zero-arg string length methods (`len`, `count`, `byte_len`).
+local check_str_len_method(
+  env0: TypeEnv,
+  call_id: ExprId,
+  name: Utf8String,
+  cop: CollectionOp,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (env1, _) = expect_arity(env0, name, 0, args.len, span);
+  nn = arena_int_interval(env1.arena, iv_at_least(0));
+  (env1 with { arena = nn.arena, coll_ops = env1.coll_ops.set(call_id, cop) }, ([], nn.id))
+}
+
+/// Checks `s.split(sep)` returning `[Utf8String]`.
+local check_str_split(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (env1, ok) = expect_arity(env0, name, 1, args.len, span);
+  if !ok {
+    sa = arena_array(env1.arena, env1.arena.str_ty);
+    (env1 with { arena = sa.arena }, ([], sa.id))
+  } else {
+    a0 = args[0]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env1.arena.never, span: span_synthetic());
+    (env2, atoms, sep_p) = split_arg(env1, a0.ty);
+    env3 = if !type_id_eq(sep_p, env2.arena.never)
+      && !arena_is_subtype(env2.arena, sep_p.raw, env2.arena.str_ty.raw) {
+      d = type_mismatch_diag(
+        env2.arena,
+        interner,
+        MismatchDiag(
+          code: E_TYPE_MISMATCH,
+          span: a0.span,
+          expected: env2.arena.str_ty,
+          found: sep_p,
+          context: "separator argument to `.split` must be `Utf8String`",
+          expected_span: #none,
+          repairs: [],
+        ),
+      );
+      type_env_push_diag(env2, d)
+    } else { env2 };
+    sa = arena_array(env3.arena, env3.arena.str_ty);
+    (env3 with { arena = sa.arena, coll_ops = env3.coll_ops.set(call_id, #strSplit) }, (atoms, sa.id))
+  }
+}
+
+/// Checks `char_at` / `byte_at` index argument and proves static totality on constant string literals.
+local check_str_indexed(
+  env0: TypeEnv,
+  ast: AstArena,
+  interner: StringInterner,
+  call_id: ExprId,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+  by_char: bool,
+) -> (TypeEnv, [TypeId], bool) {
+  (env1, ok) = expect_arity(env0, name, 1, args.len, span);
+  if !ok { (env1, [], false) } else {
+    a0 = args[0]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env1.arena.never, span: span_synthetic());
+    (env2, atoms, idx_p) = split_arg(env1, a0.ty);
+    env3 = require_int(env2, interner, name, idx_p, a0.span);
+    total = match const_str_literal_lens(ast, interner, call_id) {
+      #none -> false,
+      (chars, bytes) -> idx_proved_in_bounds(env3.arena, idx_p, if by_char then chars else bytes),
+    };
+    (env3, atoms, total)
+  }
+}
+
+/// Extracts `(char_len, byte_len)` when the receiver of [call_id] is a constant string literal.
+local const_str_literal_lens(ast: AstArena, interner: StringInterner, call_id: ExprId) -> (int, int)
+  | #none = match arena_expr(ast, call_id) {
+  #methodCall(mc) -> match arena_expr(ast, unwrap_annotated_expr(ast, mc.receiver)) {
+    #string(sym) -> match interner_resolve(interner, sym) {
+      #none -> #none,
+      raw -> match unescape_string_lit(raw) { #none -> #none, txt -> (txt.len, txt.byte_len) },
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Returns `true` iff [idx_ty] is a bounded integer domain proved within `0..<len`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [idx_ty]: Index semantic `TypeId`.
+/// - [len]: Non-negative sequence length.
+///
+/// ## Returns
+/// `true` iff `len > 0` and `0 <= lo <= hi <= len - 1`.
+idx_proved_in_bounds(arena: TypeArena, idx_ty: TypeId, len: int) -> bool = if len <= 0 { false } else {
+  match arena_get(arena, idx_ty) {
+    #int(dom) -> match dom.interval {
+      #range(lo, hi) -> match lo {
+        #finite(lv) -> match hi { #finite(hv) -> lv >= 0 && hv <= len - 1, _ -> false },
+        _ -> false,
+      },
+      _ -> false,
+    },
+    _ -> false,
+  }
+};

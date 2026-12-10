@@ -1,0 +1,425 @@
+//! Overload specificity ordering and indirect function / arrow-intersection call resolution for
+//! `check.calls`.
+//!
+//! Mirrors: crates/zed-check/src/calls_match.rs
+
+import check.arrow_names.dispatch.{resolve_indirect_arrow_slots};
+
+import check.atom_bubble.{split_arg_atoms};
+
+import check.diag.{
+  E_NOT_CALLABLE,
+  E_TYPE_MISMATCH,
+  MismatchDiag,
+  ambiguous_call_diag,
+  no_matching_overload_diag,
+  type_mismatch_diag,
+};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.{type_env_set_call_arg_bubbles};
+
+import check.s5a_core.calls_fmt.{
+  calls_format_arg_list,
+  calls_format_arrow,
+  calls_format_sig,
+  calls_try_union_domain_ret,
+  calls_union_with_atoms,
+};
+
+import check.s5a_core.env_ops.{peel_mu_head};
+
+import check.s5a_core.types.{CallSite, CheckInputs, FnSig, ResolvedCallArg, TypeEnv};
+
+import check.s5a_core.types_aux.{AtomBubblePolicy};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.empty.{is_empty};
+
+import types.print.{format_type};
+
+import types.subtype.{arena_is_subtype};
+
+/// Re-exports `calls_union_with_atoms` for `check.calls` and `s5a_core.calls_aux`.
+union_with_atoms(arena: TypeArena, ret: TypeId, atoms: TypeId) -> (
+  TypeArena,
+  TypeId,
+) = calls_union_with_atoms(arena, ret, atoms);
+
+/// Re-exports `calls_format_arg_list`.
+format_arg_list(
+  arena: TypeArena,
+  interner: StringInterner,
+  args: [ResolvedCallArg],
+) -> Utf8String = calls_format_arg_list(arena, interner, args);
+
+/// Re-exports `calls_format_sig`.
+format_sig(arena: TypeArena, interner: StringInterner, sig: FnSig) -> Utf8String = calls_format_sig(
+  arena,
+  interner,
+  sig,
+);
+
+/// Picks the unique strictly most-specific parameter list index, or `#none` when ambiguous.
+pick_most_specific_param_lists(arena: TypeArena, lists: [[TypeId]]) -> int | #none {
+  st = loop i {
+    initial .best: int | #none = #none;
+    initial .ambig = false;
+    while i < lists.len && !ambig;
+    cand = lists[i] else #outOfBounds -> [];
+    beats_all = loop j {
+      initial .ok = true;
+      while j < lists.len && ok;
+      if i != j {
+        other = lists[j] else #outOfBounds -> [];
+        if !is_strictly_more_specific_tys(arena, cand, other) {
+          ok' = false;
+        };
+      };
+    }.ok;
+    if beats_all {
+      if best is not #none {
+        ambig' = true;
+      } else {
+        best' = i;
+      };
+    };
+  };
+  if st.ambig then #none else st.best
+}
+
+/// Returns `true` iff every slot `a[i] <: b[i]` and at least one slot is strict.
+local is_strictly_more_specific_tys(arena: TypeArena, a: [TypeId], b: [TypeId]) -> bool = if a.len != b.len {
+  false
+} else {
+  st = loop i {
+    initial .ok = true;
+    initial .any_strict = false;
+    while i < a.len && ok;
+    ta = a[i] else #outOfBounds -> arena.never;
+    tb = b[i] else #outOfBounds -> arena.never;
+    if !arena_is_subtype(arena, ta.raw, tb.raw) {
+      ok' = false;
+    } else if !arena_is_subtype(arena, tb.raw, ta.raw) {
+      any_strict' = true;
+    };
+  };
+  st.ok && st.any_strict
+};
+
+/// Resolves an indirect call through a single arrow `A -> B` or an intersection of overloaded arrows.
+resolve_indirect_call(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  site: CallSite,
+  callee_ty: TypeId,
+  args: [ResolvedCallArg],
+) -> (TypeEnv, TypeId) {
+  ca = extract_atoms(env0.arena, callee_ty);
+  pc = without_atoms(ca.arena, callee_ty);
+  env1 = env0 with { arena = pc.arena };
+  arms = collect_arrow_arms(env1.arena, pc.id);
+  if arms.len == 0 {
+    ty_s = format_type(env1.arena, inputs.interner, pc.id.raw);
+    d = diag_error(E_NOT_CALLABLE, site.span, "value of type `" ++ ty_s ++ "` is not callable");
+    env2 = type_env_set_call_arg_bubbles(push_constrained_diag(env1, inputs.interner, d), site.call_id, []);
+    (env2, env2.arena.never)
+  } else if arms.len == 1 {
+    (ps, ret) = arms[0] else #outOfBounds -> ([], env1.arena.never);
+    check_single_arrow_call(env1, inputs, site, ca.id, ps, ret, args)
+  } else { resolve_inter_arrow_call(env1, inputs.interner, site, ca.id, arms, args) }
+}
+
+/// Extracts all callable arrow `(params, ret)` arms from a function or intersection-of-arrows type.
+collect_arrow_arms(arena: TypeArena, ty: TypeId) -> [([TypeId], TypeId)] = match arena_get(
+  arena,
+  peel_mu_head(arena, ty),
+) {
+  #fnTy(params, ret) -> [(params, ret)],
+  #inter(items) -> loop i {
+    initial .out: [([TypeId], TypeId)] = [];
+    while i < items.len;
+    id = items[i] else #outOfBounds -> arena.never;
+    out' = match arena_get(arena, peel_mu_head(arena, id)) {
+      #fnTy(params, ret) -> out.push((params, ret)),
+      _ -> out,
+    };
+  }.out,
+  _ -> [],
+};
+
+/// Checks an indirect call against a single arrow `(params) -> ret`.
+local check_single_arrow_call(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  site: CallSite,
+  callee_atoms: TypeId,
+  params: [TypeId],
+  ret: TypeId,
+  args: [ResolvedCallArg],
+) -> (TypeEnv, TypeId) {
+  (env1, slots_opt) = resolve_indirect_arrow_slots(
+    env0,
+    inputs,
+    site.call_id,
+    site.callee_expr,
+    site.callee_name,
+    params,
+    args,
+    site.span,
+  );
+  match slots_opt {
+    #none -> (type_env_set_call_arg_bubbles(env1, site.call_id, []), ret),
+    slot_to_arg -> {
+      st = loop slot {
+        initial .env = env1;
+        initial .bubbled: [TypeId] = [callee_atoms];
+        initial .bubbles: [AtomBubblePolicy] = [];
+        while slot < slot_to_arg.len && slot < params.len;
+        arg_idx = slot_to_arg[slot] else #outOfBounds -> 0;
+        arg = args[arg_idx] else #outOfBounds -> dummy_arg();
+        exp_p = params[slot] else #outOfBounds -> env.arena.any;
+        (ar1, passed_ty, arg_bub, pol) = split_indirect_arg_atoms(env.arena, arg.ty, exp_p);
+        e1 = env with { arena = ar1 };
+        e2 = if !arena_is_subtype(e1.arena, passed_ty.raw, exp_p.raw) {
+          d = type_mismatch_diag(
+            e1.arena,
+            inputs.interner,
+            MismatchDiag(
+              code: E_TYPE_MISMATCH,
+              span: arg.span,
+              expected: exp_p,
+              found: passed_ty,
+              context: "function argument type mismatch",
+              expected_span: #none,
+              repairs: [],
+            ),
+          );
+          push_constrained_diag(e1, inputs.interner, d)
+        } else { e1 };
+        env' = e2;
+        bubbles' = bubbles.push(pol);
+        bubbled' = if !type_id_eq(arg_bub, e2.arena.never) { bubbled.push(arg_bub) } else { bubbled };
+      };
+      env_b = type_env_set_call_arg_bubbles(st.env, site.call_id, st.bubbles);
+      bu = ty_union(env_b.arena, st.bubbled);
+      (ar_f, res) = calls_union_with_atoms(bu.arena, ret, bu.id);
+      (env_b with { arena = ar_f }, res)
+    },
+  }
+}
+
+/// Resolves an indirect call against an intersection of multiple arrow arms.
+local resolve_inter_arrow_call(
+  env0: TypeEnv,
+  interner: StringInterner,
+  site: CallSite,
+  callee_atoms: TypeId,
+  arms: [([TypeId], TypeId)],
+  args: [ResolvedCallArg],
+) -> (TypeEnv, TypeId) {
+  raw_m = match_arrow_arms(env0.arena, arms, args);
+  if raw_m.len > 0 {
+    env1 = type_env_set_call_arg_bubbles(env0, site.call_id, []);
+    finalize_arrow_selection(env1, interner, site.callee_name, site.span, arms, args, raw_m, callee_atoms)
+  } else {
+    (env_u, u_ret) = calls_try_union_domain_ret(env0, arms, args);
+    match u_ret {
+      #none -> resolve_inter_phase2(env_u, interner, site, callee_atoms, arms, args),
+      rt -> {
+        env1 = type_env_set_call_arg_bubbles(env_u, site.call_id, []);
+        (ar_f, res) = calls_union_with_atoms(env1.arena, rt, callee_atoms);
+        (env1 with { arena = ar_f }, res)
+      },
+    }
+  }
+}
+
+/// Phase 2 of intersection-arrow call resolution: strips unaccepted loose atoms and retries.
+local resolve_inter_phase2(
+  env0: TypeEnv,
+  interner: StringInterner,
+  site: CallSite,
+  callee_atoms: TypeId,
+  arms: [([TypeId], TypeId)],
+  args: [ResolvedCallArg],
+) -> (TypeEnv, TypeId) {
+  (env1, passed, all_atoms, bubbles) = partition_inter_args(env0, callee_atoms, arms, args);
+  matched = match_arrow_arms(env1.arena, arms, passed);
+  if matched.len > 0 {
+    env2 = type_env_set_call_arg_bubbles(env1, site.call_id, bubbles);
+    finalize_arrow_selection(env2, interner, site.callee_name, site.span, arms, passed, matched, all_atoms)
+  } else {
+    (env_u, u_ret) = calls_try_union_domain_ret(env1, arms, passed);
+    match u_ret {
+      #none -> {
+        env2 = type_env_set_call_arg_bubbles(env_u, site.call_id, []);
+        nm = interner_resolve(interner, site.callee_name) else #none -> "fn";
+        arg_s = calls_format_arg_list(env2.arena, interner, passed);
+        notes = loop i {
+          initial .acc: [(Span, Utf8String)] = [];
+          while i < arms.len;
+          (p, r) = arms[i] else #outOfBounds -> ([], env2.arena.never);
+          acc' = acc.push((site.span, calls_format_arrow(env2.arena, interner, p, r)));
+        }.acc;
+        env3 = push_constrained_diag(env2, interner, no_matching_overload_diag(site.span, nm, arg_s, notes));
+        (env3, all_atoms)
+      },
+      rt -> {
+        env2 = type_env_set_call_arg_bubbles(env_u, site.call_id, bubbles);
+        (ar_f, res) = calls_union_with_atoms(env2.arena, rt, all_atoms);
+        (env2 with { arena = ar_f }, res)
+      },
+    }
+  }
+}
+
+/// Returns indices of arrow arms whose parameter lists accept every argument in [args].
+local match_arrow_arms(arena: TypeArena, arms: [([TypeId], TypeId)], args: [ResolvedCallArg]) -> [int] {
+  empty_tys: [TypeId] = [];
+  loop i {
+    initial .out: [int] = [];
+    while i < arms.len;
+    (params, _) = arms[i] else #outOfBounds -> (empty_tys, arena.never);
+    ok = params.len == args.len
+      && loop j {
+        initial .all_ok = true;
+        while j < params.len && all_ok;
+        a = args[j] else #outOfBounds -> dummy_arg();
+        p = params[j] else #outOfBounds -> arena.never;
+        if !arena_is_subtype(arena, a.ty.raw, p.raw) {
+          all_ok' = false;
+        };
+      }.all_ok;
+    if ok {
+      out' = out.push(i);
+    };
+  }.out
+}
+
+/// Picks the most specific matching arrow arm or emits `E_AMBIGUOUS_CALL`.
+local finalize_arrow_selection(
+  env: TypeEnv,
+  interner: StringInterner,
+  callee_name: SymId,
+  span: Span,
+  arms: [([TypeId], TypeId)],
+  effective_args: [ResolvedCallArg],
+  matched: [int],
+  all_atoms: TypeId,
+) -> (TypeEnv, TypeId) {
+  any_empty = loop i {
+    initial .hit = false;
+    while i < effective_args.len && !hit;
+    a = effective_args[i] else #outOfBounds -> dummy_arg();
+    emp = match is_empty(env.arena, a.ty.raw) { #ok(b) -> b, #refusal(_) -> false };
+    if emp {
+      hit' = true;
+    };
+  }.hit;
+  if matched.len == 1 {
+    (_, ret) = arms[matched[0] else #outOfBounds -> 0] else #outOfBounds -> ([], env.arena.never);
+    (ar_f, res) = calls_union_with_atoms(env.arena, ret, all_atoms);
+    (env with { arena = ar_f }, res)
+  } else if any_empty { (env, all_atoms) } else {
+    lists = loop i {
+      initial .acc: [[TypeId]] = [];
+      while i < matched.len;
+      (ps, _) = arms[matched[i] else #outOfBounds -> 0] else #outOfBounds -> ([], env.arena.never);
+      acc' = acc.push(ps);
+    }.acc;
+    match pick_most_specific_param_lists(env.arena, lists) {
+      #none -> {
+        nm = interner_resolve(interner, callee_name) else #none -> "fn";
+        arg_s = calls_format_arg_list(env.arena, interner, effective_args);
+        info = loop i {
+          initial .acc: [(Span, Utf8String)] = [];
+          while i < matched.len;
+          (ps, r) = arms[matched[i] else #outOfBounds -> 0] else #outOfBounds -> ([], env.arena.never);
+          acc' = acc.push((span, calls_format_arrow(env.arena, interner, ps, r)));
+        }.acc;
+        env1 = push_constrained_diag(env, interner, ambiguous_call_diag(span, nm, arg_s, info));
+        (env1, env1.arena.never)
+      },
+      best -> {
+        (_, ret) = arms[matched[best] else #outOfBounds -> 0] else #outOfBounds -> ([], env.arena.never);
+        (ar_f, res) = calls_union_with_atoms(env.arena, ret, all_atoms);
+        (env with { arena = ar_f }, res)
+      },
+    }
+  }
+}
+
+/// Partitions argument atoms against the union domain of arity-matching arms.
+local partition_inter_args(
+  env0: TypeEnv,
+  callee_atoms: TypeId,
+  arms: [([TypeId], TypeId)],
+  args: [ResolvedCallArg],
+) -> (TypeEnv, [ResolvedCallArg], TypeId, [AtomBubblePolicy]) {
+  empty_tys: [TypeId] = [];
+  same_ar = loop i {
+    initial .acc: [[TypeId]] = [];
+    while i < arms.len;
+    (ps, _) = arms[i] else #outOfBounds -> (empty_tys, env0.arena.never);
+    if ps.len == args.len {
+      acc' = acc.push(ps);
+    };
+  }.acc;
+  st = loop idx {
+    initial .ar = env0.arena;
+    initial .bubbled: [TypeId] = [callee_atoms];
+    initial .passed: [ResolvedCallArg] = [];
+    initial .bubbles: [AtomBubblePolicy] = [];
+    while idx < args.len;
+    a = args[idx] else #outOfBounds -> dummy_arg();
+    (ar1, kept, arg_bub, pol) = if same_ar.len == 0 { (ar, a.ty, ar.never, #none) } else {
+      col = loop j {
+        initial .cs: [TypeId] = [];
+        while j < same_ar.len;
+        ps = same_ar[j] else #outOfBounds -> empty_tys;
+        cs' = cs.push(ps[idx] else #outOfBounds -> ar.never);
+      }.cs;
+      du = ty_union(ar, col);
+      split_indirect_arg_atoms(du.arena, a.ty, du.id)
+    };
+    ar' = ar1;
+    bubbles' = bubbles.push(pol);
+    bubbled' = if !type_id_eq(arg_bub, ar1.never) { bubbled.push(arg_bub) } else { bubbled };
+    passed' = passed.push(ResolvedCallArg(label: a.label, ty: kept, span: a.span));
+  };
+  bu = ty_union(st.ar, st.bubbled);
+  (env0 with { arena = bu.arena }, st.passed, bu.id, st.bubbles)
+}
+
+/// Splits unaccepted failure atoms on one indirect argument slot.
+local split_indirect_arg_atoms(arena: TypeArena, arg_ty: TypeId, expected_ty: TypeId) -> (
+  TypeArena,
+  TypeId,
+  TypeId,
+  AtomBubblePolicy,
+) = if arena_is_subtype(arena, arg_ty.raw, expected_ty.raw) { (arena, arg_ty, arena.never, #none) } else {
+  match split_arg_atoms(arena, arg_ty, expected_ty) {
+    #none -> (arena, arg_ty, arena.never, #none),
+    sp -> (sp.arena, sp.kept, sp.bubbled, sp.policy),
+  }
+};
+
+/// Sentinel `ResolvedCallArg` for unreachable `#outOfBounds` fallbacks.
+local dummy_arg() -> ResolvedCallArg = ResolvedCallArg(
+  label: #none,
+  ty: TypeId(raw: 0),
+  span: span_synthetic(),
+);

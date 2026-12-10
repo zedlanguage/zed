@@ -1,0 +1,426 @@
+//! Token-level parser for calculus-register `m as <in_keys> -> <val> into <out_keys> -> <out_val>` remap
+//! clauses (`R3-02a` `group-check`).
+//!
+//! Mirrors: crates/zed-check/src/group_parse.rs
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import span.types.{FileId, span_synthetic};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.token.{Token};
+
+import zir.remap.{EmptyLevelPolicy};
+
+/// One output key level inside an `as`/`into` calculus-register remap clause.
+///
+/// ## Fields
+/// - [label]: Optional explicit surface level name (`label: expr`).
+/// - [expr_src]: Surface expression text for this key coordinate.
+struct IntoKeyLevel { label: SymId | #none, expr_src: Utf8String }
+
+/// Parsed calculus-register `source as <keys> -> <val> into <out_keys> -> <out_val>` clause.
+///
+/// ## Fields
+/// - [source_src]: Source collection expression text.
+/// - [key_binders]: Ordered input key level binder symbols.
+/// - [input_tupled]: `true` when input keys were written as a single tuple `(k1, k2)`.
+/// - [val_binder]: Input leaf value binder symbol.
+/// - [into_keys]: Ordered output key level specifications.
+/// - [output_tupled]: `true` when output keys were written as a single tuple `(e1, e2)`.
+/// - [into_val_src]: Output leaf value expression text (stripped of any trailing `>< op`).
+/// - [reduced_op]: Explicit reduction operator if the leaf collapses a level via `>< op`.
+/// - [empty_level_policy]: Policy for nested levels emptied during remapping.
+struct AsIntoClause {
+  source_src: Utf8String,
+  key_binders: [SymId],
+  input_tupled: bool,
+  val_binder: SymId,
+  into_keys: [IntoKeyLevel],
+  output_tupled: bool,
+  into_val_src: Utf8String,
+  reduced_op: Utf8String | #none,
+  empty_level_policy: EmptyLevelPolicy,
+}
+
+/// Parses a calculus-register `m as k1 -> k2 -> v into e1 -> e2 -> v'` clause using Zed's native lexer.
+///
+/// ## Params
+/// - [file]: Source `FileId`.
+/// - [source]: Raw clause text.
+/// - [it0]: Active `StringInterner`.
+///
+/// ## Returns
+/// `#ok((updated_interner, AsIntoClause))` or `#err(Utf8String)`.
+parse_as_into_clause(file: FileId, source: Utf8String, it0: StringInterner) -> #ok(
+  (StringInterner, AsIntoClause),
+)
+  | #err(Utf8String) {
+  (it1, lexed) = lex_recovering(file, source, it0);
+  if lexed.errors.len > 0 { #err("lex error in `as`/`into` clause") } else {
+    parse_clause_tokens(file, source, lexed.tokens, it1)
+  }
+}
+
+/// Splits [source] at top-level `as` and `into` keywords and parses input/output specs.
+local parse_clause_tokens(file: FileId, source: Utf8String, tokens: [Token], it0: StringInterner) -> #ok(
+  (StringInterner, AsIntoClause),
+)
+  | #err(Utf8String) = match find_top_level_as_into(tokens) {
+  #err(m) -> #err(m),
+  #ok(pair) -> {
+    (as_tok, into_tok) = pair;
+    src_part = source.slice(0, as_tok.span.start.raw).trim;
+    in_part = source.slice(as_tok.span.end.raw, into_tok.span.start.raw).trim;
+    out_part = source.slice(into_tok.span.end.raw, source.byte_len).trim;
+    if src_part.byte_len == 0 || in_part.byte_len == 0 || out_part.byte_len == 0 {
+      #err("incomplete `as`/`into` remap clause")
+    } else {
+      match parse_in_spec(file, in_part, it0) {
+        #err(m) -> #err(m),
+        #ok(in_r) -> {
+          (it1, key_binders, input_tupled, val_binder) = in_r;
+          match parse_out_spec(file, out_part, it1) {
+            #err(m) -> #err(m),
+            #ok(out_r) -> {
+              (it2, into_keys, output_tupled, into_val_src, reduced_op) = out_r;
+              #ok(
+                (
+                  it2,
+                  AsIntoClause(
+                    source_src: src_part,
+                    key_binders:,
+                    input_tupled:,
+                    val_binder:,
+                    into_keys:,
+                    output_tupled:,
+                    into_val_src:,
+                    reduced_op:,
+                    empty_level_policy: #preserveEmpty,
+                  ),
+                ),
+              )
+            },
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Finds the first depth-0 `as` and `into` keyword tokens.
+local find_top_level_as_into(tokens: [Token]) -> #ok((Token, Token)) | #err(Utf8String) {
+  def_tok = Token(kind: #eof, span: span_synthetic());
+  st = loop i {
+    initial depth = 0;
+    initial .as_t: Token | #none = #none;
+    initial .into_t: Token | #none = #none;
+    while i < tokens.len;
+    tok = tokens[i] else #outOfBounds -> def_tok;
+    (nd, na, ni) = match tok.kind {
+      #lParen -> (depth + 1, as_t, into_t),
+      #lBracket -> (depth + 1, as_t, into_t),
+      #lBrace -> (depth + 1, as_t, into_t),
+      #rParen -> (max(0, depth - 1), as_t, into_t),
+      #rBracket -> (max(0, depth - 1), as_t, into_t),
+      #rBrace -> (max(0, depth - 1), as_t, into_t),
+      #kw(#as) -> if depth == 0 && as_t is #none then (depth, tok, into_t) else (depth, as_t, into_t),
+      #kw(#into) -> if depth == 0 && as_t is not #none && into_t is #none { (depth, as_t, tok) } else {
+        (depth, as_t, into_t)
+      },
+      _ -> (depth, as_t, into_t),
+    };
+    depth' = nd;
+    as_t' = na;
+    into_t' = ni;
+  };
+  match st.as_t {
+    #none -> #err("expected `as ... into ...` keywords at top level"),
+    at -> match st.into_t {
+      #none -> #err("expected `as ... into ...` keywords at top level"),
+      itok -> #ok((at, itok)),
+    },
+  }
+}
+
+/// Splits [text] at depth-0 occurrences of `#arrow` (`split_comma = false`) or `#comma`
+/// (`split_comma = true`).
+local split_top_level(file: FileId, text: Utf8String, split_comma: bool, it0: StringInterner) -> #ok(
+  (StringInterner, [Utf8String]),
+)
+  | #err(Utf8String) {
+  (it1, lexed) = lex_recovering(file, text, it0);
+  if lexed.errors.len > 0 { #err("lex error while splitting clause") } else {
+    tokens = lexed.tokens;
+    def_tok = Token(kind: #eof, span: span_synthetic());
+    cuts = loop i {
+      initial depth = 0;
+      initial .cs: [(int, int)] = [];
+      while i < tokens.len;
+      tok = tokens[i] else #outOfBounds -> def_tok;
+      d_next = match tok.kind {
+        #lParen -> depth + 1,
+        #lBracket -> depth + 1,
+        #lBrace -> depth + 1,
+        #rParen -> max(0, depth - 1),
+        #rBracket -> max(0, depth - 1),
+        #rBrace -> max(0, depth - 1),
+        _ -> depth,
+      };
+      hit = depth == 0 && (if split_comma then tok.kind is #comma else tok.kind is #arrow);
+      depth' = d_next;
+      if hit {
+        cs' = cs.push((tok.span.start.raw, tok.span.end.raw));
+      };
+    }.cs;
+    parts = loop i {
+      initial start = 0;
+      initial .out: [Utf8String] = [];
+      while i <= cuts.len;
+      if i < cuts.len {
+        (cs, ce) = cuts[i] else #outOfBounds -> (start, start);
+        out' = out.push(text.slice(start, cs).trim);
+        start' = ce;
+      } else {
+        out' = out.push(text.slice(start, text.byte_len).trim);
+      };
+    }.out;
+    #ok((it1, parts))
+  }
+}
+
+/// Parses `<keys> -> <val>` after `as`.
+local parse_in_spec(file: FileId, in_slice: Utf8String, it0: StringInterner) -> #ok(
+  (StringInterner, [SymId], bool, SymId),
+)
+  | #err(Utf8String) = match split_top_level(file, in_slice, false, it0) {
+  #err(m) -> #err(m),
+  #ok(pair) -> {
+    (it1, parts) = pair;
+    if parts.len < 2 { #err("expected `<key> -> <val>` binder pattern after `as`") } else {
+      val_seg = parts[parts.len - 1] else #outOfBounds -> "";
+      match parse_ident_sym(val_seg, it1) {
+        #err(m) -> #err(m),
+        #ok(vp) -> {
+          (it2, val_binder) = vp;
+          key_parts = parts.slice(0, parts.len - 1);
+          tup_opt = if key_parts.len == 1 { strip_outer_parens(key_parts[0] else #outOfBounds -> "") } else {
+            #none
+          };
+          match tup_opt {
+            #none -> parse_binder_list(key_parts, false, val_binder, it2),
+            inner -> match split_top_level(file, inner, true, it2) {
+              #err(m) -> #err(m),
+              #ok(ip) -> {
+                (it3, items) = ip;
+                if items.len >= 2 { parse_binder_list(items, true, val_binder, it3) } else {
+                  parse_binder_list(key_parts, false, val_binder, it3)
+                }
+              },
+            },
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Parses a list of identifier binder strings into `[SymId]`.
+local parse_binder_list(parts: [Utf8String], tupled: bool, val_binder: SymId, it0: StringInterner) -> #ok(
+  (StringInterner, [SymId], bool, SymId),
+)
+  | #err(Utf8String) {
+  st = loop i {
+    initial .it = it0;
+    initial .syms: [SymId] = [];
+    initial .err: Utf8String | #none = #none;
+    while i < parts.len && err is #none;
+    match parse_ident_sym(parts[i] else #outOfBounds -> "", it) {
+      #err(m) -> {
+        err' = m;
+      },
+      #ok(p) -> {
+        (it1, s) = p;
+        it' = it1;
+        syms' = syms.push(s);
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.it, st.syms, tupled, val_binder)), m -> #err(m) }
+}
+
+/// Parses `<out_keys> -> <out_val>` after `into`.
+local parse_out_spec(file: FileId, out_slice: Utf8String, it0: StringInterner) -> #ok(
+  (StringInterner, [IntoKeyLevel], bool, Utf8String, Utf8String | #none),
+)
+  | #err(Utf8String) = match split_top_level(file, out_slice, false, it0) {
+  #err(m) -> #err(m),
+  #ok(pair) -> {
+    (it1, parts) = pair;
+    if parts.len < 2 { #err("expected `<out_key> -> <out_val>` pattern after `into`") } else {
+      val_seg = parts[parts.len - 1] else #outOfBounds -> "";
+      match split_reduction_suffix(file, val_seg, it1) {
+        #err(m) -> #err(m),
+        #ok(rp) -> {
+          (it2, val_src, red_op) = rp;
+          key_parts = parts.slice(0, parts.len - 1);
+          tup_opt = if key_parts.len == 1 { strip_outer_parens(key_parts[0] else #outOfBounds -> "") } else {
+            #none
+          };
+          match tup_opt {
+            #none -> {
+              (it3, lvls) = parse_key_levels(key_parts, it2);
+              #ok((it3, lvls, false, val_src, red_op))
+            },
+            inner -> match split_top_level(file, inner, true, it2) {
+              #err(m) -> #err(m),
+              #ok(ip) -> {
+                (it3, items) = ip;
+                if items.len >= 2 {
+                  (it4, lvls) = parse_key_levels(items, it3);
+                  #ok((it4, lvls, true, val_src, red_op))
+                } else {
+                  (it4, lvls) = parse_key_levels(key_parts, it3);
+                  #ok((it4, lvls, false, val_src, red_op))
+                }
+              },
+            },
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Parses a list of `label: expr` or `expr` output key levels.
+local parse_key_levels(segs: [Utf8String], it0: StringInterner) -> (StringInterner, [IntoKeyLevel]) {
+  st = loop i {
+    initial .it = it0;
+    initial .out: [IntoKeyLevel] = [];
+    while i < segs.len;
+    (it1, lvl) = parse_key_level(segs[i] else #outOfBounds -> "", it);
+    it' = it1;
+    out' = out.push(lvl);
+  };
+  (st.it, st.out)
+}
+
+/// Parses one output key level `label: expr` or bare `expr`.
+local parse_key_level(seg: Utf8String, it0: StringInterner) -> (StringInterner, IntoKeyLevel) {
+  colon_pos = find_byte(seg, 58);
+  if colon_pos > 0 && colon_pos + 1 < seg.byte_len {
+    next_b = seg.byte_at(colon_pos + 1) else #outOfBounds -> 0;
+    lbl = seg.slice(0, colon_pos).trim;
+    if next_b != 58 && is_plain_ident_bytes(lbl) {
+      (it1, sym) = interner_intern(it0, lbl);
+      rest = seg.slice(colon_pos + 1, seg.byte_len).trim;
+      (it1, IntoKeyLevel(label: sym, expr_src: rest))
+    } else { (it0, IntoKeyLevel(label: #none, expr_src: seg.trim)) }
+  } else { (it0, IntoKeyLevel(label: #none, expr_src: seg.trim)) }
+}
+
+/// Splits a trailing `>< op` reduction suffix from [val_seg].
+local split_reduction_suffix(file: FileId, val_seg: Utf8String, it0: StringInterner) -> #ok(
+  (StringInterner, Utf8String, Utf8String | #none),
+)
+  | #err(Utf8String) {
+  trimmed = match strip_outer_parens(val_seg) { #none -> val_seg.trim, inner -> inner.trim };
+  (it1, lexed) = lex_recovering(file, trimmed, it0);
+  if lexed.errors.len > 0 { #err("lex error in reduction suffix") } else {
+    tokens = lexed.tokens;
+    def_tok = Token(kind: #eof, span: span_synthetic());
+    hit = loop i {
+      initial depth = 0;
+      initial .red: Token | #none = #none;
+      while i < tokens.len && red is #none;
+      tok = tokens[i] else #outOfBounds -> def_tok;
+      d_next = match tok.kind {
+        #lParen -> depth + 1,
+        #lBracket -> depth + 1,
+        #lBrace -> depth + 1,
+        #rParen -> max(0, depth - 1),
+        #rBracket -> max(0, depth - 1),
+        #rBrace -> max(0, depth - 1),
+        _ -> depth,
+      };
+      if depth == 0 && tok.kind is #reduce {
+        red' = tok;
+      };
+      depth' = d_next;
+    }.red;
+    match hit {
+      #none -> #ok((it1, val_seg.trim, #none)),
+      rtok -> {
+        lhs = trimmed.slice(0, rtok.span.start.raw).trim;
+        rhs = trimmed.slice(rtok.span.end.raw, trimmed.byte_len).trim;
+        op = match strip_outer_parens(rhs) { #none -> rhs, inner -> inner.trim };
+        #ok((it1, lhs, op))
+      },
+    }
+  }
+}
+
+/// Strips one balanced pair of outer `(...)` from [s], or returns `#none`.
+local strip_outer_parens(s: Utf8String) -> Utf8String | #none {
+  t = s.trim;
+  n = t.byte_len;
+  if n < 2 || (t.byte_at(0) else #outOfBounds -> 0) != 40 || (t.byte_at(n - 1) else #outOfBounds -> 0) != 41 {
+    #none
+  } else {
+    ok = loop i {
+      initial depth = 0;
+      initial .balanced = true;
+      while i < n && balanced;
+      b = t.byte_at(i) else #outOfBounds -> 0;
+      nd = if b == 40 { depth + 1 } else if b == 41 { depth - 1 } else { depth };
+      depth' = nd;
+      if nd == 0 && i + 1 < n {
+        balanced' = false;
+      };
+    }.balanced;
+    if ok then t.slice(1, n - 1).trim else #none
+  }
+}
+
+/// Validates and interns an identifier binder name (allowing trailing `'`).
+local parse_ident_sym(s: Utf8String, it0: StringInterner) -> #ok((StringInterner, SymId)) | #err(Utf8String) {
+  t = s.trim;
+  if t.byte_len == 0 { #err("invalid binder identifier ``") } else {
+    b0 = t.byte_at(0) else #outOfBounds -> 0;
+    first_ok = b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122 || b0 == 95;
+    all_ok = first_ok
+      && loop i {
+        initial .ok = true;
+        while i < t.byte_len && ok;
+        b = t.byte_at(i) else #outOfBounds -> 0;
+        is_c = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95 || b == 39;
+        if !is_c {
+          ok' = false;
+        };
+      }.ok;
+    if !all_ok { #err("invalid binder identifier `" ++ t ++ "`") } else { #ok(interner_intern(it0, t)) }
+  }
+}
+
+/// Finds first index of byte [needle] in [s], or `-1`.
+local find_byte(s: Utf8String, needle: int) -> int = loop i {
+  initial .pos = -1;
+  while i < s.byte_len && pos < 0;
+  if (s.byte_at(i) else #outOfBounds -> -1) == needle {
+    pos' = i;
+  };
+}.pos;
+
+/// Returns `true` iff [s] is non-empty ASCII alphanumeric/underscore bytes.
+local is_plain_ident_bytes(s: Utf8String) -> bool = if s.byte_len == 0 { false } else {
+  loop i {
+    initial .ok = true;
+    while i < s.byte_len && ok;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    is_c = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95;
+    if !is_c {
+      ok' = false;
+    };
+  }.ok
+};

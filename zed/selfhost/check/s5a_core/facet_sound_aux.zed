@@ -1,0 +1,368 @@
+//! Extracted `meetSound`, `sharesSound`, and `projectSound` verifiers for `check.facet.laws_sound`
+//! (`s5a_core.facet_sound_aux`).
+
+import check.s5a_core.arr.{s5a_int_to_str, s5a_join_strs};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import span.types.{Span};
+
+import types.facet.defs.{FacetDef};
+
+import types.facet.error.{LatticeLawKind, lattice_law_kind_debug};
+
+import types.facet.lattice.{lattice_has_meet, lattice_len, lattice_meet, lattice_top};
+
+import types.facet.target.{
+  FacetOpBinary,
+  FacetOpUnary,
+  facet_op_binary_all,
+  facet_op_binary_as_str,
+  facet_op_unary_all,
+  facet_op_unary_as_str,
+};
+
+/// Permanent diagnostic code for violated `Lattice`, `Facet`, or `Reduction` laws (`design/04-04 §2.2`).
+E_FACET_LAW_VIOLATION: Utf8String = "E_FACET_LAW_VIOLATION";
+
+/// Specific `Lattice`, `Facet`, or `Reduction` law_k verified by the facet checker (`design/04-04 §2.2`).
+type FacetLawKind = #lattice(LatticeLawKind)
+  | #transferMono1
+  | #transferMono2
+  | #projectMono1
+  | #projectMono2
+  | #topSound
+  | #transferSound1
+  | #transferSound2
+  | #projectSound1
+  | #projectSound2
+  | #meetSound
+  | #sharesSound
+  | #reduceMono
+  | #reduceSound;
+
+/// Formats [law_k] in canonical Rust debug spelling.
+facet_law_kind_name_aux(law_k: FacetLawKind) -> Utf8String = match law_k {
+  #lattice(k) -> "Lattice(" ++ lattice_law_kind_debug(k) ++ ")",
+  #transferMono1 -> "TransferMono1",
+  #transferMono2 -> "TransferMono2",
+  #projectMono1 -> "ProjectMono1",
+  #projectMono2 -> "ProjectMono2",
+  #topSound -> "TopSound",
+  #transferSound1 -> "TransferSound1",
+  #transferSound2 -> "TransferSound2",
+  #projectSound1 -> "ProjectSound1",
+  #projectSound2 -> "ProjectSound2",
+  #meetSound -> "MeetSound",
+  #sharesSound -> "SharesSound",
+  #reduceMono -> "ReduceMono",
+  #reduceSound -> "ReduceSound",
+};
+
+/// Concrete counterexample witness surfaced when any facet or reduction law_k fails.
+///
+/// ## Fields
+/// - [law_k]: Violated normative [FacetLawKind].
+/// - [op]: Optional operator string.
+/// - [elements]: Violating lattice element indices.
+/// - [values]: Formatted violating concrete value witnesses.
+/// - [detail]: Plain-English counterexample explanation.
+struct LawCounterexample {
+  law_k: FacetLawKind,
+  op: Utf8String | #none,
+  elements: [int],
+  values: [Utf8String],
+  detail: Utf8String,
+}
+
+/// Renders [ce] as a structured `DiagDoc` (`E_FACET_LAW_VIOLATION`).
+law_ce_to_diag_aux(ce: LawCounterexample, decl_name: Utf8String, span: Span) -> DiagDoc {
+  els = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < ce.elements.len;
+    acc' = acc.push(s5a_int_to_str(ce.elements[i] else #outOfBounds -> 0));
+  }.acc;
+  op_s = match ce.op { #none -> "None", s -> "Some(" ++ s ++ ")" };
+  note = "counterexample witness: op="
+    ++ op_s
+    ++ ", elements=["
+    ++ s5a_join_strs(els, ", ")
+    ++ "], values=["
+    ++ s5a_join_strs(ce.values, ", ")
+    ++ "]";
+  diag_with_note(
+    diag_error(
+      E_FACET_LAW_VIOLATION,
+      span,
+      "facet/reduction `"
+        ++ decl_name
+        ++ "` violates law_k `"
+        ++ facet_law_kind_name_aux(ce.law_k)
+        ++ "`: "
+        ++ ce.detail,
+    ),
+    note,
+  )
+}
+
+/// Executable finite-domain specification of an integer `Facet(E, int)` for law_k checking.
+///
+/// ## Fields
+/// - [def]: Validated `FacetDef` and finite lattice.
+/// - [values]: Concrete integer value witnesses covering the checked domain.
+/// - [domain_complete]: `true` iff [values] exhaustively covers the concrete domain.
+/// - [holds]: Optional concretization predicate `(elem_idx, value) -> bool`.
+/// - [eval_unary]: Concrete unary semantics `(op, x) -> int`.
+/// - [eval_binary]: Concrete binary semantics `(op, x, y) -> int`.
+/// - [transfer_unary]: Abstract unary transfer `(op, a) -> elem_idx`.
+/// - [transfer_binary]: Abstract binary transfer `(op, a, b) -> elem_idx`.
+/// - [project1]: Optional custom unary projection.
+/// - [project2]: Optional custom binary projection.
+/// - [shares]: Optional constant-sharing rule.
+struct FiniteFacetSpec {
+  def: FacetDef,
+  values: [int],
+  domain_complete: bool,
+  holds: ((int, int) -> bool) | #none,
+  eval_unary: (FacetOpUnary, int) -> int,
+  eval_binary: (FacetOpBinary, int, int) -> int,
+  transfer_unary: (FacetOpUnary, int) -> int,
+  transfer_binary: (FacetOpBinary, int, int) -> int,
+  project1: ((FacetOpUnary, int, int, int) -> int) | #none,
+  project2: ((FacetOpBinary, int, int, int, int) -> int) | #none,
+  shares: (int -> int | #none) | #none,
+}
+
+/// Evaluates `project1` on [spec], falling back to the normative §2.2 default when `#none`.
+spec_proj1_aux(
+  spec: FiniteFacetSpec,
+  op: FacetOpUnary,
+  a: int,
+  r: int,
+  slot: int,
+) -> int = match spec.project1 {
+  #none -> if slot == 1 then (spec.transfer_unary)(op, a) else lattice_top(spec.def.lattice),
+  p1 -> p1(op, a, r, slot),
+};
+
+/// Evaluates `project2` on [spec], falling back to the normative §2.2 default when `#none`.
+spec_proj2_aux(
+  spec: FiniteFacetSpec,
+  op: FacetOpBinary,
+  a: int,
+  b: int,
+  r: int,
+  slot: int,
+) -> int = match spec.project2 {
+  #none -> if slot == 2 then (spec.transfer_binary)(op, a, b) else lattice_top(spec.def.lattice),
+  p2 -> p2(op, a, b, r, slot),
+};
+
+/// Verifies `projectSound1` and `projectSound2`.
+sound_check_project(spec: FiniteFacetSpec, holds: (int, int) -> bool) -> #ok | #err(LawCounterexample) {
+  n = lattice_len(spec.def.lattice);
+  uops = facet_op_unary_all();
+  err1 = loop oi {
+    initial .bad: LawCounterexample | #none = #none;
+    while oi < uops.len && bad is #none;
+    op = uops[oi] else #outOfBounds -> #neg;
+    sub = check_proj1_op(spec, holds, op, n);
+    if sub is not #none {
+      bad' = sub;
+    };
+  }.bad;
+  match err1 {
+    #none -> if spec.project2 is #none { #ok } else { check_proj2_all(spec, holds, n) },
+    ce -> #err(ce),
+  }
+}
+
+/// Checks `projectSound1` for one unary operator [op].
+local check_proj1_op(
+  spec: FiniteFacetSpec,
+  holds: (int, int) -> bool,
+  op: FacetOpUnary,
+  n: int,
+) -> LawCounterexample | #none = loop idx {
+  initial .bad: LawCounterexample | #none = #none;
+  while idx < n * n && bad is #none;
+  a = idx div n else #divByZero -> 0;
+  r = idx mod n else #divByZero -> 0;
+  p0 = spec_proj1_aux(spec, op, a, r, 0);
+  p1 = spec_proj1_aux(spec, op, a, r, 1);
+  sub = loop vi {
+    initial .vbad: LawCounterexample | #none = #none;
+    while vi < spec.values.len && vbad is #none;
+    x = spec.values[vi] else #outOfBounds -> 0;
+    if holds(a, x) {
+      rx = (spec.eval_unary)(op, x);
+      if holds(r, rx) && (!holds(p0, x) || !holds(p1, rx)) {
+        vbad' = LawCounterexample(
+          law_k: #projectSound1,
+          op: facet_op_unary_as_str(op),
+          elements: [a, r, p0, p1],
+          values: [s5a_int_to_str(x), s5a_int_to_str(rx)],
+          detail: "project1 unsound at (" ++ s5a_int_to_str(a) ++ ", " ++ s5a_int_to_str(r) ++ ")",
+        );
+      };
+    };
+  }.vbad;
+  if sub is not #none {
+    bad' = sub;
+  };
+}.bad;
+
+/// Checks `projectSound2` across all binary operators when a custom `project2` is provided.
+local check_proj2_all(spec: FiniteFacetSpec, holds: (int, int) -> bool, n: int) -> #ok
+  | #err(LawCounterexample) {
+  bops = facet_op_binary_all();
+  m = spec.values.len;
+  err = loop oi {
+    initial .bad: LawCounterexample | #none = #none;
+    while oi < bops.len && bad is #none;
+    op = bops[oi] else #outOfBounds -> #add;
+    sub = loop idx {
+      initial .sbad: LawCounterexample | #none = #none;
+      while idx < n * n * n && sbad is #none;
+      a = idx div (n * n) else #divByZero -> 0;
+      rem = idx mod (n * n) else #divByZero -> 0;
+      b = rem div n else #divByZero -> 0;
+      r = rem mod n else #divByZero -> 0;
+      p0 = spec_proj2_aux(spec, op, a, b, r, 0);
+      p1 = spec_proj2_aux(spec, op, a, b, r, 1);
+      p2 = spec_proj2_aux(spec, op, a, b, r, 2);
+      vsub = check_proj2_vals(spec, holds, op, a, b, r, p0, p1, p2, m);
+      if vsub is not #none {
+        sbad' = vsub;
+      };
+    }.sbad;
+    if sub is not #none {
+      bad' = sub;
+    };
+  }.bad;
+  match err { #none -> #ok, ce -> #err(ce) }
+}
+
+/// Checks `projectSound2` concrete witness pairs for one `(op, a, b, r)`.
+local check_proj2_vals(
+  spec: FiniteFacetSpec,
+  holds: (int, int) -> bool,
+  op: FacetOpBinary,
+  a: int,
+  b: int,
+  r: int,
+  p0: int,
+  p1: int,
+  p2: int,
+  m: int,
+) -> LawCounterexample | #none = loop vidx {
+  initial .vbad: LawCounterexample | #none = #none;
+  while vidx < m * m && vbad is #none;
+  x = spec.values[vidx div m else #divByZero -> 0] else #outOfBounds -> 0;
+  y = spec.values[vidx mod m else #divByZero -> 0] else #outOfBounds -> 0;
+  if holds(a, x) && holds(b, y) {
+    rxy = (spec.eval_binary)(op, x, y);
+    if holds(r, rxy) && (!holds(p0, x) || !holds(p1, y) || !holds(p2, rxy)) {
+      vbad' = LawCounterexample(
+        law_k: #projectSound2,
+        op: facet_op_binary_as_str(op),
+        elements: [a, b, r, p0, p1, p2],
+        values: [s5a_int_to_str(x), s5a_int_to_str(y), s5a_int_to_str(rxy)],
+        detail: "project2 unsound",
+      );
+    };
+  };
+}.vbad;
+
+/// Verifies `meetSound` and `sharesSound`.
+sound_check_meet_and_shares(spec: FiniteFacetSpec, holds: (int, int) -> bool) -> #ok
+  | #err(LawCounterexample) {
+  lat = spec.def.lattice;
+  n = lattice_len(lat);
+  m_err = if lattice_has_meet(lat) { check_meet_sound(spec, holds, n) } else { #none };
+  match m_err {
+    #none -> match spec.shares { #none -> #ok, sh_fn -> check_shares_sound(spec, holds, sh_fn, n) },
+    ce -> #err(ce),
+  }
+}
+
+/// Verifies `meetSound` over all `(a, b, x)`.
+local check_meet_sound(spec: FiniteFacetSpec, holds: (int, int) -> bool, n: int) -> LawCounterexample
+  | #none {
+  lat = spec.def.lattice;
+  loop idx {
+    initial .bad: LawCounterexample | #none = #none;
+    while idx < n * n && bad is #none;
+    a = idx div n else #divByZero -> 0;
+    b = idx mod n else #divByZero -> 0;
+    cell = lattice_meet(lat, a, b);
+    sub = loop vi {
+      initial .vbad: LawCounterexample | #none = #none;
+      while vi < spec.values.len && vbad is #none;
+      x = spec.values[vi] else #outOfBounds -> 0;
+      if holds(a, x) && holds(b, x) {
+        ok_c = match cell { #elem(c) -> holds(c, x), _ -> false };
+        if !ok_c {
+          xs = s5a_int_to_str(x);
+          vbad' = LawCounterexample(
+            law_k: #meetSound,
+            op: #none,
+            elements: [a, b],
+            values: [xs],
+            detail: "holds("
+              ++ s5a_int_to_str(a)
+              ++ ", "
+              ++ xs
+              ++ ") && holds("
+              ++ s5a_int_to_str(b)
+              ++ ", "
+              ++ xs
+              ++ ") but meet fails",
+          );
+        };
+      };
+    }.vbad;
+    if sub is not #none {
+      bad' = sub;
+    };
+  }.bad
+}
+
+/// Verifies `sharesSound` when a `shares` callback is supplied.
+local check_shares_sound(
+  spec: FiniteFacetSpec,
+  holds: (int, int) -> bool,
+  sh_fn: int -> int | #none,
+  n: int,
+) -> #ok | #err(LawCounterexample) {
+  err = loop e {
+    initial .bad: LawCounterexample | #none = #none;
+    while e < n && bad is #none;
+    sub = match sh_fn(e) {
+      #none -> #none,
+      c -> loop vi {
+        initial .vbad: LawCounterexample | #none = #none;
+        while vi < spec.values.len && vbad is #none;
+        x = spec.values[vi] else #outOfBounds -> 0;
+        if holds(e, x) && x != c {
+          vbad' = LawCounterexample(
+            law_k: #sharesSound,
+            op: #none,
+            elements: [e],
+            values: [s5a_int_to_str(x), s5a_int_to_str(c)],
+            detail: "shares("
+              ++ s5a_int_to_str(e)
+              ++ ")="
+              ++ s5a_int_to_str(c)
+              ++ " disagrees with "
+              ++ s5a_int_to_str(x),
+          );
+        };
+      }.vbad,
+    };
+    if sub is not #none {
+      bad' = sub;
+    };
+  }.bad;
+  match err { #none -> #ok, ce -> #err(ce) }
+}

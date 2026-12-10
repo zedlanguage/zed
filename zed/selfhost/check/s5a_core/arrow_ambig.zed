@@ -1,0 +1,128 @@
+//! Extracted overload-disambiguation diagnostic helpers for `check.arrow_names.dispatch`
+//! (`s5a_core.arrow_ambig`).
+
+import check.arrow_names.{E_AMBIGUOUS_OVERLOAD};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.s5a_core.arr.{s5a_join_strs};
+
+import check.s5a_core.types.{CallSite, MatchedCandidate, ResolvedCallArg, TypeEnv};
+
+import diag.model.{DiagDoc, diag_error, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{TextEdit, repair_multi, repair_with_safety};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_new, span_synthetic};
+
+/// Emits `E_AMBIGUOUS_OVERLOAD` with label-insertion repairs when multiple minimal candidates match an
+/// unlabeled/mixed call but differ in parameter names.
+arrow_emit_ambig_by_names(
+  env: TypeEnv,
+  interner: StringInterner,
+  site: CallSite,
+  args: [ResolvedCallArg],
+  minimal: [MatchedCandidate],
+) -> (TypeEnv, bool) {
+  pos_count = loop {
+    initial .k = 0;
+    while k < args.len && match args[k] { #outOfBounds -> false, a -> a.label is #none };
+    k' = k + 1;
+  }.k;
+  skip_recv = if site.callee_expr is #none then 1 else 0;
+  if minimal.len < 2 || pos_count <= skip_recv { (env, false) } else {
+    prefix_len = pos_count - skip_recv;
+    if !candidates_differ_in_names(minimal, skip_recv, prefix_len) { (env, false) } else {
+      cname = interner_resolve(interner, site.callee_name) else #none -> "?";
+      d0 = diag_error(
+        E_AMBIGUOUS_OVERLOAD,
+        site.span,
+        "ambiguous call to `" ++ cname ++ "`: multiple overloads match; label arguments to disambiguate",
+      );
+      pos_args = args.slice(skip_recv, pos_count);
+      doc = loop i {
+        initial .d = d0;
+        while i < minimal.len;
+        d' = match minimal[i] {
+          #outOfBounds -> d,
+          cand -> add_cand_disambig(interner, cname, cand, pos_args, skip_recv, prefix_len, d),
+        };
+      }.d;
+      (push_constrained_diag(env, interner, doc), true)
+    }
+  }
+}
+
+/// Checks exact equality of two `[SymId]` slices.
+arrow_sym_lists_eq(a: [SymId], b: [SymId]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> SymId(raw: -1)).raw != (b[i] else #outOfBounds -> SymId(raw: -2)).raw {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Returns `true` iff at least two candidates differ in their `[skip_recv..skip_recv+prefix_len]` names.
+local candidates_differ_in_names(minimal: [MatchedCandidate], skip_recv: int, prefix_len: int) -> bool {
+  first = cand_prefix_names(minimal, 0, skip_recv, prefix_len);
+  loop i {
+    initial .diff = false;
+    while i < minimal.len && !diff;
+    if i >= 1 && !arrow_sym_lists_eq(cand_prefix_names(minimal, i, skip_recv, prefix_len), first) {
+      diff' = true;
+    };
+  }.diff
+}
+
+/// Extracts parameter name prefix for candidate [idx].
+local cand_prefix_names(
+  minimal: [MatchedCandidate],
+  idx: int,
+  skip: int,
+  len: int,
+) -> [SymId] = match minimal[idx] {
+  #outOfBounds -> [],
+  c -> loop i {
+    initial .acc: [SymId] = [];
+    while i < len && skip + i < c.sig.params.len;
+    acc' = acc.push(match c.sig.params[skip + i] { #outOfBounds -> SymId(raw: 0), p -> p.name });
+  }.acc,
+};
+
+/// Appends secondary candidate label and label-insertion multi-edit repair onto [doc].
+local add_cand_disambig(
+  interner: StringInterner,
+  cname: Utf8String,
+  cand: MatchedCandidate,
+  pos_args: [ResolvedCallArg],
+  skip: int,
+  len: int,
+  doc: DiagDoc,
+) -> DiagDoc {
+  pnames = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < len && skip + i < cand.sig.params.len;
+    sym = match cand.sig.params[skip + i] { #outOfBounds -> SymId(raw: -1), p -> p.name };
+    acc' = acc.push(interner_resolve(interner, sym) else #none -> "?");
+  }.acc;
+  joined = s5a_join_strs(pnames, ", ");
+  d1 = diag_with_secondary_label(doc, cand.sig.span, "candidate `" ++ cname ++ "(" ++ joined ++ ")`");
+  edits = loop i {
+    initial .es: [TextEdit] = [];
+    while i < pos_args.len && i < pnames.len;
+    asp = match pos_args[i] { #outOfBounds -> span_synthetic(), a -> a.span };
+    pn = pnames[i] else #outOfBounds -> "?";
+    es' = es.push(TextEdit(span: span_new(asp.file, asp.start, asp.start), replacement: pn ++ ": "));
+  }.es;
+  if edits.len == 0 { d1 } else {
+    rep = repair_with_safety(
+      repair_multi("pass named arguments `" ++ joined ++ "`", edits),
+      #localControlOrFallback,
+    );
+    diag_with_repair(d1, rep)
+  }
+}

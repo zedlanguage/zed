@@ -1,0 +1,245 @@
+//! Calls in the unit body walker: the built-in `.to("unit")` conversion and calls to unit-annotated functions
+//! and methods (`design/04-04 §4.7`, `§4.9`).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower/walk_call.rs
+
+import check.facet_wire.units_lower.walk_build.{
+  CallPlan,
+  UnitExprId,
+  UnitVal,
+  UnitWalkNode,
+  UnitWalkState,
+  unit_arena_alloc,
+  walk_numeric,
+  walk_opaque,
+  walk_pop_n,
+  walk_span,
+};
+
+import check.s5a_core.arr.{s5a_set_bool};
+
+import check.s5a_core.bridge.{extract_single_str_arg};
+
+import check.s5a_core.types.{TypedUnit};
+
+import check.s5a_core.types_ops.{quantity_unitless, resolved_view_expr};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{ExprId};
+
+/// Returns `true` when [eid] is a built-in `.to("unit")` method call (not a user-defined `to` overload).
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [typed]: Checked `TypedUnit`.
+/// - [eid]: Call expression handle.
+///
+/// ## Returns
+/// `true` iff [eid] is a built-in unit conversion `.to(...)`.
+is_builtin_to(
+  ast: AstArena,
+  interner: StringInterner,
+  typed: TypedUnit,
+  eid: ExprId,
+) -> bool = match arena_expr(ast, eid) {
+  #methodCall(mc) -> (interner_resolve(interner, mc.method) else #none -> "") == "to"
+    && !typed.selected_calls.contains(eid),
+  _ -> false,
+};
+
+/// Plans a unit-checked call or built-in `.to(...)` conversion, returning `(node, child_exprs)` or `#none`.
+///
+/// ## Params
+/// - [st]: Active `UnitWalkState`.
+/// - [e]: Call/method-call expression handle.
+///
+/// ## Returns
+/// `(UnitWalkNode, [ExprId])` when the call has a unit rule, or `#none`.
+walk_plan_call(st: UnitWalkState, e: ExprId) -> (UnitWalkNode, [ExprId]) | #none = match arena_expr(
+  st.sh.ast,
+  e,
+) {
+  #methodCall(mc) -> if is_builtin_to(st.sh.ast, st.sh.interner, st.sh.typed, e)
+    && walk_numeric(st, mc.receiver) is not #none {
+    match extract_single_str_arg(st.sh.ast, mc.args, st.sh.interner) {
+      #none -> #none,
+      txt -> (#to(txt), [mc.receiver]),
+    }
+  } else { plan_unit_callee(st, callee_def_of(st, e, e), mc.receiver, mc.args) },
+  #call(c) -> plan_unit_callee(st, callee_def_of(st, e, c.callee), #none, c.args),
+  _ -> #none,
+};
+
+/// Resolves the called `DefId` via `selected_calls` or single expression resolution.
+local callee_def_of(st: UnitWalkState, call: ExprId, callee: ExprId) -> DefId
+  | #none = match st.sh.typed.selected_calls.get(call) {
+  #notFound -> match resolved_view_expr(st.sh.resolved, callee) { #resSingle(d) -> d, _ -> #none },
+  d -> d,
+};
+
+/// Matches AST call arguments onto a unit-annotated `UnitCallee` signature.
+local plan_unit_callee(st: UnitWalkState, def_opt: DefId | #none, recv: ExprId | #none, args: [CallArg]) -> (
+  UnitWalkNode,
+  [ExprId],
+)
+  | #none = match def_opt {
+  #none -> #none,
+  def_id -> match st.sh.callees.get(def_id.raw) {
+    #notFound -> #none,
+    c -> {
+      slots = match_slot_exprs(c.params, c.is_method, recv, args);
+      if slots.len != c.slot_sig.len { #none } else {
+        init_pa = loop k {
+          initial .acc: [(ExprId, int) | #none] = [];
+          while k < c.param_q.len;
+          acc' = acc.push(#none);
+        }.acc;
+        built = loop i {
+          initial .kids: [ExprId] = [];
+          initial .pa = init_pa;
+          while i < slots.len;
+          sig_idx = c.slot_sig[i] else #outOfBounds -> -1;
+          src_opt = slots[i] else #outOfBounds -> #none;
+          (nk, npa) = match src_opt {
+            #none -> (kids, pa),
+            x -> {
+              pa1 = if sig_idx >= 0 && sig_idx < pa.len {
+                pa.set(sig_idx, (x, kids.len)) else #outOfBounds -> []
+              } else { pa };
+              (kids.push(x), pa1)
+            },
+          };
+          kids' = nk;
+          pa' = npa;
+        };
+        plan = CallPlan(
+          sym: c.sym,
+          kids: built.kids.len,
+          args: built.pa,
+          params: c.param_q,
+          ret_units: c.ret is not #none,
+        );
+        (#call(plan), built.kids)
+      }
+    },
+  },
+};
+
+/// Maps receiver and call arguments to parameter slots by position or label.
+local match_slot_exprs(params: [Param], is_method: bool, recv: ExprId | #none, args: [CallArg]) -> [ExprId
+  | #none] {
+  base = if is_method then [recv] else [];
+  init = loop k {
+    initial .acc: [ExprId | #none] = base;
+    while k < params.len;
+    acc' = acc.push(#none);
+  }.acc;
+  off = if is_method then 1 else 0;
+  loop i {
+    initial .slots = init;
+    initial pos = 0;
+    while i < args.len;
+    (ns, np) = match args[i] {
+      #outOfBounds -> (slots, pos),
+      arg -> match arg.label {
+        #none -> {
+          idx = off + pos;
+          s1 = if idx < slots.len { slots.set(idx, arg.value) else #outOfBounds -> [] } else { slots };
+          (s1, pos + 1)
+        },
+        lbl -> {
+          fslot = loop j {
+            initial .hit = -1;
+            while j < params.len && hit < 0;
+            ok = match params[j] { #outOfBounds -> false, p -> p.name.raw == lbl.raw };
+            if ok {
+              hit' = off + j;
+            };
+          }.hit;
+          s1 = if fslot >= 0 && fslot < slots.len {
+            slots.set(fslot, arg.value) else #outOfBounds -> []
+          } else { slots };
+          (s1, pos)
+        },
+      },
+    };
+    slots' = ns;
+    pos' = np;
+  }.slots
+}
+
+/// Builds `#callConcrete` over checked unit arguments and wraps unchecked sibling arguments in a discarded
+/// `#letExpr`.
+///
+/// ## Params
+/// - [st0]: Active `UnitWalkState`.
+/// - [e]: Call expression handle.
+/// - [plan]: Planned `CallPlan`.
+///
+/// ## Returns
+/// Updated `UnitWalkState`.
+walk_build_call(st0: UnitWalkState, e: ExprId, plan: CallPlan) -> UnitWalkState {
+  (st1, kids) = walk_pop_n(st0, plan.kids);
+  sp = walk_span(st1, e);
+  init_used = loop k {
+    initial .acc: [bool] = [];
+    while k < kids.len;
+    acc' = acc.push(false);
+  }.acc;
+  res = loop i {
+    initial .ar = st1.arena;
+    initial .used = init_used;
+    initial .cargs: [UnitExprId] = [];
+    initial .site: [ExprId | #none] = [];
+    while i < plan.args.len && i < plan.params.len;
+    slot_opt = plan.args[i] else #outOfBounds -> #none;
+    q = plan.params[i] else #outOfBounds -> quantity_unitless(#int);
+    match slot_opt {
+      #none -> {
+        (ar1, oid) = unit_arena_alloc(ar, #opaque(q, []), sp);
+        ar' = ar1;
+        cargs' = cargs.push(oid);
+        site' = site.push(#none);
+      },
+      (x, kidx) -> {
+        used' = s5a_set_bool(used, kidx, true);
+        kv = kids[kidx] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+        if !kv.unknown {
+          cargs' = cargs.push(kv.id);
+          site' = site.push(x);
+        } else {
+          (ar1, oid) = unit_arena_alloc(ar, #opaque(q, [kv.id]), sp);
+          ar' = ar1;
+          cargs' = cargs.push(oid);
+          site' = site.push(#none);
+        };
+      },
+    };
+  };
+  (ar_c, call_id) = unit_arena_alloc(res.ar, #callConcrete(plan.sym, res.cargs), sp);
+  rest = loop i {
+    initial .acc: [UnitExprId] = [];
+    while i < kids.len;
+    if !(res.used[i] else #outOfBounds -> true) {
+      acc' = acc.push((kids[i] else #outOfBounds -> UnitVal(id: 0, unknown: true)).id);
+    };
+  }.acc;
+  (ar_top, top_id) = if rest.len == 0 { (ar_c, call_id) } else {
+    (ar_i, init_id) = unit_arena_alloc(ar_c, #opaque(quantity_unitless(#int), rest), sp);
+    unit_arena_alloc(ar_i, #letExpr(st1.sh.hole_sym, #none, init_id, call_id), sp)
+  };
+  st2 = st1 with { arena = ar_top, sites = st1.sites.set(call_id, #call(res.site)) };
+  v = UnitVal(id: top_id, unknown: false);
+  if plan.ret_units { st2 with { vals = st2.vals.push(v) } } else {
+    (st3, _) = walk_opaque(st2, e, [v]);
+    st3
+  }
+}

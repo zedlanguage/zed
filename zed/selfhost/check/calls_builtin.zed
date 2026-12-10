@@ -1,0 +1,159 @@
+//! Built-in callee, UFCS method, and prelude `len` fast-path dispatch helpers for `check.calls`.
+//!
+//! Mirrors: crates/zed-check/src/calls_builtin.rs
+
+import check.arrow_names.builtin.{validate_and_reorder_builtin_method_args};
+
+import check.arrow_names.slots.{validate_call_arg_order};
+
+import check.coll_methods.{try_check_coll_method};
+
+import check.coll_ops.{is_builtin_coll_ctor_name};
+
+import check.coll_ops.ctors.{check_coll_ctor};
+
+import check.coll_seq.{try_check_prelude_len};
+
+import check.s5a_core.types.{CallSite, CheckInputs, ResolvedCallArg, TypeEnv};
+
+import check.s5a_core.types_ops.{resolved_view_def, resolved_view_expr};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+/// Attempts built-in UFCS method dispatch (collection methods with labeled argument reordering) when no
+/// explicit user-defined overload matched.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [site]: `CallSite`.
+/// - [args]: Full argument slice (`args[0]` is receiver).
+///
+/// ## Returns
+/// Pair `(updated_env, TypeId | #none)`.
+try_check_builtin_method(env0: TypeEnv, inputs: CheckInputs, site: CallSite, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId | #none,
+) {
+  (env1, ok) = validate_call_arg_order(env0, inputs.interner, args);
+  if !ok { (env1, env1.arena.never) } else {
+    match validate_and_reorder_builtin_method_args(
+      env1,
+      inputs.ast,
+      inputs.interner,
+      site.call_id,
+      site.callee_name,
+      args,
+      site.span,
+    ) {
+      #error(env2) -> (env2, env2.arena.never),
+      #unchanged(env2) -> try_check_coll_method(
+        env2,
+        inputs.ast,
+        inputs.interner,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+      ),
+      #reordered(env2, eff_args) -> try_check_coll_method(
+        env2,
+        inputs.ast,
+        inputs.interner,
+        site.call_id,
+        site.callee_name,
+        eff_args,
+        site.span,
+      ),
+    }
+  }
+}
+
+/// Attempts built-in direct callee dispatch for collection constructors (`Map`, `Set`, `Bytes`, `Seq`,
+/// `IntervalSet`) when the callee resolves to the prelude or is unresolved.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [site]: `CallSite`.
+/// - [args]: Evaluated call arguments.
+///
+/// ## Returns
+/// Pair `(updated_env, TypeId | #none)`.
+try_check_builtin_callee(env0: TypeEnv, inputs: CheckInputs, site: CallSite, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId | #none,
+) = match site.callee_expr {
+  #none -> (env0, #none),
+  ce -> match arena_expr(inputs.ast, ce) {
+    #name(sym) -> match interner_resolve(inputs.interner, sym) {
+      #none -> (env0, #none),
+      cname -> if !is_prelude_or_unresolved(inputs, ce) { (env0, #none) } else {
+        cspan = arena_expr_span(inputs.ast, ce) else #none -> site.span;
+        if is_builtin_coll_ctor_name(cname) {
+          (env1, ty) = check_coll_ctor(env0, inputs.interner, site.call_id, cspan, cname, args, site.span);
+          (env1, ty)
+        } else { (env0, #none) }
+      },
+    },
+    _ -> (env0, #none),
+  },
+};
+
+/// Returns `true` when [expr_id] is unresolved or resolves to a prelude definition.
+local is_prelude_or_unresolved(inputs: CheckInputs, expr_id: ExprId) -> bool = match resolved_view_expr(
+  inputs.resolved,
+  expr_id,
+) {
+  #none -> true,
+  #resError -> true,
+  #resSingle(def_id) -> match resolved_view_def(inputs.resolved, def_id) {
+    #none -> false,
+    info -> match info.kind { #dkPrelude(_) -> true, _ -> false },
+  },
+  _ -> false,
+};
+
+/// Returns `true` when [def_id] is the prelude `len` function.
+local is_prelude_len_def(
+  env: TypeEnv,
+  interner: StringInterner,
+  def_id: DefId,
+) -> bool = match env.fn_sigs.get(def_id.raw) {
+  #notFound -> false,
+  sig -> sig.is_prelude && (interner_resolve(interner, sig.name) else #none -> "") == "len",
+};
+
+/// Dispatches unary calls to prelude `len(x)` through the specialized collection length transfer before
+/// generic overload resolution.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [site]: `CallSite`.
+/// - [def_id]: Candidate callee `DefId`.
+/// - [args]: Evaluated call arguments.
+///
+/// ## Returns
+/// Pair `(updated_env, TypeId | #none)`.
+try_prelude_len_shortcut(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  site: CallSite,
+  def_id: DefId,
+  args: [ResolvedCallArg],
+) -> (TypeEnv, TypeId | #none) = if is_prelude_len_def(env, inputs.interner, def_id) && args.len == 1 {
+  a0 = args[0]
+    else #outOfBounds -> ResolvedCallArg(label: #none, ty: env.arena.never, span: span_synthetic());
+  try_check_prelude_len(env, inputs.interner, site.call_id, a0.ty, site.span)
+} else { (env, #none) };

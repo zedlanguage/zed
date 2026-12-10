@@ -1,0 +1,210 @@
+//! Public facade for forward-mode automatic differentiation (`jvp`) checking (`design/04-05 §9.3`).
+//!
+//! Mirrors: crates/zed-check/src/ad.rs
+
+import check.ad.check.{
+  E_AD_ARITY_MISMATCH,
+  E_AD_IMPURE_CALLEE,
+  E_AD_NON_DIFFERENTIABLE_CALLEE,
+  E_AD_NON_DIFFERENTIABLE_TYPE,
+  E_AD_TANGENT_MISMATCH,
+  JvpCheckRequest,
+  JvpTypedCall,
+  check_jvp_call,
+  jvp_request_applied,
+  jvp_request_curried,
+};
+
+import check.ad.surface.{CheckedJvpSite, JvpUnitReport, check_unit_jvp_calls, jvp_unit_report_has_errors};
+
+import check.ad.tangent.{
+  AdCheckError,
+  DiffClass,
+  JvpCurriedOut,
+  classify_differentiability,
+  diff_class_join,
+  jvp_curried_type,
+  tangent_space_type,
+};
+
+import check.ad.units.{
+  AdShape,
+  E_AD_SHAPE_MISMATCH,
+  E_AD_UNIT_MISMATCH,
+  JvpUnitMode,
+  ad_shape_eq,
+  ad_shape_new,
+  ad_shape_rank,
+  check_jvp_shapes,
+  check_jvp_units,
+};
+
+import check.s5a_core.types.{ResolvedUnitView, TypedUnit};
+
+import check.s5a_core.types_aux.{ExternalEffects, QuantityType, UnitCheckEnv};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Re-exported diagnostic code for non-differentiable types in `jvp`.
+ad_err_non_diff_type() -> Utf8String = E_AD_NON_DIFFERENTIABLE_TYPE;
+
+/// Re-exported diagnostic code for tangent mismatches in `jvp`.
+ad_err_tangent_mismatch() -> Utf8String = E_AD_TANGENT_MISMATCH;
+
+/// Re-exported diagnostic code for impure callees in `jvp`.
+ad_err_impure_callee() -> Utf8String = E_AD_IMPURE_CALLEE;
+
+/// Re-exported diagnostic code for non-callable callees in `jvp`.
+ad_err_non_diff_callee() -> Utf8String = E_AD_NON_DIFFERENTIABLE_CALLEE;
+
+/// Re-exported diagnostic code for unit mismatches in `jvp`.
+ad_err_unit_mismatch() -> Utf8String = E_AD_UNIT_MISMATCH;
+
+/// Re-exported diagnostic code for shape mismatches in `jvp`.
+ad_err_shape_mismatch() -> Utf8String = E_AD_SHAPE_MISMATCH;
+
+/// Re-exported diagnostic code for arity mismatches in `jvp`.
+ad_err_arity_mismatch() -> Utf8String = E_AD_ARITY_MISMATCH;
+
+/// Facade entry for `classify_differentiability`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// Pair `(updated_arena, DiffClass)`.
+ad_classify(arena: TypeArena, ty: TypeId) -> (TypeArena, DiffClass) = classify_differentiability(arena, ty);
+
+/// Facade entry for `tangent_space_type`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Primal `TypeId`.
+///
+/// ## Returns
+/// `#ok((arena, tangent_ty))` or `#err(AdCheckError)`.
+ad_tangent_space(arena: TypeArena, ty: TypeId) -> #ok((TypeArena, TypeId))
+  | #err(AdCheckError) = tangent_space_type(arena, ty);
+
+/// Facade entry for `jvp_curried_type`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [fn_ty]: Callee `TypeId`.
+/// - [not_diff_atom]: Optional `#notDifferentiable` symbol.
+///
+/// ## Returns
+/// `#ok(JvpCurriedOut)` or `#err(AdCheckError)`.
+ad_jvp_curried(arena: TypeArena, fn_ty: TypeId, not_diff_atom: SymId | #none) -> #ok(JvpCurriedOut)
+  | #err(AdCheckError) = jvp_curried_type(arena, fn_ty, not_diff_atom);
+
+/// Facade entry for `check_jvp_call`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [req]: [JvpCheckRequest].
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `#ok(JvpTypedCall)` or `#err(DiagDoc)`.
+ad_check_jvp(arena: TypeArena, req: JvpCheckRequest, interner: StringInterner) -> #ok(JvpTypedCall)
+  | #err(DiagDoc) = check_jvp_call(arena, req, interner);
+
+/// Facade entry for `check_jvp_units`.
+///
+/// ## Params
+/// - [env]: Physical-unit checking environment.
+/// - [mode]: [JvpUnitMode].
+/// - [primal_units]: Primal input quantities.
+/// - [tangent_units]: Tangent input quantities.
+/// - [return_unit]: Primal return quantity.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok(QuantityType | #none)` or `#err(DiagDoc)`.
+ad_check_units(
+  env: UnitCheckEnv,
+  mode: JvpUnitMode,
+  primal_units: [QuantityType | #none],
+  tangent_units: [QuantityType | #none],
+  return_unit: QuantityType | #none,
+  span: Span,
+) -> #ok(QuantityType | #none) | #err(DiagDoc) = check_jvp_units(
+  env,
+  mode,
+  primal_units,
+  tangent_units,
+  return_unit,
+  span,
+);
+
+/// Facade entry for `check_jvp_shapes`.
+///
+/// ## Params
+/// - [primal_shapes]: Primal shapes.
+/// - [tangent_shapes]: Tangent shapes.
+/// - [return_shape]: Primal return shape.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok(AdShape | #none)` or `#err(DiagDoc)`.
+ad_check_shapes(
+  primal_shapes: [AdShape | #none],
+  tangent_shapes: [AdShape | #none],
+  return_shape: AdShape | #none,
+  span: Span,
+) -> #ok(AdShape | #none) | #err(DiagDoc) = check_jvp_shapes(
+  primal_shapes,
+  tangent_shapes,
+  return_shape,
+  span,
+);
+
+/// Facade entry for `check_unit_jvp_calls`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Resolved unit view.
+/// - [typed]: Checked `TypedUnit`.
+/// - [interner]: Shared `StringInterner`.
+/// - [not_diff_atom]: Optional `#notDifferentiable` symbol.
+///
+/// ## Returns
+/// [JvpUnitReport].
+ad_check_unit(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitView,
+  typed: TypedUnit,
+  interner: StringInterner,
+  not_diff_atom: SymId | #none,
+) -> JvpUnitReport = check_unit_jvp_calls(ast, top_decls, resolved, typed, interner, not_diff_atom);
+
+/// Helper exercising every AD facade type and constructor.
+///
+/// ## Params
+/// - [callee_ty]: Callable type.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Curried [JvpCheckRequest] with pure effects.
+ad_curried_pure(callee_ty: TypeId, span: Span) -> JvpCheckRequest {
+  _c: CheckedJvpSite | #none = #none;
+  _d = diff_class_join(#discrete, #continuous);
+  _s = ad_shape_eq(ad_shape_new([2, 3]), ad_shape_new([2, 3]));
+  _r = ad_shape_rank(ad_shape_new([2]));
+  _ = (_c, _d, _s, _r, jvp_request_applied, jvp_unit_report_has_errors);
+  jvp_request_curried(callee_ty, ExternalEffects(reads_external: false, writes_external: false), span)
+}

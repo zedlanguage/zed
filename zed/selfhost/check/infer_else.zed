@@ -1,0 +1,157 @@
+//! Failure-atom `else` chains, short-circuit `&&`/`||` singleton refinement, and top-level atom splitting
+//! helpers for `check.infer`.
+//!
+//! Mirrors: crates/zed-check/src/infer_else.rs
+
+import check.env.tx_ops.{type_env_rollback_branch_narrowings, type_env_set_expr_type};
+
+import check.failure.{apply_else_arm_pat};
+
+import check.s5a_core.types.{CheckInputs, TxMark, TypeEnv};
+
+import syntax.ast.expr_ops.{BinOp, ElseArm};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.carrier.{carrier_mask_contains};
+
+import types.subtype.{arena_is_subtype};
+
+/// Splits [base_ty] into `(arena, non_atom_part, remaining_atoms)` for `else` chain checking.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [base_ty]: Base expression `TypeId`.
+///
+/// ## Returns
+/// Triple `(updated_arena, non_atom_ty, atoms_ty)`.
+split_top_level_atoms(arena: TypeArena, base_ty: TypeId) -> (TypeArena, TypeId, TypeId) {
+  if !carrier_mask_contains(arena_carriers(arena, base_ty), #atom) { (arena, base_ty, arena.never) } else {
+    na = without_atoms(arena, base_ty);
+    ea = extract_atoms(na.arena, base_ty);
+    (ea.arena, na.id, ea.id)
+  }
+}
+
+/// Refines logical `&&` / `||` result into singleton `bool_true` / `bool_false` when statically determined.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [op]: `#and` or `#or`.
+/// - [pure_lhs]: Non-atom left operand `TypeId`.
+/// - [pure_rhs]: Non-atom right operand `TypeId`.
+/// - [rhs_unreach]: `true` when RHS is short-circuited.
+/// - [core]: Default synthesized logical type.
+///
+/// ## Returns
+/// Refined `TypeId`.
+refine_logical_singleton(
+  arena: TypeArena,
+  op: BinOp,
+  pure_lhs: TypeId,
+  pure_rhs: TypeId,
+  rhs_unreach: bool,
+  core: TypeId,
+) -> TypeId = match op {
+  #and -> if type_id_eq(pure_lhs, arena.bool_false) { arena.bool_false } else if rhs_unreach {
+    core
+  } else if type_id_eq(pure_rhs, arena.bool_false) { arena.bool_false } else if type_id_eq(
+    pure_lhs,
+    arena.bool_true,
+  )
+    && type_id_eq(pure_rhs, arena.bool_true) { arena.bool_true } else { core },
+  #or -> if type_id_eq(pure_lhs, arena.bool_true) { arena.bool_true } else if rhs_unreach {
+    core
+  } else if type_id_eq(pure_rhs, arena.bool_true) { arena.bool_true } else if type_id_eq(
+    pure_lhs,
+    arena.bool_false,
+  )
+    && type_id_eq(pure_rhs, arena.bool_false) { arena.bool_false } else { core },
+  _ -> core,
+};
+
+/// Finishes a short-circuit `&&` / `||` expression, rolling back RHS branch narrowings and combining live
+/// failure atoms.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [id]: Binary expression handle.
+/// - [op]: `#and` or `#or`.
+/// - [lhs_atoms]: Failure atoms from LHS.
+/// - [pure_lhs]: Pure non-atom LHS type.
+/// - [rhs_ty]: Synthesized RHS type.
+/// - [mark]: Branch `TxMark`.
+/// - [rhs_unreach]: `true` when RHS was statically short-circuited.
+///
+/// ## Returns
+/// Pair `(updated_env, result_ty)`.
+finish_short_circuit_expr(
+  env0: TypeEnv,
+  id: ExprId,
+  op: BinOp,
+  lhs_atoms: TypeId,
+  pure_lhs: TypeId,
+  rhs_ty: TypeId,
+  mark: TxMark,
+  rhs_unreach: bool,
+) -> (TypeEnv, TypeId) {
+  env1 = type_env_rollback_branch_narrowings(env0, mark);
+  (ar1, rhs_atoms) = if rhs_unreach { (env1.arena, env1.arena.never) } else {
+    ea = extract_atoms(env1.arena, rhs_ty);
+    (ea.arena, ea.id)
+  };
+  pr = without_atoms(ar1, rhs_ty);
+  bub = ty_union(pr.arena, [lhs_atoms, rhs_atoms]);
+  env2 = env1 with { arena = bub.arena };
+  if type_id_eq(pure_lhs, env2.arena.never) || !rhs_unreach && type_id_eq(pr.id, env2.arena.never) {
+    (type_env_set_expr_type(env2, id, bub.id), bub.id)
+  } else {
+    eff_rhs = if rhs_unreach then env2.arena.bool_ty else pr.id;
+    core0 = env2.arena.bool_ty;
+    core = if arena_is_subtype(env2.arena, pure_lhs.raw, env2.arena.bool_ty.raw)
+      && arena_is_subtype(env2.arena, eff_rhs.raw, env2.arena.bool_ty.raw) {
+      refine_logical_singleton(env2.arena, op, pure_lhs, pr.id, rhs_unreach, core0)
+    } else { core0 };
+    (ar_f, res) = if type_id_eq(bub.id, env2.arena.never) { (env2.arena, core) } else {
+      u = ty_union(env2.arena, [core, bub.id]);
+      (u.arena, u.id)
+    };
+    (type_env_set_expr_type(env2 with { arena = ar_f }, id, res), res)
+  }
+}
+
+/// Applies one `else` arm pattern on [env] and returns `(updated_env, next_remaining_atoms, is_dead)`.
+enter_else_arm_step(env: TypeEnv, inputs: CheckInputs, remaining_atoms: TypeId, arm: ElseArm) -> (
+  TypeEnv,
+  TypeId,
+  bool,
+) {
+  is_dead = type_id_eq(remaining_atoms, env.arena.never);
+  (env1, next_rem) = apply_else_arm_pat(
+    env,
+    inputs.ast,
+    inputs.resolved,
+    inputs.interner,
+    remaining_atoms,
+    arm.pat,
+    arm.span,
+  );
+  (env1, next_rem, is_dead)
+}
+
+/// Finishes an `else` chain by unioning `non_atom`, `remaining_atoms`, and all reachable `arm_tys`.
+finish_else_chain(env: TypeEnv, id: ExprId, non_atom: TypeId, remaining_atoms: TypeId, arm_tys: [TypeId]) -> (
+  TypeEnv,
+  TypeId,
+) {
+  all = [non_atom, remaining_atoms].concat(arm_tys);
+  u = ty_union(env.arena, all);
+  env1 = type_env_set_expr_type(env with { arena = u.arena }, id, u.id);
+  (env1, u.id)
+}

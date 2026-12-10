@@ -1,0 +1,330 @@
+//! Checker-side strictly iterative evaluator for a user facet's `holds`, `transfer`, `evalUnary`, and
+//! `evalBinary` lambdas over the closed terminating fragment (`design/04-04 §2.2`).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/user_eval.rs
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.bridge.{parse_int_lexeme};
+
+import check.s5a_core.user_eval_ops.{
+  EvalErr,
+  UserVal,
+  uval_bind_pat,
+  uval_display,
+  uval_eq,
+  uval_eval_binary,
+  uval_eval_unary,
+  uval_outside_err,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.expr_ops.{BinOp, MatchArm, UnaryOp};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Formats [v] in canonical Zed surface syntax.
+user_val_display(v: UserVal) -> Utf8String = uval_display(v);
+
+/// Structural equality on [UserVal].
+user_val_eq(a: UserVal, b: UserVal) -> bool = uval_eq(a, b);
+
+/// Iterative evaluation frame for [user_eval_apply].
+local type EvalStep = #eval(ExprId)
+  | #finishTuple(int)
+  | #finishUnary(ExprId, UnaryOp)
+  | #afterBinLhs(ExprId, BinOp, ExprId)
+  | #finishBin(ExprId, BinOp)
+  | #afterIfCond(ExprId, ExprId, ExprId)
+  | #afterMatchScrut(ExprId, [MatchArm])
+  | #tryMatchArm(ExprId, [MatchArm], int, UserVal)
+  | #afterMatchGuard(ExprId, [MatchArm], int, UserVal, int)
+  | #popEnv(int)
+  | #bindLocal(SymId);
+
+/// Applies lambda expression [lam] to [args] iteratively over [ast] and [interner].
+user_eval_apply(ast: AstArena, interner: StringInterner, lam: ExprId, args: [UserVal]) -> #ok(UserVal)
+  | #err(EvalErr) = match arena_expr(ast, lam) {
+  #lambda(l) -> if l.params.len != args.len {
+    #err(
+      EvalErr(
+        span: arena_expr_span(ast, lam) else #none -> span_synthetic(),
+        msg: "this lambda must take " ++ s5a_int_to_str(args.len) ++ " parameters",
+        no_value: false,
+      ),
+    )
+  } else {
+    init_env = loop i {
+      initial .e: [(SymId, UserVal)] = [];
+      while i < l.params.len;
+      nm = match l.params[i] { #outOfBounds -> SymId(raw: 0), p -> p.name };
+      e' = e.push((nm, args[i] else #outOfBounds -> #int(0)));
+    }.e;
+    eval_expr_iter(ast, interner, l.body, init_env)
+  },
+  _ -> #err(
+    EvalErr(
+      span: arena_expr_span(ast, lam) else #none -> span_synthetic(),
+      msg: "this field must be a lambda `(a, ...) -> ...`",
+      no_value: false,
+    ),
+  ),
+};
+
+/// Strictly iterative evaluator loop for closed fragment expressions.
+local eval_expr_iter(
+  ast: AstArena,
+  interner: StringInterner,
+  root: ExprId,
+  init_env: [(SymId, UserVal)],
+) -> #ok(UserVal) | #err(EvalErr) {
+  es: [EvalStep] = [];
+  st = loop {
+    initial work: [EvalStep] = [#eval(root)];
+    initial .vals: [UserVal] = [];
+    initial env = init_env;
+    initial .err: EvalErr | #none = #none;
+    while work.len > 0 && err is #none;
+    (wrest, step) = work.pop() else #empty -> (es, #popEnv(0));
+    match run_eval_step(ast, interner, step, wrest, vals, env) {
+      #err(er) -> {
+        err' = er;
+      },
+      #ok(r) -> {
+        (w1, v1, e1) = r;
+        work' = w1;
+        vals' = v1;
+        env' = e1;
+      },
+    };
+  };
+  match st.err { #none -> #ok(st.vals[st.vals.len - 1] else #outOfBounds -> #int(0)), er -> #err(er) }
+}
+
+/// Executes one [EvalStep] in [eval_expr_iter].
+local run_eval_step(
+  ast: AstArena,
+  interner: StringInterner,
+  step: EvalStep,
+  wrest: [EvalStep],
+  vals: [UserVal],
+  env: [(SymId, UserVal)],
+) -> #ok(([EvalStep], [UserVal], [(SymId, UserVal)])) | #err(EvalErr) = match step {
+  #eval(e) -> match step_eval_expr(ast, interner, e, env, wrest, vals) {
+    #err(er) -> #err(er),
+    #ok(r) -> {
+      (w1, v1) = r;
+      #ok((w1, v1, env))
+    },
+  },
+  #finishTuple(n) -> {
+    start = max(0, vals.len - n);
+    #ok((wrest, vals.slice(0, start).push(#tuple(vals.slice(start, vals.len))), env))
+  },
+  #finishUnary(e, op) -> {
+    (vr, v) = pop_val(vals);
+    match uval_eval_unary(ast, e, op, v) { #err(er) -> #err(er), #ok(rv) -> #ok((wrest, vr.push(rv), env)) }
+  },
+  #afterBinLhs(e, op, rhs) -> {
+    (vr, l) = pop_val(vals);
+    sc: UserVal | #none = match op {
+      #and -> match l { #bool(b) -> if !b then #bool(false) else #none, _ -> #none },
+      #or -> match l { #bool(b) -> if b then #bool(true) else #none, _ -> #none },
+      _ -> #none,
+    };
+    match sc {
+      #none -> #ok((wrest.push(#finishBin(e, op)).push(#eval(rhs)), vr.push(l), env)),
+      sv -> #ok((wrest, vr.push(sv), env)),
+    }
+  },
+  #finishBin(e, op) -> {
+    (v1, r) = pop_val(vals);
+    (v2, l) = pop_val(v1);
+    match uval_eval_binary(ast, e, op, l, r) {
+      #err(er) -> #err(er),
+      #ok(rv) -> #ok((wrest, v2.push(rv), env)),
+    }
+  },
+  other -> run_eval_ctrl_step(ast, interner, other, wrest, vals, env),
+};
+
+/// Executes control-flow (`if`, `match`, `popEnv`, `bindLocal`) steps.
+local run_eval_ctrl_step(
+  ast: AstArena,
+  interner: StringInterner,
+  step: EvalStep,
+  wrest: [EvalStep],
+  vals: [UserVal],
+  env: [(SymId, UserVal)],
+) -> #ok(([EvalStep], [UserVal], [(SymId, UserVal)])) | #err(EvalErr) = match step {
+  #afterIfCond(ce, tb, eb) -> {
+    (vr, cv) = pop_val(vals);
+    match cv {
+      #bool(b) -> #ok((wrest.push(#eval(if b then tb else eb)), vr, env)),
+      _ -> #err(uval_outside_err(ast, ce, "an `if` condition must be a bool")),
+    }
+  },
+  #afterMatchScrut(e, arms) -> {
+    (vr, sv) = pop_val(vals);
+    #ok((wrest.push(#tryMatchArm(e, arms, 0, sv)), vr, env))
+  },
+  #tryMatchArm(e, arms, idx, sv) -> match step_try_arm(ast, interner, e, arms, idx, sv, env, wrest) {
+    #err(er) -> #err(er),
+    #ok(r) -> {
+      (env1, w1) = r;
+      #ok((w1, vals, env1))
+    },
+  },
+  #afterMatchGuard(e, arms, idx, sv, base) -> {
+    (vr, gv) = pop_val(vals);
+    match gv {
+      #bool(b) -> if b {
+        body = match arms[idx] { #outOfBounds -> -1, a -> a.body };
+        #ok((wrest.push(#popEnv(base)).push(#eval(body)), vr, env))
+      } else { #ok((wrest.push(#tryMatchArm(e, arms, idx + 1, sv)), vr, env.slice(0, min(base, env.len)))) },
+      _ -> #err(uval_outside_err(ast, e, "a `match` guard must be a bool")),
+    }
+  },
+  #popEnv(base) -> #ok((wrest, vals, env.slice(0, min(base, env.len)))),
+  #bindLocal(sym) -> {
+    (vr, lv) = pop_val(vals);
+    #ok((wrest, vr, env.push((sym, lv))))
+  },
+  _ -> #ok((wrest, vals, env)),
+};
+
+/// Dispatches one `#eval(e)` frame.
+local step_eval_expr(
+  ast: AstArena,
+  interner: StringInterner,
+  e: ExprId,
+  env: [(SymId, UserVal)],
+  work: [EvalStep],
+  vals: [UserVal],
+) -> #ok(([EvalStep], [UserVal])) | #err(EvalErr) = match arena_expr(ast, e) {
+  #int(sym) -> match interner_resolve(interner, sym) {
+    #none -> #err(uval_outside_err(ast, e, "invalid integer literal")),
+    raw -> match parse_int_lexeme(raw, false) {
+      #none -> #err(uval_outside_err(ast, e, "invalid integer literal")),
+      n -> #ok((work, vals.push(#int(n)))),
+    },
+  },
+  #bool(b) -> #ok((work, vals.push(#bool(b)))),
+  #atom(sym) -> #ok((work, vals.push(#atom(interner_resolve(interner, sym) else #none -> "")))),
+  #name(sym) -> match env_lookup_rev(env, sym) {
+    #none -> {
+      nm = interner_resolve(interner, sym) else #none -> "?";
+      #err(uval_outside_err(ast, e, "`" ++ nm ++ "` is not bound inside this lambda"))
+    },
+    v -> #ok((work, vals.push(v))),
+  },
+  #tuple(xs) -> {
+    w1 = loop i {
+      initial .w = work.push(#finishTuple(xs.len));
+      while i < xs.len;
+      w' = w.push(#eval(xs[xs.len - 1 - i] else #outOfBounds -> -1));
+    }.w;
+    #ok((w1, vals))
+  },
+  #unary(u) -> #ok((work.push(#finishUnary(e, u.op)).push(#eval(u.operand)), vals)),
+  #binary(b) -> #ok((work.push(#afterBinLhs(e, b.op, b.rhs)).push(#eval(b.lhs)), vals)),
+  #if(ie) -> match ie.else_branch {
+    #none -> #err(uval_outside_err(ast, e, "an `if` here needs an `else`")),
+    eb -> #ok((work.push(#afterIfCond(ie.cond, ie.then_branch, eb)).push(#eval(ie.cond)), vals)),
+  },
+  #match(m) -> #ok((work.push(#afterMatchScrut(e, m.arms)).push(#eval(m.scrutinee)), vals)),
+  #block(blk) -> match blk.tail {
+    #none -> #err(uval_outside_err(ast, e, "this expression is outside what the checker evaluates")),
+    tail -> schedule_block_eval(ast, blk.stmts, tail, env.len, work, vals),
+  },
+  _ -> #err(uval_outside_err(ast, e, "this expression is outside what the checker evaluates")),
+};
+
+/// Schedules `name = value;` statements and [tail] for `#block`.
+local schedule_block_eval(
+  ast: AstArena,
+  stmts: [StmtId],
+  tail: ExprId,
+  base: int,
+  work: [EvalStep],
+  vals: [UserVal],
+) -> #ok(([EvalStep], [UserVal])) | #err(EvalErr) {
+  st = loop i {
+    initial .w = work.push(#popEnv(base)).push(#eval(tail));
+    initial .err: EvalErr | #none = #none;
+    while i < stmts.len && err is #none;
+    sid = stmts[stmts.len - 1 - i] else #outOfBounds -> -1;
+    sp = arena_stmt_span(ast, sid) else #none -> span_synthetic();
+    match arena_stmt(ast, sid) {
+      #bind(b) -> if b.targets.len == 1 {
+        match b.targets[0] {
+          #name(sym) -> {
+            w' = w.push(#bindLocal(sym)).push(#eval(b.value));
+          },
+          _ -> {
+            err' = EvalErr(
+              span: sp,
+              msg: "only `name = value` statements are evaluated here",
+              no_value: false,
+            );
+          },
+        };
+      } else {
+        err' = EvalErr(span: sp, msg: "only `name = value` statements are evaluated here", no_value: false);
+      },
+      _ -> {
+        err' = EvalErr(span: sp, msg: "only `name = value` statements are evaluated here", no_value: false);
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.w, vals)), er -> #err(er) }
+}
+
+/// Tries matching arm [idx] against scrutinee [sv].
+local step_try_arm(
+  ast: AstArena,
+  interner: StringInterner,
+  e: ExprId,
+  arms: [MatchArm],
+  idx: int,
+  sv: UserVal,
+  env: [(SymId, UserVal)],
+  work: [EvalStep],
+) -> #ok(([(SymId, UserVal)], [EvalStep])) | #err(EvalErr) = if idx >= arms.len {
+  #err(uval_outside_err(ast, e, "no arm of this `match` accepts `" ++ uval_display(sv) ++ "`"))
+} else {
+  base = env.len;
+  match arms[idx] {
+    #outOfBounds -> #err(uval_outside_err(ast, e, "missing match arm")),
+    arm -> match uval_bind_pat(ast, interner, arm.pat, sv, env) {
+      #err(er) -> #err(er),
+      #ok(res) -> {
+        (env1, matched) = res;
+        if !matched { #ok((env.slice(0, base), work.push(#tryMatchArm(e, arms, idx + 1, sv)))) } else {
+          match arm.guard {
+            #none -> #ok((env1, work.push(#popEnv(base)).push(#eval(arm.body)))),
+            g -> #ok((env1, work.push(#afterMatchGuard(e, arms, idx, sv, base)).push(#eval(g)))),
+          }
+        }
+      },
+    },
+  }
+};
+
+/// Looks up [sym] from the innermost scope in [env].
+local env_lookup_rev(env: [(SymId, UserVal)], sym: SymId) -> UserVal | #none = loop i {
+  initial .found: UserVal | #none = #none;
+  while i < env.len && found is #none;
+  (s, v) = env[env.len - 1 - i] else #outOfBounds -> (SymId(raw: -1), #int(0));
+  if s.raw == sym.raw {
+    found' = v;
+  };
+}.found;
+
+/// Pops one `UserVal` from [vals].
+local pop_val(vals: [UserVal]) -> ([UserVal], UserVal) = match vals.pop() { #empty -> ([], #int(0)), p -> p };

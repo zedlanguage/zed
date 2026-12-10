@@ -1,0 +1,260 @@
+//! Auxiliary Layer-0 types for `zed/selfhost/check/` Shard 5A (`s5a_core.types_aux`).
+//!
+//! Holds effect, unit-rewrite, capability-port, atom-bubbling, arrow-name-shape, and collection-op models
+//! imported by `s5a_core.types` and downstream Shard 5A modules (`PortCaps = []`).
+
+import domains.units.ext_rat.{Rat};
+
+import domains.units.registry.{UnitRegistry};
+
+import domains.units.types.{Unit};
+
+import domains.units_affine.types.{NumericKind};
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{Commutes};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+/// AST type-node handle alias (`syntax.ast.ids.TypeId`, distinct from `types.arena_node.TypeId`).
+type AstTypeId = int;
+
+/// Compiler-inferred external effect summary (`readsExternal`, `writesExternal`).
+///
+/// ## Fields
+/// - [reads_external]: `true` when reading external state or input ports.
+/// - [writes_external]: `true` when pushing to output ports or writing stores.
+struct ExternalEffects { reads_external: bool, writes_external: bool }
+
+/// Reason a branch root was classified statically dead.
+type DeadBranchReason = #shortCircuitPruned | #guardPruned | #elseArmPruned | #matchArmPruned;
+
+/// Recorded dead branch metadata entry.
+///
+/// ## Fields
+/// - [reason]: Cause of static unreachability.
+/// - [guard_expr]: Optional controlling guard `ExprId`.
+struct DeadBranchEntry { reason: DeadBranchReason, guard_expr: ExprId | #none }
+
+/// Unit-wide effect table summarizing per-definition, per-expression, and per-lambda effects.
+///
+/// ## Fields
+/// - [def_effects]: Map from `DefId.raw` to [ExternalEffects].
+/// - [expr_effects]: Map from `ExprId` to [ExternalEffects].
+/// - [lambda_effects]: Map from lambda `ExprId` to [ExternalEffects].
+/// - [dead_branches]: Map from dead branch root `ExprId` to [DeadBranchEntry].
+struct EffectTable {
+  def_effects: Map(int, ExternalEffects),
+  expr_effects: Map(ExprId, ExternalEffects),
+  lambda_effects: Map(ExprId, ExternalEffects),
+  dead_branches: Map(ExprId, DeadBranchEntry),
+}
+
+/// Configuration knobs for unit checking (`CheckConfig`).
+///
+/// ## Fields
+/// - [enforce_uniform_blocks]: Enable four-form uniform block checking (`DotAssign`).
+/// - [dot_assign]: `true` when checking `SyntaxMode::DotAssign` sources.
+struct CheckConfig { enforce_uniform_blocks: bool, dot_assign: bool }
+
+/// Four-form block classification table summary.
+///
+/// ## Fields
+/// - [diverging_exprs]: Set of expression IDs statically proved to diverge (`return`/`break`).
+struct BlockTable { diverging_exprs: Set(ExprId) }
+
+/// Provenance of a physical unit attachment on a [QuantityType].
+type UnitOrigin = #written | #derived;
+
+/// Numeric value carrier paired with its physical unit and `assumedUnits` flag (`design/04-04 §4.6`).
+///
+/// ## Fields
+/// - [numeric]: Numeric carrier (`#int`, `#rat`, `#f64`, `#f32`).
+/// - [unit]: Resolved algebraic `Unit`.
+/// - [assumed]: `true` when introduced via `assumedUnits(...)`.
+/// - [origin]: Whether written or derived.
+struct QuantityType { numeric: NumericKind, unit: Unit, assumed: bool, origin: UnitOrigin }
+
+/// Lightweight physical-unit checking environment wrapping `UnitRegistry`.
+///
+/// ## Fields
+/// - [registry]: Registered base, derived, affine, and logarithmic unit definitions.
+struct UnitCheckEnv { registry: UnitRegistry }
+
+/// Constant node payload inside an [RwProgram].
+type RwConst = #int(int)
+  | #rat(Rat)
+  | #f64Bits(int)
+  | #f32Bits(int)
+  | #bool(bool)
+  | #str(Utf8String)
+  | #atom(SymId);
+
+/// Primitive arithmetic or comparison opcode in an [RwProgram].
+type RwOp = #neg | #add | #sub | #mul | #div | #eq | #ne | #lt | #le | #gt | #ge;
+
+/// Single SSA instruction node in an [RwProgram].
+type RwNode = #input(int) | #konst(RwConst) | #un(RwOp, int) | #bin(RwOp, int, int);
+
+/// Flat acyclic expression program lowered for runtime unit conversions and static facet reads.
+///
+/// ## Fields
+/// - [nodes]: Ordered SSA [RwNode] instructions (last node is output).
+struct RwProgram { nodes: [RwNode] }
+
+/// Runtime rewrite attached to an AST expression by unit or user-facet checking.
+type UnitRewrite = #value(TypeId, RwProgram)
+  | #receiver(ExprId, TypeId, RwProgram)
+  | #compare(ExprId, ExprId, TypeId, RwProgram)
+  | #staticVal(TypeId, RwProgram);
+
+/// Direction of a capability port (`design/03-06 §6.2`).
+type PortDirection = #inStream | #outStream | #pull | #store;
+
+/// Commit strength class of an output or store port (`design/03-06 §6.1`).
+type PortCommitStrength = #immediate | #transactional | #eventual;
+
+/// Action taken when a port operation fails.
+type PortFailureAction = #bubble | #retry | #drop;
+
+/// Queue overflow policy on bounded ports.
+type PortOverflowPolicy = #block | #dropOldest | #dropNewest;
+
+/// Static port descriptor checked by `ports` and `codec.via`.
+///
+/// ## Fields
+/// - [name]: Interned port name.
+/// - [direction]: Structural [PortDirection].
+/// - [commutes]: Declared `Commutes` commutation class.
+/// - [commit]: [PortCommitStrength].
+/// - [failure]: [PortFailureAction].
+/// - [overflow]: [PortOverflowPolicy].
+/// - [nonblocking]: `true` when port guarantees non-blocking operations.
+/// - [span]: Declaration source span.
+struct PortSpec {
+  name: SymId,
+  direction: PortDirection,
+  commutes: Commutes,
+  commit: PortCommitStrength,
+  failure: PortFailureAction,
+  overflow: PortOverflowPolicy,
+  nonblocking: bool,
+  span: Span,
+}
+
+/// Runtime failure-atom bubbling policy for a call or struct constructor argument slot.
+type AtomBubblePolicy = #none | #onlyTags([int]) | #allExcept([int]);
+
+/// Companion parameter-name tree stored orthogonally to `TypeArena` `TypeId`.
+type ArrowNameShape = #none
+  | #arrow([SymId] | #none, [ArrowNameShape], ArrowNameShape)
+  | #tuple([ArrowNameShape])
+  | #record([(int, ArrowNameShape)]);
+
+/// Structured mismatch returned by `check_arrow_name_compat`.
+///
+/// ## Fields
+/// - [overlap]: Overlapping parameter names in expected order.
+/// - [actual]: Actual callable parameter names.
+/// - [expected]: Expected arrow parameter names.
+struct ArrowNameMismatch { overlap: [SymId], actual: [SymId], expected: [SymId] }
+
+/// Orthogonal parameter-name side tables owned by `TypeEnv`.
+///
+/// ## Fields
+/// - [ast_type_shapes]: Map from `AstTypeId` to [ArrowNameShape].
+/// - [alias_shapes]: Map from type-alias `DefId.raw` to [ArrowNameShape].
+/// - [def_shapes]: Map from `DefId.raw` to [ArrowNameShape].
+/// - [fn_ret_shapes]: Map from callable `DefId.raw` to return [ArrowNameShape].
+/// - [fn_param_shapes]: Map from `(DefId.raw, slot)` to parameter [ArrowNameShape].
+/// - [struct_field_shapes]: Map from `(DefId.raw, field_sym_raw)` to field [ArrowNameShape].
+/// - [bind_shapes]: Map from `(file_raw, start_raw, end_raw)` to [ArrowNameShape].
+/// - [expr_shapes]: Map from `ExprId` to [ArrowNameShape].
+/// - [expected_expr_shapes]: Map from `ExprId` to expected [ArrowNameShape].
+/// - [indirect_call_arg_order]: Map from call `ExprId` to argument-to-slot permutation.
+/// - [wild_sym]: Interned `"_"` wildcard symbol.
+struct ArrowShapeTable {
+  ast_type_shapes: Map(AstTypeId, ArrowNameShape),
+  alias_shapes: Map(int, ArrowNameShape),
+  def_shapes: Map(int, ArrowNameShape),
+  fn_ret_shapes: Map(int, ArrowNameShape),
+  fn_param_shapes: Map((int, int), ArrowNameShape),
+  struct_field_shapes: Map((int, int), ArrowNameShape),
+  bind_shapes: Map((int, int, int), ArrowNameShape),
+  expr_shapes: Map(ExprId, ArrowNameShape),
+  expected_expr_shapes: Map(ExprId, ArrowNameShape),
+  indirect_call_arg_order: Map(ExprId, [int]),
+  wild_sym: SymId,
+}
+
+/// Resolved built-in collection primitive recorded per expression for elaboration.
+type CollectionOp = #arrayGet
+  | #arrayLen
+  | #arrayPush
+  | #arrayPop
+  | #arraySet
+  | #arraySlice
+  | #arrayConcat
+  | #mapMake
+  | #mapGet
+  | #mapSet
+  | #mapRemove
+  | #mapLen
+  | #mapContains
+  | #mapNotContains
+  | #mapKeys
+  | #mapValues
+  | #setMake
+  | #setGet
+  | #setInsert
+  | #setRemove
+  | #setLen
+  | #setContains
+  | #setNotContains
+  | #setUnion
+  | #setInter
+  | #setDiff
+  | #bytesMake
+  | #bytesGet
+  | #bytesLen
+  | #bytesSlice
+  | #bytesConcat
+  | #strLen
+  | #strByteLen
+  | #strCharAt
+  | #strSlice
+  | #strByteAt
+  | #strBytes
+  | #strCodepoints
+  | #strSplit
+  | #strLower
+  | #strUpper
+  | #strTrim
+  | #rangeGet
+  | #rangeLen
+  | #rangeContains
+  | #rangeNotContains
+  | #rangeSlice
+  | #seqMake
+  | #seqConcat
+  | #seqRangeSummary
+  | #mapPatch(bool)
+  | #arrayPatch(bool, bool)
+  | #arraySplice(bool, bool, bool)
+  | #fnPatch(bool)
+  | #intervalSetEmpty
+  | #intervalSetMake
+  | #intervalSetFromRange
+  | #intervalSetContains
+  | #intervalSetNotContains
+  | #intervalSetUnion
+  | #intervalSetIntersect
+  | #intervalSetDiff
+  | #intervalSetLen
+  | #intervalSetCount
+  | #intervalSetIsEmpty;

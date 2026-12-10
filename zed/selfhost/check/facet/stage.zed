@@ -1,0 +1,129 @@
+//! Normative checker-stage and extension-rule enforcement for user facets, reductions, tactics, and `decide`
+//! procedures (`design/04-04 §2.1`–`§2.2`).
+//!
+//! Mirrors: crates/zed-check/src/facet/stage.rs
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import span.types.{Span};
+
+/// Permanent diagnostic code for checker-stage violations in user facets/reductions (`design/04-04 §2.2`).
+E_FACET_CHECKER_STAGE: Utf8String = "E_FACET_CHECKER_STAGE";
+
+/// Verification-ladder proof grade attached to an evidence facet or soundness law.
+///
+/// ## Variants
+/// - [#proved]: Universally proved by symbolic/structural proof rules.
+/// - [#checkedExhaustive]: Exhaustively checked over the finite domain.
+/// - [#assumed]: Recorded under an explicit `@assume(...)` waiver (never licenses rewrites).
+/// - [#unproved]: Unproved / below proof grade (never licenses check elimination or rewrites).
+type ProofGrade = #proved | #checkedExhaustive | #assumed | #unproved;
+
+/// Static stage-and-totality profile of a user facet, `Reduction`, tactic, or `decide` procedure audited
+/// before compiler acceptance (`design/04-04 §2.2`).
+///
+/// ## Fields
+/// - [name]: Name of the facet, reduction, tactic, or decision procedure.
+/// - [is_evidence]: `true` iff this definition is an `#evidence` facet (or reduction targeting one).
+/// - [uses_fuel]: `true` iff the definition (or a transitive callee) relies on `@fuel`.
+/// - [has_unproved_cycle]: `true` iff the definition has an unproved loop/recursion cycle.
+/// - [reaches_ports]: `true` iff any port operation is reachable from the definition.
+/// - [has_residual_dynamic_branch]: `true` iff partial evaluation leaves residual dynamic branches.
+/// - [claims_axiom]: `true` iff user code attempts to assert an `Axiom` directly.
+/// - [soundness_grade]: Proof grade of the justifying soundness law.
+/// - [span]: Primary declaration source span.
+struct CheckerStageProfile {
+  name: Utf8String,
+  is_evidence: bool,
+  uses_fuel: bool,
+  has_unproved_cycle: bool,
+  reaches_ports: bool,
+  has_residual_dynamic_branch: bool,
+  claims_axiom: bool,
+  soundness_grade: ProofGrade,
+  span: Span,
+}
+
+/// Returns `true` iff [grade] reaches proof grade (`#proved` or `#checkedExhaustive`) and therefore licenses
+/// check elimination or optimization rewrites (`design/04-04 §2.1`).
+///
+/// ## Params
+/// - [grade]: Verification proof grade.
+///
+/// ## Returns
+/// `true` iff proof-grade.
+evidence_licenses_rewrite(grade: ProofGrade) -> bool = match grade {
+  #proved -> true,
+  #checkedExhaustive -> true,
+  #assumed -> false,
+  #unproved -> false,
+};
+
+/// Formats one checker-stage error diagnostic with explanatory note.
+local stage_err(span: Span, headline: Utf8String, note: Utf8String) -> DiagDoc = diag_with_note(
+  diag_error(E_FACET_CHECKER_STAGE, span, headline),
+  note,
+);
+
+/// Enforces all normative checker-stage rules on user checking code (`design/04-04 §2.1`–`§2.2`): algebraic
+/// totality, compile-time stage, definite verdict, and no user `Axiom` assertion.
+///
+/// ## Params
+/// - [profile]: Audited [CheckerStageProfile].
+///
+/// ## Returns
+/// `#ok(ProofGrade)` when accepted, or `#err([DiagDoc])` listing every violation.
+check_extension_stage(profile: CheckerStageProfile) -> #ok(ProofGrade) | #err([DiagDoc]) {
+  sp = profile.span;
+  nm = profile.name;
+  d0: [DiagDoc] = [];
+  d1 = if profile.uses_fuel {
+    d0.push(
+      stage_err(
+        sp,
+        "checker-stage definition `" ++ nm ++ "` cannot rely on `@fuel` for totality",
+        "user facets and reductions require algebraic totality via structural descent or `@measure`",
+      ),
+    )
+  } else { d0 };
+  d2 = if profile.has_unproved_cycle {
+    d1.push(
+      stage_err(
+        sp,
+        "checker-stage definition `" ++ nm ++ "` lacks an algebraic termination proof",
+        "every loop and recursion in checker-stage code must be proved terminating",
+      ),
+    )
+  } else { d1 };
+  d3 = if profile.reaches_ports {
+    d2.push(
+      stage_err(
+        sp,
+        "checker-stage definition `" ++ nm ++ "` reaches a port operation",
+        "checker-stage code must be pure compile-time code with no reachable ports",
+      ),
+    )
+  } else { d2 };
+  d4 = if profile.has_residual_dynamic_branch {
+    d3.push(
+      stage_err(
+        sp,
+        "checker-stage definition `" ++ nm ++ "` did not produce a definite verdict",
+        "partial evaluation (`mix`) over the checked program must leave zero residual dynamic branches",
+      ),
+    )
+  } else { d3 };
+  d5 = if profile.claims_axiom {
+    d4.push(
+      stage_err(
+        sp,
+        "user checker-stage definition `" ++ nm ++ "` cannot assert `Axiom`",
+        "user facets and reductions may reject, propose, or hint; "
+          ++ "only the language specification introduces `Axiom`",
+      ),
+    )
+  } else { d4 };
+  if d5.len > 0 { #err(d5) } else if profile.is_evidence { #ok(profile.soundness_grade) } else {
+    #ok(#proved)
+  }
+}

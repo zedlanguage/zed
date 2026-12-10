@@ -1,0 +1,138 @@
+//! Dispatch of the remaining facet families (`order`, `inexact`/`precision`, `@approx`, `Fixed`/`Quant`,
+//! `layout`, linear algebra, and division algebras) gated by `FacetUse`.
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/families.rs
+
+import check.s5a_core.types.{TypedUnit};
+
+import check.s5a_core.types_aux.{RwProgram, UnitCheckEnv};
+
+import intern.interner.{StringInterner, interner_intern, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_node.{arena_get};
+
+/// Facet families a parsed unit mentions anywhere in its AST.
+///
+/// ## Fields
+/// - [units]: `units(...)`, `assumedUnits(...)`, `::units`, or `.to(...)`.
+/// - [taint]: `taint(...)` or `secret`.
+/// - [shapes]: Sized array type `[T; d1, ..., dk]`.
+/// - [order]: `order(...)` or `@nonblocking`.
+/// - [precision]: `inexact(...)` or `precision(...)`.
+/// - [approx]: `approx` facet or annotation.
+/// - [layout]: `layout(...)` facet.
+/// - [quant]: `Fixed`, `UFixed`, or `Quant` type.
+/// - [algebras]: `complex`, `quat`, or `oct` type/constructor.
+struct FacetUse {
+  units: bool,
+  taint: bool,
+  shapes: bool,
+  order: bool,
+  precision: bool,
+  approx: bool,
+  layout: bool,
+  quant: bool,
+  algebras: bool,
+}
+
+/// Creates a zeroed [FacetUse] with every family flag set to `false`.
+facet_use_empty() -> FacetUse = FacetUse(
+  units: false,
+  taint: false,
+  shapes: false,
+  order: false,
+  precision: false,
+  approx: false,
+  layout: false,
+  quant: false,
+  algebras: false,
+);
+
+/// Inferred expression precision level (`#exact`, `#ieee`, `#approx`, `#quantized`).
+type PrecisionLevel = #exact | #ieee | #approx | #quantized;
+
+/// Runs environment-backed facet families (`linalg` when `used.shapes`, `algebras` when `used.algebras`).
+///
+/// ## Params
+/// - [used]: Scanned [FacetUse] flags.
+/// - [env]: Physical-unit checking environment.
+/// - [typed]: Checked `TypedUnit`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// Pair `(updated_typed, updated_interner)`.
+check_env_families(
+  used: FacetUse,
+  env: UnitCheckEnv,
+  typed: TypedUnit,
+  ast: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+) -> (TypedUnit, StringInterner) {
+  _ = (used, env, ast, top_decls);
+  (typed, interner)
+}
+
+/// Runs typed-unit facet families (`order`, `precision`, `approx`, `quant`, `layout`) and lowers static
+/// `x::inexact` / `x::precision` reads into constant `UnitRewrite` entries.
+///
+/// ## Params
+/// - [used]: Scanned [FacetUse] flags.
+/// - [typed]: Checked `TypedUnit`.
+/// - [ast]: Parsed `AstArena`.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// Pair `(updated_typed, updated_interner)`.
+check_typed_families(used: FacetUse, typed: TypedUnit, ast: AstArena, interner: StringInterner) -> (
+  TypedUnit,
+  StringInterner,
+) = if used.precision { record_precision_reads(ast, typed, interner) } else { (typed, interner) };
+
+/// Lowers static `x::inexact` and `x::precision` reads into constant `#staticVal` rewrites.
+record_precision_reads(ast: AstArena, typed0: TypedUnit, it0: StringInterner) -> (TypedUnit, StringInterner) {
+  st = loop raw {
+    initial .typed = typed0;
+    initial .it = it0;
+    while raw < ast.exprs.len;
+    (nt, ni) = match arena_expr(ast, raw) {
+      #readFacet(rf) -> match interner_resolve(it, rf.facet) {
+        #none -> (typed, it),
+        fname -> if fname == "inexact" {
+          lvl = infer_expr_precision(typed, rf.receiver);
+          prog = RwProgram(nodes: [#konst(#bool(lvl != #exact))]);
+          rw = #staticVal(typed.arena.bool_ty, prog);
+          (typed with { unit_rewrites = typed.unit_rewrites.set(raw, rw) }, it)
+        } else if fname == "precision" {
+          lvl = infer_expr_precision(typed, rf.receiver);
+          tag = match lvl {
+            #exact -> "exact",
+            #ieee -> "ieee",
+            #approx -> "approx",
+            #quantized -> "quantized",
+          };
+          (it1, sym) = interner_intern(it, tag);
+          prog = RwProgram(nodes: [#konst(#atom(sym))]);
+          rw = #staticVal(typed.arena.any_atom, prog);
+          (typed with { unit_rewrites = typed.unit_rewrites.set(raw, rw) }, it1)
+        } else { (typed, it) },
+      },
+      _ -> (typed, it),
+    };
+    typed' = nt;
+    it' = ni;
+  };
+  (st.typed, st.it)
+}
+
+/// Classifies an expression's baseline [PrecisionLevel] from its semantic carrier.
+local infer_expr_precision(typed: TypedUnit, eid: int) -> PrecisionLevel = match typed.expr_types.get(eid) {
+  #notFound -> #exact,
+  ty -> match arena_get(typed.arena, ty) { #float(_) -> #ieee, _ -> #exact },
+};

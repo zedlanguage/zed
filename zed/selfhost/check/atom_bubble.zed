@@ -1,0 +1,442 @@
+//! Unified tag-level failure-atom bubbling policies shared by struct constructors, direct/overload/UFCS/
+//! prelude calls, ZIR lowering, and `zed-kernel` oracle lowering.
+//!
+//! Mirrors: crates/zed-check/src/atom_bubble.rs
+
+import check.atom_split_policy.{
+  AtomSplitOut,
+  atom_tag_universe,
+  conservative_bubble_all_atoms,
+  has_any_atom_carrier,
+  tag_present,
+};
+
+import check.s5a_core.arr.{s5a_contains_int, s5a_sort_dedup_ints};
+
+import check.s5a_core.types_aux.{AtomBubblePolicy};
+
+import intern.interner.{SymId};
+
+import types.arena_ctors.{arena_atom_payload, arena_set};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, arena_unfolded_mu, type_id_eq};
+
+import types.arena_ops.{ty_inter, ty_union};
+
+import types.atoms.{atom_tags, extract_atoms, has_atoms, without_atom_tag, without_atoms};
+
+import types.carrier.{carrier_mask, carrier_mask_contains, carrier_mask_diff, carrier_mask_is_empty};
+
+import types.empty.{is_empty};
+
+import types.error.{TypeRefusal};
+
+import types.subtype.{is_subtype};
+
+/// Returns `true` when [policy] requires no runtime atom-bubbling guard (`#none`).
+///
+/// ## Params
+/// - [policy]: Runtime bubbling policy.
+///
+/// ## Returns
+/// `true` iff `#none`.
+atom_bubble_is_none(policy: AtomBubblePolicy) -> bool = match policy { #none -> true, _ -> false };
+
+/// Returns `true` when a runtime atom carrying [tag] must bubble out under [policy].
+///
+/// ## Params
+/// - [policy]: Runtime bubbling policy.
+/// - [tag]: Interned atom tag symbol.
+///
+/// ## Returns
+/// `true` iff [tag] bubbles out.
+atom_bubble_should_bubble_tag(policy: AtomBubblePolicy, tag: SymId) -> bool = match policy {
+  #none -> false,
+  #onlyTags(tags) -> s5a_contains_int(tags, tag.raw),
+  #allExcept(allowed) -> !s5a_contains_int(allowed, tag.raw),
+};
+
+/// Returns the pointwise union (`a || b`) of two bubbling policies.
+///
+/// ## Params
+/// - [a]: First policy.
+/// - [b]: Second policy.
+///
+/// ## Returns
+/// Combined [AtomBubblePolicy].
+atom_bubble_union(a: AtomBubblePolicy, b: AtomBubblePolicy) -> AtomBubblePolicy = match a {
+  #none -> b,
+  #onlyTags(ta) -> match b {
+    #none -> a,
+    #onlyTags(tb) -> #onlyTags(s5a_sort_dedup_ints(ta.concat(tb))),
+    #allExcept(allowed) -> #allExcept(filter_not_in(allowed, ta)),
+  },
+  #allExcept(al_a) -> match b {
+    #none -> a,
+    #allExcept(al_b) -> #allExcept(filter_in(al_a, al_b)),
+    #onlyTags(extra) -> #allExcept(filter_not_in(al_a, extra)),
+  },
+};
+
+/// Retains elements of [xs] present in [keep].
+local filter_in(xs: [int], keep: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> -1;
+  if s5a_contains_int(keep, v) {
+    out' = out.push(v);
+  };
+}.out;
+
+/// Retains elements of [xs] not present in [drop].
+local filter_not_in(xs: [int], drop: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> -1;
+  if !s5a_contains_int(drop, v) {
+    out' = out.push(v);
+  };
+}.out;
+
+/// Computes `(arg_is_str, identity_ok)` for prelude call lowering after stripping atom carriers.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [name]: Prelude callee name.
+/// - [first_ty]: Optional first argument `TypeId`.
+///
+/// ## Returns
+/// Pair `(arg_is_str, identity_ok)`.
+prelude_arg_flags(arena: TypeArena, name: Utf8String, first_ty: TypeId | #none) -> (
+  bool,
+  bool,
+) = match first_ty {
+  #none -> (false, false),
+  ty -> {
+    non_atom = carrier_mask_diff(arena_carriers(arena, ty), carrier_mask(#atom));
+    arg_is_str = carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#utf8String)))
+      || carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#bytes)));
+    identity_ok = match name {
+      "int" -> carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#int))),
+      "f64" -> carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#f64))),
+      "f32" -> carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#f32))),
+      "Utf8String" -> carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#utf8String))),
+      _ -> false,
+    };
+    (arg_is_str, identity_ok)
+  },
+};
+
+/// Tag-level atom split shared by checking, ZIR, and kernel lowering, propagating solver `TypeRefusal`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [arg_ty]: Actual argument `TypeId`.
+/// - [expected_ty]: Expected parameter/field `TypeId`.
+///
+/// ## Returns
+/// `#ok(AtomSplitOut | #none)` or `#refusal(TypeRefusal)`.
+split_arg_atoms_checked(arena: TypeArena, arg_ty: TypeId, expected_ty: TypeId) -> #ok(AtomSplitOut | #none)
+  | #refusal(TypeRefusal) = if !has_atoms(arena, arg_ty) { #ok(#none) } else {
+  ea = extract_atoms(arena, arg_ty);
+  if type_id_eq(ea.id, ea.arena.never) { #ok(#none) } else {
+    pu = without_atoms(ea.arena, arg_ty);
+    match is_subtype(pu.arena, pu.id.raw, expected_ty.raw) {
+      #refusal(r) -> #refusal(r),
+      #ok(sub_ok) -> if !sub_ok { #ok(#none) } else {
+        ee = extract_atoms(pu.arena, expected_ty);
+        has_any = has_any_atom_carrier(ee.arena, ea.id);
+        if type_id_eq(ee.id, ee.arena.never) {
+          pol: AtomBubblePolicy = if has_any { #allExcept([]) } else {
+            #onlyTags(atom_tags(ee.arena, ea.id))
+          };
+          #ok(AtomSplitOut(arena: ee.arena, kept: pu.id, bubbled: ea.id, policy: pol))
+        } else if has_any { split_any_atom_arg(ee.arena, pu.id, ea.id, ee.id, expected_ty) } else {
+          split_tagged_atom_arg(ee.arena, pu.id, ea.id, ee.id, expected_ty)
+        }
+      },
+    }
+  }
+};
+
+/// Fail-closed wrapper around [split_arg_atoms_checked] that bubbles all atoms on solver refusal.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [arg_ty]: Actual argument `TypeId`.
+/// - [expected_ty]: Expected `TypeId`.
+///
+/// ## Returns
+/// [AtomSplitOut] or `#none`.
+split_arg_atoms(arena: TypeArena, arg_ty: TypeId, expected_ty: TypeId) -> AtomSplitOut
+  | #none = match split_arg_atoms_checked(arena, arg_ty, expected_ty) {
+  #ok(opt) -> opt,
+  #refusal(_) -> conservative_bubble_all_atoms(arena, arg_ty),
+};
+
+/// Finalizes a tag-level split by verifying `kept <: expected_ty`.
+local finish_atom_split(
+  arena: TypeArena,
+  pure: TypeId,
+  kept_atoms: [TypeId],
+  disallowed: TypeId,
+  expected_ty: TypeId,
+  policy: AtomBubblePolicy,
+) -> #ok(AtomSplitOut | #none) | #refusal(TypeRefusal) {
+  (ar1, kept) = if kept_atoms.len == 0 { (arena, pure) } else {
+    ka = ty_union(arena, kept_atoms);
+    u = ty_union(ka.arena, [pure, ka.id]);
+    (u.arena, u.id)
+  };
+  match is_subtype(ar1, kept.raw, expected_ty.raw) {
+    #refusal(r) -> #refusal(r),
+    #ok(ok) -> if ok { #ok(AtomSplitOut(arena: ar1, kept:, bubbled: disallowed, policy:)) } else {
+      #ok(#none)
+    },
+  }
+}
+
+/// Tag-level split when `arg_atoms` carries `#_`.
+local split_any_atom_arg(
+  arena: TypeArena,
+  pure: TypeId,
+  arg_atoms: TypeId,
+  exp_atoms: TypeId,
+  expected_ty: TypeId,
+) -> #ok(AtomSplitOut | #none) | #refusal(TypeRefusal) {
+  tags = atom_tags(arena, exp_atoms);
+  st = loop i {
+    initial .ar = arena;
+    initial .allowed: [int] = [];
+    initial .kept: [TypeId] = [];
+    initial .dis = arg_atoms;
+    initial .refusal: TypeRefusal | #none = #none;
+    while i < tags.len && refusal is #none;
+    tag = tags[i] else #outOfBounds -> 0;
+    (ar1, tag_all) = atom_tag_universe(ar, SymId(raw: tag));
+    at = ty_inter(ar1, [arg_atoms, tag_all]);
+    match tag_present(at.arena, at.id) {
+      #refusal(r) -> {
+        ar' = at.arena;
+        refusal' = r;
+      },
+      #ok(pres) -> if !pres {
+        ar' = at.arena;
+      } else {
+        match is_subtype(at.arena, at.id.raw, exp_atoms.raw) {
+          #refusal(r) -> {
+            ar' = at.arena;
+            refusal' = r;
+          },
+          #ok(acc) -> if acc {
+            w = without_atom_tag(at.arena, dis, tag);
+            ar' = w.arena;
+            allowed' = allowed.push(tag);
+            kept' = kept.push(at.id);
+            dis' = w.id;
+          } else {
+            ar' = at.arena;
+          },
+        };
+      },
+    };
+  };
+  match st.refusal {
+    #none -> match is_empty(st.ar, st.dis.raw) {
+      #refusal(r) -> #refusal(r),
+      #ok(emp) -> if emp { #ok(#none) } else {
+        finish_atom_split(st.ar, pure, st.kept, st.dis, expected_ty, #allExcept(st.allowed))
+      },
+    },
+    r -> #refusal(r),
+  }
+}
+
+/// Tag-level split for finite concrete atom sets.
+local split_tagged_atom_arg(
+  arena: TypeArena,
+  pure: TypeId,
+  arg_atoms: TypeId,
+  exp_atoms: TypeId,
+  expected_ty: TypeId,
+) -> #ok(AtomSplitOut | #none) | #refusal(TypeRefusal) {
+  tags = atom_tags(arena, arg_atoms);
+  st = loop i {
+    initial .ar = arena;
+    initial .kept: [TypeId] = [];
+    initial .bad_atoms: [TypeId] = [];
+    initial .bad_tags: [int] = [];
+    initial .refusal: TypeRefusal | #none = #none;
+    while i < tags.len && refusal is #none;
+    tag = tags[i] else #outOfBounds -> 0;
+    (ar1, tag_all) = atom_tag_universe(ar, SymId(raw: tag));
+    at = ty_inter(ar1, [arg_atoms, tag_all]);
+    match tag_present(at.arena, at.id) {
+      #refusal(r) -> {
+        ar' = at.arena;
+        refusal' = r;
+      },
+      #ok(pres) -> if !pres {
+        ar' = at.arena;
+      } else {
+        match is_subtype(at.arena, at.id.raw, exp_atoms.raw) {
+          #refusal(r) -> {
+            ar' = at.arena;
+            refusal' = r;
+          },
+          #ok(acc) -> if acc {
+            ar' = at.arena;
+            kept' = kept.push(at.id);
+          } else {
+            ar' = at.arena;
+            bad_atoms' = bad_atoms.push(at.id);
+            bad_tags' = bad_tags.push(tag);
+          },
+        };
+      },
+    };
+  };
+  match st.refusal {
+    #none -> if st.bad_tags.len == 0 { #ok(#none) } else {
+      du = ty_union(st.ar, st.bad_atoms);
+      finish_atom_split(du.arena, pure, st.kept, du.id, expected_ty, #onlyTags(st.bad_tags))
+    },
+    r -> #refusal(r),
+  }
+}
+
+/// Extracts all atom member types flattened out of `#errs(payload)` sets/self-maps.
+local collect_errs_set_atoms(arena: TypeArena, payload: TypeId) -> (TypeArena, [TypeId]) {
+  ei: [TypeId] = [];
+  st = loop {
+    initial .ar = arena;
+    initial stk: [TypeId] = [payload];
+    initial seen: Set(int) = Set();
+    initial .out: [TypeId] = [];
+    while stk.len > 0;
+    (srest, cur) = stk.pop() else #empty -> (ei, ar.never);
+    if seen.contains(cur.raw) || !carrier_mask_contains(arena_carriers(ar, cur), #set) {
+      stk' = srest;
+    } else {
+      seen' = seen.insert(cur.raw);
+      (ar1, stk1, out1) = step_errs_set_atom(ar, cur, srest, out);
+      ar' = ar1;
+      stk' = stk1;
+      out' = out1;
+    };
+  };
+  (st.ar, st.out)
+}
+
+/// Processes one visited `TypeId` node for [collect_errs_set_atoms].
+local step_errs_set_atom(ar: TypeArena, cur: TypeId, srest: [TypeId], out: [TypeId]) -> (
+  TypeArena,
+  [TypeId],
+  [TypeId],
+) = match arena_get(ar, cur) {
+  #set(inner) -> {
+    ex = extract_atoms(ar, inner);
+    (ex.arena, srest, if type_id_eq(ex.id, ex.arena.never) then out else out.push(ex.id))
+  },
+  #morphism(_, perm, val, _) -> {
+    ki = ty_inter(ar, [perm, val]);
+    ex = extract_atoms(ki.arena, ki.id);
+    (ex.arena, srest, if type_id_eq(ex.id, ex.arena.never) then out else out.push(ex.id))
+  },
+  #fnTy(params, ret) -> if params.len == 1 {
+    ex = extract_atoms(ar, ret);
+    if type_id_eq(ex.id, ex.arena.never) { (ex.arena, srest, out) } else {
+      fs = arena_set(ex.arena, ex.id);
+      poss = ty_inter(fs.arena, [cur, fs.id]);
+      non_emp = match is_empty(poss.arena, poss.id.raw) { #ok(b) -> !b, #refusal(_) -> true };
+      (poss.arena, srest, if non_emp then out.push(ex.id) else out)
+    }
+  } else { (ar, srest, out) },
+  #union(ms) -> (ar, srest.concat(ms), out),
+  #inter(ms) -> (ar, srest.concat(ms), out),
+  #diff(lhs, _) -> (ar, srest.push(lhs), out),
+  #mu(_, _) -> (ar, srest.push(match arena_unfolded_mu(ar, cur) { #none -> ar.any, t -> t }), out),
+  #any -> (ar, srest, out.push(ar.any_atom)),
+  #neg(_) -> (ar, srest, out.push(ar.any_atom)),
+  #muVar(_) -> (ar, srest, out.push(ar.any_atom)),
+  _ -> (ar, srest, out),
+};
+
+/// Computes the sound failure-atom union produced when multi-operand primitives merge failing operands via
+/// `merge_failure_atoms` (`#errs(Set(...))` flattening).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [errs_sym]: Pre-interned `#errs` atom symbol.
+/// - [operand_atoms]: Independent operand failure-atom `TypeId`s.
+///
+/// ## Returns
+/// Pair `(updated_arena, merged_atoms_ty)`.
+merge_operand_atoms(arena: TypeArena, errs_sym: SymId, operand_atoms: [TypeId]) -> (TypeArena, TypeId) {
+  present = loop i {
+    initial .acc: [TypeId] = [];
+    while i < operand_atoms.len;
+    a = operand_atoms[i] else #outOfBounds -> arena.never;
+    if !type_id_eq(a, arena.never) {
+      acc' = acc.push(a);
+    };
+  }.acc;
+  if present.len == 0 { (arena, arena.never) } else if present.len == 1 {
+    (arena, present[0] else #outOfBounds -> arena.never)
+  } else {
+    bu = ty_union(arena, present);
+    ei: [TypeId] = [];
+    st = loop {
+      initial .ar = bu.arena;
+      initial .with_bare: [TypeId] = [bu.id];
+      initial .elem_parts: [TypeId] = [];
+      initial seen: Set(int) = Set();
+      initial stk: [TypeId] = [bu.id];
+      while stk.len > 0;
+      (srest, cur) = stk.pop() else #empty -> (ei, ar.never);
+      if seen.contains(cur.raw) {
+        stk' = srest;
+      } else {
+        seen' = seen.insert(cur.raw);
+        match arena_get(ar, cur) {
+          #union(ms) -> {
+            stk' = srest.concat(ms);
+          },
+          #inter(ms) -> {
+            stk' = srest.concat(ms);
+          },
+          #diff(lhs, _) -> {
+            stk' = srest.push(lhs);
+          },
+          #mu(_, body) -> {
+            u = match arena_unfolded_mu(ar, cur) { #none -> body, t -> t };
+            stk' = srest.push(u);
+          },
+          #atomPayload(tag, pay) -> if tag == errs_sym.raw {
+            (ar1, unwr) = collect_errs_set_atoms(ar, pay);
+            ar' = ar1;
+            elem_parts' = elem_parts.push(cur);
+            with_bare' = with_bare.concat(unwr);
+            stk' = srest.concat(unwr);
+          } else {
+            elem_parts' = elem_parts.push(cur);
+            stk' = srest;
+          },
+          _ -> {
+            elem_parts' = elem_parts.push(cur);
+            stk' = srest;
+          },
+        };
+      };
+    };
+    wb = ty_union(st.ar, st.with_bare);
+    el = ty_union(wb.arena, st.elem_parts);
+    is_single_atom = match arena_get(el.arena, el.id) { #atom(_) -> true, _ -> false };
+    if is_single_atom { (el.arena, wb.id) } else {
+      set_r = arena_set(el.arena, el.id);
+      errs_r = arena_atom_payload(set_r.arena, errs_sym.raw, set_r.id);
+      fin = ty_union(errs_r.arena, [wb.id, errs_r.id]);
+      (fin.arena, fin.id)
+    }
+  }
+}

@@ -1,0 +1,418 @@
+//! Call-site tensor shape checking (`design/04-04 §8.4`): every argument naming a sized-array parameter
+//! `[T; d1, ..., dk]` must unify axis-by-axis with the callee's declared shape inside one call-wide
+//! `ShapeUnifier`.
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/shapes.rs
+
+import check.s5a_core.arr.{s5a_int_to_str, s5a_join_strs};
+
+import check.s5a_core.bridge.{parse_int_lexeme};
+
+import check.s5a_core.env_ops.{unwrap_annotated_decl};
+
+import check.s5a_core.types.{ResolvedUnitView};
+
+import check.s5a_core.types_aux.{AstTypeId};
+
+import check.s5a_core.types_ops.{resolved_view_def, resolved_view_expr};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import domains.shapes.expr.{SizeVarId};
+
+import domains.shapes.ops.{unify_exact_shapes};
+
+import domains.shapes.shape_type.{ShapeAxis, TensorShape, axis_named, axis_unnamed, shape_new};
+
+import domains.shapes.size_expr.{SizeExpr, size_display, size_from_int, size_var, size_wildcard};
+
+import domains.shapes.unify.{ShapeUnifier, unifier_fresh_var, unifier_new, unifier_solve};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefInfo, Resolution};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.side.{arena_array_type_dims};
+
+import syntax.ast.ty_pat.{ShapeDim};
+
+/// Permanent diagnostic code for call-site tensor shape mismatch.
+E_TENSOR_SHAPE_MISMATCH: Utf8String = "E_TENSOR_SHAPE_MISMATCH";
+
+/// Axes printed at each end of a long shape diagnostic.
+local SHAPE_EDGE: int = 4;
+
+/// Shaped parameter entry `(ast_ty, owner_decl)`.
+local struct ShapedParam { ty: AstTypeId, owner: DeclId }
+
+/// Reports every call whose sized-array arguments cannot unify with the callee's declared parameter shapes.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Resolved unit view.
+/// - [interner]: Shared `StringInterner`.
+/// - [diags0]: Diagnostic bag to extend.
+///
+/// ## Returns
+/// Updated `DiagBag`.
+check_call_shapes(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  diags0: DiagBag,
+) -> DiagBag {
+  indexed = index_shaped_fns(ast, top_decls);
+  if indexed.shaped_count == 0 { diags0 } else {
+    loop i {
+      initial .diags = diags0;
+      while i < ast.exprs.len;
+      diags' = match arena_expr(ast, i) {
+        #call(c) -> check_one_call_shape(
+          ast,
+          resolved,
+          interner,
+          indexed.fns,
+          indexed.shaped,
+          i,
+          c.callee,
+          c.args,
+          diags,
+        ),
+        _ -> diags,
+      };
+    }.diags
+  }
+}
+
+/// Indexes non-overloaded top-level functions and their sized-array parameters.
+local index_shaped_fns(ast: AstArena, top_decls: [DeclId]) = loop i {
+  initial .fns: Map(int, [Param] | #ambig) = Map();
+  initial .shaped: Map((int, int, int, int), ShapedParam) = Map();
+  initial .shaped_count = 0;
+  while i < top_decls.len;
+  did = unwrap_annotated_decl(ast, top_decls[i] else #outOfBounds -> -1);
+  (nf, ns, nc) = match arena_decl(ast, did) {
+    #function(f) -> {
+      f1 = if fns.contains(f.name.raw) { fns.set(f.name.raw, #ambig) } else { fns.set(f.name.raw, f.params) };
+      sub = loop j {
+        initial .sh = shaped;
+        initial .cnt = shaped_count;
+        while j < f.params.len;
+        (nsh, ncnt) = match f.params[j] {
+          #outOfBounds -> (sh, cnt),
+          p -> match p.ty {
+            #none -> (sh, cnt),
+            tid -> match arena_array_type_dims(ast, tid) {
+              #none -> (sh, cnt),
+              _ -> {
+                k = (p.name.raw, p.span.file.raw, p.span.start.raw, p.span.end.raw);
+                (sh.set(k, ShapedParam(ty: tid, owner: did)), cnt + 1)
+              },
+            },
+          },
+        };
+        sh' = nsh;
+        cnt' = ncnt;
+      };
+      (f1, sub.sh, sub.cnt)
+    },
+    _ -> (fns, shaped, shaped_count),
+  };
+  fns' = nf;
+  shaped' = ns;
+  shaped_count' = nc;
+};
+
+/// Resolves a `Resolution` to its `DefInfo` when single.
+local def_info_of(resolved: ResolvedUnitView, res: Resolution | #none) -> DefInfo | #none = match res {
+  #resSingle(d) -> resolved_view_def(resolved, d),
+  _ -> #none,
+};
+
+/// Checks one call expression [call] against callee's declared sized-array parameter shapes.
+local check_one_call_shape(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  fns: Map(int, [Param] | #ambig),
+  shaped: Map((int, int, int, int), ShapedParam),
+  call: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+  diags: DiagBag,
+) -> DiagBag = match def_info_of(resolved, resolved_view_expr(resolved, callee)) {
+  #none -> diags,
+  info -> if !info.is_top { diags } else {
+    match fns.get(info.name.raw) {
+      #notFound -> diags,
+      #ambig -> diags,
+      params -> {
+        (actuals, spans) = bind_call_actuals(ast, resolved, shaped, call, params, args);
+        match check_unify_actuals(ast, interner, SymId(raw: info.name.raw), params, actuals, spans) {
+          #none -> diags,
+          d -> diag_bag_push(diags, d),
+        }
+      },
+    }
+  },
+};
+
+/// Binds each call argument to its formal parameter slot and collects shaped actuals and spans.
+local bind_call_actuals(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  shaped: Map((int, int, int, int), ShapedParam),
+  call: ExprId,
+  params: [Param],
+  args: [CallArg],
+) -> ([ShapedParam | #none], [Span]) {
+  init_act = loop k {
+    initial .a: [ShapedParam | #none] = [];
+    initial .s: [Span] = [];
+    while k < params.len;
+    a' = a.push(#none);
+    s' = s.push(span_synthetic());
+  };
+  res = loop idx {
+    initial .actuals = init_act.a;
+    initial .spans = init_act.s;
+    initial next_pos = 0;
+    while idx < args.len;
+    (na, ns, np) = match args[idx] {
+      #outOfBounds -> (actuals, spans, next_pos),
+      arg -> {
+        (slot, np1) = match arg.label {
+          #none -> if next_pos < params.len then (next_pos, next_pos + 1) else (-1, next_pos + 1),
+          lbl -> (find_param_slot(params, lbl), next_pos),
+        };
+        if slot < 0 || slot >= params.len { (actuals, spans, np1) } else {
+          r_opt = match arg.value {
+            #none -> resolved.call_arg_puns.get((call, idx)) else #notFound -> #none,
+            ve -> resolved_view_expr(resolved, ve),
+          };
+          sh_arg: ShapedParam | #none = match def_info_of(resolved, r_opt) {
+            #none -> #none,
+            di -> shaped.get((di.name.raw, di.span.file.raw, di.span.start.raw, di.span.end.raw))
+              else #notFound -> #none,
+          };
+          p_shaped = match params[slot] {
+            #outOfBounds -> false,
+            p -> match p.ty { #none -> false, tid -> arena_array_type_dims(ast, tid) is not #none },
+          };
+          sp = match arg.value { #none -> arg.span, ve -> arena_expr_span(ast, ve) else #none -> arg.span };
+          na1 = if p_shaped && slot < actuals.len { actuals.set(slot, sh_arg) else #outOfBounds -> [] } else {
+            actuals
+          };
+          ns1 = if slot < spans.len { spans.set(slot, sp) else #outOfBounds -> [] } else { spans };
+          (na1, ns1, np1)
+        }
+      },
+    };
+    actuals' = na;
+    spans' = ns;
+    next_pos' = np;
+  };
+  (res.actuals, res.spans)
+}
+
+/// Finds parameter index matching [lbl], or `-1`.
+local find_param_slot(params: [Param], lbl: SymId) -> int = loop i {
+  initial .found = -1;
+  while i < params.len && found < 0;
+  hit = match params[i] { #outOfBounds -> false, p -> p.name.raw == lbl.raw };
+  if hit {
+    found' = i;
+  };
+}.found;
+
+/// Unifies all shaped argument slots in one call-wide `ShapeUnifier`.
+local check_unify_actuals(
+  ast: AstArena,
+  interner: StringInterner,
+  callee: SymId,
+  params: [Param],
+  actuals: [ShapedParam | #none],
+  spans: [Span],
+) -> DiagDoc | #none {
+  st = loop slot {
+    initial u = unifier_new();
+    initial c_scope: Map(int, int) = Map();
+    initial o_scopes: Map(DeclId, Map(int, int)) = Map();
+    initial .err: DiagDoc | #none = #none;
+    while slot < actuals.len && err is #none;
+    act_opt = actuals[slot] else #outOfBounds -> #none;
+    p_ty_opt = match params[slot] { #outOfBounds -> #none, p -> p.ty };
+    (nu, ncs, nos, nerr) = match act_opt {
+      #none -> (u, c_scope, o_scopes, err),
+      act -> match p_ty_opt {
+        #none -> (u, c_scope, o_scopes, err),
+        param_ty -> {
+          (u1, cs1, exp_opt) = lower_shape_for_ty(ast, interner, param_ty, u, c_scope);
+          os0 = o_scopes.get(act.owner) else #notFound -> Map();
+          (u2, os1, fnd_opt) = lower_shape_for_ty(ast, interner, act.ty, u1, os0);
+          os_next = o_scopes.set(act.owner, os1);
+          match exp_opt {
+            #none -> (u2, cs1, os_next, err),
+            expected -> match fnd_opt {
+              #none -> (u2, cs1, os_next, err),
+              found -> match unify_exact_shapes(u2, expected, found, "call argument") {
+                #err(_) -> (
+                  u2,
+                  cs1,
+                  os_next,
+                  build_shape_mismatch_diag(interner, callee, params, slot, expected, found, spans),
+                ),
+                #ok(u3, _) -> match unifier_solve(u3) {
+                  #err(_) -> (
+                    u3,
+                    cs1,
+                    os_next,
+                    build_shape_mismatch_diag(interner, callee, params, slot, expected, found, spans),
+                  ),
+                  #ok(_) -> (u3, cs1, os_next, err),
+                },
+              },
+            },
+          }
+        },
+      },
+    };
+    u' = nu;
+    c_scope' = ncs;
+    o_scopes' = nos;
+    err' = nerr;
+  };
+  st.err
+}
+
+/// Lowers AST `ShapeDim` array of [tid] into a `TensorShape`.
+local lower_shape_for_ty(
+  ast: AstArena,
+  interner: StringInterner,
+  tid: AstTypeId,
+  u0: ShapeUnifier,
+  scope0: Map(int, int),
+) -> (ShapeUnifier, Map(int, int), TensorShape | #none) = match arena_array_type_dims(ast, tid) {
+  #none -> (u0, scope0, #none),
+  dims -> {
+    st = loop i {
+      initial .u = u0;
+      initial .sc = scope0;
+      initial .axes: [ShapeAxis] = [];
+      while i < dims.len;
+      def_d = ShapeDim(name: #none, extent: #none, span: span_synthetic());
+      dim = dims[i] else #outOfBounds -> def_d;
+      (u1, sc1, se) = lower_one_dim(ast, interner, dim.extent, u, sc);
+      ax = match dim.name { #none -> axis_unnamed(se), nm -> axis_named(nm, se) };
+      u' = u1;
+      sc' = sc1;
+      axes' = axes.push(ax);
+    };
+    sh_opt: TensorShape | #none = match shape_new(st.axes) { #ok(s) -> s, #err(_) -> #none };
+    (st.u, st.sc, sh_opt)
+  },
+};
+
+/// Allocates a fresh wildcard `SizeExpr` using [u].
+local fresh_wildcard(u: ShapeUnifier, sc: Map(int, int)) -> (ShapeUnifier, Map(int, int), SizeExpr) {
+  (u1, v) = unifier_fresh_var(u);
+  (u1, sc, size_wildcard(v))
+}
+
+/// Lowers a single dimension extent expression (`int` literal, size variable, or wildcard `_`).
+local lower_one_dim(
+  ast: AstArena,
+  interner: StringInterner,
+  ext: ExprId | #none,
+  u: ShapeUnifier,
+  sc: Map(int, int),
+) -> (ShapeUnifier, Map(int, int), SizeExpr) = match ext {
+  #none -> fresh_wildcard(u, sc),
+  eid -> match arena_expr(ast, eid) {
+    #int(sym) -> match interner_resolve(interner, sym) {
+      #none -> fresh_wildcard(u, sc),
+      raw -> match parse_int_lexeme(raw, false) {
+        #none -> fresh_wildcard(u, sc),
+        n -> (u, sc, size_from_int(n)),
+      },
+    },
+    #name(sym) -> match sc.get(sym.raw) {
+      #notFound -> {
+        (u1, v) = unifier_fresh_var(u);
+        (u1, sc.set(sym.raw, v.raw), size_var(v))
+      },
+      raw_v -> (u, sc, size_var(SizeVarId(raw: raw_v))),
+    },
+    _ -> fresh_wildcard(u, sc),
+  },
+};
+
+/// Formats an `E_TENSOR_SHAPE_MISMATCH` diagnostic for parameter [slot].
+local build_shape_mismatch_diag(
+  interner: StringInterner,
+  callee: SymId,
+  params: [Param],
+  slot: int,
+  expected: TensorShape,
+  found: TensorShape,
+  spans: [Span],
+) -> DiagDoc {
+  sp = spans[slot] else #outOfBounds -> span_synthetic();
+  pnm = match params[slot] { #outOfBounds -> "?", p -> interner_resolve(interner, p.name) else #none -> "?" };
+  cnm = interner_resolve(interner, callee) else #none -> "?";
+  diag_with_note(
+    diag_error(E_TENSOR_SHAPE_MISMATCH, sp, "tensor shape mismatch in call argument"),
+    "parameter `"
+      ++ pnm
+      ++ "` of `"
+      ++ cnm
+      ++ "` expects shape "
+      ++ fmt_shape(expected)
+      ++ ", but the argument has shape "
+      ++ fmt_shape(found),
+  )
+}
+
+/// Formats `[d1, ..., dk]` with `O(1)` edge truncation for high-rank tensors.
+fmt_shape(shape: TensorShape) -> Utf8String {
+  n = shape.axes.len;
+  if n <= 2 * SHAPE_EDGE {
+    parts = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < n;
+      acc' = acc.push(match shape.axes[i] { #outOfBounds -> "_", ax -> size_display(ax.extent) });
+    }.acc;
+    "[" ++ s5a_join_strs(parts, ", ") ++ "]"
+  } else {
+    head = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < SHAPE_EDGE;
+      acc' = acc.push(match shape.axes[i] { #outOfBounds -> "_", ax -> size_display(ax.extent) });
+    }.acc;
+    tail = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < SHAPE_EDGE;
+      idx = n - SHAPE_EDGE + i;
+      acc' = acc.push(match shape.axes[idx] { #outOfBounds -> "_", ax -> size_display(ax.extent) });
+    }.acc;
+    "["
+      ++ s5a_join_strs(head, ", ")
+      ++ ", ..., "
+      ++ s5a_join_strs(tail, ", ")
+      ++ "] (rank "
+      ++ s5a_int_to_str(n)
+      ++ ")"
+  }
+}

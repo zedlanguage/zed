@@ -1,0 +1,381 @@
+//! Semantic checking for `interface`, `law`, `proof`, `struct` laws, and callable `proof { ... }` trailers
+//! (`design/03-03`, `design/04-06 §1–§4`).
+//!
+//! Mirrors: crates/zed-check/src/infer_decl/spec_decls.rs
+
+import check.diag.{E_CONTRACT_NOT_BOOL, E_DUPLICATE_FIELD, MismatchDiag, type_mismatch_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.{type_env_bind_scope_sym, type_env_binder_def};
+
+import check.env.tx_ops.{type_env_begin_tx, type_env_rollback_branch_narrowings, type_env_set_def_type};
+
+import check.infer.{check_expr_iter};
+
+import check.s5a_core.bridge_lower.{lower_ast_type};
+
+import check.s5a_core.env_ops.{unwrap_annotated_decl};
+
+import check.s5a_core.types.{CheckInputs, ParamSig, TypeEnv};
+
+import check.s5a_core.types_ops.{fn_context_default, resolved_view_decl_def};
+
+import diag.model.{diag_error};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span};
+
+import syntax.ast.decl_item.{InterfaceMember};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{RecordField, TypeId, arena_get, type_id_eq};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.record.{rec_open};
+
+import types.subtype.{arena_is_subtype};
+
+/// Diagnostic code emitted when a `law` body leaks an unhandled failure atom.
+E_OBLIGATION_UNHANDLED_ATOM: Utf8String = "E_OBLIGATION_UNHANDLED_ATOM";
+
+/// Lowers AST parameter declarations [params] into `[ParamSig]`.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [params]: AST parameters.
+///
+/// ## Returns
+/// Pair `(updated_env, [ParamSig])`.
+lower_params(env0: TypeEnv, inputs: CheckInputs, params: [Param]) -> (TypeEnv, [ParamSig]) {
+  st = loop i {
+    initial .env = env0;
+    initial .out: [ParamSig] = [];
+    while i < params.len;
+    (e1, ps_opt) = match params[i] {
+      #outOfBounds -> (env, #none),
+      p -> {
+        (ea, ty) = match p.ty {
+          #none -> (env, env.arena.any),
+          tid -> lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
+        };
+        (ea, ParamSig(name: p.name, ty:, has_default: p.default is not #none, span: p.span))
+      },
+    };
+    env' = e1;
+    out' = match ps_opt { #none -> out, ps -> out.push(ps) };
+  };
+  (st.env, st.out)
+}
+
+/// Iteratively lowers every top-level `Decl::Interface` in dependency-first order (`O(V + E)` cycle-safe
+/// DFS).
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [top_decls]: Top-level declarations.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+lower_all_interfaces(env0: TypeEnv, inputs: CheckInputs, top_decls: [DeclId]) -> TypeEnv {
+  scan = loop i {
+    initial .by_name: Map(int, DeclId) = Map();
+    initial .ids: [DeclId] = [];
+    while i < top_decls.len;
+    id = unwrap_annotated_decl(inputs.ast, top_decls[i] else #outOfBounds -> -1);
+    (nb, ni) = match arena_decl(inputs.ast, id) {
+      #interface(ifd) -> (by_name.set(ifd.name.raw, id), ids.push(id)),
+      _ -> (by_name, ids),
+    };
+    by_name' = nb;
+    ids' = ni;
+  };
+  ep: [(DeclId, bool)] = [];
+  loop r {
+    initial .env = env0;
+    initial .done: Set(DeclId) = Set();
+    while r < scan.ids.len;
+    root = scan.ids[r] else #outOfBounds -> -1;
+    if !done.contains(root) {
+      dfs = loop {
+        initial .e = env;
+        initial .vis: Set(DeclId) = Set();
+        initial .dn = done;
+        initial stk: [(DeclId, bool)] = [(root, false)];
+        while stk.len > 0;
+        (srest, item) = stk.pop() else #empty -> (ep, (-1, true));
+        (id, expanded) = item;
+        match arena_decl(inputs.ast, id) {
+          #interface(ifd) -> if expanded {
+            vis' = vis.remove(id);
+            stk' = srest;
+            if !dn.contains(id) {
+              dn' = dn.insert(id);
+              e' = register_and_lower_interface(e, inputs, id, ifd.name, ifd.members);
+            };
+          } else if dn.contains(id) || vis.contains(id) {
+            stk' = srest;
+          } else {
+            vis' = vis.insert(id);
+            stk' = push_iface_deps(ifd.members, scan.by_name, dn, vis.insert(id), srest.push((id, true)));
+          },
+          _ -> {
+            stk' = srest;
+          },
+        };
+      };
+      env' = dfs.e;
+      done' = dfs.dn;
+    };
+  }.env
+}
+
+/// Pushes imported interface dependencies in reverse order onto DFS stack [stk].
+local push_iface_deps(
+  members: [InterfaceMember],
+  by_name: Map(int, DeclId),
+  done: Set(DeclId),
+  vis: Set(DeclId),
+  stk: [(DeclId, bool)],
+) -> [(DeclId, bool)] = loop i {
+  initial .s = stk;
+  while i < members.len;
+  s' = match members[members.len - 1 - i] {
+    #import(im) -> if im.path.len == 1 {
+      target = im.path[0] else #outOfBounds -> SymId(raw: -1);
+      match by_name.get(target.raw) {
+        #notFound -> s,
+        dep -> if !done.contains(dep) && !vis.contains(dep) then s.push((dep, false)) else s,
+      }
+    } else { s },
+    _ -> s,
+  };
+}.s;
+
+/// Registers and lowers a `Decl::Interface` into an open structural record type.
+register_and_lower_interface(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  decl_id: DeclId,
+  name: SymId,
+  members: [InterfaceMember],
+) -> TypeEnv {
+  already = match resolved_view_decl_def(inputs.resolved, decl_id) {
+    #none -> false,
+    d -> env0.lowered_aliases.contains(d.raw),
+  };
+  if already { env0 } else {
+    st = loop i {
+      initial .env = env0;
+      initial .fields: [RecordField] = [];
+      initial .seen_f: Set(int) = Set();
+      initial .seen_l: Set(int) = Set();
+      while i < members.len;
+      (ne, nfs, nsf, nsl) = match members[i] {
+        #field(fm) -> if seen_f.contains(fm.name.raw) {
+          txt = interner_resolve(inputs.interner, fm.name) else #none -> "_";
+          d = diag_error(E_DUPLICATE_FIELD, fm.span, "duplicate field `" ++ txt ++ "` in interface");
+          (push_constrained_diag(env, inputs.interner, d), fields, seen_f, seen_l)
+        } else {
+          (e1, fty) = lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, fm.ty);
+          (e1, fields.push(RecordField(name: fm.name.raw, ty: fty)), seen_f.insert(fm.name.raw), seen_l)
+        },
+        #law(lm) -> if seen_l.contains(lm.name.raw) {
+          txt = interner_resolve(inputs.interner, lm.name) else #none -> "_";
+          d = diag_error(E_DUPLICATE_FIELD, lm.span, "duplicate law `" ++ txt ++ "` in interface");
+          (push_constrained_diag(env, inputs.interner, d), fields, seen_f, seen_l)
+        } else { (env, fields, seen_f, seen_l.insert(lm.name.raw)) },
+        #import(im) -> {
+          (sf1, fs1) = import_interface_fields(env, im.path, seen_f, fields);
+          (env, fs1, sf1, seen_l)
+        },
+        #outOfBounds -> (env, fields, seen_f, seen_l),
+      };
+      env' = ne;
+      fields' = nfs;
+      seen_f' = nsf;
+      seen_l' = nsl;
+    };
+    rr = rec_open(st.env.arena, st.fields);
+    env1 = st.env with { arena = rr.arena };
+    match resolved_view_decl_def(inputs.resolved, decl_id) {
+      #none -> env1,
+      def_id -> {
+        e2 = env1 with {
+          type_alias_by_name = env1.type_alias_by_name.set(name.raw, def_id),
+          lowered_aliases = env1.lowered_aliases.set(def_id.raw, rr.id),
+        };
+        type_env_set_def_type(e2, def_id, rr.id)
+      },
+    }
+  }
+}
+
+/// Copies fields from an imported single-segment interface or struct into `(seen_f, fields)`.
+local import_interface_fields(env: TypeEnv, path: [SymId], seen0: Set(int), fields0: [RecordField]) -> (
+  Set(int),
+  [RecordField],
+) = if path.len != 1 { (seen0, fields0) } else {
+  target = path[0] else #outOfBounds -> SymId(raw: -1);
+  ty_opt: TypeId | #none = match env.type_alias_by_name.get(target.raw) {
+    #notFound -> match env.struct_by_name.get(target.raw) {
+      #notFound -> #none,
+      sd -> match env.struct_defs.get(sd.raw) { #notFound -> #none, si -> si.record_ty },
+    },
+    ad -> env.lowered_aliases.get(ad.raw) else #notFound -> #none,
+  };
+  match ty_opt {
+    #none -> (seen0, fields0),
+    ty -> match arena_get(env.arena, ty) {
+      #record(rec) -> {
+        res = loop i {
+          initial .s = seen0;
+          initial .fs = fields0;
+          while i < rec.fields.len;
+          (ns, nfs) = match rec.fields[i] {
+            #outOfBounds -> (s, fs),
+            f -> if s.contains(f.name) { (s, fs) } else { (s.insert(f.name), fs.push(f)) },
+          };
+          s' = ns;
+          fs' = nfs;
+        };
+        (res.s, res.fs)
+      },
+      _ -> (seen0, fields0),
+    },
+  }
+};
+
+/// Checks all top-level `interface`, `law`, and `proof` declarations in [top_decls].
+check_unit_spec_decls(env0: TypeEnv, inputs: CheckInputs, top_decls: [DeclId]) -> TypeEnv = loop i {
+  initial .env = env0;
+  while i < top_decls.len;
+  id = unwrap_annotated_decl(inputs.ast, top_decls[i] else #outOfBounds -> -1);
+  env' = check_spec_decl(env, inputs, id);
+}.env;
+
+/// Checks a single `Decl::Interface`, `Decl::Law`, or `Decl::Proof`.
+check_spec_decl(env0: TypeEnv, inputs: CheckInputs, decl_id: DeclId) -> TypeEnv = match arena_decl(
+  inputs.ast,
+  decl_id,
+) {
+  #interface(ifd) -> {
+    (env1, mark) = type_env_begin_tx(env0);
+    env2 = loop i {
+      initial .e = env1;
+      while i < ifd.members.len;
+      e' = match ifd.members[i] {
+        #field(fm) -> match type_env_binder_def(e, fm.name, fm.span) {
+          #none -> e,
+          fdef -> {
+            (e1, fty) = lower_ast_type(e, inputs.ast, inputs.resolved, inputs.interner, fm.ty);
+            type_env_bind_scope_sym(type_env_set_def_type(e1, fdef, fty), fm.name, fdef)
+          },
+        },
+        _ -> e,
+      };
+    }.e;
+    env3 = loop i {
+      initial .e = env2;
+      while i < ifd.members.len;
+      e' = match ifd.members[i] {
+        #law(lm) -> check_law_body(e, inputs, lm.name, lm.params, lm.body, #none, lm.span),
+        _ -> e,
+      };
+    }.e;
+    type_env_rollback_branch_narrowings(env3, mark)
+  },
+  #law(lw) -> {
+    sp = arena_decl_span(inputs.ast, decl_id) else #none -> span_synthetic();
+    check_law_body(env0, inputs, lw.name, lw.params, lw.body, lw.proof_expr, sp)
+  },
+  #proof(pr) -> {
+    (env1, mark) = type_env_begin_tx(env0);
+    env2 = bind_spec_params(env1, inputs, pr.params);
+    (env3, _) = check_expr_iter(env2, inputs, pr.body, #synth, fn_context_default());
+    type_env_rollback_branch_narrowings(env3, mark)
+  },
+  _ -> env0,
+};
+
+/// Checks a `law` body is `bool` with zero unhandled failure atoms, plus optional inline `proof` block.
+local check_law_body(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  proof_opt: ExprId | #none,
+  span: Span,
+) -> TypeEnv {
+  (env1, mark) = type_env_begin_tx(env0);
+  env2 = bind_spec_params(env1, inputs, params);
+  (env3, bty) = check_expr_iter(env2, inputs, body, #check(env2.arena.bool_ty), fn_context_default());
+  ea = extract_atoms(env3.arena, bty);
+  pu = without_atoms(ea.arena, bty);
+  env4 = env3 with { arena = pu.arena };
+  lnm = interner_resolve(inputs.interner, name) else #none -> "law";
+  env5 = if !type_id_eq(ea.id, env4.arena.never) {
+    push_constrained_diag(
+      env4,
+      inputs.interner,
+      diag_error(
+        E_OBLIGATION_UNHANDLED_ATOM,
+        span,
+        "law `" ++ lnm ++ "` body carries unhandled failure atom",
+      ),
+    )
+  } else { env4 };
+  env6 = if !arena_is_subtype(env5.arena, pu.id.raw, env5.arena.bool_ty.raw) {
+    d = type_mismatch_diag(
+      env5.arena,
+      inputs.interner,
+      MismatchDiag(
+        code: E_CONTRACT_NOT_BOOL,
+        span:,
+        expected: env5.arena.bool_ty,
+        found: pu.id,
+        context: "law `" ++ lnm ++ "` predicate must be `bool`",
+        expected_span: #none,
+        repairs: [],
+      ),
+    );
+    push_constrained_diag(env5, inputs.interner, d)
+  } else { env5 };
+  env7 = match proof_opt {
+    #none -> env6,
+    pe -> {
+      (ep, _) = check_expr_iter(env6, inputs, pe, #synth, fn_context_default());
+      ep
+    },
+  };
+  type_env_rollback_branch_narrowings(env7, mark)
+}
+
+/// Binds specification parameters (`law` / `proof`) inside a branch transaction.
+local bind_spec_params(env0: TypeEnv, inputs: CheckInputs, params: [Param]) -> TypeEnv = loop i {
+  initial .env = env0;
+  while i < params.len;
+  env' = match params[i] {
+    #outOfBounds -> env,
+    p -> {
+      (e1, pty) = match p.ty {
+        #none -> (env, env.arena.any),
+        tid -> lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
+      };
+      match type_env_binder_def(e1, p.name, p.span) {
+        #none -> e1,
+        d -> type_env_bind_scope_sym(type_env_set_def_type(e1, d, pty), p.name, d),
+      }
+    },
+  };
+}.env;

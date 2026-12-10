@@ -1,0 +1,236 @@
+//! Production wiring of the facet checkers into unit checking (`design/04-04`): physical/information units,
+//! dependent tensor shapes, taint, user facets, and remaining facet families gated by linear AST prescan
+//! `scan_facet_use`.
+//!
+//! Mirrors: crates/zed-check/src/facet_wire.rs
+
+import check.facet_wire.families.{FacetUse, check_env_families, check_typed_families, facet_use_empty};
+
+import check.facet_wire.shapes.{check_call_shapes};
+
+import check.facet_wire.units_lower.{check_unit_bodies};
+
+import check.facet_wire.user_facets.{check_user_facets, is_facet_type, register_user_facet_decl_type};
+
+import check.facet_wire.user_flow.{check_user_facet_flow};
+
+import check.s5a_core.arr.{s5a_contains_str};
+
+import check.s5a_core.types.{CheckInputs, ResolvedUnitView, TypeEnv, TypedUnit};
+
+import check.s5a_core.types_aux.{RwProgram};
+
+import check.s5a_core.types_ops.{span_key, unit_check_env_with_prelude};
+
+import diag.bag.{diag_bag_push};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast.side.{arena_array_type_dims, arena_type_facets};
+
+/// Division-algebra type names (`design/04-04 §8.3`).
+local ALGEBRA_TYPES: [Utf8String] = [
+  "complex",
+  "Complex",
+  "ComplexF64",
+  "ComplexInt",
+  "quat",
+  "Quat",
+  "QuatF64",
+  "QuatInt",
+  "oct",
+  "Oct",
+  "OctF64",
+  "OctInt",
+];
+
+/// Records the family a facet or annotation name belongs to.
+local note_facet(name: Utf8String, u: FacetUse) -> FacetUse = match name {
+  "units" -> u with { units = true },
+  "assumedUnits" -> u with { units = true },
+  "taint" -> u with { taint = true },
+  "secret" -> u with { taint = true },
+  "order" -> u with { order = true },
+  "nonblocking" -> u with { order = true },
+  "inexact" -> u with { precision = true },
+  "precision" -> u with { precision = true },
+  "approx" -> u with { approx = true },
+  "layout" -> u with { layout = true },
+  _ -> u,
+};
+
+/// Records the family a type or value constructor name belongs to.
+local note_name(name: Utf8String, u: FacetUse) -> FacetUse = match name {
+  "Fixed" -> u with { quant = true },
+  "UFixed" -> u with { quant = true },
+  "Quant" -> u with { quant = true },
+  "quat4" -> u with { algebras = true },
+  "oct8" -> u with { algebras = true },
+  _ -> if s5a_contains_str(ALGEBRA_TYPES, name) then u with { algebras = true } else u,
+};
+
+/// Scans every type, expression, and declaration node once in `$O(|AST|)$` time to compute [FacetUse].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Populated [FacetUse] summary.
+scan_facet_use(ast: AstArena, interner: StringInterner) -> FacetUse {
+  u1 = loop i {
+    initial .u = facet_use_empty();
+    while i < ast.types.len;
+    u_f = match arena_type_facets(ast, i) {
+      #none -> u,
+      tfs -> loop j {
+        initial .cu = u;
+        while j < tfs.len;
+        cu' = match tfs[j] {
+          #outOfBounds -> cu,
+          tf -> note_facet(interner_resolve(interner, tf.facet) else #none -> "", cu),
+        };
+      }.cu,
+    };
+    u_sh = if arena_array_type_dims(ast, i) is not #none { u_f with { shapes = true } } else { u_f };
+    u' = match arena_ty(ast, i) {
+      #name(p) -> note_path_last(p, interner, u_sh),
+      #apply(ap) -> note_path_last(ap.path, interner, u_sh),
+      _ -> u_sh,
+    };
+  }.u;
+  u2 = loop i {
+    initial .u = u1;
+    while i < ast.exprs.len;
+    u' = match arena_expr(ast, i) {
+      #withFacet(wf) -> note_facet(interner_resolve(interner, wf.facet) else #none -> "", u),
+      #without(wo) -> note_facet(interner_resolve(interner, wo.facet) else #none -> "", u),
+      #readFacet(rf) -> note_facet(interner_resolve(interner, rf.facet) else #none -> "", u),
+      #methodCall(mc) -> if (interner_resolve(interner, mc.method) else #none -> "") == "to" {
+        u with { units = true }
+      } else { u },
+      #call(c) -> match arena_expr(ast, c.callee) {
+        #name(sym) -> note_name(interner_resolve(interner, sym) else #none -> "", u),
+        _ -> u,
+      },
+      _ -> u,
+    };
+  }.u;
+  loop i {
+    initial .u = u2;
+    while i < ast.decls.len;
+    u' = match arena_decl(ast, i) {
+      #annotated(an) -> loop j {
+        initial .cu = u;
+        while j < an.annots.len;
+        cu' = match an.annots[j] {
+          #outOfBounds -> cu,
+          a -> note_facet(interner_resolve(interner, a.name) else #none -> "", cu),
+        };
+      }.cu,
+      _ -> u,
+    };
+  }.u
+}
+
+/// Applies `note_name` to the final segment of path [p].
+local note_path_last(p: [SymId], interner: StringInterner, u: FacetUse) -> FacetUse = if p.len == 0 {
+  u
+} else {
+  sym = p[p.len - 1] else #outOfBounds -> SymId(raw: -1);
+  note_name(interner_resolve(interner, sym) else #none -> "", u)
+};
+
+/// Runs user-facet, unit, tensor-shape, and typed-family checkers over [typed0], appending deduplicated
+/// diagnostics to `typed.diags`.
+///
+/// ## Params
+/// - [typed0]: Checked `TypedUnit`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Resolved unit view.
+/// - [it0]: Active `StringInterner`.
+///
+/// ## Returns
+/// Pair `(updated_typed, updated_interner)`.
+check_typed_unit_facets(
+  typed0: TypedUnit,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitView,
+  it0: StringInterner,
+) -> (TypedUnit, StringInterner) {
+  (facets, u_diags) = check_user_facets(ast, top_decls, it0);
+  t1 = extend_new_diags(typed0, u_diags);
+  t2 = if facets.len > 0 {
+    (f_diags, f_rws) = check_user_facet_flow(ast, resolved, t1.arena, it0, facets);
+    t_d = extend_new_diags(t1, f_diags);
+    rws = loop i {
+      initial .m = t_d.unit_rewrites;
+      while i < f_rws.len;
+      (eid, rw) = f_rws[i] else #outOfBounds -> (-1, #staticVal(t_d.arena.any, RwProgram(nodes: [])));
+      m' = m.set(eid, rw);
+    }.m;
+    t_d with { unit_rewrites = rws }
+  } else { t1 };
+  uf_keys = facets.keys();
+  uf_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < uf_keys.len;
+    s' = s.insert(uf_keys[i] else #outOfBounds -> -1);
+  }.s;
+  t3 = t2 with { user_facets = uf_set };
+  used = scan_facet_use(ast, it0);
+  (t4, it1) = if used.units || used.shapes || used.algebras {
+    uenv = unit_check_env_with_prelude();
+    (ta, ia) = if used.units {
+      (tu, iu, ud) = check_unit_bodies(uenv, ast, top_decls, resolved, t3, it0);
+      (extend_new_diags(tu, ud), iu)
+    } else { (t3, it0) };
+    tb = if used.shapes {
+      ta with { diags = check_call_shapes(ast, top_decls, resolved, ia, ta.diags) }
+    } else { ta };
+    check_env_families(used, uenv, tb, ast, top_decls, ia)
+  } else { (t3, it0) };
+  check_typed_families(used, t4, ast, it1)
+}
+
+/// Appends [docs] onto `typed.diags`, skipping duplicates matching `(code, primary_span)`.
+local extend_new_diags(typed: TypedUnit, docs: [DiagDoc]) -> TypedUnit {
+  seen = loop i {
+    initial .s: Set((Utf8String, (int, int, int) | #none)) = Set();
+    while i < typed.diags.items.len;
+    s' = match typed.diags.items[i] { #outOfBounds -> s, d -> s.insert(diag_dedup_key(d)) };
+  }.s;
+  bag = loop i {
+    initial .b = typed.diags;
+    while i < docs.len;
+    b' = match docs[i] {
+      #outOfBounds -> b,
+      d -> if seen.contains(diag_dedup_key(d)) then b else diag_bag_push(b, d),
+    };
+  }.b;
+  typed with { diags = bag }
+}
+
+/// Computes `(code, primary_span_key)` deduplication key for [d].
+local diag_dedup_key(d: DiagDoc) -> (Utf8String, (int, int, int) | #none) {
+  psp = loop i {
+    initial .found: (int, int, int) | #none = #none;
+    while i < d.labels.len && found is #none;
+    found' = match d.labels[i] { #outOfBounds -> #none, l -> if l.primary then span_key(l.span) else #none };
+  }.found;
+  (d.code.raw, psp)
+}
+
+/// Re-exports `is_facet_type` and `register_user_facet_decl_type` for facade callers.
+facet_wire_register_user_decl(env: TypeEnv, inputs: CheckInputs, did: DeclId) -> TypeEnv {
+  _ = is_facet_type;
+  register_user_facet_decl_type(env, inputs, did)
+}

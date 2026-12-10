@@ -1,0 +1,390 @@
+//! Core `jvp` call type-checking rule integrating purity (`ExternalEffects`), tangent-space projection,
+//! subtype checking, physical units, and shapes.
+//!
+//! Mirrors: crates/zed-check/src/ad/check.rs
+
+import check.ad.tangent.{AdCheckError, JvpCurriedOut, classify_differentiability, jvp_curried_type};
+
+import check.ad.units.{AdShape, JvpUnitMode, check_jvp_shapes, check_jvp_units};
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.types_aux.{ExternalEffects, QuantityType, UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_display};
+
+import types.print.{format_type};
+
+import types.subtype.{arena_is_subtype};
+
+/// Permanent diagnostic code for non-differentiable argument or result types in `jvp`.
+E_AD_NON_DIFFERENTIABLE_TYPE: Utf8String = "E_AD_NON_DIFFERENTIABLE_TYPE";
+
+/// Permanent diagnostic code for incompatible tangent vector types in `jvp`.
+E_AD_TANGENT_MISMATCH: Utf8String = "E_AD_TANGENT_MISMATCH";
+
+/// Permanent diagnostic code for differentiating an effectful callee.
+E_AD_IMPURE_CALLEE: Utf8String = "E_AD_IMPURE_CALLEE";
+
+/// Permanent diagnostic code for passing a non-callable callee to `jvp`.
+E_AD_NON_DIFFERENTIABLE_CALLEE: Utf8String = "E_AD_NON_DIFFERENTIABLE_CALLEE";
+
+/// Permanent diagnostic code for wrong argument count in a `jvp` call.
+E_AD_ARITY_MISMATCH: Utf8String = "E_AD_ARITY_MISMATCH";
+
+/// Complete typing request for one `jvp(f)` (curried) or `jvp(f, x..., dx...)` (applied) call.
+///
+/// ## Fields
+/// - [callee_ty]: Semantic `TypeId` of the differentiated callable `f`.
+/// - [callee_effects]: Inferred `ExternalEffects` of `f`.
+/// - [primal_arg_tys]: Optional applied primal argument types (`#none` for curried `jvp(f)`).
+/// - [tangent_arg_tys]: Optional applied tangent argument types (`#none` for curried `jvp(f)`).
+/// - [not_diff_atom]: Optional `#notDifferentiable` symbol for kinky callees.
+/// - [may_kink]: `true` when callee may hit non-smooth kinks.
+/// - [unit_env]: Optional physical-unit checking environment.
+/// - [unit_mode]: Physical-unit typing policy (`#strictSameUnit` or `#directionalScale`).
+/// - [primal_units]: Optional per-primal-input physical quantities.
+/// - [tangent_units]: Optional per-tangent-input physical quantities.
+/// - [return_unit]: Optional primal return quantity.
+/// - [primal_shapes]: Optional per-primal-input static tensor shapes.
+/// - [tangent_shapes]: Optional per-tangent-input static tensor shapes.
+/// - [return_shape]: Optional primal return static tensor shape.
+/// - [span]: Call expression source span.
+struct JvpCheckRequest {
+  callee_ty: TypeId,
+  callee_effects: ExternalEffects,
+  primal_arg_tys: [TypeId] | #none,
+  tangent_arg_tys: [TypeId] | #none,
+  not_diff_atom: SymId | #none,
+  may_kink: bool,
+  unit_env: UnitCheckEnv | #none,
+  unit_mode: JvpUnitMode,
+  primal_units: [QuantityType | #none],
+  tangent_units: [QuantityType | #none],
+  return_unit: QuantityType | #none,
+  primal_shapes: [AdShape | #none],
+  tangent_shapes: [AdShape | #none],
+  return_shape: AdShape | #none,
+  span: Span,
+}
+
+/// Checked static typing summary produced by [check_jvp_call].
+///
+/// ## Fields
+/// - [arena]: Updated `TypeArena`.
+/// - [param_tangent_tys]: Expected tangent types for each parameter of `f`.
+/// - [primal_ret_ty]: Primal return type `Y`.
+/// - [tangent_ret_ty]: Tangent return type `dY`.
+/// - [result_ty]: `(Y, dY)` when applied, or `(X..., dX...) -> (Y, dY)` when curried.
+/// - [curried_fn_ty]: Full curried dual signature `(X..., dX...) -> (Y, dY)`.
+/// - [tangent_unit]: Derived physical quantity type of tangent output `dy`, if any.
+/// - [tangent_shape]: Preserved tensor shape of tangent output `dy`, if any.
+/// - [may_produce_not_diff]: `true` iff `tangent_ret_ty` may contain `#notDifferentiable`.
+struct JvpTypedCall {
+  arena: TypeArena,
+  param_tangent_tys: [TypeId],
+  primal_ret_ty: TypeId,
+  tangent_ret_ty: TypeId,
+  result_ty: TypeId,
+  curried_fn_ty: TypeId,
+  tangent_unit: QuantityType | #none,
+  tangent_shape: AdShape | #none,
+  may_produce_not_diff: bool,
+}
+
+/// Creates a minimal curried `jvp(f)` [JvpCheckRequest].
+///
+/// ## Params
+/// - [callee_ty]: Callable `TypeId`.
+/// - [callee_effects]: Inferred effects.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Curried [JvpCheckRequest].
+jvp_request_curried(
+  callee_ty: TypeId,
+  callee_effects: ExternalEffects,
+  span: Span,
+) -> JvpCheckRequest = JvpCheckRequest(
+  callee_ty:,
+  callee_effects:,
+  primal_arg_tys: #none,
+  tangent_arg_tys: #none,
+  not_diff_atom: #none,
+  may_kink: false,
+  unit_env: #none,
+  unit_mode: #strictSameUnit,
+  primal_units: [],
+  tangent_units: [],
+  return_unit: #none,
+  primal_shapes: [],
+  tangent_shapes: [],
+  return_shape: #none,
+  span:,
+);
+
+/// Creates an applied `jvp(f, x..., dx...)` [JvpCheckRequest].
+///
+/// ## Params
+/// - [callee_ty]: Callable `TypeId`.
+/// - [callee_effects]: Inferred effects.
+/// - [primal_arg_tys]: Applied primal argument types.
+/// - [tangent_arg_tys]: Applied tangent argument types.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Applied [JvpCheckRequest].
+jvp_request_applied(
+  callee_ty: TypeId,
+  callee_effects: ExternalEffects,
+  primal_arg_tys: [TypeId],
+  tangent_arg_tys: [TypeId],
+  span: Span,
+) -> JvpCheckRequest = JvpCheckRequest(
+  callee_ty:,
+  callee_effects:,
+  primal_arg_tys:,
+  tangent_arg_tys:,
+  not_diff_atom: #none,
+  may_kink: false,
+  unit_env: #none,
+  unit_mode: #strictSameUnit,
+  primal_units: [],
+  tangent_units: [],
+  return_unit: #none,
+  primal_shapes: [],
+  tangent_shapes: [],
+  return_shape: #none,
+  span:,
+);
+
+/// Type-checks a curried `jvp(f)` or applied `jvp(f, x..., dx...)` call against all normative
+/// `design/04-05 §9.3` rules (purity, callable type, tangent space, applied args, physical units, shapes).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [req]: [JvpCheckRequest].
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `#ok(JvpTypedCall)` or `#err(DiagDoc)`.
+check_jvp_call(arena: TypeArena, req: JvpCheckRequest, interner: StringInterner) -> #ok(JvpTypedCall)
+  | #err(DiagDoc) = match check_callee_purity(req) {
+  #err(d) -> #err(d),
+  #ok -> {
+    not_diff_opt = if req.may_kink then req.not_diff_atom else #none;
+    match jvp_curried_type(arena, req.callee_ty, not_diff_opt) {
+      #err(e) -> #err(ad_err_to_diag(arena, e, req.span, interner)),
+      #ok(curried) -> {
+        params = match arena_get(curried.arena, req.callee_ty) { #fnTy(ps, _) -> ps, _ -> [] };
+        match resolve_and_check_applied(curried.arena, req, params, curried.param_tans, interner) {
+          #err(d) -> #err(d),
+          #ok(is_applied) -> finish_jvp_checks(curried, req, is_applied),
+        }
+      },
+    }
+  },
+};
+
+/// Runs physical-unit and shape validation and builds the final [JvpTypedCall].
+local finish_jvp_checks(curried: JvpCurriedOut, req: JvpCheckRequest, is_applied: bool) -> #ok(JvpTypedCall)
+  | #err(DiagDoc) {
+  u_res = match req.unit_env {
+    #none -> #ok(#none),
+    uenv -> check_jvp_units(
+      uenv,
+      req.unit_mode,
+      req.primal_units,
+      req.tangent_units,
+      req.return_unit,
+      req.span,
+    ),
+  };
+  match u_res {
+    #err(d) -> #err(d),
+    #ok(tangent_unit) -> match check_jvp_shapes(
+      req.primal_shapes,
+      req.tangent_shapes,
+      req.return_shape,
+      req.span,
+    ) {
+      #err(d) -> #err(d),
+      #ok(tangent_shape) -> {
+        (ar1, result_ty) = if is_applied {
+          p = arena_tuple(curried.arena, [curried.primal_ret, curried.tangent_ret]);
+          (p.arena, p.id)
+        } else { (curried.arena, curried.curried_fn_ty) };
+        (ar2, cls) = classify_differentiability(ar1, curried.primal_ret);
+        may_nd = req.may_kink && req.not_diff_atom is not #none && cls == #continuous;
+        #ok(
+          JvpTypedCall(
+            arena: ar2,
+            param_tangent_tys: curried.param_tans,
+            primal_ret_ty: curried.primal_ret,
+            tangent_ret_ty: curried.tangent_ret,
+            result_ty:,
+            curried_fn_ty: curried.curried_fn_ty,
+            tangent_unit:,
+            tangent_shape:,
+            may_produce_not_diff: may_nd,
+          ),
+        )
+      },
+    },
+  }
+}
+
+/// Validates callee purity (`!reads_external && !writes_external`).
+local check_callee_purity(req: JvpCheckRequest) -> #ok | #err(DiagDoc) {
+  re = req.callee_effects.reads_external;
+  we = req.callee_effects.writes_external;
+  if !re && !we { #ok } else {
+    lbl = if re && we { "readsExternal and writesExternal" } else if re { "readsExternal" } else {
+      "writesExternal"
+    };
+    #err(
+      diag_with_note(
+        diag_error(
+          E_AD_IMPURE_CALLEE,
+          req.span,
+          "cannot differentiate impure callee carrying `" ++ lbl ++ "`",
+        ),
+        "Forward-mode jvp requires a structurally pure function with no port reads or external writes.",
+      ),
+    )
+  }
+}
+
+/// Checks applied primal and tangent argument slices against expected parameter and tangent types.
+local resolve_and_check_applied(
+  arena: TypeArena,
+  req: JvpCheckRequest,
+  params: [TypeId],
+  param_tans: [TypeId],
+  interner: StringInterner,
+) -> #ok(bool) | #err(DiagDoc) = match req.primal_arg_tys {
+  #none -> match req.tangent_arg_tys {
+    #none -> #ok(false),
+    t_args -> #err(
+      diag_error(
+        E_AD_ARITY_MISMATCH,
+        req.span,
+        "jvp received "
+          ++ s5a_int_to_str(t_args.len)
+          ++ " tangent argument(s) without matching primal arguments",
+      ),
+    ),
+  },
+  p_args -> match req.tangent_arg_tys {
+    #none -> #err(
+      diag_error(
+        E_AD_ARITY_MISMATCH,
+        req.span,
+        "jvp received "
+          ++ s5a_int_to_str(p_args.len)
+          ++ " primal argument(s) without matching tangent arguments",
+      ),
+    ),
+    t_args -> match check_applied_args(arena, params, param_tans, p_args, t_args, req.span, interner) {
+      #err(d) -> #err(d),
+      #ok -> #ok(true),
+    },
+  },
+};
+
+/// Verifies arity and pairwise subtyping for applied primal and tangent arguments.
+local check_applied_args(
+  arena: TypeArena,
+  params: [TypeId],
+  param_tans: [TypeId],
+  primal_args: [TypeId],
+  tangent_args: [TypeId],
+  span: Span,
+  interner: StringInterner,
+) -> #ok | #err(DiagDoc) = if primal_args.len != params.len || tangent_args.len != params.len {
+  #err(
+    diag_error(
+      E_AD_ARITY_MISMATCH,
+      span,
+      "jvp expected "
+        ++ s5a_int_to_str(params.len)
+        ++ " primal and "
+        ++ s5a_int_to_str(params.len)
+        ++ " tangent argument(s), found "
+        ++ s5a_int_to_str(primal_args.len)
+        ++ " primal and "
+        ++ s5a_int_to_str(tangent_args.len)
+        ++ " tangent",
+    ),
+  )
+} else {
+  err = loop idx {
+    initial .bad: DiagDoc | #none = #none;
+    while idx < params.len && bad is #none;
+    ep = params[idx] else #outOfBounds -> arena.never;
+    gp = primal_args[idx] else #outOfBounds -> arena.never;
+    et = param_tans[idx] else #outOfBounds -> arena.never;
+    gt = tangent_args[idx] else #outOfBounds -> arena.never;
+    if !arena_is_subtype(arena, gp.raw, ep.raw) {
+      bad' = diag_error(
+        E_AD_NON_DIFFERENTIABLE_TYPE,
+        span,
+        "jvp primal argument #"
+          ++ s5a_int_to_str(idx)
+          ++ " has type `"
+          ++ format_type(arena, interner, gp.raw)
+          ++ "`, expected `"
+          ++ format_type(arena, interner, ep.raw)
+          ++ "`",
+      );
+    } else if !arena_is_subtype(arena, gt.raw, et.raw) {
+      bad' = diag_with_note(
+        diag_error(
+          E_AD_TANGENT_MISMATCH,
+          span,
+          "jvp tangent argument #"
+            ++ s5a_int_to_str(idx)
+            ++ " has type `"
+            ++ format_type(arena, interner, gt.raw)
+            ++ "`, expected tangent type `"
+            ++ format_type(arena, interner, et.raw)
+            ++ "`",
+        ),
+        "Tangent arguments must inhabit the tangent vector space of the corresponding primal parameter.",
+      );
+    };
+  }.bad;
+  match err { #none -> #ok, d -> #err(d) }
+};
+
+/// Formats an [AdCheckError] into a structured `DiagDoc`.
+local ad_err_to_diag(
+  arena: TypeArena,
+  err: AdCheckError,
+  span: Span,
+  interner: StringInterner,
+) -> DiagDoc = match err {
+  #notAFunction(ty) -> diag_error(
+    E_AD_NON_DIFFERENTIABLE_CALLEE,
+    span,
+    "jvp requires a function callee, found `" ++ format_type(arena, interner, ty.raw) ++ "`",
+  ),
+  #nonDifferentiableType(ty, reason) -> diag_error(
+    E_AD_NON_DIFFERENTIABLE_TYPE,
+    span,
+    "non-differentiable type `" ++ format_type(arena, interner, ty.raw) ++ "` in jvp: " ++ reason,
+  ),
+  #unknownType(ty) -> diag_error(
+    E_AD_NON_DIFFERENTIABLE_TYPE,
+    span,
+    "unknown type handle `" ++ type_id_display(ty) ++ "` in jvp",
+  ),
+};

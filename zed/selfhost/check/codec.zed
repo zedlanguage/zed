@@ -1,0 +1,330 @@
+//! Lossless codec protocol lattice (`CanonicalCodec > Codec > LossyCodec`), push-pull invertibility tiers,
+//! `CodecErrorMask`, `CodecFailureTypes`, and `CodecSpec` (`design/03-03 §§3.7-3.8`).
+//!
+//! Mirrors: crates/zed-check/src/codec.rs
+
+import check.s5a_core.arr.{s5a_sort_dedup_ints};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_array, arena_atom_payload, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+/// Diagnostic code emitted for codec lattice, wire-type, or port-attachment violations.
+E_CODEC_CONTRACT: Utf8String = "E_TYPE_MISMATCH";
+
+/// Four push-pull invertibility tiers from `design/03-03 §3.7`.
+type InvertibilityTier = #bijective | #injective | #finitelyInvertible | #backlinked;
+
+/// Monotone lattice rank (`#bijective=3 > #injective=2 > #finitelyInvertible=1 > #backlinked=0`).
+///
+/// ## Params
+/// - [t]: Invertibility tier.
+///
+/// ## Returns
+/// Rank in `0..=3`.
+invertibility_rank(t: InvertibilityTier) -> int[0..=3] = match t {
+  #bijective -> 3,
+  #injective -> 2,
+  #finitelyInvertible -> 1,
+  #backlinked -> 0,
+};
+
+/// Compositional lattice meet (weakest tier) for stacked edges.
+invertibility_meet(a: InvertibilityTier, b: InvertibilityTier) -> InvertibilityTier = if invertibility_rank(a)
+  <= invertibility_rank(b) then a else b;
+
+/// Returns `true` iff [t] is at least as strong as [required].
+invertibility_satisfies(t: InvertibilityTier, required: InvertibilityTier) -> bool = invertibility_rank(t)
+  >= invertibility_rank(required);
+
+/// Canonical surface atom tag matching `zed/prelude/codec.zed`.
+invertibility_as_atom(t: InvertibilityTier) -> Utf8String = match t {
+  #bijective -> "#bijective",
+  #injective -> "#injective",
+  #finitelyInvertible -> "#finitelyInvertible",
+  #backlinked -> "#backlinked",
+};
+
+/// Three codec protocol classes from `design/03-03 §3.8`.
+type CodecClass = #canonicalCodec | #codec | #lossyCodec;
+
+/// Monotone lattice rank (`#canonicalCodec=2 > #codec=1 > #lossyCodec=0`).
+codec_class_rank(c: CodecClass) -> int[0..=2] = match c {
+  #canonicalCodec -> 2,
+  #codec -> 1,
+  #lossyCodec -> 0,
+};
+
+/// Strict lattice meet for `c1.then(c2)`.
+codec_class_meet(a: CodecClass, b: CodecClass) -> CodecClass = if codec_class_rank(a)
+  <= codec_class_rank(b) then a else b;
+
+/// Returns `true` iff [c] satisfies a context requiring [required].
+codec_class_satisfies(c: CodecClass, required: CodecClass) -> bool = codec_class_rank(c)
+  >= codec_class_rank(required);
+
+/// Returns `true` iff [c] guarantees lossless `roundTrip`.
+codec_class_is_lossless(c: CodecClass) -> bool = c != #lossyCodec;
+
+/// Returns `true` iff [c] guarantees canonical bijective encoding.
+codec_class_is_canonical(c: CodecClass) -> bool = c == #canonicalCodec;
+
+/// Default push-pull invertibility tier implied by [c].
+codec_class_default_invertibility(c: CodecClass) -> InvertibilityTier = match c {
+  #canonicalCodec -> #bijective,
+  #codec -> #injective,
+  #lossyCodec -> #backlinked,
+};
+
+/// Surface protocol name matching `zed/prelude/codec.zed`.
+codec_class_as_surface_name(c: CodecClass) -> Utf8String = match c {
+  #canonicalCodec -> "CanonicalCodec",
+  #codec -> "Codec",
+  #lossyCodec -> "LossyCodec",
+};
+
+/// Decoded stream count unit (`design/03-03 §3.8`).
+type CodecCountUnit = #bytes | #char16 | #codepoint | #declared(SymId) | #items;
+
+/// Infers the default stream count unit for [ty] in [arena].
+codec_count_unit_infer(arena: TypeArena, ty: TypeId) -> CodecCountUnit = if type_id_eq(ty, arena.bytes_ty) {
+  #bytes
+} else {
+  match arena_get(arena, ty) {
+    #int(dom) -> match dom.interval {
+      #range(lo, hi) -> match lo {
+        #finite(lv) -> match hi {
+          #finite(hv) -> if lv == 0 && hv == 255 then #bytes else #items,
+          _ -> #items,
+        },
+        _ -> #items,
+      },
+      _ -> #items,
+    },
+    _ -> #items,
+  }
+};
+
+/// Static certification route discharging `Codec` / `CanonicalCodec` laws (`design/03-03 §3.8`).
+type CodecProofRoute = #structGrammarDisjoint
+  | #stackInduction
+  | #preludeLibraryProof
+  | #pointwiseMapInverse
+  | #explicitProofBlock
+  | #unprovedLossy;
+
+/// Returns `true` iff [route] can soundly certify [class].
+codec_proof_route_certifies(route: CodecProofRoute, class: CodecClass) -> bool = match route {
+  #unprovedLossy -> class == #lossyCodec,
+  _ -> true,
+};
+
+/// Compact bitmask for the three fixed prelude codec failure atoms (`#badEncoding`, `#syntaxError`,
+/// `#parseError`).
+///
+/// ## Fields
+/// - [bits]: 3-bit unsigned mask in `0..=7`.
+struct CodecErrorMask { bits: int }
+
+/// Empty failure mask (`0`).
+codec_err_mask_empty() -> CodecErrorMask = CodecErrorMask(bits: 0);
+
+/// `#badEncoding` mask (`1`).
+codec_err_mask_bad_encoding() -> CodecErrorMask = CodecErrorMask(bits: 1);
+
+/// `#syntaxError` mask (`2`).
+codec_err_mask_syntax_error() -> CodecErrorMask = CodecErrorMask(bits: 2);
+
+/// `#parseError` mask (`4`).
+codec_err_mask_parse_error() -> CodecErrorMask = CodecErrorMask(bits: 4);
+
+/// All three fixed prelude decode failure atoms (`7`).
+codec_err_mask_all() -> CodecErrorMask = CodecErrorMask(bits: 7);
+
+/// Bitwise union of two [CodecErrorMask]s.
+codec_err_mask_union(a: CodecErrorMask, b: CodecErrorMask) -> CodecErrorMask = CodecErrorMask(
+  bits: bitOr(a.bits, b.bits),
+);
+
+/// Returns `true` iff every bit in [flag] is set in [mask].
+codec_err_mask_contains(mask: CodecErrorMask, flag: CodecErrorMask) -> bool = bitAnd(mask.bits, flag.bits)
+  == flag.bits;
+
+/// Returns `true` iff [mask] has no bits set.
+codec_err_mask_is_empty(mask: CodecErrorMask) -> bool = mask.bits == 0;
+
+/// Maps a standard prelude failure atom name to its single-bit [CodecErrorMask], or `#none`.
+codec_err_mask_from_name(name: Utf8String) -> CodecErrorMask | #none = match name {
+  "badEncoding" -> codec_err_mask_bad_encoding(),
+  "syntaxError" -> codec_err_mask_syntax_error(),
+  "parseError" -> codec_err_mask_parse_error(),
+  _ -> #none,
+};
+
+/// Returns `true` iff [sym] names one of the three fixed prelude codec failure atoms.
+is_standard_codec_failure_atom(interner: StringInterner, sym: SymId) -> bool = match interner_resolve(
+  interner,
+  sym,
+) {
+  #none -> false,
+  nm -> codec_err_mask_from_name(nm) is not #none,
+};
+
+/// Interns all enabled standard failure atom tags in [mask], returning `(updated_interner, [SymId])`.
+codec_err_mask_push_syms(mask: CodecErrorMask, it0: StringInterner) -> (StringInterner, [SymId]) {
+  empty_syms: [SymId] = [];
+  (it1, s1) = if codec_err_mask_contains(mask, codec_err_mask_bad_encoding()) {
+    (nx, sym) = interner_intern(it0, "badEncoding");
+    (nx, empty_syms.push(sym))
+  } else { (it0, empty_syms) };
+  (it2, s2) = if codec_err_mask_contains(mask, codec_err_mask_syntax_error()) {
+    (nx, sym) = interner_intern(it1, "syntaxError");
+    (nx, s1.push(sym))
+  } else { (it1, s1) };
+  if codec_err_mask_contains(mask, codec_err_mask_parse_error()) {
+    (nx, sym) = interner_intern(it2, "parseError");
+    (nx, s2.push(sym))
+  } else { (it2, s2) }
+}
+
+/// Interned `TypeId` shapes for the fixed prelude decode failure atoms (`design/03-03 §3.8`).
+///
+/// ## Fields
+/// - [open_rule]: `#open(rule: Utf8String, pos: int)`.
+/// - [bad_encoding]: `#badEncoding(at: int, layer: Utf8String, why: Utf8String)`.
+/// - [syntax_error]: `#syntaxError(pos: int, expected: [Utf8String], open: [#open(...)])`.
+/// - [parse_error]: `#parseError(pos: int, expected: [Utf8String], open: [#open(...)], msg: Utf8String)`.
+/// - [all]: Union `#badEncoding(...) | #syntaxError(...) | #parseError(...)`.
+struct CodecFailureTypes {
+  open_rule: TypeId,
+  bad_encoding: TypeId,
+  syntax_error: TypeId,
+  parse_error: TypeId,
+  all: TypeId,
+}
+
+/// Builds the exact normative codec failure atom types inside [arena0], returning
+/// `(arena, interner, CodecFailureTypes)`.
+build_codec_failure_types(arena0: TypeArena, it0: StringInterner) -> (
+  TypeArena,
+  StringInterner,
+  CodecFailureTypes,
+) {
+  (it1, open_sym) = interner_intern(it0, "open");
+  (it2, bad_sym) = interner_intern(it1, "badEncoding");
+  (it3, syn_sym) = interner_intern(it2, "syntaxError");
+  (it4, parse_sym) = interner_intern(it3, "parseError");
+  int_ty = arena0.int_ty;
+  str_ty = arena0.str_ty;
+  r_sa = arena_array(arena0, str_ty);
+  r_op = arena_tuple(r_sa.arena, [str_ty, int_ty]);
+  r_or = arena_atom_payload(r_op.arena, open_sym.raw, r_op.id);
+  r_oa = arena_array(r_or.arena, r_or.id);
+  r_bp = arena_tuple(r_oa.arena, [int_ty, str_ty, str_ty]);
+  r_be = arena_atom_payload(r_bp.arena, bad_sym.raw, r_bp.id);
+  r_sp = arena_tuple(r_be.arena, [int_ty, r_sa.id, r_oa.id]);
+  r_se = arena_atom_payload(r_sp.arena, syn_sym.raw, r_sp.id);
+  r_pp = arena_tuple(r_se.arena, [int_ty, r_sa.id, r_oa.id, str_ty]);
+  r_pe = arena_atom_payload(r_pp.arena, parse_sym.raw, r_pp.id);
+  r_all = ty_union(r_pe.arena, [r_be.id, r_se.id, r_pe.id]);
+  (
+    r_all.arena,
+    it4,
+    CodecFailureTypes(
+      open_rule: r_or.id,
+      bad_encoding: r_be.id,
+      syntax_error: r_se.id,
+      parse_error: r_pe.id,
+      all: r_all.id,
+    ),
+  )
+}
+
+/// Static descriptor for a codec layer or composed `then` stack `Codec(W, V, E)`.
+///
+/// ## Fields
+/// - [name]: Interned display name of the top-most codec layer.
+/// - [class]: [CodecClass].
+/// - [invertibility]: [InvertibilityTier].
+/// - [proof_route]: [CodecProofRoute].
+/// - [wire_ty]: Wire element `TypeId` `W`.
+/// - [value_ty]: Decoded element `TypeId` `V`.
+/// - [error_ty]: Union of decode failure atom types `E` (`arena.never` when infallible).
+/// - [error_mask]: Compact [CodecErrorMask].
+/// - [extra_error_atoms]: Optional non-standard failure atom raw symbol IDs (sorted unique).
+/// - [count_unit]: [CodecCountUnit].
+/// - [layer_count]: Number of atomic layers composed (`>= 1`).
+/// - [span]: Source span of the codec declaration or composition site.
+struct CodecSpec {
+  name: SymId,
+  class: CodecClass,
+  invertibility: InvertibilityTier,
+  proof_route: CodecProofRoute,
+  wire_ty: TypeId,
+  value_ty: TypeId,
+  error_ty: TypeId,
+  error_mask: CodecErrorMask,
+  extra_error_atoms: [int],
+  count_unit: CodecCountUnit,
+  layer_count: int,
+  span: Span,
+}
+
+/// Constructs an infallible atomic single-layer [CodecSpec] with default invertibility and count unit.
+codec_spec_new(
+  name: SymId,
+  class: CodecClass,
+  proof_route: CodecProofRoute,
+  wire_ty: TypeId,
+  value_ty: TypeId,
+  arena: TypeArena,
+  span: Span,
+) -> CodecSpec = CodecSpec(
+  name:,
+  class:,
+  invertibility: codec_class_default_invertibility(class),
+  proof_route:,
+  wire_ty:,
+  value_ty:,
+  error_ty: arena.never,
+  error_mask: codec_err_mask_empty(),
+  extra_error_atoms: [],
+  count_unit: codec_count_unit_infer(arena, value_ty),
+  layer_count: 1,
+  span:,
+);
+
+/// Attaches decode failure union [error_ty] and [error_mask] to [spec].
+codec_spec_with_errors(
+  spec: CodecSpec,
+  error_ty: TypeId,
+  error_mask: CodecErrorMask,
+) -> CodecSpec = spec with { error_ty = error_ty, error_mask = error_mask };
+
+/// Adds a custom failure atom symbol [atom] while keeping `extra_error_atoms` sorted and unique.
+codec_spec_with_extra_atom(spec: CodecSpec, atom: SymId) -> CodecSpec = spec with {
+  extra_error_atoms = s5a_sort_dedup_ints(spec.extra_error_atoms.push(atom.raw)),
+};
+
+/// Collects all decode failure atom symbols (standard mask + extra tags), sorted and deduplicated.
+codec_spec_all_error_atoms(spec: CodecSpec, it0: StringInterner) -> (StringInterner, [SymId]) {
+  (it1, std_syms) = codec_err_mask_push_syms(spec.error_mask, it0);
+  raw_std = loop i {
+    initial .acc: [int] = [];
+    while i < std_syms.len;
+    acc' = acc.push((std_syms[i] else #outOfBounds -> SymId(raw: 0)).raw);
+  }.acc;
+  sorted = s5a_sort_dedup_ints(raw_std.concat(spec.extra_error_atoms));
+  syms = loop i {
+    initial .acc: [SymId] = [];
+    while i < sorted.len;
+    acc' = acc.push(SymId(raw: sorted[i] else #outOfBounds -> 0));
+  }.acc;
+  (it1, syms)
+}

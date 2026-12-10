@@ -1,0 +1,373 @@
+//! Keyed `.group` typing, nested morphism inference (`(K1 -> K2 -> V)` / `Map(K', Map(K, V))`),
+//! `classes(links)` connected-component partition typing, and level-name propagation (`design/04-01 §6.3`).
+//!
+//! Mirrors: crates/zed-check/src/group.rs
+
+import check.coll_ops.{check_key_type};
+
+import check.coll_seq.{expect_arity, require_finite};
+
+import check.diag.{invalid_op_diag};
+
+import check.env.{type_env_push_diag};
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.bridge.{CollShape, extract_collection_shape};
+
+import check.s5a_core.types.{CheckInputs, RemapPlan, ResolvedCallArg, TypeEnv};
+
+import check.s5a_core.types_ops.{span_key};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_bounded_morphism, arena_map};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{arena_is_subtype};
+
+import zir.remap.{ZirClassesMode};
+
+/// Single key level extracted from a nested morphism type.
+///
+/// ## Fields
+/// - [guarantee]: Statically guaranteed key domain `L`.
+/// - [permission]: Statically permitted key domain `U`.
+/// - [finite]: `true` when this level's key domain is statically finite.
+struct MorphismLevel { guarantee: TypeId, permission: TypeId, finite: bool }
+
+/// Source of a level or leaf name for `design/04-01 §6.3` propagation.
+///
+/// ## Variants
+/// - [#explicit]: Explicitly written `name: expr` (never renamed).
+/// - [#sourceBinder]: Bare source level or `as` binder name.
+/// - [#unnamed]: Unnamed derived expression (`"_"`).
+/// - [#reductionOp]: Operator reduction `(op, leaf_opt)` mapped via [reduction_op_word].
+/// - [#namedReducer]: Named function reduction `(name, leaf_opt)`.
+type LevelNameSource = #explicit(Utf8String)
+  | #sourceBinder(Utf8String)
+  | #unnamed
+  | #reductionOp(Utf8String, Utf8String | #none)
+  | #namedReducer(Utf8String, Utf8String | #none);
+
+/// Constructs a nested morphism type `(L_0 .. U_0) -> ... -> leaf` from outermost level to innermost level.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [levels]: Ordered `(guarantee, permission)` level bounds.
+/// - [leaf]: Innermost leaf `TypeId`.
+/// - [finite]: `true` when levels are statically finite.
+///
+/// ## Returns
+/// Pair `(updated_arena, nested_morphism_ty)`.
+infer_nested_morphism(arena: TypeArena, levels: [(TypeId, TypeId)], leaf: TypeId, finite: bool) -> (
+  TypeArena,
+  TypeId,
+) {
+  st = loop i {
+    initial .ar = arena;
+    initial .cur = leaf;
+    while i < levels.len;
+    (g, p) = levels[levels.len - 1 - i] else #outOfBounds -> (ar.never, ar.any);
+    r = arena_bounded_morphism(ar, g, p, cur, finite);
+    ar' = r.arena;
+    cur' = r.id;
+  };
+  (st.ar, st.cur)
+}
+
+/// Iteratively peels up to [max_levels] outer collection/morphism levels from [ty].
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Input collection/morphism `TypeId`.
+/// - [max_levels]: Maximum number of levels to peel.
+///
+/// ## Returns
+/// Triple `(updated_arena, [MorphismLevel], remaining_leaf_ty)`.
+peel_morphism_levels(arena: TypeArena, ty: TypeId, max_levels: int) -> (TypeArena, [MorphismLevel], TypeId) {
+  st = loop {
+    initial .ar = arena;
+    initial .cur = ty;
+    initial .levels: [MorphismLevel] = [];
+    initial done = false;
+    while levels.len < max_levels && !done;
+    pu = without_atoms(ar, cur);
+    (ar1, sh_opt) = extract_collection_shape(pu.arena, pu.id);
+    ar' = ar1;
+    match sh_opt {
+      #none -> {
+        done' = true;
+      },
+      sh -> {
+        levels' = levels.push(
+          MorphismLevel(guarantee: sh.guarantee, permission: sh.permission, finite: sh.finite),
+        );
+        cur' = sh.val;
+      },
+    };
+  };
+  (st.ar, st.levels, st.cur)
+}
+
+/// Normative fixed operator reduction word table (`design/04-01 §6.3`).
+///
+/// ## Params
+/// - [op]: Operator spelling (`"+"`, `"*"`, `"++"`, `"&&"`, `"||"`, `"-"`, `"/"`, `"^"`, `"div"`, `"mod"`).
+///
+/// ## Returns
+/// Canonical derived word string.
+reduction_op_word(op: Utf8String) -> Utf8String = match op {
+  "+" -> "sum",
+  "*" -> "product",
+  "++" -> "concat",
+  "&&" -> "all",
+  "||" -> "any",
+  "-" -> "difference",
+  "/" -> "quotient",
+  "^" -> "power",
+  "div" -> "intQuotient",
+  "mod" -> "remainder",
+  _ -> "reduce",
+};
+
+/// Propagates level and leaf names according to `design/04-01 §6.3`: explicit names stay verbatim, unnamed
+/// becomes `"_"`, operator reductions map through [reduction_op_word], and derived collisions receive the
+/// first free `_2`, `_3`, ... suffix outermost-first.
+///
+/// ## Params
+/// - [sources]: Ordered `[LevelNameSource]` list.
+///
+/// ## Returns
+/// Canonical propagated `[Utf8String]` names.
+propagate_level_names(sources: [LevelNameSource]) -> [Utf8String] {
+  used0 = loop i {
+    initial .u: Set(Utf8String) = Set();
+    while i < sources.len;
+    u' = match sources[i] { #explicit(nm) -> if nm != "_" then u.insert(nm) else u, _ -> u };
+  }.u;
+  loop i {
+    initial used = used0;
+    initial .out: [Utf8String] = [];
+    while i < sources.len;
+    src = sources[i] else #outOfBounds -> #unnamed;
+    (u1, chosen) = match src {
+      #explicit(nm) -> (used, nm),
+      #unnamed -> (used, "_"),
+      #sourceBinder(base) -> if base == "_" then (used, "_") else pick_free_name(base, used),
+      #reductionOp(op, leaf) -> {
+        w = reduction_op_word(op);
+        base = match leaf { #none -> w, l -> if l != "_" && l.byte_len > 0 then w ++ "_" ++ l else w };
+        pick_free_name(base, used)
+      },
+      #namedReducer(nm, leaf) -> {
+        base = match leaf { #none -> nm, l -> if l != "_" && l.byte_len > 0 then nm ++ "_" ++ l else nm };
+        pick_free_name(base, used)
+      },
+    };
+    used' = u1;
+    out' = out.push(chosen);
+  }.out
+}
+
+/// Allocates [base] if unused in [used], else the first free `base_2`, `base_3`, ...
+local pick_free_name(base: Utf8String, used: Set(Utf8String)) -> (
+  Set(Utf8String),
+  Utf8String,
+) = if !used.contains(base) { (used.insert(base), base) } else {
+  res = loop {
+    initial suffix = 2;
+    initial .cand = base ++ "_2";
+    initial done = false;
+    while !done;
+    c = base ++ "_" ++ s5a_int_to_str(suffix);
+    if !used.contains(c) {
+      cand' = c;
+      done' = true;
+    } else {
+      suffix' = suffix + 1;
+    };
+  }.cand;
+  (used.insert(res), res)
+};
+
+/// Checks keyed grouping `m.group(f)` returning nested `Map(K2, Map(K1, V))`.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [call_id]: Call expression handle.
+/// - [pure_r]: Stripped receiver type.
+/// - [shape]: Extracted `CollShape`.
+/// - [rest]: Explicit call arguments.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Pair `(updated_env, grouped_ty)`.
+check_group_op(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  pure_r: TypeId,
+  shape: CollShape,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  (env1, ok) = expect_arity(env0, "group", 1, rest.len, span);
+  if !ok {
+    in_r = arena_map(env1.arena, shape.permission, shape.val);
+    out_r = arena_map(in_r.arena, in_r.arena.any, in_r.id);
+    (env1 with { arena = out_r.arena }, out_r.id)
+  } else {
+    env2 = require_finite(env1, inputs.interner, "group", pure_r, span);
+    a0 = rest[0]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env2.arena.never, span: span_synthetic());
+    ea = extract_atoms(env2.arena, a0.ty);
+    pu = without_atoms(ea.arena, a0.ty);
+    env3 = env2 with { arena = pu.arena };
+    (two_arg, gk_ty) = match arena_get(env3.arena, pu.id) {
+      #fnTy(ps, ret) -> (ps.len == 2, ret),
+      _ -> (false, env3.arena.any),
+    };
+    env4 = check_key_type(
+      check_key_type(env3, inputs.interner, gk_ty, a0.span),
+      inputs.interner,
+      shape.permission,
+      span,
+    );
+    (ar_m, nested_ty) = infer_nested_morphism(
+      env4.arena,
+      [(env4.arena.never, gk_ty), (env4.arena.never, shape.permission)],
+      shape.val,
+      true,
+    );
+    plan = RemapPlan(
+      op: #group(two_arg, shape.is_array),
+      lineage: #widen,
+      empty_level_policy: #preserveEmpty,
+      may_collide: false,
+      source_key_ty: shape.permission,
+      target_key_ty: gk_ty,
+      val_ty: shape.val,
+    );
+    (ar_f, final_ty) = if type_id_eq(ea.id, ar_m.never) { (ar_m, nested_ty) } else {
+      u = ty_union(ar_m, [nested_ty, ea.id]);
+      (u.arena, u.id)
+    };
+    env5 = env4 with {
+      arena = ar_f,
+      remaps = env4.remaps with { plans = env4.remaps.plans.set(call_id, plan) },
+    };
+    (env5, final_ty)
+  }
+}
+
+/// Checks `classes(links)` connected-component partitioning, returning `Map(NodeId, Map(NodeId, ()))`.
+check_classes_op(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  callee_span: Span,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  env1 = env0 with {
+    resolved_builtin_spans = env0.resolved_builtin_spans.insert(span_key(callee_span)).insert(span_key(span)),
+  };
+  (env2, ok) = expect_arity(env1, "classes", 1, args.len, span);
+  if !ok { (env2, env2.arena.never) } else {
+    a0 = args[0]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env2.arena.never, span: span_synthetic());
+    ea = extract_atoms(env2.arena, a0.ty);
+    pu = without_atoms(ea.arena, a0.ty);
+    env3 = require_finite(env2 with { arena = pu.arena }, interner, "classes", pu.id, a0.span);
+    (ar_k, mode_opt) = classify_classes_input(env3.arena, pu.id);
+    env4 = env3 with { arena = ar_k };
+    match mode_opt {
+      #none -> {
+        d = invalid_op_diag(
+          env4.arena,
+          interner,
+          a0.span,
+          "classes",
+          [pu.id],
+          "`classes(links)` expects `[(K, K)]`, `Set((K, K))`, `Map(K, K)`, or `Map(K, [K] | Set(K))`",
+        );
+        (type_env_push_diag(env4, d), env4.arena.never)
+      },
+      (mode, node_ty) -> {
+        env5 = check_key_type(env4, interner, node_ty, a0.span);
+        (ar_n, nested) = infer_nested_morphism(
+          env5.arena,
+          [(env5.arena.never, node_ty), (env5.arena.never, node_ty)],
+          env5.arena.unit,
+          true,
+        );
+        plan = RemapPlan(
+          op: #classes(mode),
+          lineage: #widen,
+          empty_level_policy: #preserveEmpty,
+          may_collide: false,
+          source_key_ty: node_ty,
+          target_key_ty: node_ty,
+          val_ty: ar_n.unit,
+        );
+        (ar_f, final_ty) = if type_id_eq(ea.id, ar_n.never) { (ar_n, nested) } else {
+          u = ty_union(ar_n, [nested, ea.id]);
+          (u.arena, u.id)
+        };
+        env6 = env5 with {
+          arena = ar_f,
+          remaps = env5.remaps with { plans = env5.remaps.plans.set(call_id, plan) },
+        };
+        (env6, final_ty)
+      },
+    }
+  }
+}
+
+/// Classifies `links` input carrier for `classes(links)`.
+local classify_classes_input(arena: TypeArena, ty: TypeId) -> (
+  TypeArena,
+  (ZirClassesMode, TypeId) | #none,
+) = match arena_get(arena, ty) {
+  #array(el, _) -> match arena_get(arena, el) {
+    #tuple(ts) -> if ts.len == 2 {
+      u = ty_union(arena, ts);
+      (u.arena, (#pairSeq, u.id))
+    } else { (arena, #none) },
+    _ -> (arena, #none),
+  },
+  #set(el) -> match arena_get(arena, el) {
+    #tuple(ts) -> if ts.len == 2 {
+      u = ty_union(arena, ts);
+      (u.arena, (#pairSet, u.id))
+    } else { (arena, #none) },
+    _ -> (arena, #none),
+  },
+  #morphism(_, perm, val, _) -> match arena_get(arena, val) {
+    #array(el, _) -> {
+      u = ty_union(arena, [perm, el]);
+      (u.arena, (#adjMap, u.id))
+    },
+    #set(el) -> {
+      u = ty_union(arena, [perm, el]);
+      (u.arena, (#adjMap, u.id))
+    },
+    _ -> {
+      _ = arena_is_subtype;
+      u = ty_union(arena, [perm, val]);
+      (u.arena, (#linkMap, u.id))
+    },
+  },
+  _ -> (arena, #none),
+};

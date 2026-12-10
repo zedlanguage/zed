@@ -1,0 +1,245 @@
+//! Block, statement, binding target, `return`, and `if`/`else` branch-joining helpers for `check.infer`.
+//!
+//! Mirrors: crates/zed-check/src/infer_ctrl.rs
+
+import check.arrow_names.expr_shapes.{propagate_block_shape, propagate_if_shape};
+
+import check.arrow_names.sites.{check_fn_ret_arrow_compat, finish_bind_arrow_shape};
+
+import check.diag.{E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.{type_env_bind_scope_sym, type_env_binder_def};
+
+import check.env.tx_ops.{type_env_rollback_branch_narrowings, type_env_set_def_type, type_env_set_expr_type};
+
+import check.failure.{CheckExpectation, check_subtype_with_repairs};
+
+import check.infer_ctrl.wild.{collect_discarded_block_atoms};
+
+import check.s5a_core.env_ops.{unwrap_annotated_expr};
+
+import check.s5a_core.types.{CallableFrame, CheckInputs, TxMark, TypeEnv};
+
+import check.s5a_core.types_ops.{span_key};
+
+import span.types.{Span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{arena_is_subtype};
+
+import types.union_project.{project_tuple_elem};
+
+/// Binds single or multi-target binding targets (`x = e;` or `a, b = e;`) to [val_ty] in [env0].
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [targets]: Binding targets.
+/// - [val_ty]: Synthesized or annotated RHS `TypeId`.
+/// - [stmt_span]: Binding statement span.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+bind_targets_to_type(
+  env0: TypeEnv,
+  targets: [BindTarget],
+  val_ty: TypeId,
+  stmt_span: Span,
+) -> TypeEnv = if targets.len == 1 {
+  match targets[0] {
+    #name(sym) -> match type_env_binder_def(env0, sym, stmt_span) {
+      #none -> env0,
+      def_id -> type_env_bind_scope_sym(type_env_set_def_type(env0, def_id, val_ty), sym, def_id),
+    },
+    _ -> env0,
+  }
+} else {
+  loop idx {
+    initial .env = env0;
+    while idx < targets.len;
+    env' = match targets[idx] {
+      #name(sym) -> match type_env_binder_def(env, sym, stmt_span) {
+        #none -> env,
+        def_id -> {
+          proj = project_tuple_elem(env.arena, val_ty.raw, targets.len, idx);
+          e1 = env with { arena = proj.arena };
+          type_env_bind_scope_sym(type_env_set_def_type(e1, def_id, TypeId(raw: proj.id)), sym, def_id)
+        },
+      },
+      _ -> env,
+    };
+  }.env
+};
+
+/// Completes a local binding statement: verifies optional type annotation, checks arrow-name shapes, and
+/// binds targets in [env0].
+finish_bind_stmt(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  targets: [BindTarget],
+  ann_ty: (TypeId, Span) | #none,
+  val_expr: ExprId,
+  val_ty: TypeId,
+  stmt_span: Span,
+) -> TypeEnv {
+  (env1, eff_ty, annot_sp) = match ann_ty {
+    #none -> (env0, val_ty, #none),
+    (exp_ty, exp_sp) -> {
+      (e1, _) = check_subtype_with_repairs(
+        env0,
+        inputs.interner,
+        inputs.source,
+        val_ty,
+        CheckExpectation(
+          expected: exp_ty,
+          expr_id: val_expr,
+          span: stmt_span,
+          annot_span: exp_sp,
+          context: "binding initializer type mismatch",
+          is_return: false,
+        ),
+      );
+      (e1, exp_ty, exp_sp)
+    },
+  };
+  env2 = bind_targets_to_type(env1, targets, eff_ty, stmt_span);
+  ann_sh = env2.arrow_shapes.bind_shapes.get(span_key(stmt_span)) else #notFound -> #none;
+  finish_bind_arrow_shape(env2, inputs, targets, ann_sh, val_expr, stmt_span, annot_sp)
+}
+
+/// Completes a `return e;` statement, checking against declared return type or recording into [frame].
+finish_return_stmt(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  frame: CallableFrame,
+  expr_id: ExprId,
+  val_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, CallableFrame) = match frame.ctx.ret_ty {
+  #none -> (env0, frame with { return_tys = frame.return_tys.push(val_ty) }),
+  expected -> {
+    (e1, _) = check_subtype_with_repairs(
+      env0,
+      inputs.interner,
+      inputs.source,
+      val_ty,
+      CheckExpectation(
+        expected:,
+        expr_id:,
+        span:,
+        annot_span: frame.ctx.ret_span,
+        context: "return value type mismatch",
+        is_return: true,
+      ),
+    );
+    e2 = check_fn_ret_arrow_compat(e1, inputs, frame.def_id, expr_id, span, frame.ctx.ret_span);
+    (e2, frame)
+  },
+};
+
+/// Finishes a block expression: folds discarded loose atoms, rolls back block-local narrowings, propagates
+/// block arrow shape, and records `expr_types[id]`.
+finish_block_step(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  has_tail: bool,
+  diverges: bool,
+  tail_ty: TypeId | #none,
+  mark: TxMark,
+) -> (TypeEnv, TypeId) {
+  base_res = if diverges { env0.arena.never } else { match tail_ty { #none -> env0.arena.unit, t -> t } };
+  (env1, disc) = collect_discarded_block_atoms(env0, inputs, id);
+  (ar2, res) = if type_id_eq(disc, env1.arena.never) { (env1.arena, base_res) } else {
+    u = ty_union(env1.arena, [base_res, disc]);
+    (u.arena, u.id)
+  };
+  env2 = type_env_rollback_branch_narrowings(env1 with { arena = ar2 }, mark);
+  env3 = propagate_block_shape(env2, inputs, id, has_tail, diverges);
+  (type_env_set_expr_type(env3, id, res), res)
+}
+
+/// Validates that an `if` condition's non-atom carrier is `bool`, returning
+/// `(updated_env, cond_atoms, static_truth_opt)`.
+check_if_cond_ty(env0: TypeEnv, inputs: CheckInputs, cond_ty: TypeId, cond_span: Span) -> (
+  TypeEnv,
+  TypeId,
+  bool | #none,
+) {
+  ca = extract_atoms(env0.arena, cond_ty);
+  cp = without_atoms(ca.arena, cond_ty);
+  env1 = env0 with { arena = cp.arena };
+  env2 = if !type_id_eq(cp.id, env1.arena.never)
+    && !arena_is_subtype(env1.arena, cp.id.raw, env1.arena.bool_ty.raw) {
+    d = type_mismatch_diag(
+      env1.arena,
+      inputs.interner,
+      MismatchDiag(
+        code: E_TYPE_MISMATCH,
+        span: cond_span,
+        expected: env1.arena.bool_ty,
+        found: cp.id,
+        context: "`if` condition must be `bool`",
+        expected_span: #none,
+        repairs: [],
+      ),
+    );
+    push_constrained_diag(env1, inputs.interner, d)
+  } else { env1 };
+  static_b: bool | #none = if type_id_eq(cp.id, env2.arena.bool_true) { true } else if type_id_eq(
+    cp.id,
+    env2.arena.bool_false,
+  ) { false } else { #none };
+  (env2, ca.id, static_b)
+}
+
+/// Finishes an `if`/`else` expression by unioning reachable branch types and condition failure atoms.
+finish_if_else_step(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  then_br: ExprId,
+  else_br: ExprId | #none,
+  then_ty_raw: TypeId,
+  else_ty_raw: TypeId,
+  cond_atoms: TypeId,
+  then_unreach: bool,
+  else_unreach: bool,
+  else_mark: TxMark,
+) -> (TypeEnv, TypeId) {
+  else_div = match else_br {
+    #none -> false,
+    eb -> env0.blocks.diverging_exprs.contains(unwrap_annotated_expr(inputs.ast, eb)),
+  };
+  (ar1, else_ty) = if else_unreach { (env0.arena, env0.arena.never) } else if else_div {
+    ex = extract_atoms(env0.arena, else_ty_raw);
+    (ex.arena, ex.id)
+  } else { (env0.arena, else_ty_raw) };
+  env1 = type_env_rollback_branch_narrowings(env0 with { arena = ar1 }, else_mark);
+  then_div = env1.blocks.diverging_exprs.contains(unwrap_annotated_expr(inputs.ast, then_br));
+  (ar2, then_ty) = if then_unreach { (env1.arena, env1.arena.never) } else if then_div {
+    ex = extract_atoms(env1.arena, then_ty_raw);
+    (ex.arena, ex.id)
+  } else { (env1.arena, then_ty_raw) };
+  u = ty_union(ar2, [then_ty, else_ty, cond_atoms]);
+  env2 = propagate_if_shape(
+    env1 with { arena = u.arena },
+    inputs,
+    id,
+    then_br,
+    else_br,
+    then_unreach,
+    else_unreach,
+  );
+  (type_env_set_expr_type(env2, id, u.id), u.id)
+}

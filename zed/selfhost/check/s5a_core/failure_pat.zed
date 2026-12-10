@@ -1,0 +1,139 @@
+//! Extracted atom-payload projection and simple pattern-binding helpers for `check.failure`
+//! (`s5a_core.failure_pat`).
+
+import check.env.{type_env_bind_scope_sym};
+
+import check.env.tx_ops.{type_env_set_def_type};
+
+import check.s5a_core.types.{ResolvedUnitView, TypeEnv};
+
+import check.s5a_core.types_ops.{resolved_view_pat};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_pat};
+
+import syntax.ast.ids.{PatId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.union_project.{project_tuple_elem};
+
+/// Extracts the union of all payload types carried by `#target(...)` inside [ty].
+failure_extract_payload_for_tag(arena: TypeArena, ty: TypeId, target: SymId) -> (TypeArena, TypeId) {
+  ei: [TypeId] = [];
+  parts = loop {
+    initial stk: [TypeId] = [ty];
+    initial .acc: [TypeId] = [];
+    while stk.len > 0;
+    (srest, id) = stk.pop() else #empty -> (ei, arena.never);
+    match arena_get(arena, id) {
+      #atomPayload(tag, pay) -> {
+        stk' = srest;
+        if tag == target.raw {
+          acc' = acc.push(pay);
+        };
+      },
+      #union(items) -> {
+        stk' = srest.concat(items);
+      },
+      #diff(lhs, _) -> {
+        stk' = srest.push(lhs);
+      },
+      _ -> {
+        stk' = srest;
+      },
+    };
+  }.acc;
+  if parts.len == 0 { (arena, arena.any) } else {
+    u = ty_union(arena, parts);
+    (u.arena, u.id)
+  }
+}
+
+/// Iteratively binds variable names inside a simple pattern (`#name`, `#tuple`, `#atom`, `#or`, `#is`).
+failure_bind_pat_type(
+  env0: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  root: PatId,
+  root_ty: TypeId,
+) -> TypeEnv {
+  ep: [(PatId, TypeId)] = [];
+  loop {
+    initial .env = env0;
+    initial stk: [(PatId, TypeId)] = [(root, root_ty)];
+    while stk.len > 0;
+    (srest, item) = stk.pop() else #empty -> (ep, (-1, env.arena.never));
+    (pid, ty) = item;
+    (ne, ns) = step_bind_pat(env, ast, resolved, pid, ty, srest);
+    env' = ne;
+    stk' = ns;
+  }.env
+}
+
+/// Evaluates one pattern step for [failure_bind_pat_type].
+local step_bind_pat(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  pid: PatId,
+  ty: TypeId,
+  srest: [(PatId, TypeId)],
+) -> (TypeEnv, [(PatId, TypeId)]) = match arena_pat(ast, pid) {
+  #name(sym) -> (
+    match resolved_view_pat(resolved, pid) {
+      #resSingle(def_id) -> type_env_bind_scope_sym(type_env_set_def_type(env, def_id, ty), sym, def_id),
+      _ -> env,
+    },
+    srest,
+  ),
+  #tuple(items) -> {
+    sub = loop i {
+      initial .ar = env.arena;
+      initial .w = srest;
+      while i < items.len;
+      idx = items.len - 1 - i;
+      proj = project_tuple_elem(ar, ty.raw, items.len, idx);
+      ar' = proj.arena;
+      w' = w.push((items[idx] else #outOfBounds -> -1, TypeId(raw: proj.id)));
+    };
+    (env with { arena = sub.ar }, sub.w)
+  },
+  #atom(ap) -> {
+    (ar1, pay_ty) = failure_extract_payload_for_tag(env.arena, ty, ap.name);
+    (ar2, w1) = if ap.ordered.len == 1 {
+      (ar1, srest.push((ap.ordered[0] else #outOfBounds -> -1, pay_ty)))
+    } else {
+      sub = loop i {
+        initial .a = ar1;
+        initial .w = srest;
+        while i < ap.ordered.len;
+        idx = ap.ordered.len - 1 - i;
+        proj = project_tuple_elem(a, pay_ty.raw, ap.ordered.len, idx);
+        a' = proj.arena;
+        w' = w.push((ap.ordered[idx] else #outOfBounds -> -1, TypeId(raw: proj.id)));
+      };
+      (sub.a, sub.w)
+    };
+    (env with { arena = ar2 }, w1)
+  },
+  #or(items) -> (
+    env,
+    loop i {
+      initial .w = srest;
+      while i < items.len;
+      w' = w.push((items[items.len - 1 - i] else #outOfBounds -> -1, ty));
+    }.w,
+  ),
+  #is(_) -> (
+    match resolved_view_pat(resolved, pid) {
+      #resSingle(def_id) -> type_env_set_def_type(env, def_id, ty),
+      _ -> env,
+    },
+    srest,
+  ),
+  _ -> (env, srest),
+};

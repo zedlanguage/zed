@@ -1,0 +1,306 @@
+//! Iterative AST expression/statement preorder walker used by `check.cone` for pending-barrier scanning and
+//! settled-fact seeding.
+//!
+//! Mirrors: crates/zed-check/src/cone_walk.rs
+
+import check.s5a_core.env_ops.{unwrap_annotated_decl};
+
+import check.s5a_core.types.{ResolvedUnitView};
+
+import check.s5a_core.types_ops.{resolved_view_expr};
+
+import resolve.model.{Resolution};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, Param, RecordField, StringPart};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Walks every expression reachable from [root] in iterative preorder, pruning subtrees whenever [visit]
+/// returns `false`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [root]: Root expression handle.
+/// - [visit]: Callback returning `true` to descend into children.
+///
+/// ## Returns
+/// Count of visited expression nodes.
+walk_expr_preorder(ast: AstArena, root: ExprId, visit: ExprId -> bool) -> int {
+  ee: [ExprId] = [];
+  loop {
+    initial stk: [ExprId] = [root];
+    initial .count = 0;
+    while stk.len > 0;
+    (srest, eid) = stk.pop() else #empty -> (ee, -1);
+    count' = count + 1;
+    stk' = if visit(eid) then push_children_rev(ast, eid, srest) else srest;
+  }.count
+}
+
+/// Collects all expression handles reachable from [root] in deterministic preorder.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// Ordered `[ExprId]` array.
+collect_expr_preorder(ast: AstArena, root: ExprId) -> [ExprId] {
+  ee: [ExprId] = [];
+  loop {
+    initial stk: [ExprId] = [root];
+    initial .out: [ExprId] = [];
+    while stk.len > 0;
+    (srest, eid) = stk.pop() else #empty -> (ee, -1);
+    out' = out.push(eid);
+    stk' = push_children_rev(ast, eid, srest);
+  }.out
+}
+
+/// Pushes direct child expression handles of [eid] in reverse order onto [stk].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [eid]: Current expression handle.
+/// - [stk]: Active DFS stack.
+///
+/// ## Returns
+/// Updated `[ExprId]` stack.
+push_children_rev(ast: AstArena, eid: ExprId, stk: [ExprId]) -> [ExprId] = match arena_expr(ast, eid) {
+  #none -> stk,
+  #unary(u) -> stk.push(u.operand),
+  #annotated(an) -> stk.push(an.expr),
+  #is(ie) -> stk.push(ie.expr),
+  #field(f) -> stk.push(f.receiver),
+  #safeField(sf) -> stk.push(sf.receiver),
+  #readFacet(rf) -> stk.push(rf.receiver),
+  #binary(b) -> stk.push(b.rhs).push(b.lhs),
+  #infixCall(ic) -> stk.push(ic.rhs).push(ic.lhs),
+  #index(ix) -> stk.push(ix.index).push(ix.receiver),
+  #range(rg) -> match rg.end { #none -> stk.push(rg.start), hi -> stk.push(hi).push(rg.start) },
+  #tuple(xs) -> push_exprs_rev(xs, stk),
+  #array(xs) -> push_exprs_rev(xs, stk),
+  #parBool(pb) -> push_exprs_rev(pb.operands, stk),
+  #stringInterp(si) -> push_interp_parts_rev(si.parts, stk),
+  #display(disp) -> match disp {
+    #empty -> stk,
+    #set(xs) -> push_exprs_rev(xs, stk),
+    #map(ps) -> push_map_pairs_rev(ps, stk),
+  },
+  #record(fs) -> push_rec_fields_rev(fs, stk),
+  #call(c) -> push_call_args_rev(c.args, stk).push(c.callee),
+  #methodCall(mc) -> push_call_args_rev(mc.args, stk).push(mc.receiver),
+  #mutMethodCall(mmc) -> push_call_args_rev(mmc.args, stk).push(mmc.receiver),
+  #withFacet(wf) -> push_call_args_rev(wf.args, stk).push(wf.base),
+  #without(wo) -> match wo.args {
+    #none -> stk.push(wo.base),
+    args -> push_call_args_rev(args, stk).push(wo.base),
+  },
+  #lambda(lam) -> push_param_defaults_rev(lam.params, stk.push(lam.body)),
+  #if(ie) -> {
+    s0 = match ie.else_branch { #none -> stk, eb -> stk.push(eb) };
+    s0.push(ie.then_branch).push(ie.cond)
+  },
+  #else(el) -> push_else_arms_rev(el.arms, stk).push(el.expr),
+  #match(m) -> push_match_arms_rev(m.arms, stk).push(m.scrutinee),
+  #with(w) -> push_updates_rev(w.updates, stk).push(w.base),
+  #for(fe) -> {
+    s0 = match fe.guard { #none -> stk.push(fe.body), g -> stk.push(fe.body).push(g) };
+    push_for_gens_rev(fe.gens, s0)
+  },
+  #loop(lp) -> stk.push(lp.body),
+  #block(blk) -> push_block_rev(ast, blk.stmts, blk.tail, stk),
+  _ -> stk,
+};
+
+/// Pushes an `[ExprId]` array in reverse order onto [stk].
+local push_exprs_rev(xs: [ExprId], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < xs.len;
+  acc' = acc.push(xs[xs.len - 1 - i] else #outOfBounds -> -1);
+}.acc;
+
+/// Pushes interpolated string hole expressions in reverse order.
+local push_interp_parts_rev(parts: [StringPart], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < parts.len;
+  acc' = match parts[parts.len - 1 - i] { #hole(h) -> acc.push(h), _ -> acc };
+}.acc;
+
+/// Pushes map display `(k, v)` pairs in reverse order (`v` then `k`).
+local push_map_pairs_rev(ps: [(ExprId, ExprId)], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < ps.len;
+  (k, v) = ps[ps.len - 1 - i] else #outOfBounds -> (-1, -1);
+  acc' = acc.push(v).push(k);
+}.acc;
+
+/// Pushes explicit record field value expressions in reverse order.
+local push_rec_fields_rev(fs: [RecordField], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < fs.len;
+  acc' = match fs[fs.len - 1 - i] {
+    #outOfBounds -> acc,
+    rf -> match rf.value { #none -> acc, v -> acc.push(v) },
+  };
+}.acc;
+
+/// Pushes explicit call argument expressions in reverse order.
+local push_call_args_rev(args: [CallArg], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < args.len;
+  acc' = match args[args.len - 1 - i] {
+    #outOfBounds -> acc,
+    a -> match a.value { #none -> acc, v -> acc.push(v) },
+  };
+}.acc;
+
+/// Pushes parameter default expressions in reverse order.
+local push_param_defaults_rev(params: [Param], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < params.len;
+  acc' = match params[params.len - 1 - i] {
+    #outOfBounds -> acc,
+    p -> match p.default { #none -> acc, d -> acc.push(d) },
+  };
+}.acc;
+
+/// Pushes `else` arm body expressions in reverse order.
+local push_else_arms_rev(arms: [ElseArm], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < arms.len;
+  acc' = match arms[arms.len - 1 - i] { #outOfBounds -> acc, a -> acc.push(a.body) };
+}.acc;
+
+/// Pushes `match` arm body and guard expressions in reverse order.
+local push_match_arms_rev(arms: [MatchArm], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < arms.len;
+  acc' = match arms[arms.len - 1 - i] {
+    #outOfBounds -> acc,
+    a -> match a.guard { #none -> acc.push(a.body), g -> acc.push(a.body).push(g) },
+  };
+}.acc;
+
+/// Pushes `with` field update value expressions in reverse order.
+local push_updates_rev(updates: [FieldUpdate], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < updates.len;
+  acc' = match updates[updates.len - 1 - i] { #outOfBounds -> acc, u -> acc.push(u.value) };
+}.acc;
+
+/// Pushes `for` generator iterable expressions in reverse order.
+local push_for_gens_rev(gens: [ForGen], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < gens.len;
+  acc' = match gens[gens.len - 1 - i] { #outOfBounds -> acc, g -> acc.push(g.iter) };
+}.acc;
+
+/// Pushes index-key expressions in reverse order.
+local push_keys_rev(keys: [IndexKey], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < keys.len;
+  acc' = match keys[keys.len - 1 - i] {
+    #bound(bk) -> acc.push(bk.iter),
+    #expr(ek) -> acc.push(ek.expr),
+    _ -> acc,
+  };
+}.acc;
+
+/// Pushes boundary items in reverse order.
+local push_boundaries_rev(bs: [BoundaryItem], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stk;
+  while i < bs.len;
+  acc' = match bs[bs.len - 1 - i] { #outOfBounds -> acc, b -> push_keys_rev(b.keys, acc.push(b.value)) };
+}.acc;
+
+/// Pushes all expressions inside block statements and optional tail in reverse order.
+local push_block_rev(ast: AstArena, stmts: [StmtId], tail: ExprId | #none, stk: [ExprId]) -> [ExprId] {
+  s0 = match tail { #none -> stk, t -> stk.push(t) };
+  loop i {
+    initial .acc = s0;
+    while i < stmts.len;
+    sid = stmts[stmts.len - 1 - i] else #outOfBounds -> -1;
+    acc' = match arena_stmt(ast, sid) {
+      #bind(b) -> acc.push(b.value),
+      #while(e) -> acc.push(e),
+      #until(e) -> acc.push(e),
+      #expr(e) -> acc.push(e),
+      #push(p) -> push_exprs_rev(p.target.keys, acc.push(p.value)),
+      #emit(em) -> match em.target {
+        #none -> acc.push(em.value),
+        t -> push_exprs_rev(t.keys, acc.push(em.value)),
+      },
+      #initial(ini) -> match ini.target {
+        #frameBoundary(fb) -> push_keys_rev(fb.keys, acc.push(ini.value)),
+        #indexed(ix) -> push_keys_rev(ix.keys, acc.push(ini.value)),
+        _ -> acc.push(ini.value),
+      },
+      #indexedDef(ix) -> push_keys_rev(ix.keys, push_boundaries_rev(ix.boundaries, acc).push(ix.value)),
+      #return(es) -> push_exprs_rev(es, acc),
+      #decl(raw_did) -> push_decl_exprs_rev(ast, raw_did, acc),
+      _ -> acc,
+    };
+  }.acc
+}
+
+/// Pushes expressions inside a nested `Stmt::Decl` in reverse order.
+local push_decl_exprs_rev(ast: AstArena, raw_did: int, stk: [ExprId]) -> [ExprId] {
+  did = unwrap_annotated_decl(ast, raw_did);
+  match arena_decl(ast, did) {
+    #function(f) -> push_param_defaults_rev(f.params, stk.push(f.body)),
+    #method(m) -> push_param_defaults_rev(m.params, stk.push(m.body)),
+    #bind(b) -> stk.push(b.value),
+    #expr(e) -> stk.push(e),
+    #push(p) -> push_exprs_rev(p.target.keys, stk.push(p.value)),
+    #indexedDef(ix) -> push_keys_rev(ix.keys, push_boundaries_rev(ix.boundaries, stk).push(ix.value)),
+    _ -> stk,
+  }
+}
+
+/// Collects every `Resolution` attached to [eid] (direct expression plus call/record pun sites).
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved unit view.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Ordered `[Resolution]` array for [eid].
+collect_expr_resolutions(ast: AstArena, resolved: ResolvedUnitView, eid: ExprId) -> [Resolution] {
+  r0: [Resolution] = match resolved_view_expr(resolved, eid) { #none -> [], r -> [r] };
+  match arena_expr(ast, eid) {
+    #call(c) -> collect_call_pun_resolutions(resolved, eid, c.args, r0),
+    #methodCall(mc) -> collect_call_pun_resolutions(resolved, eid, mc.args, r0),
+    #record(fs) -> loop i {
+      initial .acc = r0;
+      while i < fs.len;
+      is_pun = match fs[i] { #outOfBounds -> false, rf -> rf.value is #none };
+      acc' = if is_pun {
+        match resolved.rec_field_puns.get((eid, i)) { #notFound -> acc, r -> acc.push(r) }
+      } else { acc };
+    }.acc,
+    _ -> r0,
+  }
+}
+
+/// Collects punned call argument resolutions for [eid].
+local collect_call_pun_resolutions(
+  resolved: ResolvedUnitView,
+  eid: ExprId,
+  args: [CallArg],
+  out0: [Resolution],
+) -> [Resolution] = loop i {
+  initial .acc = out0;
+  while i < args.len;
+  is_pun = match args[i] { #outOfBounds -> false, a -> a.value is #none };
+  acc' = if is_pun {
+    match resolved.call_arg_puns.get((eid, i)) { #notFound -> acc, r -> acc.push(r) }
+  } else { acc };
+}.acc;

@@ -1,0 +1,279 @@
+//! Named/mixed argument validation and reordering for built-in collection, order, and scan methods (`R9-04c`
+//! `A7`).
+//!
+//! Mirrors: crates/zed-check/src/arrow_names/builtin.rs
+
+import check.arrow_names.slots.{emit_slot_error_diag};
+
+import check.s5a_core.arr.{s5a_set_int};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+/// Canonical named parameter lists (excluding receiver at slot 0) for built-in methods supporting labels.
+local builtin_method_param_names(method: Utf8String, arg_count: int) -> [Utf8String] | #none = if arg_count
+  == 1 {
+  match method {
+    "push" -> ["value"],
+    "insert" -> ["value"],
+    "contains" -> ["value"],
+    "get" -> ["index"],
+    "remove" -> ["key"],
+    "map" -> ["f"],
+    "filter" -> ["f"],
+    "concat" -> ["other"],
+    "union" -> ["other"],
+    "intersect" -> ["other"],
+    "diff" -> ["other"],
+    _ -> #none,
+  }
+} else if arg_count == 2 {
+  match method {
+    "set" -> ["index", "value"],
+    "slice" -> ["start", "end"],
+    "fold" -> ["init", "f"],
+    "scan" -> ["init", "f"],
+    _ -> #none,
+  }
+} else { #none };
+
+/// Returns `true` when call-site label [label] matches canonical parameter [param] on [method].
+local label_matches_param(method: Utf8String, param: Utf8String, label: Utf8String) -> bool = if label
+  == param { true } else if (method == "set" || method == "get") && param == "index" && label == "key" {
+  true
+} else if method == "contains" && param == "value" && label == "key" { true } else {
+  method == "remove" && param == "key" && label == "value"
+};
+
+/// Outcome of [validate_and_reorder_builtin_method_args].
+///
+/// ## Variants
+/// - [#unchanged]: Fast path — no labels supplied or single punned arg; returns updated `TypeEnv`.
+/// - [#reordered]: Validated & reordered argument list `(env, args)`.
+/// - [#error]: Emitted `E_UNKNOWN_ARG` / `E_DUPLICATE_ARG` onto `env`.
+type BuiltinReorderRes = #unchanged(TypeEnv) | #reordered(TypeEnv, [ResolvedCallArg]) | #error(TypeEnv);
+
+/// Validates and reorders labeled arguments for built-in methods (`args[0]` is the receiver).
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [ast]: Parsed `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [call_id]: Method-call expression handle.
+/// - [method]: Method name symbol.
+/// - [args]: Full argument list including receiver at index `0`.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// [BuiltinReorderRes].
+validate_and_reorder_builtin_method_args(
+  env: TypeEnv,
+  ast: AstArena,
+  interner: StringInterner,
+  call_id: ExprId,
+  method: SymId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> BuiltinReorderRes {
+  any_lbl = loop i {
+    initial .hit = false;
+    while i < args.len && !hit;
+    if i >= 1 {
+      a = args[i] else #outOfBounds -> dummy_arg();
+      if a.label is not #none {
+        hit' = true;
+      };
+    };
+  }.hit;
+  if args.len <= 1 || !any_lbl { #unchanged(env) } else {
+    mname = interner_resolve(interner, method) else #none -> "";
+    explicit = args.slice(1, args.len);
+    single_pun = explicit.len == 1
+      && match arena_expr(ast, call_id) {
+        #methodCall(mc) -> match mc.args[0] { #outOfBounds -> false, a -> a.value is #none },
+        _ -> false,
+      };
+    if single_pun { #unchanged(env) } else {
+      match builtin_method_param_names(mname, explicit.len) {
+        #none -> #unchanged(env),
+        param_strs -> reorder_builtin_slots(
+          env,
+          interner,
+          call_id,
+          method,
+          mname,
+          args,
+          explicit,
+          param_strs,
+          span,
+        ),
+      }
+    }
+  }
+}
+
+/// Assigns labeled explicit arguments to canonical built-in parameter slots and records reorder permutations.
+local reorder_builtin_slots(
+  env: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  method: SymId,
+  mname: Utf8String,
+  args: [ResolvedCallArg],
+  explicit: [ResolvedCallArg],
+  param_strs: [Utf8String],
+  span: Span,
+) -> BuiltinReorderRes {
+  init_slots = loop k {
+    initial .acc: [int] = [];
+    while k < param_strs.len;
+    acc' = acc.push(-1);
+  }.acc;
+  p1 = loop {
+    initial .idx = 0;
+    initial .slots = init_slots;
+    initial done = false;
+    while idx < explicit.len && !done;
+    a = explicit[idx] else #outOfBounds -> dummy_arg();
+    if a.label is #none {
+      slots' = s5a_set_int(slots, idx, idx);
+      idx' = idx + 1;
+    } else {
+      done' = true;
+    };
+  };
+  st = assign_labeled_builtin_slots(
+    env,
+    interner,
+    method,
+    mname,
+    explicit,
+    param_strs,
+    p1.idx,
+    p1.slots,
+    span,
+  );
+  if st.failed { #error(st.cur_env) } else {
+    build = build_reordered_args(args, explicit, st.slots);
+    next_env = if build.needs_reorder {
+      tbl = st.cur_env.arrow_shapes;
+      tbl1 = tbl with {
+        indirect_call_arg_order = tbl.indirect_call_arg_order.set(call_id, build.arg_to_slot),
+      };
+      st.cur_env with { arrow_shapes = tbl1 }
+    } else { st.cur_env };
+    #reordered(next_env, build.reordered)
+  }
+}
+
+/// Matches labeled trailing arguments against built-in parameter names, diagnosing unknown/duplicate labels.
+local assign_labeled_builtin_slots(
+  env: TypeEnv,
+  interner: StringInterner,
+  method: SymId,
+  mname: Utf8String,
+  explicit: [ResolvedCallArg],
+  param_strs: [Utf8String],
+  start_idx: int,
+  slots0: [int],
+  span: Span,
+) = loop {
+  initial idx = start_idx;
+  initial .slots = slots0;
+  initial .cur_env = env;
+  initial .failed = false;
+  while idx < explicit.len && !failed;
+  arg = explicit[idx] else #outOfBounds -> dummy_arg();
+  match arg.label {
+    #none -> {
+      failed' = true;
+    },
+    lbl -> {
+      lname = interner_resolve(interner, lbl) else #none -> "";
+      slot = find_builtin_slot(mname, param_strs, lname);
+      if slot < 0 {
+        cur_env' = emit_slot_error_diag(
+          cur_env,
+          interner,
+          method,
+          #none,
+          false,
+          #unknownArg(lbl, arg.span, false),
+          span,
+        );
+        failed' = true;
+      } else {
+        prev = slots[slot] else #outOfBounds -> -1;
+        if prev >= 0 {
+          first_sp = (explicit[prev] else #outOfBounds -> dummy_arg()).span;
+          cur_env' = emit_slot_error_diag(
+            cur_env,
+            interner,
+            method,
+            #none,
+            false,
+            #duplicateArg(slot, lbl, first_sp, arg.span),
+            span,
+          );
+          failed' = true;
+        } else {
+          slots' = s5a_set_int(slots, slot, idx);
+          idx' = idx + 1;
+        };
+      };
+    },
+  };
+};
+
+/// Finds the canonical slot matching [lname] in [param_strs], or `-1`.
+local find_builtin_slot(mname: Utf8String, param_strs: [Utf8String], lname: Utf8String) -> int = loop i {
+  initial .found = -1;
+  while i < param_strs.len && found < 0;
+  p = param_strs[i] else #outOfBounds -> "";
+  if label_matches_param(mname, p, lname) {
+    found' = i;
+  };
+}.found;
+
+/// Builds the reordered argument list and `arg_to_slot` permutation.
+local build_reordered_args(args: [ResolvedCallArg], explicit: [ResolvedCallArg], slots: [int]) {
+  recv = args[0] else #outOfBounds -> dummy_arg();
+  init_perm = loop k {
+    initial .acc: [int] = [];
+    while k < explicit.len;
+    acc' = acc.push(0);
+  }.acc;
+  res = loop slot {
+    initial .out: [ResolvedCallArg] = [recv];
+    initial .perm = init_perm;
+    initial .needs = false;
+    while slot < slots.len;
+    raw_idx = slots[slot] else #outOfBounds -> slot;
+    arg_idx = if raw_idx >= 0 then raw_idx else slot;
+    if arg_idx != slot {
+      needs' = true;
+    };
+    perm' = s5a_set_int(perm, arg_idx, slot);
+    a = explicit[arg_idx] else #outOfBounds -> dummy_arg();
+    out' = out.push(a with { label = #none });
+  };
+  .reordered = res.out;
+  .arg_to_slot = res.perm;
+  .needs_reorder = res.needs;
+}
+
+/// Sentinel `ResolvedCallArg` for unreachable `#outOfBounds` fallbacks.
+local dummy_arg() -> ResolvedCallArg = ResolvedCallArg(
+  label: #none,
+  ty: TypeId(raw: 0),
+  span: span_synthetic(),
+);

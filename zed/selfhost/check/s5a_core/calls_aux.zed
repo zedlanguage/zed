@@ -1,0 +1,298 @@
+//! Extracted struct constructor checking, no-match diagnostics, and expected parameter helpers for
+//! `check.calls` (`s5a_core.calls_aux`).
+
+import check.arrow_names.slots.{assign_sig_slots, emit_slot_error_diag, emit_uniform_multi_slot_diag};
+
+import check.atom_bubble.{split_arg_atoms};
+
+import check.calls_match.{format_arg_list, union_with_atoms};
+
+import check.diag.{
+  E_MISSING_FIELD,
+  E_POSITIONAL_CTOR,
+  E_TYPE_MISMATCH,
+  E_UNKNOWN_FIELD,
+  MismatchDiag,
+  no_matching_overload_diag,
+  type_mismatch_diag,
+};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.s5a_core.env_ops.{peel_mu_head};
+
+import check.s5a_core.types.{
+  CallSite,
+  CheckInputs,
+  FnSig,
+  ResolvedCallArg,
+  ResolvedUnitView,
+  StructInfo,
+  TypeEnv,
+};
+
+import check.s5a_core.types_ops.{resolved_view_expr, resolved_view_overload};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.subtype.{arena_is_subtype};
+
+/// Checks a named-only struct constructor call `Struct(f1: v1, ...)` with tag-level atom bubbling.
+calls_check_struct_ctor(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  struct_def: DefId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, TypeId) = match env0.struct_defs.get(struct_def.raw) {
+  #notFound -> (env0, env0.arena.never),
+  info -> {
+    (env1, seen, bubbled) = check_ctor_args(env0, inputs, call_id, info, args);
+    env2 = check_ctor_missing_fields(env1, inputs, info, seen, span);
+    bu = ty_union(env2.arena, bubbled);
+    (ar_f, res) = union_with_atoms(bu.arena, info.record_ty, bu.id);
+    (env2 with { arena = ar_f }, res)
+  },
+};
+
+/// Validates each struct constructor field argument and records tag-level bubbling policies.
+local check_ctor_args(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  info: StructInfo,
+  args: [ResolvedCallArg],
+) -> (TypeEnv, Set(int), [TypeId]) {
+  def_a = ResolvedCallArg(label: #none, ty: env0.arena.never, span: span_synthetic());
+  st = loop i {
+    initial .env = env0;
+    initial .seen: Set(int) = Set();
+    initial .bubbled: [TypeId] = [];
+    while i < args.len;
+    arg = args[i] else #outOfBounds -> def_a;
+    (ne, ns, nb) = check_one_ctor_arg(env, inputs, call_id, info, arg, seen, bubbled);
+    env' = ne;
+    seen' = ns;
+    bubbled' = nb;
+  };
+  (st.env, st.seen, st.bubbled)
+}
+
+/// Checks a single constructor argument against `info`.
+local check_one_ctor_arg(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  info: StructInfo,
+  arg: ResolvedCallArg,
+  seen: Set(int),
+  bubbled: [TypeId],
+) -> (TypeEnv, Set(int), [TypeId]) = match arg.label {
+  #none -> {
+    d = diag_error(E_POSITIONAL_CTOR, arg.span, "struct constructors require named arguments");
+    (push_constrained_diag(env, inputs.interner, d), seen, bubbled)
+  },
+  lbl -> match info.field_index.get(lbl.raw) {
+    #notFound -> {
+      fnm = interner_resolve(inputs.interner, lbl) else #none -> "?";
+      d = diag_error(E_UNKNOWN_FIELD, arg.span, "unknown struct field `" ++ fnm ++ "`");
+      (push_constrained_diag(env, inputs.interner, d), seen, bubbled)
+    },
+    fidx -> {
+      s1 = seen.insert(lbl.raw);
+      exp_ty = match info.fields[fidx] { #outOfBounds -> env.arena.any, f -> f.ty };
+      if arena_is_subtype(env.arena, arg.ty.raw, exp_ty.raw) { (env, s1, bubbled) } else {
+        match split_arg_atoms(env.arena, arg.ty, exp_ty) {
+          #none -> {
+            d = type_mismatch_diag(
+              env.arena,
+              inputs.interner,
+              MismatchDiag(
+                code: E_TYPE_MISMATCH,
+                span: arg.span,
+                expected: exp_ty,
+                found: arg.ty,
+                context: "struct field type mismatch",
+                expected_span: #none,
+                repairs: [],
+              ),
+            );
+            (push_constrained_diag(env, inputs.interner, d), s1, bubbled)
+          },
+          sp -> {
+            e1 = env with {
+              arena = sp.arena,
+              ctor_arg_bubbles = env.ctor_arg_bubbles.set((call_id, lbl.raw), sp.policy),
+            };
+            (e1, s1, bubbled.push(sp.bubbled))
+          },
+        }
+      }
+    },
+  },
+};
+
+/// Reports `E_MISSING_FIELD` for any required non-defaulted struct field omitted from [seen].
+local check_ctor_missing_fields(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  info: StructInfo,
+  seen: Set(int),
+  span: Span,
+) -> TypeEnv = loop i {
+  initial .e = env0;
+  while i < info.fields.len;
+  e' = match info.fields[i] {
+    #outOfBounds -> e,
+    f -> if !f.has_default && !seen.contains(f.name.raw) {
+      fnm = interner_resolve(inputs.interner, f.name) else #none -> "?";
+      push_constrained_diag(
+        e,
+        inputs.interner,
+        diag_error(E_MISSING_FIELD, span, "missing required struct field `" ++ fnm ++ "`"),
+      )
+    } else { e },
+  };
+}.e;
+
+/// Emits the most specific diagnostic when zero overload candidates match [pure_args].
+calls_emit_no_match(
+  env: TypeEnv,
+  interner: StringInterner,
+  site: CallSite,
+  candidates: [DefId],
+  pure_args: [ResolvedCallArg],
+  failures: [(Span, Utf8String)],
+) -> TypeEnv = if candidates.len == 1 {
+  d0 = candidates[0] else #outOfBounds -> DefId(raw: -1);
+  match env.fn_sigs.get(d0.raw) {
+    #notFound -> push_no_match_fallback(env, interner, site, pure_args, failures),
+    sig -> match assign_sig_slots(sig, pure_args) {
+      #err(err) -> {
+        pnames = loop i {
+          initial .acc: [SymId] = [];
+          while i < sig.params.len;
+          acc' = acc.push(match sig.params[i] { #outOfBounds -> SymId(raw: 0), p -> p.name });
+        }.acc;
+        emit_slot_error_diag(env, interner, site.callee_name, pnames, sig.is_method, err, site.span)
+      },
+      #ok(slots) -> check_single_sig_arg_mismatch(env, interner, site, sig, slots, pure_args, failures),
+    },
+  }
+} else {
+  (env1, emitted) = if candidates.len > 1 {
+    emit_uniform_multi_slot_diag(env, interner, site.callee_name, site.span, candidates, pure_args)
+  } else { (env, false) };
+  if emitted then env1 else push_no_match_fallback(env1, interner, site, pure_args, failures)
+};
+
+/// Finds the first parameter-slot type mismatch on a single candidate [sig].
+local check_single_sig_arg_mismatch(
+  env: TypeEnv,
+  interner: StringInterner,
+  site: CallSite,
+  sig: FnSig,
+  slots: [int],
+  pure_args: [ResolvedCallArg],
+  failures: [(Span, Utf8String)],
+) -> TypeEnv {
+  def_a = ResolvedCallArg(label: #none, ty: env.arena.never, span: span_synthetic());
+  bad = loop slot {
+    initial .found: TypeEnv | #none = #none;
+    while slot < slots.len && found is #none;
+    aidx = slots[slot] else #outOfBounds -> -1;
+    if aidx >= 0 {
+      arg = pure_args[aidx] else #outOfBounds -> def_a;
+      found' = match sig.params[slot] {
+        #outOfBounds -> found,
+        p -> if !arena_is_subtype(env.arena, arg.ty.raw, p.ty.raw) {
+          d = type_mismatch_diag(
+            env.arena,
+            interner,
+            MismatchDiag(
+              code: E_TYPE_MISMATCH,
+              span: arg.span,
+              expected: p.ty,
+              found: arg.ty,
+              context: "call argument type mismatch",
+              expected_span: p.span,
+              repairs: [],
+            ),
+          );
+          push_constrained_diag(env, interner, d)
+        } else { found },
+      };
+    };
+  }.found;
+  match bad { #none -> push_no_match_fallback(env, interner, site, pure_args, failures), e -> e }
+}
+
+/// Emits `no_matching_overload_diag` fallback.
+local push_no_match_fallback(
+  env: TypeEnv,
+  interner: StringInterner,
+  site: CallSite,
+  pure_args: [ResolvedCallArg],
+  failures: [(Span, Utf8String)],
+) -> TypeEnv {
+  nm = interner_resolve(interner, site.callee_name) else #none -> "?";
+  arg_s = format_arg_list(env.arena, interner, pure_args);
+  push_constrained_diag(env, interner, no_matching_overload_diag(site.span, nm, arg_s, failures))
+}
+
+/// Returns expected parameter types for bidirectional lambda argument checking when unambiguous.
+calls_expected_param_types(
+  env: TypeEnv,
+  resolved: ResolvedUnitView,
+  call_id: ExprId,
+  callee_ty: TypeId | #none,
+  arg_count: int,
+) -> [TypeId] | #none {
+  from_res: [TypeId] | #none = match resolved_view_expr(resolved, call_id) {
+    #resSingle(def_id) -> match env.fn_sigs.get(def_id.raw) {
+      #notFound -> #none,
+      sig -> if sig.params.len == arg_count then sig_param_tys(sig, 0, env.arena.never) else #none,
+    },
+    #resUfcs(u) -> match resolved_view_overload(resolved, u.candidates) {
+      #none -> #none,
+      ov -> if ov.candidates.defs.len == 1 {
+        d0 = ov.candidates.defs[0] else #outOfBounds -> -1;
+        match env.fn_sigs.get(d0) {
+          #notFound -> #none,
+          sig -> if sig.params.len == arg_count + 1 then sig_param_tys(sig, 1, env.arena.never) else #none,
+        }
+      } else { #none },
+    },
+    _ -> #none,
+  };
+  match from_res {
+    #none -> match callee_ty {
+      #none -> #none,
+      cty -> match arena_get(env.arena, peel_mu_head(env.arena, cty)) {
+        #fnTy(params, _) -> if params.len == arg_count then params else #none,
+        _ -> #none,
+      },
+    },
+    tys -> tys,
+  }
+}
+
+/// Extracts parameter types starting at slot [skip].
+local sig_param_tys(sig: FnSig, skip: int, fallback: TypeId) -> [TypeId] = loop i {
+  initial .acc: [TypeId] = [];
+  while skip + i < sig.params.len;
+  acc' = acc.push(match sig.params[skip + i] { #outOfBounds -> fallback, p -> p.ty });
+}.acc;

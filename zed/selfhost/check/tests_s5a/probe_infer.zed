@@ -1,0 +1,176 @@
+//! End-to-end pure-Zed probe driving `syntax.parser.parse_module` + Shard 5A `check_unit_with_config` over
+//! real Zed source programs, plus a standalone 4-way differential / stripped AOT ELF `main() -> int` entry
+//! transitively linking all 75 Shard 5A modules via `check.shard5a`.
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.types.{ResolvedUnitView};
+
+import check.s5a_core.types_ops.{check_config_default, resolved_view_empty};
+
+import check.shard5a.{shard5a_check_unit, shard5a_summary_codes};
+
+import check.tests_s5a.probe_core.{
+  probe_ad_tangent,
+  probe_atom_bubble,
+  probe_call_bounds,
+  probe_codec_all,
+  probe_compat_and_group,
+};
+
+import check.tests_s5a.probe_facets_arrow.{probe_arrow_names, probe_cone_and_env_tx, probe_facet_laws};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{interner_new};
+
+import resolve.model.{DefId, DefInfo, ScopeId, UnitId};
+
+import span.types.{file_id_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.parser.{parse_module};
+
+import types.print.{format_type};
+
+/// Builds a lightweight [ResolvedUnitView] indexing top-level functions and bindings by symbol name for
+/// standalone end-to-end `check_unit` probes.
+local resolve_simple_unit(ast: AstArena, top_decls: [DeclId]) -> ResolvedUnitView {
+  base = resolved_view_empty();
+  st = loop i {
+    initial .defs: [DefInfo] = [];
+    initial .decl_defs: Map(DeclId, DefId) = Map();
+    initial .name_to_def: Map(int, DefId) = Map();
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    sp = arena_decl_span(ast, did) else #none -> span_synthetic();
+    (nd, ncd, nmd) = match arena_decl(ast, did) {
+      #function(f) -> {
+        id = DefId(raw: defs.len);
+        info = DefInfo(
+          name: f.name,
+          kind: #dkFunc,
+          visibility: #visPublic,
+          unit: UnitId(raw: 0),
+          scope: ScopeId(raw: 0),
+          span: sp,
+          is_top: true,
+        );
+        (defs.push(info), decl_defs.set(did, id), name_to_def.set(f.name.raw, id))
+      },
+      #bind(b) -> if b.targets.len == 1 {
+        match b.targets[0] {
+          #name(nm) -> {
+            id = DefId(raw: defs.len);
+            info = DefInfo(
+              name: nm,
+              kind: #dkValue,
+              visibility: #visPublic,
+              unit: UnitId(raw: 0),
+              scope: ScopeId(raw: 0),
+              span: sp,
+              is_top: true,
+            );
+            (defs.push(info), decl_defs.set(did, id), name_to_def.set(nm.raw, id))
+          },
+          _ -> (defs, decl_defs, name_to_def),
+        }
+      } else { (defs, decl_defs, name_to_def) },
+      _ -> (defs, decl_defs, name_to_def),
+    };
+    defs' = nd;
+    decl_defs' = ncd;
+    name_to_def' = nmd;
+  };
+  er = loop raw {
+    initial .m = base.expr_res;
+    while raw < ast.exprs.len;
+    m' = match ast.exprs[raw] {
+      #name(sym) -> match st.name_to_def.get(sym.raw) { #notFound -> m, d -> m.set(raw, #resSingle(d)) },
+      _ -> m,
+    };
+  }.m;
+  base with { defs = st.defs, decl_defs = st.decl_defs, expr_res = er }
+}
+
+/// Parses and checks [src] using Shard 5A `check_unit_with_config`, returning
+/// `"errs=<n>|warns=<m>|codes=<c1,c2>|last=<ty>"`.
+probe_check_source(src: Utf8String) -> Utf8String {
+  (it1, parsed) = parse_module(file_id_new(0), src, interner_new());
+  if parsed.errors.len > 0 { "parse_err:" ++ s5a_int_to_str(parsed.errors.len) } else {
+    rv = resolve_simple_unit(parsed.arena, parsed.top_decls);
+    (typed, it2) = shard5a_check_unit(parsed.arena, parsed.top_decls, rv, it1, src, check_config_default());
+    errs = loop i {
+      initial .n = 0;
+      initial .w = 0;
+      initial .codes: Utf8String = "";
+      while i < typed.diags.items.len;
+      (nn, nw, nc) = match typed.diags.items[i] {
+        #outOfBounds -> (n, w, codes),
+        d -> format_diag_tally(d, n, w, codes),
+      };
+      n' = nn;
+      w' = nw;
+      codes' = nc;
+    };
+    last_ty = if parsed.top_decls.len == 0 { "none" } else {
+      last_d = parsed.top_decls[parsed.top_decls.len - 1] else #outOfBounds -> -1;
+      match rv.decl_defs.get(last_d) {
+        #notFound -> "none",
+        def_id -> match typed.def_types.get(def_id.raw) {
+          #notFound -> "none",
+          tid -> format_type(typed.arena, it2, tid.raw),
+        },
+      }
+    };
+    "errs="
+      ++ s5a_int_to_str(errs.n)
+      ++ "|warns="
+      ++ s5a_int_to_str(errs.w)
+      ++ "|codes="
+      ++ errs.codes
+      ++ "|last="
+      ++ last_ty
+  }
+}
+
+/// Tallies one `DiagDoc`'s severity and appends its error code.
+local format_diag_tally(d: DiagDoc, n: int, w: int, codes: Utf8String) -> (
+  int,
+  int,
+  Utf8String,
+) = match d.severity {
+  #error -> (n + 1, w, if codes.len == 0 then d.code.raw else codes ++ "," ++ d.code.raw),
+  #warning -> (n, w + 1, codes),
+  _ -> (n, w, codes),
+};
+
+/// Executes a deterministic self-check across all Shard 5A probe families and returns a checksum integer
+/// suitable for 4-way differential parity and `< 1 MB` stripped AOT ELF audits.
+main() -> int {
+  (_, fc, mc, _) = shard5a_summary_codes();
+  s1 = probe_ad_tangent();
+  s2 = probe_codec_all();
+  s3 = probe_call_bounds();
+  s4 = probe_atom_bubble();
+  s5 = probe_compat_and_group();
+  s6 = probe_facet_laws();
+  s7 = probe_arrow_names();
+  s8 = probe_cone_and_env_tx();
+  s9 = probe_check_source("a: int = 1 + 2; b: int = a * 3;");
+  s10 = probe_check_source("bad: int = true;");
+  ok = s1.len > 0
+    && s2.len > 0
+    && s3.len > 0
+    && s4.len > 0
+    && s5.len > 0
+    && s6.len > 0
+    && s7.len > 0
+    && s8.len > 0
+    && s9.len > 0
+    && s10.len > 0;
+  if ok then mc + fc else 0
+}

@@ -1,0 +1,76 @@
+//! Extracted nearest-parameter suggestion and unknown-arg diagnostic builder for `check.arrow_names.slots`
+//! (`s5a_core.slots_aux`).
+
+import check.arrow_names.{E_UNKNOWN_ARG};
+
+import check.s5a_core.arr.{s5a_edit_distance_small, s5a_join_strs};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+/// Builds `E_UNKNOWN_ARG` with bounded-Levenshtein "did you mean" parameter hint.
+slots_build_unknown_arg_diag(
+  interner: StringInterner,
+  cname: Utf8String,
+  param_names: [SymId] | #none,
+  is_method: bool,
+  lbl: SymId,
+  sp: Span,
+  unnamed: bool,
+) -> DiagDoc {
+  lname = interner_resolve(interner, lbl) else #none -> "?";
+  if unnamed {
+    diag_with_note(
+      diag_error(E_UNKNOWN_ARG, sp, "cannot pass named argument `" ++ lname ++ ":` to unnamed function type"),
+      "pass arguments without labels when calling an unnamed arrow type",
+    )
+  } else {
+    d0 = diag_error(E_UNKNOWN_ARG, sp, "`" ++ cname ++ "` has no parameter named `" ++ lname ++ "`");
+    match param_names {
+      #none -> d0,
+      names -> {
+        skip = if is_method then 1 else 0;
+        avail = loop i {
+          initial .acc: [Utf8String] = [];
+          while i < names.len;
+          if i >= skip {
+            s = names[i] else #outOfBounds -> SymId(raw: -1);
+            acc' = match interner_resolve(interner, s) { #none -> acc, nm -> acc.push(nm) };
+          };
+        }.acc;
+        if avail.len == 0 { d0 } else {
+          d1 = match slots_nearest_param_name(lname, avail) {
+            #none -> d0,
+            sugg -> diag_with_note(d0, "did you mean `" ++ sugg ++ ":`?"),
+          };
+          diag_with_note(d1, "available parameters: " ++ s5a_join_strs(avail, ", "))
+        }
+      },
+    }
+  }
+}
+
+/// Finds the unique nearest parameter spelling within edit distance `<= 2`, or `#none`.
+slots_nearest_param_name(target: Utf8String, cands: [Utf8String]) -> Utf8String | #none {
+  st = loop i {
+    initial .best: Utf8String | #none = #none;
+    initial best_d = 3;
+    initial .tie = false;
+    while i < cands.len;
+    c = cands[i] else #outOfBounds -> "";
+    d = s5a_edit_distance_small(target, c);
+    if d <= 2 {
+      if d < best_d {
+        best' = c;
+        best_d' = d;
+        tie' = false;
+      } else if d == best_d {
+        tie' = true;
+      };
+    };
+  };
+  if st.tie then #none else st.best
+}

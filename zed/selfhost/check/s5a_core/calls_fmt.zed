@@ -1,0 +1,99 @@
+//! Extracted formatting and union-domain arrow helpers for `check.calls_match` (`s5a_core.calls_fmt`).
+
+import check.s5a_core.arr.{s5a_join_strs};
+
+import check.s5a_core.types.{FnSig, ResolvedCallArg, TypeEnv};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import types.arena_ctors.{arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.print.{format_type};
+
+import types.subtype.{arena_is_subtype, is_disjoint};
+
+/// Unions return type [ret] with failure atoms [atoms] unless [atoms] is `never`.
+calls_union_with_atoms(arena: TypeArena, ret: TypeId, atoms: TypeId) -> (TypeArena, TypeId) = if type_id_eq(
+  atoms,
+  arena.never,
+) { (arena, ret) } else {
+  u = ty_union(arena, [ret, atoms]);
+  (u.arena, u.id)
+};
+
+/// Checks whether the union of overlapping arrow domains covers [pure_args] (`design/04-03 §4.4`).
+calls_try_union_domain_ret(env0: TypeEnv, arms: [([TypeId], TypeId)], pure_args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId | #none,
+) = if pure_args.len == 0 { (env0, #none) } else {
+  def_a = ResolvedCallArg(label: #none, ty: env0.arena.never, span: span_synthetic());
+  arg_tys = loop i {
+    initial .acc: [TypeId] = [];
+    while i < pure_args.len;
+    acc' = acc.push((pure_args[i] else #outOfBounds -> def_a).ty);
+  }.acc;
+  at = arena_tuple(env0.arena, arg_tys);
+  st = loop i {
+    initial .ar = at.arena;
+    initial .doms: [TypeId] = [];
+    initial .rets: [TypeId] = [];
+    while i < arms.len;
+    (ps, r) = arms[i] else #outOfBounds -> ([], ar.never);
+    if ps.len == pure_args.len {
+      dt = arena_tuple(ar, ps);
+      ar' = dt.arena;
+      disj = match is_disjoint(dt.arena, at.id.raw, dt.id.raw) { #ok(b) -> b, #refusal(_) -> true };
+      if !disj {
+        doms' = doms.push(dt.id);
+        rets' = rets.push(r);
+      };
+    };
+  };
+  if st.doms.len == 0 { (env0 with { arena = st.ar }, #none) } else {
+    cov = ty_union(st.ar, st.doms);
+    if arena_is_subtype(cov.arena, at.id.raw, cov.id.raw) {
+      ru = ty_union(cov.arena, st.rets);
+      (env0 with { arena = ru.arena }, ru.id)
+    } else { (env0 with { arena = cov.arena }, #none) }
+  }
+};
+
+/// Formats evaluated arguments [args] as `"T0, T1, ..."`.
+calls_format_arg_list(arena: TypeArena, interner: StringInterner, args: [ResolvedCallArg]) -> Utf8String {
+  def_a = ResolvedCallArg(label: #none, ty: arena.never, span: span_synthetic());
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_a;
+    acc' = acc.push(format_type(arena, interner, a.ty.raw));
+  }.acc;
+  s5a_join_strs(parts, ", ")
+}
+
+/// Formats callable [sig] as `"name(P0, P1) -> R"`.
+calls_format_sig(arena: TypeArena, interner: StringInterner, sig: FnSig) -> Utf8String {
+  nm = interner_resolve(interner, sig.name) else #none -> "?";
+  ps = loop i {
+    initial .acc: [TypeId] = [];
+    while i < sig.params.len;
+    acc' = acc.push(match sig.params[i] { #outOfBounds -> arena.never, p -> p.ty });
+  }.acc;
+  nm ++ calls_format_arrow(arena, interner, ps, sig.ret_ty)
+}
+
+/// Formats an arrow `(P0, P1) -> R`.
+calls_format_arrow(arena: TypeArena, interner: StringInterner, params: [TypeId], ret: TypeId) -> Utf8String {
+  ps = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < params.len;
+    t = params[i] else #outOfBounds -> arena.never;
+    acc' = acc.push(format_type(arena, interner, t.raw));
+  }.acc;
+  "(" ++ s5a_join_strs(ps, ", ") ++ ") -> " ++ format_type(arena, interner, ret.raw)
+}

@@ -1,0 +1,258 @@
+//! Exact base-byte offset composition across arbitrarily deep stacked `then` codec layers
+//! (`design/03-03 §3.8`).
+//!
+//! Ensures `#badEncoding(at:, ...)`, `#syntaxError(pos:, open:, ...)`, and `#parseError(pos:, open:, ...)`
+//! always report byte offsets in `B` from the base input stream.
+//!
+//! Mirrors: crates/zed-check/src/codec/offset.rs
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import intern.interner.{SymId};
+
+/// Maximum unsigned 64-bit integer (`2^64 - 1 = 18446744073709551615`) for checked `u64` parity.
+local U64_MAX: int = 18446744073709551615;
+
+/// Errors returned when constructing or applying a codec layer offset map.
+///
+/// ## Variants
+/// - [#emptySegments]: Piecewise offset table had zero segments.
+/// - [#nonMonotoneSegments]: Segment `index` violated monotonicity (`>= 1`).
+/// - [#localBeforeStart]: Queried `(local, first_start)` fell before the first segment.
+/// - [#offsetOverflow]: Base-byte offset calculation overflowed `u64`.
+type OffsetMapError = #emptySegments
+  | #nonMonotoneSegments(int)
+  | #localBeforeStart(int, int)
+  | #offsetOverflow;
+
+/// Formats [err] matching Rust `Display for OffsetMapError`.
+///
+/// ## Params
+/// - [err]: Offset map error.
+///
+/// ## Returns
+/// Canonical error description.
+offset_map_error_display(err: OffsetMapError) -> Utf8String = match err {
+  #emptySegments -> "piecewise codec offset map must not be empty",
+  #nonMonotoneSegments(idx) -> "codec offset segment " ++ s5a_int_to_str(idx) ++ " violates monotonicity",
+  #localBeforeStart(loc, first) -> "local offset "
+    ++ s5a_int_to_str(loc)
+    ++ " precedes first codec segment start "
+    ++ s5a_int_to_str(first),
+  #offsetOverflow -> "base-byte codec offset overflowed u64",
+};
+
+/// One affine piece mapping local offsets `>= local_start` to parent offsets
+/// `base_start + (local - local_start) * byte_stride`.
+///
+/// ## Fields
+/// - [local_start]: Inclusive starting local offset.
+/// - [base_start]: Corresponding starting offset in parent wire stream.
+/// - [byte_stride]: Parent units per local unit inside this piece.
+struct OffsetSegment { local_start: int, base_start: int, byte_stride: int }
+
+/// Monotone position map from one codec layer's decoded coordinate space back to its parent wire space.
+///
+/// ## Variants
+/// - [#affine]: `O(1)` closed-form `(base_start, stride)`.
+/// - [#piecewiseLinear]: `O(log S)` lookup over strictly sorted monotone `[OffsetSegment]`.
+type LayerOffsetMap = #affine(int, int) | #piecewiseLinear([OffsetSegment]);
+
+/// Identity offset map (`parent == local`).
+layer_offset_identity() -> LayerOffsetMap = #affine(0, 1);
+
+/// Closed-form affine offset map (`parent = base_start + local * stride`).
+layer_offset_affine(base_start: int, stride: int) -> LayerOffsetMap = #affine(base_start, stride);
+
+/// Checked `u64` affine evaluation `base + delta * stride`.
+local checked_u64_affine(base: int, delta: int, stride: int) -> #ok(int) | #err(OffsetMapError) {
+  if base < 0 || delta < 0 || stride < 0 { #err(#offsetOverflow) } else {
+    val = base + delta * stride;
+    if val > U64_MAX then #err(#offsetOverflow) else #ok(val)
+  }
+}
+
+/// Validates and constructs a piecewise-linear monotone [LayerOffsetMap].
+///
+/// ## Params
+/// - [segments]: Candidate monotone `[OffsetSegment]` list.
+///
+/// ## Returns
+/// `#ok(LayerOffsetMap)` or `#err(OffsetMapError)`.
+layer_offset_piecewise(segments: [OffsetSegment]) -> #ok(LayerOffsetMap)
+  | #err(OffsetMapError) = if segments.len == 0 { #err(#emptySegments) } else {
+  def_seg = OffsetSegment(local_start: 0, base_start: 0, byte_stride: 0);
+  err = loop i {
+    initial .bad: OffsetMapError | #none = #none;
+    while i < segments.len && bad is #none;
+    if i >= 1 {
+      prev = segments[i - 1] else #outOfBounds -> def_seg;
+      cur = segments[i] else #outOfBounds -> def_seg;
+      if cur.local_start <= prev.local_start {
+        bad' = #nonMonotoneSegments(i);
+      } else {
+        match checked_u64_affine(prev.base_start, cur.local_start - prev.local_start, prev.byte_stride) {
+          #err(e) -> {
+            bad' = e;
+          },
+          #ok(prev_end) -> if cur.base_start < prev_end {
+            bad' = #nonMonotoneSegments(i);
+          },
+        };
+      };
+    };
+  }.bad;
+  match err { #none -> #ok(#piecewiseLinear(segments)), e -> #err(e) }
+};
+
+/// Maps a [local_pos] coordinate in [layer] back to its parent layer coordinate in `$O(1)` or `$O(\log S)$`.
+///
+/// ## Params
+/// - [layer]: Layer offset map.
+/// - [local_pos]: Local decoded coordinate.
+///
+/// ## Returns
+/// `#ok(parent_offset)` or `#err(OffsetMapError)`.
+layer_offset_map_to_parent(layer: LayerOffsetMap, local_pos: int) -> #ok(int)
+  | #err(OffsetMapError) = match layer {
+  #affine(base_start, stride) -> checked_u64_affine(base_start, local_pos, stride),
+  #piecewiseLinear(segments) -> if segments.len == 0 { #err(#emptySegments) } else {
+    def_seg = OffsetSegment(local_start: 0, base_start: 0, byte_stride: 0);
+    first = segments[0] else #outOfBounds -> def_seg;
+    if local_pos < first.local_start { #err(#localBeforeStart(local_pos, first.local_start)) } else {
+      // Binary search for upper bound (`partition_point(|s| s.local_start <= local_pos) - 1`).
+      pp = loop {
+        initial .lo = 0;
+        initial hi = segments.len;
+        while lo < hi;
+        mid = lo + (hi - lo) div 2;
+        s = segments[mid] else #outOfBounds -> def_seg;
+        if s.local_start <= local_pos {
+          lo' = mid + 1;
+        } else {
+          hi' = mid;
+        };
+      }.lo;
+      seg = segments[pp - 1] else #outOfBounds -> def_seg;
+      checked_u64_affine(seg.base_start, local_pos - seg.local_start, seg.byte_stride)
+    }
+  },
+};
+
+/// One `#open(rule: Utf8String, pos: int)` diagnostic frame (`design/03-03 §3.8`).
+///
+/// ## Fields
+/// - [rule]: Interned grammar rule name.
+/// - [pos]: Offset (local before remapping, base byte in `B` after remapping).
+struct OpenRuleFrame { rule: SymId, pos: int }
+
+/// Structured codec failure position payload across the three fixed prelude atoms.
+type CodecDiagnosticPos = #badEncoding(int, SymId, SymId)
+  | #syntaxError(int, [OpenRuleFrame])
+  | #parseError(int, [OpenRuleFrame]);
+
+/// Returns the primary `at`/`pos` offset carried by [diag].
+codec_diag_pos_offset(diag: CodecDiagnosticPos) -> int = match diag {
+  #badEncoding(at, _, _) -> at,
+  #syntaxError(pos, _) -> pos,
+  #parseError(pos, _) -> pos,
+};
+
+/// Ordered bottom-to-top stack of [LayerOffsetMap]s for composed `then` codecs.
+///
+/// ## Fields
+/// - [layers]: Stacked layers from base byte stream (`index 0`) to topmost decoded layer.
+struct OffsetStack { layers: [LayerOffsetMap] }
+
+/// Creates an empty (identity) [OffsetStack].
+offset_stack_new() -> OffsetStack = OffsetStack(layers: []);
+
+/// Creates a single-layer [OffsetStack].
+offset_stack_single(layer: LayerOffsetMap) -> OffsetStack = OffsetStack(layers: [layer]);
+
+/// Pushes a new outer codec [layer] onto [stack].
+offset_stack_push(stack: OffsetStack, layer: LayerOffsetMap) -> OffsetStack = OffsetStack(
+  layers: stack.layers.push(layer),
+);
+
+/// Composes `bottom.then(top)` so `top` coordinates map through `top` then `bottom` down to base bytes `B`.
+offset_stack_compose(bottom: OffsetStack, top: OffsetStack) -> OffsetStack = OffsetStack(
+  layers: bottom.layers.concat(top.layers),
+);
+
+/// Number of stacked offset layers in [stack].
+offset_stack_depth(stack: OffsetStack) -> int = stack.layers.len;
+
+/// Returns `true` when [stack] has zero layers.
+offset_stack_is_empty(stack: OffsetStack) -> bool = stack.layers.len == 0;
+
+/// Maps [top_local] from the topmost layer back to its exact base byte offset in `B`.
+///
+/// ## Params
+/// - [stack]: Stacked layer offset maps.
+/// - [top_local]: Local coordinate at the top layer.
+///
+/// ## Returns
+/// `#ok(base_byte)` or `#err(OffsetMapError)`.
+offset_stack_map_to_base(stack: OffsetStack, top_local: int) -> #ok(int) | #err(OffsetMapError) {
+  n = stack.layers.len;
+  st = loop i {
+    initial .cur = top_local;
+    initial .err: OffsetMapError | #none = #none;
+    while i < n && err is #none;
+    layer = stack.layers[n - 1 - i] else #outOfBounds -> layer_offset_identity();
+    match layer_offset_map_to_parent(layer, cur) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(nxt) -> {
+        cur' = nxt;
+      },
+    };
+  };
+  match st.err { #none -> #ok(st.cur), e -> #err(e) }
+}
+
+/// Remaps every [OpenRuleFrame] in [frames] to exact base byte offsets in `B`.
+offset_stack_remap_frames(stack: OffsetStack, frames: [OpenRuleFrame]) -> #ok([OpenRuleFrame])
+  | #err(OffsetMapError) {
+  def_f = OpenRuleFrame(rule: SymId(raw: 0), pos: 0);
+  st = loop i {
+    initial .out: [OpenRuleFrame] = [];
+    initial .err: OffsetMapError | #none = #none;
+    while i < frames.len && err is #none;
+    f = frames[i] else #outOfBounds -> def_f;
+    match offset_stack_map_to_base(stack, f.pos) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(bp) -> {
+        out' = out.push(OpenRuleFrame(rule: f.rule, pos: bp));
+      },
+    };
+  };
+  match st.err { #none -> #ok(st.out), e -> #err(e) }
+}
+
+/// Remaps a [CodecDiagnosticPos] payload so `at`/`pos` and all `#open` frame positions are exact base bytes.
+offset_stack_remap_diagnostic(stack: OffsetStack, diag: CodecDiagnosticPos) -> #ok(CodecDiagnosticPos)
+  | #err(OffsetMapError) = match diag {
+  #badEncoding(at, layer, why) -> match offset_stack_map_to_base(stack, at) {
+    #err(e) -> #err(e),
+    #ok(bat) -> #ok(#badEncoding(bat, layer, why)),
+  },
+  #syntaxError(pos, open) -> match offset_stack_remap_frames(stack, open) {
+    #err(e) -> #err(e),
+    #ok(remapped) -> match offset_stack_map_to_base(stack, pos) {
+      #err(e) -> #err(e),
+      #ok(bpos) -> #ok(#syntaxError(bpos, remapped)),
+    },
+  },
+  #parseError(pos, open) -> match offset_stack_remap_frames(stack, open) {
+    #err(e) -> #err(e),
+    #ok(remapped) -> match offset_stack_map_to_base(stack, pos) {
+      #err(e) -> #err(e),
+      #ok(bpos) -> #ok(#parseError(bpos, remapped)),
+    },
+  },
+};

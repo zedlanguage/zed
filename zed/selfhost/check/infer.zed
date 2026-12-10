@@ -1,0 +1,280 @@
+//! Strictly iterative bidirectional expression synthesis and checking (`[InferStep]`, zero native recursion —
+//! stack-safe on arbitrarily deep blocks and expression trees).
+//!
+//! Mirrors: crates/zed-check/src/infer.rs
+
+import check.coll_ops.{check_eq_finiteness, check_membership_op};
+
+import check.coll_seq.{try_check_coll_field};
+
+import check.diag.{E_UNKNOWN_FIELD};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.tx_ops.{
+  type_env_begin_tx,
+  type_env_mark_unreachable,
+  type_env_record_dead_branch,
+  type_env_set_expr_type,
+};
+
+import check.infer_else.{finish_short_circuit_expr};
+
+import check.infer_facet.{finish_display_expr, finish_facet_expr, finish_index_expr, finish_is_expr};
+
+import check.s5a_core.bridge.{synth_binary_op, synth_range_op, synth_unary_op};
+
+import check.s5a_core.infer_ctrl_step.{infer_dispatch_ctrl};
+
+import check.s5a_core.infer_enter.{infer_enter_expr};
+
+import check.s5a_core.infer_step.{InferStep, infer_pop_n, infer_pop_one};
+
+import check.s5a_core.types.{CallableFrame, CheckInputs, CheckMode, FnContext, TypeEnv};
+
+import check.s5a_core.types_ops.{callable_frame_new};
+
+import diag.model.{diag_error};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array_exact_len, arena_tuple};
+
+import types.arena_node.{RecordField, TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.record.{rec_open, rec_project_field};
+
+/// Iteratively checks or synthesizes expression [root] in [env0] under [mode] and [fn_ctx] (zero recursion).
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [root]: Root expression handle.
+/// - [mode]: Bidirectional `CheckMode`.
+/// - [fn_ctx]: Enclosing `FnContext`.
+///
+/// ## Returns
+/// Pair `(updated_env, inferred_ty)`.
+check_expr_iter(env0: TypeEnv, inputs: CheckInputs, root: ExprId, mode: CheckMode, fn_ctx: FnContext) -> (
+  TypeEnv,
+  TypeId,
+) {
+  es: [InferStep] = [];
+  st = loop {
+    initial .env = env0;
+    initial work: [InferStep] = [#enterExpr(root, mode)];
+    initial .vals: [TypeId] = [];
+    initial .frames: [CallableFrame] = [callable_frame_new(fn_ctx, env0.active_fn_def)];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (es, #popDiscard);
+    (e1, w1, v1, f1) = dispatch_step(env, inputs, step, wrest, vals, frames);
+    env' = e1;
+    work' = w1;
+    vals' = v1;
+    frames' = f1;
+  };
+  body_ty = st.vals[st.vals.len - 1] else #outOfBounds -> st.env.arena.never;
+  match st.frames[st.frames.len - 1] {
+    #outOfBounds -> (st.env, body_ty),
+    base -> if base.ctx.ret_ty is #none && base.return_tys.len > 0 {
+      u = ty_union(st.env.arena, base.return_tys.push(body_ty));
+      (st.env with { arena = u.arena }, u.id)
+    } else { (st.env, body_ty) },
+  }
+}
+
+/// Routes one [InferStep] to entry, operator/collection completion, or control/call completion.
+local dispatch_step(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  step: InferStep,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) = match step {
+  #enterExpr(id, mode) -> infer_enter_expr(env, inputs, id, mode, work, vals, frames),
+  #popDiscard -> {
+    (vr, _) = infer_pop_one(vals, env.arena.never);
+    (env, work, vr, frames)
+  },
+  #finishAnnotated(id) -> {
+    (vr, ty) = infer_pop_one(vals, env.arena.never);
+    (type_env_set_expr_type(env, id, ty), work, vr.push(ty), frames)
+  },
+  #finishUnary(id, op) -> {
+    (vr, arg) = infer_pop_one(vals, env.arena.never);
+    (e1, res) = synth_unary_op(env, op, arg);
+    (type_env_set_expr_type(e1, id, res), work, vr.push(res), frames)
+  },
+  #finishBinary(id, op, sp) -> {
+    (v1, rhs) = infer_pop_one(vals, env.arena.never);
+    (v2, lhs) = infer_pop_one(v1, env.arena.never);
+    (e1, res) = finish_binary_op(env, inputs, id, op, lhs, rhs, sp);
+    (type_env_set_expr_type(e1, id, res), work, v2.push(res), frames)
+  },
+  #afterShortLhs(id, op, rhs) -> step_after_short_lhs(env, id, op, rhs, work, vals, frames),
+  #finishShort(id, op, mark, unreach) -> {
+    (v1, rhs_ty) = infer_pop_one(vals, env.arena.never);
+    (v2, pure_lhs) = infer_pop_one(v1, env.arena.never);
+    (v3, lhs_atoms) = infer_pop_one(v2, env.arena.never);
+    (e1, res) = finish_short_circuit_expr(env, id, op, lhs_atoms, pure_lhs, rhs_ty, mark, unreach);
+    (e1, work, v3.push(res), frames)
+  },
+  #finishIs(id, neg, ast_ty) -> {
+    (vr, vt) = infer_pop_one(vals, env.arena.never);
+    (e1, res) = finish_is_expr(env, inputs, id, neg, ast_ty, vt);
+    (e1, work, vr.push(res), frames)
+  },
+  #finishRange(id, has_end) -> {
+    (v1, end_opt) = if has_end {
+      (vr, hi) = infer_pop_one(vals, env.arena.never);
+      (vr, hi)
+    } else { (vals, #none) };
+    (v2, lo) = infer_pop_one(v1, env.arena.never);
+    (e1, res) = synth_range_op(env, lo, end_opt);
+    (type_env_set_expr_type(e1, id, res), work, v2.push(res), frames)
+  },
+  other -> dispatch_coll_or_ctrl(env, inputs, other, work, vals, frames),
+};
+
+/// Completes tuple, array, record, field, display, index, and facet steps or forwards to control/call.
+local dispatch_coll_or_ctrl(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  step: InferStep,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) = match step {
+  #finishTuple(id, n) -> {
+    (vr, items) = infer_pop_n(vals, n);
+    tr = arena_tuple(env.arena, items);
+    (type_env_set_expr_type(env with { arena = tr.arena }, id, tr.id), work, vr.push(tr.id), frames)
+  },
+  #finishArray(id, n) -> {
+    (vr, items) = infer_pop_n(vals, n);
+    eu = ty_union(env.arena, items);
+    ar = arena_array_exact_len(eu.arena, eu.id, n);
+    (type_env_set_expr_type(env with { arena = ar.arena }, id, ar.id), work, vr.push(ar.id), frames)
+  },
+  #finishRecord(id, names) -> {
+    (vr, ftys) = infer_pop_n(vals, names.len);
+    ps = loop i {
+      initial .acc: [RecordField] = [];
+      while i < names.len;
+      acc' = acc.push(
+        RecordField(name: names[i] else #outOfBounds -> 0, ty: ftys[i] else #outOfBounds -> env.arena.any),
+      );
+    }.acc;
+    rr = rec_open(env.arena, ps);
+    (type_env_set_expr_type(env with { arena = rr.arena }, id, rr.id), work, vr.push(rr.id), frames)
+  },
+  #finishField(id, field, sp) -> {
+    (vr, rty) = infer_pop_one(vals, env.arena.never);
+    (e1, res) = finish_field_access(env, inputs, id, field, rty, sp);
+    (type_env_set_expr_type(e1, id, res), work, vr.push(res), frames)
+  },
+  #finishDisplay(id, is_map, spans) -> {
+    cnt = if is_map then spans.len * 2 else spans.len;
+    (vr, raw_tys) = infer_pop_n(vals, cnt);
+    (e1, res) = finish_display_expr(env, inputs.interner, id, is_map, spans, raw_tys);
+    (e1, work, vr.push(res), frames)
+  },
+  #finishIndex(id, sp) -> {
+    (v1, idx_ty) = infer_pop_one(vals, env.arena.never);
+    (v2, recv_ty) = infer_pop_one(v1, env.arena.never);
+    (e1, res) = finish_index_expr(env, inputs, id, recv_ty, idx_ty, sp);
+    (e1, work, v2.push(res), frames)
+  },
+  #finishFacet(id, arg_cnt, keep_base, facet) -> {
+    (v1, _) = infer_pop_n(vals, arg_cnt);
+    (v2, base_ty) = infer_pop_one(v1, env.arena.never);
+    (e1, res) = finish_facet_expr(env, inputs.interner, id, base_ty, keep_base, facet);
+    (e1, work, v2.push(res), frames)
+  },
+  other -> infer_dispatch_ctrl(env, inputs, other, work, vals, frames),
+};
+
+/// Finishes short-circuit LHS setup for `&&`/`||`.
+local step_after_short_lhs(
+  env: TypeEnv,
+  id: ExprId,
+  op: BinOp,
+  rhs: ExprId,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) {
+  (vr, lty) = infer_pop_one(vals, env.arena.never);
+  la = extract_atoms(env.arena, lty);
+  pl = without_atoms(la.arena, lty);
+  (e1, mark) = type_env_begin_tx(env with { arena = pl.arena });
+  sc = op == #and && type_id_eq(pl.id, e1.arena.bool_false)
+    || op == #or && type_id_eq(pl.id, e1.arena.bool_true)
+    || type_id_eq(pl.id, e1.arena.never) && !type_id_eq(la.id, e1.arena.never);
+  e2 = if sc {
+    type_env_record_dead_branch(type_env_mark_unreachable(e1), rhs, #shortCircuitPruned, #none)
+  } else { e1 };
+  w1 = work.push(#finishShort(id, op, mark, sc)).push(#enterExpr(rhs, #synth));
+  (e2, w1, vr.push(la.id).push(pl.id), frames)
+}
+
+/// Dispatches binary operators including membership (`in`/`not in`) and `==`/`!=` finiteness.
+local finish_binary_op(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  op: BinOp,
+  lhs: TypeId,
+  rhs: TypeId,
+  sp: Span,
+) -> (TypeEnv, TypeId) = match op {
+  #in -> check_membership_op(env, inputs.interner, id, false, lhs, rhs, sp),
+  #notIn -> check_membership_op(env, inputs.interner, id, true, lhs, rhs, sp),
+  #eq -> {
+    e1 = check_eq_finiteness(env, inputs.interner, op, lhs, rhs, sp);
+    synth_binary_op(e1, op, lhs, rhs)
+  },
+  #ne -> {
+    e1 = check_eq_finiteness(env, inputs.interner, op, lhs, rhs, sp);
+    synth_binary_op(e1, op, lhs, rhs)
+  },
+  _ -> synth_binary_op(env, op, lhs, rhs),
+};
+
+/// Finishes field projection `recv.field` (collection properties first, then structural record fields).
+local finish_field_access(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  field: SymId,
+  recv_ty: TypeId,
+  sp: Span,
+) -> (TypeEnv, TypeId) {
+  (e_c, coll_opt) = try_check_coll_field(env, inputs.interner, id, field, recv_ty, sp);
+  match coll_opt {
+    #none -> {
+      pr = rec_project_field(e_c.arena, recv_ty, field.raw);
+      e1 = e_c with { arena = pr.arena };
+      match pr.ty {
+        #none -> {
+          fnm = interner_resolve(inputs.interner, field) else #none -> "?";
+          d = diag_error(E_UNKNOWN_FIELD, sp, "unknown field `" ++ fnm ++ "`");
+          (push_constrained_diag(e1, inputs.interner, d), e1.arena.never)
+        },
+        fty -> (e1, fty),
+      }
+    },
+    ty -> (e_c, ty),
+  }
+}

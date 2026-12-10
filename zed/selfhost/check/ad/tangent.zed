@@ -1,0 +1,424 @@
+//! Strictly iterative differentiability classification and tangent-space type projection over hash-consed
+//! `TypeArena` graphs (including DAG sharing and recursive `mu` cycle guards).
+//!
+//! Mirrors: crates/zed-check/src/ad/tangent.rs
+
+import domains.product.{IntDomain};
+
+import intern.interner.{SymId};
+
+import types.arena_ctors.{arena_array, arena_array_len, arena_atom, arena_func, arena_tuple};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.record.{rec_closed, rec_open};
+
+/// Static differentiability classification of a semantic `TypeId`.
+///
+/// ## Variants
+/// - [#continuous]: Contains at least one continuous differentiable leaf (`f16`/`bf16`/`f32`/`f64`/`rat`).
+/// - [#discrete]: Pure discrete value (`int`, `bool`, `()`, `Utf8String`, `Bytes`, `#atom`, `Range`).
+/// - [#nonDifferentiable]: Cannot participate in forward-mode AD (`any`, `Set`, `Morphism`, `Neg`, `Inter`,
+///   `Diff`, `Mu`).
+type DiffClass = #continuous | #discrete | #nonDifferentiable;
+
+/// Low-level error returned by [tangent_space_type] and [jvp_curried_type].
+///
+/// ## Variants
+/// - [#unknownType]: Type handle does not exist in `TypeArena`.
+/// - [#nonDifferentiableType]: Type cannot participate in forward-mode AD `(ty, reason)`.
+/// - [#notAFunction]: Expected a function type `(P...) -> R` for `jvp` callee.
+type AdCheckError = #unknownType(TypeId) | #nonDifferentiableType(TypeId, Utf8String) | #notAFunction(TypeId);
+
+/// Joins two [DiffClass] classifications (`#nonDifferentiable > #continuous > #discrete`).
+///
+/// ## Params
+/// - [a]: Left classification.
+/// - [b]: Right classification.
+///
+/// ## Returns
+/// Joined [DiffClass].
+diff_class_join(a: DiffClass, b: DiffClass) -> DiffClass = match a {
+  #nonDifferentiable -> #nonDifferentiable,
+  #continuous -> match b { #nonDifferentiable -> #nonDifferentiable, _ -> #continuous },
+  #discrete -> b,
+};
+
+/// Iterative worklist frame for [classify_differentiability].
+local type ClassFrame = #enter(TypeId) | #combine(TypeId, int);
+
+/// Classifies [ty] into [DiffClass] using an explicit iterative worklist with memoization (`O(|DAG|)`).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// Pair `(updated_arena, DiffClass)`.
+classify_differentiability(arena: TypeArena, ty: TypeId) -> (TypeArena, DiffClass) {
+  ef: [ClassFrame] = [];
+  st = loop {
+    initial .ar = arena;
+    initial memo: Map(int, DiffClass) = Map();
+    initial frames: [ClassFrame] = [#enter(ty)];
+    initial .res: [DiffClass] = [];
+    while frames.len > 0;
+    (frest, frame) = frames.pop() else #empty -> (ef, #enter(ar.never));
+    match frame {
+      #enter(cur) -> {
+        (ar1, m1, f1, r1) = classify_enter(ar, cur, memo, frest, res);
+        ar' = ar1;
+        memo' = m1;
+        frames' = f1;
+        res' = r1;
+      },
+      #combine(cur, count) -> {
+        start = max(0, res.len - count);
+        acc = loop i {
+          initial .c: DiffClass = #discrete;
+          while i < res.len - start;
+          c' = diff_class_join(c, res[start + i] else #outOfBounds -> #nonDifferentiable);
+        }.c;
+        memo' = memo.set(cur.raw, acc);
+        frames' = frest;
+        res' = res.slice(0, start).push(acc);
+      },
+    };
+  };
+  ans = st.res[st.res.len - 1] else #outOfBounds -> #nonDifferentiable;
+  (st.ar, ans)
+}
+
+/// Processes one `#enter` frame for [classify_differentiability].
+local classify_enter(
+  ar: TypeArena,
+  cur: TypeId,
+  memo: Map(int, DiffClass),
+  frames: [ClassFrame],
+  res: [DiffClass],
+) -> (TypeArena, Map(int, DiffClass), [ClassFrame], [DiffClass]) = match memo.get(cur.raw) {
+  #notFound -> match arena_get(ar, cur) {
+    #none -> (ar, memo, frames, res.push(#nonDifferentiable)),
+    #float(_) -> (ar, memo.set(cur.raw, #continuous), frames, res.push(#continuous)),
+    #rat -> (ar, memo.set(cur.raw, #continuous), frames, res.push(#continuous)),
+    #unit -> (ar, memo.set(cur.raw, #discrete), frames, res.push(#discrete)),
+    #bool -> (ar, memo.set(cur.raw, #discrete), frames, res.push(#discrete)),
+    #boolLit(_) -> (ar, memo.set(cur.raw, #discrete), frames, res.push(#discrete)),
+    #int(_) -> (ar, memo.set(cur.raw, #discrete), frames, res.push(#discrete)),
+    #utf8String -> (ar, memo.set(cur.raw, #discrete), frames, res.push(#discrete)),
+    #bytes -> (ar, memo.set(cur.raw, #discrete), frames, res.push(#discrete)),
+    #anyAtom -> (ar, memo.set(cur.raw, #discrete), frames, res.push(#discrete)),
+    #atom(_) -> (ar, memo.set(cur.raw, #discrete), frames, res.push(#discrete)),
+    #atomPayload(_, _) -> (ar, memo.set(cur.raw, #discrete), frames, res.push(#discrete)),
+    #range(_, _) -> (ar, memo.set(cur.raw, #discrete), frames, res.push(#discrete)),
+    #tuple(elems) -> (ar, memo, push_class_rev(elems, frames.push(#combine(cur, elems.len))), res),
+    #record(rec) -> (
+      ar,
+      memo,
+      push_rec_class_rev(rec.fields, frames.push(#combine(cur, rec.fields.len))),
+      res,
+    ),
+    #array(elem, _) -> (ar, memo, frames.push(#combine(cur, 1)).push(#enter(elem)), res),
+    #union(arms) -> classify_union(ar, cur, arms, memo, frames, res),
+    #fnTy(params, ret) -> {
+      f0 = frames.push(#combine(cur, params.len + 1)).push(#enter(ret));
+      (ar, memo, push_class_rev(params, f0), res)
+    },
+    _ -> (ar, memo.set(cur.raw, #nonDifferentiable), frames, res.push(#nonDifferentiable)),
+  },
+  cached -> (ar, memo, frames, res.push(cached)),
+};
+
+/// Handles union stripping before classifying union arms.
+local classify_union(
+  ar: TypeArena,
+  cur: TypeId,
+  arms: [TypeId],
+  memo: Map(int, DiffClass),
+  frames: [ClassFrame],
+  res: [DiffClass],
+) -> (TypeArena, Map(int, DiffClass), [ClassFrame], [DiffClass]) {
+  s = without_atoms(ar, cur);
+  if type_id_eq(s.id, s.arena.never) {
+    (s.arena, memo.set(cur.raw, #discrete), frames, res.push(#discrete))
+  } else if !type_id_eq(s.id, cur) {
+    (s.arena, memo, frames.push(#combine(cur, 1)).push(#enter(s.id)), res)
+  } else { (s.arena, memo, push_class_rev(arms, frames.push(#combine(cur, arms.len))), res) }
+}
+
+/// Pushes `#enter` classification frames in reverse order.
+local push_class_rev(ids: [TypeId], frames: [ClassFrame]) -> [ClassFrame] = loop i {
+  initial .acc = frames;
+  while i < ids.len;
+  t = ids[ids.len - 1 - i] else #outOfBounds -> TypeId(raw: 0);
+  acc' = acc.push(#enter(t));
+}.acc;
+
+/// Pushes `#enter` frames for record fields in reverse order.
+local push_rec_class_rev(fields: [RecordField], frames: [ClassFrame]) -> [ClassFrame] = loop i {
+  initial .acc = frames;
+  while i < fields.len;
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  f = fields[fields.len - 1 - i] else #outOfBounds -> def_f;
+  acc' = acc.push(#enter(f.ty));
+}.acc;
+
+/// Post-order tangent-space rebuild instruction.
+local type TanBuild = #tuple(TypeId, int)
+  | #record(TypeId, [int], bool)
+  | #array(TypeId, IntDomain | #none)
+  | #union(TypeId, int)
+  | #fnTy(TypeId, [TypeId], TypeId);
+
+/// Worklist frame for [tangent_space_type].
+local type TanFrame = #enter(TypeId) | #build(TanBuild);
+
+/// Projects a primal semantic type [ty] into its canonical tangent-space type iteratively (`O(|DAG|)`).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Primal `TypeId`.
+///
+/// ## Returns
+/// `#ok((updated_arena, tangent_ty))` or `#err(AdCheckError)`.
+tangent_space_type(arena: TypeArena, ty: TypeId) -> #ok((TypeArena, TypeId)) | #err(AdCheckError) {
+  ef: [TanFrame] = [];
+  st = loop {
+    initial .ar = arena;
+    initial memo: Map(int, TypeId) = Map();
+    initial frames: [TanFrame] = [#enter(ty)];
+    initial .out: [TypeId] = [];
+    initial .err: AdCheckError | #none = #none;
+    while frames.len > 0 && err is #none;
+    (frest, frame) = frames.pop() else #empty -> (ef, #enter(ar.never));
+    match frame {
+      #enter(cur) -> match enter_tangent_node(ar, cur, memo, frest, out) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(r) -> {
+          (ar1, m1, f1, o1) = r;
+          ar' = ar1;
+          memo' = m1;
+          frames' = f1;
+          out' = o1;
+        },
+      },
+      #build(b) -> {
+        (ar1, m1, o1) = build_tangent_frame(ar, b, memo, out);
+        ar' = ar1;
+        memo' = m1;
+        frames' = frest;
+        out' = o1;
+      },
+    };
+  };
+  match st.err {
+    #none -> if st.out.len == 0 { #err(#unknownType(ty)) } else {
+      #ok((st.ar, st.out[st.out.len - 1] else #outOfBounds -> st.ar.unit))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Processes one `#enter` frame of [tangent_space_type].
+local enter_tangent_node(
+  ar: TypeArena,
+  cur: TypeId,
+  memo: Map(int, TypeId),
+  frames: [TanFrame],
+  out: [TypeId],
+) -> #ok((TypeArena, Map(int, TypeId), [TanFrame], [TypeId])) | #err(AdCheckError) = match memo.get(cur.raw) {
+  #notFound -> match arena_get(ar, cur) {
+    #none -> #err(#unknownType(cur)),
+    #float(dom) -> {
+      base = match dom.kind { #f16 -> ar.f16_ty, #bf16 -> ar.bf16_ty, #f32 -> ar.f32_ty, #f64 -> ar.f64_ty };
+      #ok((ar, memo.set(cur.raw, base), frames, out.push(base)))
+    },
+    #rat -> #ok((ar, memo.set(cur.raw, ar.rat_ty), frames, out.push(ar.rat_ty))),
+    #unit -> #ok((ar, memo.set(cur.raw, ar.unit), frames, out.push(ar.unit))),
+    #bool -> #ok((ar, memo.set(cur.raw, ar.unit), frames, out.push(ar.unit))),
+    #boolLit(_) -> #ok((ar, memo.set(cur.raw, ar.unit), frames, out.push(ar.unit))),
+    #int(_) -> #ok((ar, memo.set(cur.raw, ar.unit), frames, out.push(ar.unit))),
+    #utf8String -> #ok((ar, memo.set(cur.raw, ar.unit), frames, out.push(ar.unit))),
+    #bytes -> #ok((ar, memo.set(cur.raw, ar.unit), frames, out.push(ar.unit))),
+    #anyAtom -> #ok((ar, memo.set(cur.raw, ar.unit), frames, out.push(ar.unit))),
+    #atom(_) -> #ok((ar, memo.set(cur.raw, ar.unit), frames, out.push(ar.unit))),
+    #atomPayload(_, _) -> #ok((ar, memo.set(cur.raw, ar.unit), frames, out.push(ar.unit))),
+    #range(_, _) -> #ok((ar, memo.set(cur.raw, ar.unit), frames, out.push(ar.unit))),
+    #tuple(elems) -> #ok((ar, memo, push_tan_rev(elems, frames.push(#build(#tuple(cur, elems.len)))), out)),
+    #record(rec) -> {
+      def_f = RecordField(name: 0, ty: ar.never);
+      names = loop i {
+        initial .ns: [int] = [];
+        while i < rec.fields.len;
+        ns' = ns.push((rec.fields[i] else #outOfBounds -> def_f).name);
+      }.ns;
+      f1 = loop i {
+        initial .acc = frames.push(#build(#record(cur, names, rec.open)));
+        while i < rec.fields.len;
+        f = rec.fields[rec.fields.len - 1 - i] else #outOfBounds -> def_f;
+        acc' = acc.push(#enter(f.ty));
+      }.acc;
+      #ok((ar, memo, f1, out))
+    },
+    #array(elem, len) -> #ok((ar, memo, frames.push(#build(#array(cur, len))).push(#enter(elem)), out)),
+    #union(arms) -> {
+      s = without_atoms(ar, cur);
+      if type_id_eq(s.id, s.arena.never) {
+        #ok((s.arena, memo.set(cur.raw, s.arena.unit), frames, out.push(s.arena.unit)))
+      } else if !type_id_eq(s.id, cur) {
+        #ok((s.arena, memo, frames.push(#build(#union(cur, 1))).push(#enter(s.id)), out))
+      } else { #ok((s.arena, memo, push_tan_rev(arms, frames.push(#build(#union(cur, arms.len)))), out)) }
+    },
+    #fnTy(params, ret) -> {
+      f0 = frames.push(#build(#fnTy(cur, params, ret))).push(#enter(ret));
+      #ok((ar, memo, push_tan_rev(params, f0), out))
+    },
+    _ -> #err(#nonDifferentiableType(cur, "type carrier is not differentiable in forward-mode AD")),
+  },
+  cached -> #ok((ar, memo, frames, out.push(cached))),
+};
+
+/// Pushes `#enter` tangent frames in reverse order.
+local push_tan_rev(ids: [TypeId], frames: [TanFrame]) -> [TanFrame] = loop i {
+  initial .acc = frames;
+  while i < ids.len;
+  acc' = acc.push(#enter(ids[ids.len - 1 - i] else #outOfBounds -> TypeId(raw: 0)));
+}.acc;
+
+/// Processes one `#build` frame of [tangent_space_type].
+local build_tangent_frame(ar: TypeArena, frame: TanBuild, memo: Map(int, TypeId), out: [TypeId]) -> (
+  TypeArena,
+  Map(int, TypeId),
+  [TypeId],
+) = match frame {
+  #tuple(cur, len) -> {
+    start = max(0, out.len - len);
+    r = arena_tuple(ar, out.slice(start, out.len));
+    (r.arena, memo.set(cur.raw, r.id), out.slice(0, start).push(r.id))
+  },
+  #record(cur, names, open) -> {
+    start = max(0, out.len - names.len);
+    ftys = out.slice(start, out.len);
+    pairs = loop i {
+      initial .ps: [RecordField] = [];
+      while i < names.len;
+      ps' = ps.push(
+        RecordField(name: names[i] else #outOfBounds -> 0, ty: ftys[i] else #outOfBounds -> ar.unit),
+      );
+    }.ps;
+    r = if open then rec_open(ar, pairs) else rec_closed(ar, pairs);
+    (r.arena, memo.set(cur.raw, r.id), out.slice(0, start).push(r.id))
+  },
+  #array(cur, len) -> {
+    empty_t: [TypeId] = [];
+    (rest, etan) = match out.pop() { #empty -> (empty_t, ar.unit), p -> p };
+    r = match len { #none -> arena_array(ar, etan), dom -> arena_array_len(ar, etan, dom) };
+    (r.arena, memo.set(cur.raw, r.id), rest.push(r.id))
+  },
+  #union(cur, len) -> {
+    start = max(0, out.len - len);
+    r = ty_union(ar, out.slice(start, out.len));
+    (r.arena, memo.set(cur.raw, r.id), out.slice(0, start).push(r.id))
+  },
+  #fnTy(cur, orig_params, orig_ret) -> {
+    empty_t: [TypeId] = [];
+    (r1, ret_tan) = match out.pop() { #empty -> (empty_t, ar.unit), p -> p };
+    start = max(0, r1.len - orig_params.len);
+    all_params = orig_params.concat(r1.slice(start, r1.len));
+    pr = arena_tuple(ar, [orig_ret, ret_tan]);
+    fn_r = arena_func(pr.arena, all_params, pr.id);
+    (fn_r.arena, memo.set(cur.raw, fn_r.id), r1.slice(0, start).push(fn_r.id))
+  },
+};
+
+/// Result record returned by [jvp_curried_type].
+///
+/// ## Fields
+/// - [arena]: Updated `TypeArena`.
+/// - [param_tans]: Tangent type for each parameter of the callee.
+/// - [primal_ret]: Primal return type `R`.
+/// - [tangent_ret]: Tangent return type `dR` (including `| #notDifferentiable` when requested).
+/// - [curried_fn_ty]: Full curried dual function type `(P..., dP...) -> (R, dR)`.
+struct JvpCurriedOut {
+  arena: TypeArena,
+  param_tans: [TypeId],
+  primal_ret: TypeId,
+  tangent_ret: TypeId,
+  curried_fn_ty: TypeId,
+}
+
+/// Computes the curried `jvp(f)` function type `(P_0.., dP_0..) -> (R, dR_out)` for callable [fn_ty].
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [fn_ty]: Callee function `TypeId`.
+/// - [not_diff_atom]: Optional `#notDifferentiable` symbol for kinky continuous returns.
+///
+/// ## Returns
+/// `#ok(JvpCurriedOut)` or `#err(AdCheckError)`.
+jvp_curried_type(arena: TypeArena, fn_ty: TypeId, not_diff_atom: SymId | #none) -> #ok(JvpCurriedOut)
+  | #err(AdCheckError) = match arena_get(arena, fn_ty) {
+  #fnTy(params, ret) -> {
+    p_res = loop i {
+      initial .ar = arena;
+      initial .tans: [TypeId] = [];
+      initial .err: AdCheckError | #none = #none;
+      while i < params.len && err is #none;
+      p = params[i] else #outOfBounds -> ar.never;
+      match tangent_space_type(ar, p) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(pair) -> {
+          (ar1, t) = pair;
+          ar' = ar1;
+          tans' = tans.push(t);
+        },
+      };
+    };
+    match p_res.err {
+      #none -> match tangent_space_type(p_res.ar, ret) {
+        #err(e) -> #err(e),
+        #ok(rpair) -> {
+          (ar1, rt0) = rpair;
+          ex = extract_atoms(ar1, ret);
+          u1 = if type_id_eq(ex.id, ex.arena.never) { (ex.arena, rt0) } else {
+            u = ty_union(ex.arena, [rt0, ex.id]);
+            (u.arena, u.id)
+          };
+          (ar2, rt1) = u1;
+          (ar3, rt2) = match not_diff_atom {
+            #none -> (ar2, rt1),
+            sym -> {
+              (ar_c, cls) = classify_differentiability(ar2, ret);
+              if cls == #continuous {
+                a = arena_atom(ar_c, sym.raw);
+                u = ty_union(a.arena, [rt1, a.id]);
+                (u.arena, u.id)
+              } else { (ar_c, rt1) }
+            },
+          };
+          pr = arena_tuple(ar3, [ret, rt2]);
+          cfn = arena_func(pr.arena, params.concat(p_res.tans), pr.id);
+          #ok(
+            JvpCurriedOut(
+              arena: cfn.arena,
+              param_tans: p_res.tans,
+              primal_ret: ret,
+              tangent_ret: rt2,
+              curried_fn_ty: cfn.id,
+            ),
+          )
+        },
+      },
+      e -> #err(e),
+    }
+  },
+  _ -> #err(#notAFunction(fn_ty)),
+};

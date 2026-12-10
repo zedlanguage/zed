@@ -1,0 +1,302 @@
+//! Strictly iterative post-order AST surface checker for `jvp(f)` and `jvp(f, x..., dx...)` calls inside a
+//! checked `TypedUnit`, integrating with `EffectTable` and AST kink analysis.
+//!
+//! Mirrors: crates/zed-check/src/ad/surface.rs
+
+import check.ad.check.{
+  E_AD_ARITY_MISMATCH,
+  JvpTypedCall,
+  check_jvp_call,
+  jvp_request_applied,
+  jvp_request_curried,
+};
+
+import check.s5a_core.ad_kink.{
+  ad_callee_may_kink,
+  ad_collect_call_args,
+  ad_is_jvp_callee,
+  ad_push_decl_roots,
+  ad_push_expr_children,
+  ad_single_def_ref,
+};
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.env_ops.{unwrap_annotated_decl};
+
+import check.s5a_core.types.{ResolvedUnitView, TypedUnit};
+
+import check.s5a_core.types_aux.{ExternalEffects};
+
+import check.s5a_core.types_ops.{external_effects_join, external_effects_pure, resolved_view_decl_def};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeId};
+
+/// One checked surface `jvp(...)` call site collected by [check_unit_jvp_calls].
+///
+/// ## Fields
+/// - [expr]: Call expression handle.
+/// - [span]: Source span of the call.
+/// - [typed]: Typing verdict.
+struct CheckedJvpSite { expr: ExprId, span: Span, typed: JvpTypedCall }
+
+/// Unit-wide surface `jvp(...)` checking report returned by [check_unit_jvp_calls].
+///
+/// ## Fields
+/// - [typed]: Updated `TypedUnit`.
+/// - [checked_calls]: Every valid `jvp(...)` call site discovered in the unit.
+/// - [diagnostics]: Diagnostics emitted for invalid `jvp(...)` sites.
+struct JvpUnitReport { typed: TypedUnit, checked_calls: [CheckedJvpSite], diagnostics: [DiagDoc] }
+
+/// Returns `true` iff [report] emitted at least one diagnostic.
+jvp_unit_report_has_errors(report: JvpUnitReport) -> bool = report.diagnostics.len > 0;
+
+/// Iterative post-order walk step for [check_unit_jvp_calls].
+local type WalkStep = #enter(ExprId) | #check(ExprId);
+
+/// Walks every declaration and expression in [ast] in iterative post-order so nested higher-order calls like
+/// `jvp(jvp(f))` populate inner result types before checking outer calls.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit view.
+/// - [typed0]: Checked `TypedUnit`.
+/// - [interner]: Shared `StringInterner`.
+/// - [not_diff_atom]: Optional `#notDifferentiable` symbol.
+///
+/// ## Returns
+/// [JvpUnitReport] with updated `TypedUnit`, checked sites, and diagnostics.
+check_unit_jvp_calls(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitView,
+  typed0: TypedUnit,
+  interner: StringInterner,
+  not_diff_atom: SymId | #none,
+) -> JvpUnitReport {
+  def_to_decl = build_def_decl_map(ast, top_decls, resolved);
+  roots = loop i {
+    initial .acc: [ExprId] = [];
+    while i < top_decls.len;
+    acc' = ad_push_decl_roots(ast, top_decls[i] else #outOfBounds -> -1, acc);
+  }.acc;
+  init_stack = loop i {
+    initial .stk: [WalkStep] = [];
+    while i < roots.len;
+    stk' = stk.push(#enter(roots[i] else #outOfBounds -> -1));
+  }.stk;
+  ew: [WalkStep] = [];
+  st = loop {
+    initial .typed = typed0;
+    initial .sites: [CheckedJvpSite] = [];
+    initial .diags: [DiagDoc] = [];
+    initial stack = init_stack;
+    while stack.len > 0;
+    (srest, step) = stack.pop() else #empty -> (ew, #check(-1));
+    match step {
+      #enter(eid) -> {
+        kids = ad_push_expr_children(ast, eid, []);
+        stack' = loop k {
+          initial .s = srest.push(#check(eid));
+          while k < kids.len;
+          s' = s.push(#enter(kids[k] else #outOfBounds -> -1));
+        }.s;
+      },
+      #check(eid) -> {
+        stack' = srest;
+        (t1, s1, d1) = match arena_expr(ast, eid) {
+          #call(c) -> if ad_is_jvp_callee(ast, c.callee, interner) {
+            sp = arena_expr_span(ast, eid) else #none -> span_synthetic();
+            arg_exprs = ad_collect_call_args(c.args);
+            check_surface_jvp_site(
+              ast,
+              resolved,
+              def_to_decl,
+              typed,
+              interner,
+              not_diff_atom,
+              eid,
+              arg_exprs,
+              sp,
+              sites,
+              diags,
+            )
+          } else { (typed, sites, diags) },
+          _ -> (typed, sites, diags),
+        };
+        typed' = t1;
+        sites' = s1;
+        diags' = d1;
+      },
+    };
+  };
+  JvpUnitReport(typed: st.typed, checked_calls: st.sites, diagnostics: st.diags)
+}
+
+/// Checks one discovered `jvp(...)` surface call expression.
+local check_surface_jvp_site(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  def_to_decl: Map(int, DeclId),
+  typed: TypedUnit,
+  interner: StringInterner,
+  not_diff_atom: SymId | #none,
+  call_expr: ExprId,
+  arg_exprs: [ExprId],
+  span: Span,
+  sites: [CheckedJvpSite],
+  diags: [DiagDoc],
+) -> (TypedUnit, [CheckedJvpSite], [DiagDoc]) = if arg_exprs.len == 0 {
+  d = diag_error(
+    E_AD_ARITY_MISMATCH,
+    span,
+    "jvp requires at least 1 argument: jvp(f) or jvp(f, x..., dx...)",
+  );
+  (typed, sites, diags.push(d))
+} else {
+  fn_expr = arg_exprs[0] else #outOfBounds -> -1;
+  rest = arg_exprs.slice(1, arg_exprs.len);
+  match resolve_expr_type(resolved, typed, fn_expr) {
+    #none -> (typed, sites, diags),
+    callee_ty -> {
+      callee_effects = resolve_callable_effects(ast, resolved, typed, fn_expr);
+      may_kink = not_diff_atom is not #none
+        && ad_callee_may_kink(ast, resolved, def_to_decl, fn_expr, interner);
+      verdict = eval_surface_verdict(
+        typed,
+        resolved,
+        interner,
+        callee_ty,
+        callee_effects,
+        rest,
+        not_diff_atom,
+        may_kink,
+        span,
+      );
+      match verdict {
+        #skip -> (typed, sites, diags),
+        #err(d) -> (typed, sites, diags.push(d)),
+        #ok(checked) -> {
+          t1 = typed with {
+            arena = checked.arena,
+            expr_types = typed.expr_types.set(call_expr, checked.result_ty),
+          };
+          (t1, sites.push(CheckedJvpSite(expr: call_expr, span:, typed: checked)), diags)
+        },
+      }
+    },
+  }
+};
+
+/// Builds and runs curried or applied `check_jvp_call` for [rest].
+local eval_surface_verdict(
+  typed: TypedUnit,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  callee_ty: TypeId,
+  callee_effects: ExternalEffects,
+  rest: [ExprId],
+  not_diff_atom: SymId | #none,
+  may_kink: bool,
+  span: Span,
+) -> #ok(JvpTypedCall) | #err(DiagDoc) | #skip = if rest.len == 0 {
+  req = jvp_request_curried(callee_ty, callee_effects, span) with {
+    not_diff_atom = not_diff_atom,
+    may_kink = may_kink,
+  };
+  check_jvp_call(typed.arena, req, interner)
+} else if rest.len mod 2 != 0 {
+  #err(
+    diag_error(
+      E_AD_ARITY_MISMATCH,
+      span,
+      "applied jvp(f, x..., dx...) requires an equal number of primal and tangent arguments (found "
+        ++ s5a_int_to_str(rest.len)
+        ++ " trailing arguments)",
+    ),
+  )
+} else {
+  half = rest.len div 2;
+  match collect_arg_types(resolved, typed, rest.slice(0, half)) {
+    #none -> #skip,
+    p_tys -> match collect_arg_types(resolved, typed, rest.slice(half, rest.len)) {
+      #none -> #skip,
+      t_tys -> {
+        req = jvp_request_applied(callee_ty, callee_effects, p_tys, t_tys, span) with {
+          not_diff_atom = not_diff_atom,
+          may_kink = may_kink,
+        };
+        check_jvp_call(typed.arena, req, interner)
+      },
+    },
+  }
+};
+
+/// Iteratively maps every top-level declaration's `DefId.raw` to its `DeclId`.
+local build_def_decl_map(ast: AstArena, top_decls: [DeclId], resolved: ResolvedUnitView) -> Map(
+  int,
+  DeclId,
+) = loop i {
+  initial .m: Map(int, DeclId) = Map();
+  while i < top_decls.len;
+  did = unwrap_annotated_decl(ast, top_decls[i] else #outOfBounds -> -1);
+  m' = match resolved_view_decl_def(resolved, did) { #none -> m, d -> m.set(d.raw, did) };
+}.m;
+
+/// Resolves expression types for every argument expression in [exprs].
+local collect_arg_types(resolved: ResolvedUnitView, typed: TypedUnit, exprs: [ExprId]) -> [TypeId] | #none {
+  res = loop i {
+    initial .tys: [TypeId] = [];
+    initial .ok = true;
+    while i < exprs.len && ok;
+    match resolve_expr_type(resolved, typed, exprs[i] else #outOfBounds -> -1) {
+      #none -> {
+        ok' = false;
+      },
+      ty -> {
+        tys' = tys.push(ty);
+      },
+    };
+  };
+  if res.ok then res.tys else #none
+}
+
+/// Resolves the type of [eid] from `typed.expr_types` or its resolved `DefId`.
+local resolve_expr_type(resolved: ResolvedUnitView, typed: TypedUnit, eid: ExprId) -> TypeId
+  | #none = match typed.expr_types.get(eid) {
+  #notFound -> match ad_single_def_ref(resolved, eid) {
+    #none -> #none,
+    def -> typed.def_types.get(def.raw) else #notFound -> #none,
+  },
+  ty -> ty,
+};
+
+/// Combines expression, lambda, and definition `ExternalEffects` for [fn_expr].
+local resolve_callable_effects(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  typed: TypedUnit,
+  fn_expr: ExprId,
+) -> ExternalEffects {
+  pure = external_effects_pure();
+  e0 = typed.effects.expr_effects.get(fn_expr) else #notFound -> pure;
+  is_lam = match arena_expr(ast, fn_expr) { #lambda(_) -> true, _ -> false };
+  e1 = if is_lam {
+    external_effects_join(e0, typed.effects.lambda_effects.get(fn_expr) else #notFound -> pure)
+  } else { e0 };
+  match ad_single_def_ref(resolved, fn_expr) {
+    #none -> e1,
+    def -> external_effects_join(e1, typed.effects.def_effects.get(def.raw) else #notFound -> pure),
+  }
+}

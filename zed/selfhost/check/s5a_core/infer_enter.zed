@@ -1,0 +1,410 @@
+//! Extracted expression-entry scheduling helpers for `check.infer` (`s5a_core.infer_enter`).
+
+import check.arrow_names.expr_shapes.{expected_ctor_arg_types_and_shapes, forward_expected_shape};
+
+import check.calls.{resolve_struct_ctor_def};
+
+import check.diag.{E_UNBOUND};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.{type_env_effective_type, type_env_lookup_scope_sym};
+
+import check.env.tx_ops.{type_env_begin_tx, type_env_set_expr_type};
+
+import check.infer_call.{enter_lambda_env, resolve_builtin_coll_ctor};
+
+import check.infer_facet.{check_without_removable, finish_empty_display};
+
+import check.infer_lit.{check_float_lit, check_int_lit, try_enter_neg_lit};
+
+import check.infer_local_decl.prepass.{prepass_block_local_fns_at_entry};
+
+import check.s5a_core.env_ops.{expr_always_returns};
+
+import check.s5a_core.infer_step.{
+  InferStep,
+  infer_call_arg_exprs,
+  infer_collect_arg_meta,
+  infer_expr_spans_of,
+  infer_push_call_args,
+  infer_push_synth_rev,
+};
+
+import check.s5a_core.types.{CallableFrame, CheckInputs, CheckMode, TypeEnv};
+
+import check.s5a_core.types_ops.{resolved_view_expr};
+
+import diag.model.{diag_error};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.expr_ops.{CallArg, DisplayExpr, RecordField};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_ctors.{arena_atom};
+
+import types.arena_node.{TypeId};
+
+/// Schedules entry of AST expression [id] under [mode] (split into leaf vs compound dispatch for <=70 LOC).
+infer_enter_expr(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  mode: CheckMode,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) {
+  sp = arena_expr_span(inputs.ast, id) else #none -> span_synthetic();
+  match arena_expr(inputs.ast, id) {
+    #none -> (env, work, vals.push(env.arena.never), frames),
+    #int(sym) -> {
+      (e1, ty) = check_int_lit(env, inputs, sym, mode, sp);
+      (type_env_set_expr_type(e1, id, ty), work, vals.push(ty), frames)
+    },
+    #float(sym) -> {
+      (e1, ty) = check_float_lit(env, inputs, sym, mode);
+      (type_env_set_expr_type(e1, id, ty), work, vals.push(ty), frames)
+    },
+    #rat(_) -> (type_env_set_expr_type(env, id, env.arena.rat_ty), work, vals.push(env.arena.rat_ty), frames),
+    #string(_) -> (
+      type_env_set_expr_type(env, id, env.arena.str_ty),
+      work,
+      vals.push(env.arena.str_ty),
+      frames,
+    ),
+    #stringInterp(_) -> (
+      type_env_set_expr_type(env, id, env.arena.str_ty),
+      work,
+      vals.push(env.arena.str_ty),
+      frames,
+    ),
+    #bool(b) -> {
+      ty = if b then env.arena.bool_true else env.arena.bool_false;
+      (type_env_set_expr_type(env, id, ty), work, vals.push(ty), frames)
+    },
+    #atom(sym) -> {
+      r = arena_atom(env.arena, sym.raw);
+      (type_env_set_expr_type(env with { arena = r.arena }, id, r.id), work, vals.push(r.id), frames)
+    },
+    #this -> {
+      ty = match frames[frames.len - 1] {
+        #outOfBounds -> env.arena.any,
+        f -> match f.ctx.this_ty { #none -> env.arena.any, t -> t },
+      };
+      (type_env_set_expr_type(env, id, ty), work, vals.push(ty), frames)
+    },
+    #name(sym) -> enter_name_step(env, inputs, id, sym, sp, work, vals, frames),
+    _ -> enter_compound_expr(env, inputs, id, mode, sp, work, vals, frames),
+  }
+}
+
+/// Schedules operators, collections, facets, blocks, conditionals, lambdas, and calls.
+local enter_compound_expr(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  mode: CheckMode,
+  sp: Span,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) = match arena_expr(inputs.ast, id) {
+  #unary(u) -> if u.op == #neg {
+    (e1, adopted) = try_enter_neg_lit(env, inputs, id, u.operand, mode, sp);
+    match adopted {
+      #none -> (e1, work.push(#finishUnary(id, u.op)).push(#enterExpr(u.operand, #synth)), vals, frames),
+      ty -> (e1, work, vals.push(ty), frames),
+    }
+  } else { (env, work.push(#finishUnary(id, u.op)).push(#enterExpr(u.operand, #synth)), vals, frames) },
+  #binary(b) -> if b.op == #and || b.op == #or {
+    (env, work.push(#afterShortLhs(id, b.op, b.rhs)).push(#enterExpr(b.lhs, #synth)), vals, frames)
+  } else {
+    w1 = work
+      .push(#finishBinary(id, b.op, sp))
+      .push(#enterExpr(b.rhs, #synth))
+      .push(#enterExpr(b.lhs, #synth));
+    (env, w1, vals, frames)
+  },
+  #is(ie) -> (
+    env,
+    work.push(#finishIs(id, ie.negated, ie.ty)).push(#enterExpr(ie.expr, #synth)),
+    vals,
+    frames,
+  ),
+  #range(rg) -> match rg.end {
+    #none -> (env, work.push(#finishRange(id, false)).push(#enterExpr(rg.start, #synth)), vals, frames),
+    hi -> (
+      env,
+      work.push(#finishRange(id, true)).push(#enterExpr(hi, #synth)).push(#enterExpr(rg.start, #synth)),
+      vals,
+      frames,
+    ),
+  },
+  #tuple(xs) -> (env, infer_push_synth_rev(xs, work.push(#finishTuple(id, xs.len))), vals, frames),
+  #array(xs) -> (env, infer_push_synth_rev(xs, work.push(#finishArray(id, xs.len))), vals, frames),
+  #record(fs) -> enter_record_step(env, id, fs, work, vals, frames),
+  #field(f) -> (
+    env,
+    work.push(#finishField(id, f.field, sp)).push(#enterExpr(f.receiver, #synth)),
+    vals,
+    frames,
+  ),
+  #display(d) -> enter_display_step(env, inputs, id, d, mode, sp, work, vals, frames),
+  #index(ix) -> (
+    env,
+    work.push(#finishIndex(id, sp)).push(#enterExpr(ix.index, #synth)).push(#enterExpr(ix.receiver, #synth)),
+    vals,
+    frames,
+  ),
+  _ -> enter_ctrl_and_call_expr(env, inputs, id, mode, sp, work, vals, frames),
+};
+
+/// Schedules facet, block, `if`, `else`, `match`, lambda, and call expressions.
+local enter_ctrl_and_call_expr(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  mode: CheckMode,
+  sp: Span,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) = match arena_expr(inputs.ast, id) {
+  #readFacet(rf) -> (
+    env,
+    work.push(#finishFacet(id, 0, false, rf.facet)).push(#enterExpr(rf.receiver, #synth)),
+    vals,
+    frames,
+  ),
+  #withFacet(wf) -> {
+    aes = infer_call_arg_exprs(wf.args);
+    w1 = infer_push_synth_rev(aes, work.push(#finishFacet(id, aes.len, true, #none))).push(
+      #enterExpr(wf.base, #synth),
+    );
+    (env, w1, vals, frames)
+  },
+  #without(wo) -> {
+    e1 = check_without_removable(env, inputs.interner, wo.facet, sp);
+    aes = match wo.args { #none -> [], a -> infer_call_arg_exprs(a) };
+    w1 = infer_push_synth_rev(aes, work.push(#finishFacet(id, aes.len, true, #none))).push(
+      #enterExpr(wo.base, #synth),
+    );
+    (e1, w1, vals, frames)
+  },
+  #annotated(an) -> (env, work.push(#finishAnnotated(id)).push(#enterExpr(an.expr, mode)), vals, frames),
+  #block(blk) -> enter_block_step(env, inputs, id, blk.stmts, blk.tail, mode, work, vals, frames),
+  #if(ie) -> {
+    csp = arena_expr_span(inputs.ast, ie.cond) else #none -> sp;
+    w1 = work
+      .push(#afterIfCond(id, ie.then_branch, ie.else_branch, mode, csp))
+      .push(#enterExpr(ie.cond, #synth));
+    (env, w1, vals, frames)
+  },
+  #else(el) -> (
+    env,
+    work.push(#afterElseBase(id, el.arms, mode)).push(#enterExpr(el.expr, #synth)),
+    vals,
+    frames,
+  ),
+  #match(m) -> (
+    env,
+    work.push(#afterMatchScrut(id, m.arms, mode)).push(#enterExpr(m.scrutinee, #synth)),
+    vals,
+    frames,
+  ),
+  #lambda(lam) -> {
+    this_ty = match frames[frames.len - 1] { #outOfBounds -> #none, f -> f.ctx.this_ty };
+    lo = enter_lambda_env(env, inputs, id, lam.params, lam.body, mode, this_ty);
+    w1 = work.push(#finishLambda(id, lo.param_tys, lo.mark)).push(#enterExpr(lam.body, lo.body_mode));
+    (lo.env, w1, vals, frames.push(lo.frame))
+  },
+  #call(c) -> enter_call_step(env, inputs, id, c.callee, c.args, sp, work, vals, frames),
+  #methodCall(mc) -> {
+    rsp = arena_expr_span(inputs.ast, mc.receiver) else #none -> sp;
+    w1 = work.push(#afterMethodRecv(id, mc.method, mc.args, rsp, sp)).push(#enterExpr(mc.receiver, #synth));
+    (env, w1, vals, frames)
+  },
+  _ -> (type_env_set_expr_type(env, id, env.arena.any), work, vals.push(env.arena.any), frames),
+};
+
+/// Resolves an identifier reference `#name(sym)`.
+local enter_name_step(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  sym: SymId,
+  sp: Span,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) {
+  def_opt = match resolved_view_expr(inputs.resolved, id) {
+    #resSingle(d) -> d,
+    _ -> type_env_lookup_scope_sym(env, sym),
+  };
+  match def_opt {
+    #none -> {
+      nm = interner_resolve(inputs.interner, sym) else #none -> "?";
+      e1 = push_constrained_diag(
+        env,
+        inputs.interner,
+        diag_error(E_UNBOUND, sp, "unknown name `" ++ nm ++ "`"),
+      );
+      (type_env_set_expr_type(e1, id, e1.arena.never), work, vals.push(e1.arena.never), frames)
+    },
+    d -> {
+      ty = type_env_effective_type(env, d) else #none -> env.arena.any;
+      (type_env_set_expr_type(env, id, ty), work, vals.push(ty), frames)
+    },
+  }
+}
+
+/// Schedules a record literal `{ f: v, ... }`.
+local enter_record_step(
+  env: TypeEnv,
+  id: ExprId,
+  fs: [RecordField],
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) {
+  st = loop i {
+    initial .ns: [int] = [];
+    initial .es: [ExprId] = [];
+    while i < fs.len;
+    (nn, ne) = match fs[i] {
+      #outOfBounds -> (ns, es),
+      rf -> (ns.push(rf.name.raw), match rf.value { #none -> es, v -> es.push(v) }),
+    };
+    ns' = nn;
+    es' = ne;
+  };
+  (env, infer_push_synth_rev(st.es, work.push(#finishRecord(id, st.ns))), vals, frames)
+}
+
+/// Schedules a display literal (`{}`, `{ 1, 2 }`, `{ k -> v }`).
+local enter_display_step(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  d: DisplayExpr,
+  mode: CheckMode,
+  sp: Span,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) = match d {
+  #empty -> {
+    (e1, ty) = finish_empty_display(env, id, mode);
+    (e1, work, vals.push(ty), frames)
+  },
+  #set(xs) -> {
+    sps = infer_expr_spans_of(inputs, xs, sp);
+    (env, infer_push_synth_rev(xs, work.push(#finishDisplay(id, false, sps))), vals, frames)
+  },
+  #map(ps) -> {
+    ks = loop i {
+      initial .acc: [ExprId] = [];
+      while i < ps.len;
+      (k, _) = ps[i] else #outOfBounds -> (-1, -1);
+      acc' = acc.push(k);
+    }.acc;
+    sps = infer_expr_spans_of(inputs, ks, sp);
+    w1 = loop i {
+      initial .w = work.push(#finishDisplay(id, true, sps));
+      while i < ps.len;
+      (k, v) = ps[ps.len - 1 - i] else #outOfBounds -> (-1, -1);
+      w' = w.push(#enterExpr(v, #synth)).push(#enterExpr(k, #synth));
+    }.w;
+    (env, w1, vals, frames)
+  },
+};
+
+/// Schedules a block expression `{ stmts...; tail? }`.
+local enter_block_step(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  mode: CheckMode,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) {
+  (e1, mark) = type_env_begin_tx(env0);
+  diverges = loop i {
+    initial .hit = false;
+    while i < stmts.len && !hit;
+    sid = stmts[i] else #outOfBounds -> -1;
+    div_s = match arena_stmt(inputs.ast, sid) {
+      #return(_) -> true,
+      #break -> true,
+      #expr(sub) -> expr_always_returns(inputs.ast, sub),
+      _ -> false,
+    };
+    if div_s {
+      hit' = true;
+    };
+  }.hit;
+  w0 = work.push(#finishBlock(id, tail is not #none, diverges, mark));
+  (e2, w1) = match tail {
+    #none -> (e1, w0),
+    t -> (forward_expected_shape(e1, id, t), w0.push(#enterExpr(t, mode))),
+  };
+  e3 = prepass_block_local_fns_at_entry(e2, inputs, stmts);
+  w2 = loop i {
+    initial .w = w1;
+    while i < stmts.len;
+    w' = w.push(#execStmt(stmts[stmts.len - 1 - i] else #outOfBounds -> -1));
+  }.w;
+  (e3, w2, vals, frames)
+}
+
+/// Schedules a direct, atom, struct-ctor, built-in-ctor, or indirect call.
+local enter_call_step(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+  sp: Span,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) = match arena_expr(inputs.ast, callee) {
+  #atom(tag) -> {
+    meta = infer_collect_arg_meta(args);
+    w1 = infer_push_call_args(args, #none, work.push(#finishCall(id, callee, tag, meta, false, sp)));
+    (env, w1, vals, frames)
+  },
+  _ -> match resolve_struct_ctor_def(env, inputs, callee) {
+    #none -> match resolve_builtin_coll_ctor(inputs, callee) {
+      #none -> (
+        env,
+        work.push(#afterCallCallee(id, callee, args, sp)).push(#enterExpr(callee, #synth)),
+        vals,
+        frames,
+      ),
+      csym -> {
+        meta = infer_collect_arg_meta(args);
+        w1 = infer_push_call_args(args, #none, work.push(#finishCall(id, callee, csym, meta, false, sp)));
+        (env, w1, vals, frames)
+      },
+    },
+    sdef -> {
+      nm = match env.struct_defs.get(sdef.raw) { #notFound -> SymId(raw: 0), s -> s.name };
+      (e1, exp_opt) = expected_ctor_arg_types_and_shapes(env, sdef, args);
+      meta = infer_collect_arg_meta(args);
+      w1 = infer_push_call_args(args, exp_opt, work.push(#finishCall(id, callee, nm, meta, false, sp)));
+      (e1, w1, vals, frames)
+    },
+  },
+};

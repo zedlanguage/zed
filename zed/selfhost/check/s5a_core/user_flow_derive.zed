@@ -1,0 +1,255 @@
+//! Extracted iterative lattice-element derivation helpers for `check.facet_wire.user_flow`
+//! (`s5a_core.user_flow_derive`).
+
+import check.facet_wire.user_eval.{user_eval_apply};
+
+import check.facet_wire.user_spec.{
+  UserFacet,
+  user_facet_binary,
+  user_facet_elem,
+  user_facet_join,
+  user_facet_top,
+  user_facet_unary,
+};
+
+import check.s5a_core.bridge.{parse_int_lexeme};
+
+import check.s5a_core.types.{ResolvedUnitView};
+
+import check.s5a_core.types_ops.{resolved_view_expr};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+import types.facet.target.{FacetOpBinary, FacetOpUnary};
+
+/// Function's declared user-facet parameter and return lattice elements.
+struct FlowSig { params: [(SymId, int)], ret: int }
+
+/// Extracts the lattice element of `with sym(#a)` from call arguments [args].
+uflow_arg_elem(ast: AstArena, f: UserFacet, args: [CallArg]) -> int | #none = if args.len != 1 {
+  #none
+} else {
+  match args[0] {
+    #outOfBounds -> #none,
+    a -> if a.label is not #none { #none } else {
+      match a.value {
+        #none -> #none,
+        ve -> match arena_expr(ast, ve) { #atom(s) -> user_facet_elem(f, s), _ -> #none },
+      }
+    },
+  }
+};
+
+/// Evaluates an integer literal (`n` or `-n`) if [e] is a literal.
+uflow_eval_int_lit(ast: AstArena, interner: StringInterner, e: ExprId) -> int | #none = match arena_expr(
+  ast,
+  e,
+) {
+  #int(s) -> match interner_resolve(interner, s) { #none -> #none, r -> parse_int_lexeme(r, false) },
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(ast, u.operand) {
+      #int(s) -> match interner_resolve(interner, s) { #none -> #none, r -> parse_int_lexeme(r, true) },
+      _ -> #none,
+    },
+    #not -> #none,
+  },
+  _ -> #none,
+};
+
+/// Worklist frame for strictly iterative [uflow_derive_elem].
+local type DeriveStep = #enter(ExprId)
+  | #finishUn(ExprId, UnaryOp)
+  | #finishBin(ExprId, BinOp)
+  | #finishIf(ExprId);
+
+/// Derives the least lattice element known to describe [root] iteratively using [memo0].
+uflow_derive_elem(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  sym: SymId,
+  f: UserFacet,
+  declared: Map(int, int),
+  values: Map(int, ExprId),
+  sigs: Map(int, FlowSig),
+  memo0: Map(ExprId, int),
+  root: ExprId,
+) -> (Map(ExprId, int), int) {
+  top = user_facet_top(f);
+  es: [DeriveStep] = [];
+  st = loop {
+    initial .memo = memo0;
+    initial work: [DeriveStep] = [#enter(root)];
+    initial .vals: [int] = [];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (es, #enter(-1));
+    (m1, w1, v1) = step_derive(
+      ast,
+      resolved,
+      interner,
+      sym,
+      f,
+      declared,
+      values,
+      sigs,
+      top,
+      memo,
+      step,
+      wrest,
+      vals,
+    );
+    memo' = m1;
+    work' = w1;
+    vals' = v1;
+  };
+  (st.memo, st.vals[st.vals.len - 1] else #outOfBounds -> top)
+}
+
+/// Processes one worklist frame of [uflow_derive_elem].
+local step_derive(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  sym: SymId,
+  f: UserFacet,
+  declared: Map(int, int),
+  values: Map(int, ExprId),
+  sigs: Map(int, FlowSig),
+  top: int,
+  memo: Map(ExprId, int),
+  step: DeriveStep,
+  wrest: [DeriveStep],
+  vals: [int],
+) -> (Map(ExprId, int), [DeriveStep], [int]) = match step {
+  #enter(e) -> enter_derive_node(
+    ast,
+    resolved,
+    interner,
+    sym,
+    f,
+    declared,
+    values,
+    sigs,
+    top,
+    memo,
+    e,
+    wrest,
+    vals,
+  ),
+  #finishUn(e, op) -> {
+    empty_i: [int] = [];
+    (vr, a) = match vals.pop() { #empty -> (empty_i, top), p -> p };
+    uop: FacetOpUnary = match op { #neg -> #neg, #not -> #not };
+    el = user_facet_unary(f, uop, a);
+    (memo.set(e, el), wrest, vr.push(el))
+  },
+  #finishBin(e, op) -> {
+    empty_i: [int] = [];
+    (v1, bv) = match vals.pop() { #empty -> (empty_i, top), p -> p };
+    (v2, a) = match v1.pop() { #empty -> (empty_i, top), p -> p };
+    el = match bin_to_facet_op(op) { #none -> top, bop -> user_facet_binary(f, bop, a, bv) };
+    (memo.set(e, el), wrest, v2.push(el))
+  },
+  #finishIf(e) -> {
+    empty_i: [int] = [];
+    (v1, e_el) = match vals.pop() { #empty -> (empty_i, top), p -> p };
+    (v2, t_el) = match v1.pop() { #empty -> (empty_i, top), p -> p };
+    el = user_facet_join(f, t_el, e_el);
+    (memo.set(e, el), wrest, v2.push(el))
+  },
+};
+
+/// Enters one expression node during [uflow_derive_elem].
+local enter_derive_node(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  sym: SymId,
+  f: UserFacet,
+  declared: Map(int, int),
+  values: Map(int, ExprId),
+  sigs: Map(int, FlowSig),
+  top: int,
+  memo: Map(ExprId, int),
+  e: ExprId,
+  wrest: [DeriveStep],
+  vals: [int],
+) -> (Map(ExprId, int), [DeriveStep], [int]) = match memo.get(e) {
+  #notFound -> match arena_expr(ast, e) {
+    #withFacet(wf) -> {
+      el = if wf.facet.raw == sym.raw {
+        match uflow_arg_elem(ast, f, wf.args) { #none -> top, a -> a }
+      } else { top };
+      (memo.set(e, el), wrest, vals.push(el))
+    },
+    #name(_) -> {
+      el = match resolved_view_expr(resolved, e) {
+        #resSingle(d) -> match declared.get(d.raw) {
+          #notFound -> match values.get(d.raw) { #notFound -> top, ve -> memo.get(ve) else #notFound -> top },
+          el_d -> el_d,
+        },
+        _ -> top,
+      };
+      (memo.set(e, el), wrest, vals.push(el))
+    },
+    #call(c) -> {
+      el = match resolved_view_expr(resolved, c.callee) {
+        #resSingle(d) -> match sigs.get(d.raw) { #notFound -> top, s -> s.ret },
+        _ -> top,
+      };
+      (memo.set(e, el), wrest, vals.push(el))
+    },
+    #unary(u) -> (memo, wrest.push(#finishUn(e, u.op)).push(#enter(u.operand)), vals),
+    #binary(b) -> (memo, wrest.push(#finishBin(e, b.op)).push(#enter(b.rhs)).push(#enter(b.lhs)), vals),
+    #if(ie) -> match ie.else_branch {
+      #none -> (memo.set(e, top), wrest, vals.push(top)),
+      eb -> (memo, wrest.push(#finishIf(e)).push(#enter(eb)).push(#enter(ie.then_branch)), vals),
+    },
+    _ -> {
+      el = match uflow_eval_int_lit(ast, interner, e) {
+        #none -> top,
+        n -> infer_lit_elem(ast, interner, f, n),
+      };
+      (memo.set(e, el), wrest, vals.push(el))
+    },
+  },
+  cached -> (memo, wrest, vals.push(cached)),
+};
+
+/// Maps AST `BinOp` to `FacetOpBinary` when in the facet transfer table.
+local bin_to_facet_op(op: BinOp) -> FacetOpBinary | #none = match op {
+  #add -> #add,
+  #sub -> #sub,
+  #mul -> #mul,
+  #intDiv -> #div,
+  #mod -> #mod,
+  #and -> #and,
+  #or -> #or,
+  _ -> #none,
+};
+
+/// Finds the first non-top atom in [f] whose `holds` accepts integer literal [n], or `top`.
+local infer_lit_elem(ast: AstArena, interner: StringInterner, f: UserFacet, n: int) -> int {
+  top = user_facet_top(f);
+  match f.holds {
+    #none -> top,
+    hlam -> loop i {
+      initial .found = top;
+      while i < top && found == top;
+      nm = interner_resolve(interner, f.atoms[i] else #outOfBounds -> SymId(raw: -1)) else #none -> "";
+      hit = match user_eval_apply(ast, interner, hlam, [#atom(nm), #int(n)]) {
+        #ok(#bool(true)) -> true,
+        _ -> false,
+      };
+      if hit {
+        found' = i;
+      };
+    }.found,
+  }
+}

@@ -1,0 +1,452 @@
+//! Barrier-aware incremental cone checking (`cone-check`, Layer 2, zero dep on `zed-stage`).
+//!
+//! Mirrors: crates/zed-check/src/cone.rs
+
+import check.cone_walk.{collect_expr_preorder, collect_expr_resolutions};
+
+import check.diag.{E_TYPE_MISMATCH};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.tx_ops.{type_env_set_def_type, type_env_set_expr_type};
+
+import check.infer.{check_expr_iter};
+
+import check.s5a_core.bridge.{lower_type_to_edge_fact};
+
+import check.s5a_core.types.{CheckInputs, CheckMode, FnContext, FnSig, TypeEnv};
+
+import check.s5a_core.types_ops.{fn_context_default, resolved_view_overload};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.float_interval.{fiv_singleton};
+
+import domains.float_interval.carrier.{CanonFloat};
+
+import domains.interval.{iv_as_singleton};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId, OverloadSetId, Resolution};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{
+  arena_atom,
+  arena_f32_interval,
+  arena_f64_interval,
+  arena_func,
+  arena_int_singleton,
+};
+
+import types.arena_node.{TypeArena, TypeId, arena_bool_lit, arena_get, type_id_eq};
+
+import types.atoms.{without_atoms};
+
+import types.subtype.{arena_is_subtype};
+
+import zir.facts.{EdgeFact, Purity};
+
+/// Settled compile-time constant value mirroring `zed_zir::ConstVal`.
+type ConstVal = #unit
+  | #bool(bool)
+  | #int(int)
+  | #rat(int, int)
+  | #f64Bits(int)
+  | #f32Bits(int)
+  | #str(Utf8String)
+  | #bytes([int])
+  | #atom(SymId);
+
+/// Set of definition and expression handles blocked behind unsettled PE nodes.
+///
+/// ## Fields
+/// - [blocked_defs]: Set of blocked `DefId.raw` handles.
+/// - [blocked_exprs]: Set of blocked `ExprId` handles.
+struct PendingPeBarrier { blocked_defs: Set(int), blocked_exprs: Set(ExprId) }
+
+/// Creates an empty [PendingPeBarrier].
+pending_barrier_new() -> PendingPeBarrier = PendingPeBarrier(blocked_defs: Set(), blocked_exprs: Set());
+
+/// Marks [def_id] as blocked in [bar].
+pending_barrier_block_def(bar: PendingPeBarrier, def_id: DefId) -> PendingPeBarrier = bar with {
+  blocked_defs = bar.blocked_defs.insert(def_id.raw),
+};
+
+/// Releases [def_id] from [bar].
+pending_barrier_unblock_def(bar: PendingPeBarrier, def_id: DefId) -> PendingPeBarrier = bar with {
+  blocked_defs = bar.blocked_defs.remove(def_id.raw),
+};
+
+/// Marks [expr] as blocked in [bar].
+pending_barrier_block_expr(bar: PendingPeBarrier, expr: ExprId) -> PendingPeBarrier = bar with {
+  blocked_exprs = bar.blocked_exprs.insert(expr),
+};
+
+/// Releases [expr] from [bar].
+pending_barrier_unblock_expr(bar: PendingPeBarrier, expr: ExprId) -> PendingPeBarrier = bar with {
+  blocked_exprs = bar.blocked_exprs.remove(expr),
+};
+
+/// Returns `true` when [bar] has no active blockers.
+pending_barrier_is_empty(bar: PendingPeBarrier) -> bool = bar.blocked_defs.len == 0
+  && bar.blocked_exprs.len == 0;
+
+/// Immutable snapshot of settled upstream facts injected into a frontier check.
+///
+/// ## Fields
+/// - [const_defs]: Settled constants for `DefId.raw`.
+/// - [const_exprs]: Settled constants for `ExprId`.
+/// - [fn_sigs]: Settled callable `FnSig`s (`DefId.raw -> FnSig`).
+/// - [fn_purity]: Settled callable `Purity` (`DefId.raw -> Purity`).
+struct KnownFacts {
+  const_defs: Map(int, ConstVal),
+  const_exprs: Map(ExprId, ConstVal),
+  fn_sigs: Map(int, FnSig),
+  fn_purity: Map(int, Purity),
+}
+
+/// Creates an empty [KnownFacts] snapshot.
+known_facts_new() -> KnownFacts = KnownFacts(
+  const_defs: Map(),
+  const_exprs: Map(),
+  fn_sigs: Map(),
+  fn_purity: Map(),
+);
+
+/// Kind of newly discovered `Check -> PE` promotion.
+type PePromotionKind = #singletonConstant(ConstVal) | #staticGuard(bool) | #pureCallRedex(DefId);
+
+/// Newly discovered PE candidate emitted by a frontier check.
+///
+/// ## Fields
+/// - [expr]: Eligible expression handle.
+/// - [kind]: [PePromotionKind].
+/// - [span]: Source span.
+struct DiscoveredPe { expr: ExprId, kind: PePromotionKind, span: Span }
+
+/// Unresolved upstream PE blocker encountered before checking.
+///
+/// ## Fields
+/// - [expr]: Expression referencing the blocked entity.
+/// - [blocker_def]: Optional blocking `DefId`.
+/// - [span]: Reference source span.
+struct DynamicDemand { expr: ExprId, blocker_def: DefId | #none, span: Span }
+
+/// Outcome of [check_expr_frontier].
+///
+/// ## Fields
+/// - [env]: Updated `TypeEnv`.
+/// - [expr_ty]: Checked semantic `TypeId` (`#none` when blocked).
+/// - [edge_fact]: Lowered ZIR `EdgeFact` (`#none` when blocked).
+/// - [updated_facts]: Expression-level `EdgeFact`s updated by this frontier step.
+/// - [diagnostics]: Diagnostics emitted during this step (empty when blocked).
+/// - [discovered_pe]: Newly discovered `Check -> PE` promotions.
+/// - [dynamic_demands]: Pending PE blockers that prevented checking.
+/// - [blocked]: `true` when skipped due to a pending PE blocker.
+struct CheckStepOutput {
+  env: TypeEnv,
+  expr_ty: TypeId | #none,
+  edge_fact: EdgeFact | #none,
+  updated_facts: [(ExprId, EdgeFact)],
+  diagnostics: [DiagDoc],
+  discovered_pe: [DiscoveredPe],
+  dynamic_demands: [DynamicDemand],
+  blocked: bool,
+}
+
+/// Decision returned by [check_guard_frontier] for an `if` branch guard.
+type GuardDecision = #takeThen(ExprId | #none, bool)
+  | #takeElse(ExprId, bool)
+  | #bothLive
+  | #blocked([DynamicDemand]);
+
+/// Scans [root] iteratively for blocked expressions or definitions.
+///
+/// ## Params
+/// - [inp]: Front-end `CheckInputs`.
+/// - [bar]: Active [PendingPeBarrier].
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// Ordered `[DynamicDemand]` blockers.
+find_pending_barriers(
+  inp: CheckInputs,
+  bar: PendingPeBarrier,
+  root: ExprId,
+) -> [DynamicDemand] = if pending_barrier_is_empty(bar) { [] } else {
+  eids = collect_expr_preorder(inp.ast, root);
+  loop i {
+    initial .demands: [DynamicDemand] = [];
+    while i < eids.len;
+    eid = eids[i] else #outOfBounds -> -1;
+    sp = arena_expr_span(inp.ast, eid) else #none -> span_synthetic();
+    if bar.blocked_exprs.contains(eid) {
+      demands' = demands.push(DynamicDemand(expr: eid, blocker_def: #none, span: sp));
+    } else {
+      rs = collect_expr_resolutions(inp.ast, inp.resolved, eid);
+      blk_def = find_blocked_res(inp, bar, rs);
+      if blk_def is not #none {
+        demands' = demands.push(DynamicDemand(expr: eid, blocker_def: blk_def, span: sp));
+      };
+    };
+  }.demands
+};
+
+/// Returns the first blocked `DefId` referenced by [rs], or `#none`.
+local find_blocked_res(inp: CheckInputs, bar: PendingPeBarrier, rs: [Resolution]) -> DefId | #none = loop i {
+  initial .found: DefId | #none = #none;
+  while i < rs.len && found is #none;
+  found' = match rs[i] {
+    #resSingle(d) -> if bar.blocked_defs.contains(d.raw) then d else #none,
+    #resOverload(o) -> find_blocked_in_ov(inp, bar, o),
+    #resUfcs(u) -> find_blocked_in_ov(inp, bar, u.candidates),
+    _ -> #none,
+  };
+}.found;
+
+/// Finds a blocked `DefId` inside overload set [sid].
+local find_blocked_in_ov(inp: CheckInputs, bar: PendingPeBarrier, sid: OverloadSetId) -> DefId
+  | #none = match resolved_view_overload(inp.resolved, sid) {
+  #none -> #none,
+  ov -> loop i {
+    initial .found: DefId | #none = #none;
+    while i < ov.candidates.defs.len && found is #none;
+    d_raw = ov.candidates.defs[i] else #outOfBounds -> -1;
+    if bar.blocked_defs.contains(d_raw) {
+      found' = DefId(raw: d_raw);
+    };
+  }.found,
+};
+
+/// Checks [target] using settled [known] facts; skips cleanly if [find_pending_barriers] finds blockers.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [inp]: Front-end `CheckInputs`.
+/// - [known]: Settled [KnownFacts].
+/// - [bar]: Active [PendingPeBarrier].
+/// - [target]: Target expression handle.
+/// - [mode]: Bidirectional `CheckMode`.
+/// - [fn_ctx]: Enclosing `FnContext`.
+///
+/// ## Returns
+/// [CheckStepOutput].
+check_expr_frontier(
+  env0: TypeEnv,
+  inp: CheckInputs,
+  known: KnownFacts,
+  bar: PendingPeBarrier,
+  target: ExprId,
+  mode: CheckMode,
+  fn_ctx: FnContext,
+) -> CheckStepOutput {
+  demands = find_pending_barriers(inp, bar, target);
+  if demands.len > 0 {
+    CheckStepOutput(
+      env: env0,
+      expr_ty: #none,
+      edge_fact: #none,
+      updated_facts: [],
+      diagnostics: [],
+      discovered_pe: [],
+      dynamic_demands: demands,
+      blocked: true,
+    )
+  } else {
+    env1 = seed_facts(env0, inp, known, target);
+    diag_start = env1.diags.len;
+    (env2, ty) = match known.const_exprs.get(target) {
+      #notFound -> check_expr_iter(env1, inp, target, mode, fn_ctx),
+      val -> {
+        (ar1, cty) = const_val_to_type(env1.arena, val);
+        (type_env_set_expr_type(env1 with { arena = ar1 }, target, cty), cty)
+      },
+    };
+    fact = lower_type_to_edge_fact(env2.arena, ty);
+    sp = arena_expr_span(inp.ast, target) else #none -> span_synthetic();
+    disc = discover_pe_promotions(env2, inp, known, target, ty, sp);
+    CheckStepOutput(
+      env: env2,
+      expr_ty: ty,
+      edge_fact: fact,
+      updated_facts: [(target, fact)],
+      diagnostics: env2.diags.slice(diag_start, env2.diags.len),
+      discovered_pe: disc,
+      dynamic_demands: [],
+      blocked: false,
+    )
+  }
+}
+
+/// Discovers newly unlocked `Check -> PE` promotions for [target] of type [ty].
+local discover_pe_promotions(
+  env: TypeEnv,
+  inp: CheckInputs,
+  known: KnownFacts,
+  target: ExprId,
+  ty: TypeId,
+  sp: Span,
+) -> [DiscoveredPe] = match extract_singleton_const(env.arena, ty) {
+  #none -> match arena_expr(inp.ast, target) {
+    #call(c) -> match env.selected_calls.get(target) {
+      #notFound -> [],
+      callee -> {
+        is_pure = match known.fn_purity.get(callee.raw) { #pure -> true, _ -> false };
+        all_const = is_pure
+          && loop i {
+            initial .ok = true;
+            while i < c.args.len && ok;
+            ok' = match c.args[i] {
+              #outOfBounds -> false,
+              a -> match a.value {
+                #none -> false,
+                e -> known.const_exprs.contains(e)
+                  || match env.expr_types.get(e) {
+                    #notFound -> false,
+                    t -> extract_singleton_const(env.arena, t) is not #none,
+                  },
+              },
+            };
+          }.ok;
+        if all_const { [DiscoveredPe(expr: target, kind: #pureCallRedex(callee), span: sp)] } else { [] }
+      },
+    },
+    _ -> [],
+  },
+  val -> match val {
+    #bool(b) -> [
+      DiscoveredPe(expr: target, kind: #staticGuard(b), span: sp),
+      DiscoveredPe(expr: target, kind: #singletonConstant(val), span: sp),
+    ],
+    _ -> [DiscoveredPe(expr: target, kind: #singletonConstant(val), span: sp)],
+  },
+};
+
+/// Evaluates an `if` branch guard [if_expr] without checking either arm body.
+check_guard_frontier(
+  env0: TypeEnv,
+  inp: CheckInputs,
+  known: KnownFacts,
+  bar: PendingPeBarrier,
+  if_expr: ExprId,
+) -> (TypeEnv, GuardDecision) = match arena_expr(inp.ast, if_expr) {
+  #if(ie) -> {
+    blockers = find_pending_barriers(inp, bar, ie.cond);
+    if blockers.len > 0 { (env0, #blocked(blockers)) } else {
+      env1 = seed_facts(env0, inp, known, ie.cond);
+      match known.const_exprs.get(ie.cond) {
+        #bool(b) -> (env1, if b then #takeThen(ie.else_branch, true) else #takeElse(ie.then_branch, true)),
+        _ -> {
+          (env2, cty) = check_expr_iter(env1, inp, ie.cond, #synth, fn_context_default());
+          pu = without_atoms(env2.arena, cty);
+          env3 = env2 with { arena = pu.arena };
+          env4 = if !arena_is_subtype(env3.arena, pu.id.raw, env3.arena.bool_ty.raw) {
+            sp = arena_expr_span(inp.ast, ie.cond) else #none -> span_synthetic();
+            push_constrained_diag(
+              env3,
+              inp.interner,
+              diag_error(E_TYPE_MISMATCH, sp, "`if` condition must be `bool`"),
+            )
+          } else { env3 };
+          if type_id_eq(cty, env4.arena.bool_true) {
+            (env4, #takeThen(ie.else_branch, false))
+          } else if type_id_eq(cty, env4.arena.bool_false) { (env4, #takeElse(ie.then_branch, false)) } else {
+            (env4, #bothLive)
+          }
+        },
+      }
+    }
+  },
+  _ -> (env0, #bothLive),
+};
+
+/// Converts a settled [ConstVal] into its exact singleton `TypeId`.
+const_val_to_type(arena: TypeArena, val: ConstVal) -> (TypeArena, TypeId) = match val {
+  #unit -> (arena, arena.unit),
+  #bool(b) -> (arena, arena_bool_lit(arena, b)),
+  #int(n) -> {
+    r = arena_int_singleton(arena, n);
+    (r.arena, r.id)
+  },
+  #rat(_, _) -> (arena, arena.rat_ty),
+  #f64Bits(b) -> {
+    r = arena_f64_interval(arena, fiv_singleton(CanonFloat(kind: #f64, bits: b)));
+    (r.arena, r.id)
+  },
+  #f32Bits(b) -> {
+    r = arena_f32_interval(arena, fiv_singleton(CanonFloat(kind: #f32, bits: b)));
+    (r.arena, r.id)
+  },
+  #str(_) -> (arena, arena.str_ty),
+  #bytes(_) -> (arena, arena.bytes_ty),
+  #atom(sym) -> {
+    r = arena_atom(arena, sym.raw);
+    (r.arena, r.id)
+  },
+};
+
+/// Extracts an exact [ConstVal] when [ty] is a singleton constant type, or `#none`.
+extract_singleton_const(arena: TypeArena, ty: TypeId) -> ConstVal | #none = if type_id_eq(ty, arena.unit) {
+  #unit
+} else if type_id_eq(ty, arena.bool_true) { #bool(true) } else if type_id_eq(ty, arena.bool_false) {
+  #bool(false)
+} else {
+  match arena_get(arena, ty) {
+    #int(dom) -> match iv_as_singleton(dom.interval) { #none -> #none, n -> #int(n) },
+    #atom(sym) -> #atom(SymId(raw: sym)),
+    _ -> #none,
+  }
+};
+
+/// Seeds settled `KnownFacts` (`fn_sigs` and `const_defs`) referenced by [root] into [env0].
+local seed_facts(
+  env0: TypeEnv,
+  inp: CheckInputs,
+  k: KnownFacts,
+  root: ExprId,
+) -> TypeEnv = if k.const_defs.len == 0 && k.fn_sigs.len == 0 { env0 } else {
+  eids = collect_expr_preorder(inp.ast, root);
+  loop i {
+    initial .env = env0;
+    while i < eids.len;
+    rs = collect_expr_resolutions(inp.ast, inp.resolved, eids[i] else #outOfBounds -> -1);
+    env' = loop j {
+      initial .e = env;
+      while j < rs.len;
+      e' = match rs[j] {
+        #resSingle(d) -> {
+          e1 = match k.fn_sigs.get(d.raw) {
+            #notFound -> e,
+            sig -> {
+              ptys = loop p {
+                initial .acc: [TypeId] = [];
+                while p < sig.params.len;
+                acc' = acc.push(match sig.params[p] { #outOfBounds -> e.arena.any, ps -> ps.ty });
+              }.acc;
+              fr = arena_func(e.arena, ptys, sig.ret_ty);
+              type_env_set_def_type(
+                e with { arena = fr.arena, fn_sigs = e.fn_sigs.set(d.raw, sig) },
+                d,
+                fr.id,
+              )
+            },
+          };
+          match k.const_defs.get(d.raw) {
+            #notFound -> e1,
+            val -> {
+              (ar1, cty) = const_val_to_type(e1.arena, val);
+              type_env_set_def_type(e1 with { arena = ar1 }, d, cty)
+            },
+          }
+        },
+        _ -> e,
+      };
+    }.e;
+  }.env
+};

@@ -1,0 +1,441 @@
+//! Structured `DiagDoc` constructors using canonical `TyDoc` formatting and subtype diffs.
+//!
+//! Mirrors: crates/zed-check/src/diag.rs
+
+import check.s5a_core.arr.{s5a_join_strs};
+
+import check.s5a_core.diag_match.{
+  diag_guarded_or_pat_overlap,
+  diag_invalid_key_type,
+  diag_match_guard_not_bool,
+  diag_non_exhaustive_match,
+  diag_non_finite_op,
+  diag_or_pat_binding_mismatch,
+  diag_undiscriminated_pat,
+  diag_unreachable_match_arm,
+};
+
+import diag.model.{
+  DiagDoc,
+  derivation_step_new,
+  diag_code_new,
+  diag_error,
+  diag_with_derivation_step,
+  diag_with_note,
+  diag_with_repair,
+  diag_with_secondary_label,
+  label_primary,
+  label_secondary,
+};
+
+import diag.repair.{RepairOption};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.error.{TypeRefusal};
+
+import types.print.{format_type, format_type_diff};
+
+import types.print_doc.{type_diff_doc_summary};
+
+/// Stable diagnostic code: type mismatch between expected and found types.
+E_TYPE_MISMATCH: Utf8String = "E_TYPE_MISMATCH";
+
+/// Stable diagnostic code: function return body fails declared return type.
+E_RETURN_TYPE_MISMATCH: Utf8String = "E_RETURN_TYPE_MISMATCH";
+
+/// Stable diagnostic code: fallible atom escapes without `else` handler or return signature.
+E_UNHANDLED_FAILURE: Utf8String = "E_UNHANDLED_FAILURE";
+
+/// Stable diagnostic code: unbound identifier reference.
+E_UNBOUND: Utf8String = "E_UNBOUND";
+
+/// Stable diagnostic code: unknown or cyclic type reference.
+E_UNKNOWN_TYPE: Utf8String = "E_UNKNOWN_TYPE";
+
+/// Stable diagnostic code: invalid or inverted refinement range bound.
+E_INVALID_RANGE: Utf8String = "E_INVALID_RANGE";
+
+/// Stable diagnostic code: call target is not callable.
+E_NOT_CALLABLE: Utf8String = "E_NOT_CALLABLE";
+
+/// Stable diagnostic code: wrong argument count in call.
+E_ARITY_MISMATCH: Utf8String = "E_ARITY_MISMATCH";
+
+/// Stable diagnostic code: no overload candidate matches call arguments.
+E_NO_MATCHING_OVERLOAD: Utf8String = "E_NO_MATCHING_OVERLOAD";
+
+/// Stable diagnostic code: multiple equally specific overloads match call arguments.
+E_AMBIGUOUS_CALL: Utf8String = "E_AMBIGUOUS_CALL";
+
+/// Stable diagnostic code: two incomparable overloads overlap with no disambiguating specialization.
+E_OVERLOAD_OVERLAP: Utf8String = "E_OVERLOAD_OVERLAP";
+
+/// Stable diagnostic code: unknown or missing field on a structural record or struct.
+E_UNKNOWN_FIELD: Utf8String = "E_UNKNOWN_FIELD";
+
+/// Stable diagnostic code: duplicate field name or conflicting path in a struct, record, or `with`.
+E_DUPLICATE_FIELD: Utf8String = "E_DUPLICATE_FIELD";
+
+/// Stable diagnostic code: missing required field in a struct constructor call.
+E_MISSING_FIELD: Utf8String = "E_MISSING_FIELD";
+
+/// Stable diagnostic code: unlabeled argument passed to a named-only struct constructor.
+E_POSITIONAL_CTOR: Utf8String = "E_POSITIONAL_CTOR";
+
+/// Stable diagnostic code: unparenthesized arithmetic/prefix operand adjacent to an infix `~op~` call.
+E_INFIX_PRECEDENCE: Utf8String = "E_INFIX_PRECEDENCE";
+
+/// Stable diagnostic code: operator applied to incompatible operand types.
+E_INVALID_OPERATOR: Utf8String = "E_INVALID_OPERATOR";
+
+/// Stable diagnostic code: `@ensure` / `@invariant` / `@checked` predicate is not `bool`.
+E_CONTRACT_NOT_BOOL: Utf8String = "E_CONTRACT_NOT_BOOL";
+
+/// Stable diagnostic code: structural type-system refusal from `zed-types`.
+E_TYPE_REFUSAL: Utf8String = "E_TYPE_REFUSAL";
+
+/// Stable diagnostic code: `match` expression does not cover all values of its scrutinee.
+E_NON_EXHAUSTIVE_MATCH: Utf8String = "E_NON_EXHAUSTIVE_MATCH";
+
+/// Stable diagnostic code: `match` arm or or-pattern alternative can never match.
+E_UNREACHABLE_MATCH_ARM: Utf8String = "E_UNREACHABLE_MATCH_ARM";
+
+/// Stable diagnostic code: alternatives of an `|` or-pattern bind different sets of names.
+E_OR_PAT_BINDING_MISMATCH: Utf8String = "E_OR_PAT_BINDING_MISMATCH";
+
+/// Stable diagnostic code: guarded `|` or-pattern with binders has overlapping alternatives.
+E_GUARDED_OR_PAT_OVERLAP: Utf8String = "E_GUARDED_OR_PAT_OVERLAP";
+
+/// Stable diagnostic code: `where` guard in a `match` arm is not `bool`.
+E_MATCH_GUARD_NOT_BOOL: Utf8String = "E_MATCH_GUARD_NOT_BOOL";
+
+/// Stable diagnostic code: undiscriminated pattern cannot be distinguished at runtime.
+E_UNDISCRIMINATED_PAT: Utf8String = "E_UNDISCRIMINATED_PAT";
+
+/// Stable diagnostic code: invalid key type for `Map`, `Set`, or morphism.
+E_INVALID_KEY_TYPE: Utf8String = "E_INVALID_KEY_TYPE";
+
+/// Stable diagnostic code: structural op requiring `finite()` applied to non-finite collection.
+E_NON_FINITE_OP: Utf8String = "E_NON_FINITE_OP";
+
+/// Stable diagnostic code: invalid or refutable pattern in an `else` failure handler.
+E_INVALID_ELSE_PAT: Utf8String = "E_INVALID_ELSE_PAT";
+
+/// Stable diagnostic code: unreachable `else` handler arm.
+W_UNREACHABLE_HANDLER: Utf8String = "W_UNREACHABLE_HANDLER";
+
+/// Parameters for [type_mismatch_diag].
+///
+/// ## Fields
+/// - [code]: Stable diagnostic code.
+/// - [span]: Primary source span.
+/// - [expected]: Expected semantic `TypeId`.
+/// - [found]: Synthesized semantic `TypeId`.
+/// - [context]: Human-readable context phrase.
+/// - [expected_span]: Optional span of the type annotation that supplied [expected].
+/// - [repairs]: Verified surface repairs to attach.
+struct MismatchDiag {
+  code: Utf8String,
+  span: Span,
+  expected: TypeId,
+  found: TypeId,
+  context: Utf8String,
+  expected_span: Span | #none,
+  repairs: [RepairOption],
+}
+
+/// Builds a type-mismatch diagnostic with canonical `TyDoc` formatting and subtype diff derivation steps.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [info]: [MismatchDiag] details.
+///
+/// ## Returns
+/// Structured `DiagDoc`.
+type_mismatch_diag(arena: TypeArena, interner: StringInterner, info: MismatchDiag) -> DiagDoc {
+  diff = format_type_diff(arena, interner, info.expected.raw, info.found.raw);
+  headline = info.context ++ ": expected `" ++ diff.expected ++ "`, found `" ++ diff.found ++ "`";
+  labels0 = [label_primary(info.span, "found `" ++ diff.found ++ "` here")];
+  labels = match info.expected_span {
+    #none -> labels0,
+    exp_sp -> labels0.push(
+      label_secondary(exp_sp, "expected `" ++ diff.expected ++ "` from this annotation"),
+    ),
+  };
+  DiagDoc(
+    code: diag_code_new(info.code),
+    severity: #error,
+    headline:,
+    labels:,
+    derivation: [derivation_step_new(info.span, type_diff_doc_summary(diff))],
+    notes: [],
+    repairs: info.repairs,
+    active_constraints: [],
+    target_blocker: #none,
+  )
+}
+
+/// Parameters for [unhandled_failure_diag].
+///
+/// ## Fields
+/// - [span]: Primary source span of the fallible expression.
+/// - [expected]: Enclosing expected `TypeId`.
+/// - [found]: Full synthesized `TypeId` carrying the unhandled failure atom(s).
+/// - [unhandled_tags]: Escaping failure atom tags.
+/// - [expected_span]: Optional span of the enclosing type annotation.
+/// - [repairs]: Verified surface repairs to attach.
+struct UnhandledFailureDiag {
+  span: Span,
+  expected: TypeId,
+  found: TypeId,
+  unhandled_tags: [SymId],
+  expected_span: Span | #none,
+  repairs: [RepairOption],
+}
+
+/// Builds an unhandled-failure diagnostic explaining which atom(s) escaped and offering repairs.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [info]: [UnhandledFailureDiag] details.
+///
+/// ## Returns
+/// Structured `DiagDoc`.
+unhandled_failure_diag(arena: TypeArena, interner: StringInterner, info: UnhandledFailureDiag) -> DiagDoc {
+  tag_names = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < info.unhandled_tags.len;
+    s = info.unhandled_tags[i] else #outOfBounds -> SymId(raw: -1);
+    nm = interner_resolve(interner, s) else #none -> "?";
+    acc' = acc.push("#" ++ nm);
+  }.acc;
+  tag_list = s5a_join_strs(tag_names, " | ");
+  first_tag = tag_names[0] else #outOfBounds -> "#atom";
+  exp_s = format_type(arena, interner, info.expected.raw);
+  found_s = format_type(arena, interner, info.found.raw);
+  headline = "unhandled failure " ++ tag_list ++ ": expected `" ++ exp_s ++ "`, found `" ++ found_s ++ "`";
+  labels0 = [label_primary(info.span, "may evaluate to " ++ tag_list ++ " here")];
+  labels = match info.expected_span {
+    #none -> labels0,
+    exp_sp -> labels0.push(label_secondary(exp_sp, "expected `" ++ exp_s ++ "` here")),
+  };
+  DiagDoc(
+    code: diag_code_new(E_UNHANDLED_FAILURE),
+    severity: #error,
+    headline:,
+    labels:,
+    derivation: [
+      derivation_step_new(
+        info.span,
+        "expression synthesizes `" ++ found_s ++ "` carrying unhandled " ++ tag_list,
+      ),
+      derivation_step_new(
+        info.expected_span,
+        "enclosing expectation `" ++ exp_s ++ "` does not accept " ++ tag_list,
+      ),
+    ],
+    notes: [
+      "handle "
+        ++ tag_list
+        ++ " with `else "
+        ++ first_tag
+        ++ " -> <fallback>`, prove the failure impossible, or widen the return type",
+    ],
+    repairs: info.repairs,
+    active_constraints: [],
+    target_blocker: #none,
+  )
+}
+
+/// Builds an invalid-operator diagnostic with operand types formatted via `TyDoc`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [span]: Operator span.
+/// - [op_name]: Operator spelling.
+/// - [operand_tys]: Operand `TypeId`s.
+/// - [reason]: Explanatory note.
+///
+/// ## Returns
+/// Structured `DiagDoc`.
+invalid_op_diag(
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  op_name: Utf8String,
+  operand_tys: [TypeId],
+  reason: Utf8String,
+) -> DiagDoc {
+  rendered = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < operand_tys.len;
+    t = operand_tys[i] else #outOfBounds -> arena.never;
+    acc' = acc.push("`" ++ format_type(arena, interner, t.raw) ++ "`");
+  }.acc;
+  headline = "operator `" ++ op_name ++ "` cannot be applied to " ++ s5a_join_strs(rendered, " and ");
+  diag_with_note(diag_error(E_INVALID_OPERATOR, span, headline), reason)
+}
+
+/// Builds a no-matching-overload diagnostic listing every candidate failure reason.
+///
+/// ## Params
+/// - [span]: Call source span.
+/// - [callee_name]: Callee name.
+/// - [arg_summary]: Formatted argument type list.
+/// - [candidate_notes]: Pairs `(cand_span, note)` explaining why each candidate failed.
+///
+/// ## Returns
+/// Structured `DiagDoc`.
+no_matching_overload_diag(
+  span: Span,
+  callee_name: Utf8String,
+  arg_summary: Utf8String,
+  candidate_notes: [(Span, Utf8String)],
+) -> DiagDoc {
+  headline = "no matching overload for `" ++ callee_name ++ "(" ++ arg_summary ++ ")`";
+  d0 = diag_error(E_NO_MATCHING_OVERLOAD, span, headline);
+  loop i {
+    initial .doc = d0;
+    while i < candidate_notes.len;
+    (csp, note) = candidate_notes[i] else #outOfBounds -> (span, "");
+    doc' = diag_with_derivation_step(doc, csp, note);
+  }.doc
+}
+
+/// Builds an ambiguous-call diagnostic listing every equally specific matching candidate and optional
+/// repairs.
+///
+/// ## Params
+/// - [span]: Call source span.
+/// - [callee_name]: Callee name.
+/// - [arg_summary]: Formatted argument types.
+/// - [matches]: Matching candidate `(cand_span, sig_text)` pairs.
+/// - [repairs]: Verified surface repairs.
+///
+/// ## Returns
+/// Structured `DiagDoc`.
+ambiguous_call_diag_with_repairs(
+  span: Span,
+  callee_name: Utf8String,
+  arg_summary: Utf8String,
+  matches: [(Span, Utf8String)],
+  repairs: [RepairOption],
+) -> DiagDoc {
+  d0 = diag_error(E_AMBIGUOUS_CALL, span, "ambiguous call to `" ++ callee_name ++ "(" ++ arg_summary ++ ")`");
+  d1 = loop i {
+    initial .doc = d0;
+    while i < matches.len;
+    (csp, sig) = matches[i] else #outOfBounds -> (span, "");
+    doc' = diag_with_secondary_label(doc, csp, "candidate `" ++ sig ++ "` matches");
+  }.doc;
+  loop i {
+    initial .doc = d1;
+    while i < repairs.len;
+    doc' = match repairs[i] { #outOfBounds -> doc, r -> diag_with_repair(doc, r) };
+  }.doc
+}
+
+/// Builds an ambiguous-call diagnostic without repairs.
+ambiguous_call_diag(
+  span: Span,
+  callee_name: Utf8String,
+  arg_summary: Utf8String,
+  matches: [(Span, Utf8String)],
+) -> DiagDoc = ambiguous_call_diag_with_repairs(span, callee_name, arg_summary, matches, []);
+
+/// Builds a structural type-refusal diagnostic preserving `zed-types`'s reason and repair hint.
+///
+/// ## Params
+/// - [span]: Source span.
+/// - [refusal]: Structured `TypeRefusal`.
+///
+/// ## Returns
+/// Structured `DiagDoc`.
+refusal_diag(span: Span, refusal: TypeRefusal) -> DiagDoc = diag_with_note(
+  diag_error(E_TYPE_REFUSAL, span, refusal.reason),
+  refusal.repair_hint,
+);
+
+/// Builds a non-exhaustive `match` diagnostic listing missing-case witnesses and repairs.
+non_exhaustive_match_diag(
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  uncovered_ty: TypeId,
+  witnesses: [Utf8String],
+  repairs: [RepairOption],
+) -> DiagDoc = diag_non_exhaustive_match(
+  E_NON_EXHAUSTIVE_MATCH,
+  arena,
+  interner,
+  span,
+  uncovered_ty,
+  witnesses,
+  repairs,
+);
+
+/// Builds an unreachable `match` arm diagnostic naming earlier covering arms.
+unreachable_match_arm_diag(
+  span: Span,
+  subject: Utf8String,
+  covering: [(Span, Utf8String)],
+  repairs: [RepairOption],
+) -> DiagDoc = diag_unreachable_match_arm(E_UNREACHABLE_MATCH_ARM, span, subject, covering, repairs);
+
+/// Builds an or-pattern binder-mismatch diagnostic listing bound and missing alternative indices.
+or_pat_binding_mismatch_diag(
+  span: Span,
+  name: Utf8String,
+  bound_in: [int],
+  missing_in: [int],
+) -> DiagDoc = diag_or_pat_binding_mismatch(E_OR_PAT_BINDING_MISMATCH, span, name, bound_in, missing_in);
+
+/// Builds a guarded or-pattern overlap diagnostic.
+guarded_or_pat_overlap_diag(
+  span: Span,
+  witness: Utf8String,
+  repairs: [RepairOption],
+) -> DiagDoc = diag_guarded_or_pat_overlap(E_GUARDED_OR_PAT_OVERLAP, span, witness, repairs);
+
+/// Builds a `where`-guard non-`bool` diagnostic.
+match_guard_not_bool_diag(
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  found: TypeId,
+) -> DiagDoc = diag_match_guard_not_bool(E_MATCH_GUARD_NOT_BOOL, arena, interner, span, found);
+
+/// Builds an undiscriminated pattern diagnostic.
+undiscriminated_pat_diag(
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  reason: Utf8String,
+  rem_ty: TypeId,
+) -> DiagDoc = diag_undiscriminated_pat(E_UNDISCRIMINATED_PAT, arena, interner, span, reason, rem_ty);
+
+/// Builds an invalid-key-type diagnostic for `Map`, `Set`, or morphism domains.
+invalid_key_type_diag(
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  key_ty: TypeId,
+  reason: Utf8String,
+) -> DiagDoc = diag_invalid_key_type(E_INVALID_KEY_TYPE, arena, interner, span, key_ty, reason);
+
+/// Builds a non-finite collection operation diagnostic.
+non_finite_op_diag(
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  op_name: Utf8String,
+  ty: TypeId,
+) -> DiagDoc = diag_non_finite_op(E_NON_FINITE_OP, arena, interner, span, op_name, ty);

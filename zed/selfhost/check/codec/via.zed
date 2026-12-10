@@ -1,0 +1,397 @@
+//! Directional `port via codec` attachment against `InStream`, `OutStream`, `Pull`, and `Store` port
+//! descriptors (`design/03-03 §3.8`).
+//!
+//! Mirrors: crates/zed-check/src/codec/via.rs
+
+import check.codec.{
+  CodecClass,
+  CodecCountUnit,
+  CodecSpec,
+  E_CODEC_CONTRACT,
+  InvertibilityTier,
+  codec_class_rank,
+  codec_spec_all_error_atoms,
+};
+
+import check.codec.compose.{check_codec_class_requirement};
+
+import check.infer_ctrl.wild.{has_explicit_loose_atoms};
+
+import check.s5a_core.arr.{s5a_contains_int, s5a_join_strs, s5a_sort_dedup_ints};
+
+import check.s5a_core.bridge.{check_port_descriptor_basic, check_port_purity_basic};
+
+import check.s5a_core.types_aux.{PortDirection, PortSpec};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import kernel.value_types.{PureRegionKind};
+
+import span.types.{Span, span_new};
+
+import types.arena_node.{TypeArena, TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{atom_tags, without_atom_tag};
+
+import types.print.{format_type};
+
+import types.subtype.{arena_is_subtype};
+
+/// Capability port descriptor paired with its underlying wire element type `W`.
+///
+/// ## Fields
+/// - [port]: Underlying `PortSpec`.
+/// - [wire_ty]: Wire element `TypeId` `W`.
+struct PortStreamType { port: PortSpec, wire_ty: TypeId }
+
+/// Inputs for checking a directional `port via codec` view (`design/03-03 §3.8`).
+///
+/// ## Fields
+/// - [port_stream]: Underlying port and wire type.
+/// - [codec]: Codec layer or composed stack attached via `.via(...)`.
+/// - [required_class]: Optional minimum codec class required by context.
+/// - [enclosing_pure_regions]: Enclosing pure regions checked against `T-Port` purity.
+/// - [in_nonblocking_fn]: `true` inside a `@nonblocking` function.
+/// - [handled_decode_atoms]: Failure atoms handled by an enclosing `else` or return union.
+/// - [must_handle_decode_errors]: When `true`, unhandled decode atoms fail with `E_UNHANDLED_FAILURE`.
+/// - [via_span]: Source span of the attachment.
+struct ViaViewCheck {
+  port_stream: PortStreamType,
+  codec: CodecSpec,
+  required_class: CodecClass | #none,
+  enclosing_pure_regions: [PureRegionKind],
+  in_nonblocking_fn: bool,
+  handled_decode_atoms: [SymId],
+  must_handle_decode_errors: bool,
+  via_span: Span,
+}
+
+/// Checked directional port view produced by [check_port_via_codec].
+///
+/// ## Fields
+/// - [port]: Underlying `PortSpec`.
+/// - [direction]: Structural `PortDirection`.
+/// - [element_ty]: Effective stream element type (`V | E` on read/store, `V` on output).
+/// - [encode_input_ty]: Accepted write type (`V` for `OutStream`/`Store`, `#none` for read-only).
+/// - [decode_error_ty]: Exposed decode failure union (`never` for `OutStream`).
+/// - [exposed_error_atoms]: Sorted exposed decode failure atom tags.
+/// - [codec_class]: Effective `CodecClass`.
+/// - [invertibility]: Effective `InvertibilityTier`.
+/// - [count_unit]: Decoded stream `CodecCountUnit`.
+struct CheckedViaPort {
+  port: PortSpec,
+  direction: PortDirection,
+  element_ty: TypeId,
+  encode_input_ty: TypeId | #none,
+  decode_error_ty: TypeId,
+  exposed_error_atoms: [SymId],
+  codec_class: CodecClass,
+  invertibility: InvertibilityTier,
+  count_unit: CodecCountUnit,
+}
+
+/// Checks `port via codec` against directionality, wire-type subtyping, purity, `@nonblocking`, codec class
+/// soundness, and decode failure-atom handling.
+///
+/// ## Params
+/// - [chk]: [ViaViewCheck] request.
+/// - [arena0]: Owning `TypeArena`.
+/// - [it0]: Active `StringInterner`.
+///
+/// ## Returns
+/// `#ok((arena, interner, CheckedViaPort))` or `#err((arena, interner, [DiagDoc]))`.
+check_port_via_codec(chk: ViaViewCheck, arena0: TypeArena, it0: StringInterner) -> #ok(
+  (TypeArena, StringInterner, CheckedViaPort),
+)
+  | #err((TypeArena, StringInterner, [DiagDoc])) {
+  port = chk.port_stream.port;
+  d0 = check_port_descriptor_basic(port, chk.in_nonblocking_fn, it0);
+  d1 = match check_via_port_purity(port, chk.enclosing_pure_regions, chk.via_span, it0) {
+    #ok -> d0,
+    #err(d) -> d0.push(d),
+  };
+  min_cls = effective_required_class(port.direction, chk.required_class);
+  d2 = match check_codec_class_requirement(chk.codec, min_cls, chk.via_span, it0) {
+    #ok -> d1,
+    #err(d) -> d1.push(d),
+  };
+  d3 = match check_directional_wire_compat(chk.port_stream, chk.codec, arena0, it0, chk.via_span) {
+    #ok -> d2,
+    #err(d) -> d2.push(d),
+  };
+  exposes = port.direction != #outStream;
+  (it1, exposed) = if exposes { collect_exposed_error_atoms(chk.codec, arena0, it0) } else { (it0, []) };
+  (ar1, d4) = if exposes && chk.must_handle_decode_errors {
+    (a_w, has_wild) = has_wildcard_loose_error(chk.codec.error_ty, exposed, arena0);
+    if exposed.len > 0 || has_wild {
+      (a_w, check_unhandled_decode_atoms(chk, exposed, has_wild, it1, d3))
+    } else { (a_w, d3) }
+  } else { (arena0, d3) };
+  if d4.len > 0 { #err((ar1, it1, d4)) } else {
+    (ar2, elem_ty, enc_ty, dec_ty) = compute_via_element_types(port.direction, chk.codec, ar1);
+    view = CheckedViaPort(
+      port:,
+      direction: port.direction,
+      element_ty: elem_ty,
+      encode_input_ty: enc_ty,
+      decode_error_ty: dec_ty,
+      exposed_error_atoms: exposed,
+      codec_class: chk.codec.class,
+      invertibility: chk.codec.invertibility,
+      count_unit: chk.codec.count_unit,
+    );
+    #ok((ar2, it1, view))
+  }
+}
+
+/// Computes `(arena, element_ty, encode_input_ty, decode_error_ty)` by port direction.
+local compute_via_element_types(dir: PortDirection, codec: CodecSpec, arena: TypeArena) -> (
+  TypeArena,
+  TypeId,
+  TypeId | #none,
+  TypeId,
+) = match dir {
+  #outStream -> (arena, codec.value_ty, codec.value_ty, arena.never),
+  #store -> {
+    (ar1, el) = union_val_err(arena, codec.value_ty, codec.error_ty);
+    (ar1, el, codec.value_ty, codec.error_ty)
+  },
+  _ -> {
+    (ar1, el) = union_val_err(arena, codec.value_ty, codec.error_ty);
+    (ar1, el, #none, codec.error_ty)
+  },
+};
+
+/// Checks pushing a value of type [pushed_ty] into an output `via` view (`out <- v`).
+///
+/// ## Params
+/// - [view]: Checked port view.
+/// - [pushed_ty]: Type of pushed value.
+/// - [push_span]: Push statement span.
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+check_via_out_push(
+  view: CheckedViaPort,
+  pushed_ty: TypeId,
+  push_span: Span,
+  arena: TypeArena,
+  interner: StringInterner,
+) -> #ok | #err(DiagDoc) {
+  pname = interner_resolve(interner, view.port.name) else #none -> "port";
+  match view.encode_input_ty {
+    #none -> #err(
+      diag_with_secondary_label(
+        diag_error(
+          E_CODEC_CONTRACT,
+          push_span,
+          "cannot push values into read-only port view `" ++ pname ++ "`",
+        ),
+        view.port.span,
+        "port `" ++ pname ++ "` declared here",
+      ),
+    ),
+    expected_v -> if arena_is_subtype(arena, pushed_ty.raw, expected_v.raw) { #ok } else {
+      found_s = format_type(arena, interner, pushed_ty.raw);
+      exp_s = format_type(arena, interner, expected_v.raw);
+      #err(
+        diag_with_note(
+          diag_with_secondary_label(
+            diag_error(
+              E_CODEC_CONTRACT,
+              push_span,
+              "cannot encode `"
+                ++ found_s
+                ++ "` onto output port `"
+                ++ pname
+                ++ "` via codec expecting `"
+                ++ exp_s
+                ++ "`",
+            ),
+            view.port.span,
+            "port `" ++ pname ++ "` declared here",
+          ),
+          "output `via` views encode `V -> W`; pushed items must be subtypes of `V`",
+        ),
+      )
+    },
+  }
+}
+
+/// Computes minimum required codec class (`Store` mandates at least `Codec`).
+local effective_required_class(dir: PortDirection, explicit: CodecClass | #none) -> CodecClass {
+  floor: CodecClass = match dir { #store -> #codec, _ -> #lossyCodec };
+  match explicit {
+    #none -> floor,
+    req -> if codec_class_rank(req) > codec_class_rank(floor) then req else floor,
+  }
+}
+
+/// Validates wire subtyping in decode and/or encode direction.
+local check_directional_wire_compat(
+  ps: PortStreamType,
+  codec: CodecSpec,
+  arena: TypeArena,
+  interner: StringInterner,
+  via_span: Span,
+) -> #ok | #err(DiagDoc) {
+  pname = interner_resolve(interner, ps.port.name) else #none -> "port";
+  cname = interner_resolve(interner, codec.name) else #none -> "codec";
+  needs_dec = ps.port.direction != #outStream;
+  needs_enc = ps.port.direction == #outStream || ps.port.direction == #store;
+  if needs_dec && !arena_is_subtype(arena, ps.wire_ty.raw, codec.wire_ty.raw) {
+    p_s = format_type(arena, interner, ps.wire_ty.raw);
+    c_s = format_type(arena, interner, codec.wire_ty.raw);
+    d0 = diag_error(
+      E_CODEC_CONTRACT,
+      via_span,
+      "input `"
+        ++ pname
+        ++ " via "
+        ++ cname
+        ++ "` wire mismatch: port produces `"
+        ++ p_s
+        ++ "` which is not a subtype of codec wire input `"
+        ++ c_s
+        ++ "`",
+    );
+    d1 = diag_with_secondary_label(d0, ps.port.span, "port `" ++ pname ++ "` carries `" ++ p_s ++ "`");
+    #err(diag_with_secondary_label(d1, codec.span, "codec `" ++ cname ++ "` decodes from `" ++ c_s ++ "`"))
+  } else if needs_enc && !arena_is_subtype(arena, codec.wire_ty.raw, ps.wire_ty.raw) {
+    p_s = format_type(arena, interner, ps.wire_ty.raw);
+    c_s = format_type(arena, interner, codec.wire_ty.raw);
+    d0 = diag_error(
+      E_CODEC_CONTRACT,
+      via_span,
+      "output `"
+        ++ pname
+        ++ " via "
+        ++ cname
+        ++ "` wire mismatch: codec encodes to `"
+        ++ c_s
+        ++ "` which is not a subtype of port wire sink `"
+        ++ p_s
+        ++ "`",
+    );
+    d1 = diag_with_secondary_label(d0, ps.port.span, "port `" ++ pname ++ "` accepts `" ++ p_s ++ "`");
+    #err(diag_with_secondary_label(d1, codec.span, "codec `" ++ cname ++ "` encodes to `" ++ c_s ++ "`"))
+  } else { #ok }
+}
+
+/// Checks port purity according to direction (`Store` checks both read and write).
+local check_via_port_purity(
+  port: PortSpec,
+  regions: [PureRegionKind],
+  span: Span,
+  interner: StringInterner,
+) -> #ok | #err(DiagDoc) = match port.direction {
+  #outStream -> check_port_purity_basic(port, regions, true, span, interner),
+  #store -> match check_port_purity_basic(port, regions, false, span, interner) {
+    #err(d) -> #err(d),
+    #ok -> check_port_purity_basic(port, regions, true, span, interner),
+  },
+  _ -> check_port_purity_basic(port, regions, false, span, interner),
+};
+
+/// Collects sorted deduplicated exposed decode failure atom symbols.
+local collect_exposed_error_atoms(codec: CodecSpec, arena: TypeArena, it0: StringInterner) -> (
+  StringInterner,
+  [SymId],
+) {
+  (it1, from_spec) = codec_spec_all_error_atoms(codec, it0);
+  raw_spec = loop i {
+    initial .acc: [int] = [];
+    while i < from_spec.len;
+    acc' = acc.push((from_spec[i] else #outOfBounds -> SymId(raw: 0)).raw);
+  }.acc;
+  all_raw = s5a_sort_dedup_ints(raw_spec.concat(atom_tags(arena, codec.error_ty)));
+  syms = loop i {
+    initial .acc: [SymId] = [];
+    while i < all_raw.len;
+    acc' = acc.push(SymId(raw: all_raw[i] else #outOfBounds -> 0));
+  }.acc;
+  (it1, syms)
+}
+
+/// Returns `true` when [error_ty] still carries loose `#_` atoms after removing [concrete_tags].
+local has_wildcard_loose_error(error_ty: TypeId, concrete_tags: [SymId], arena0: TypeArena) -> (
+  TypeArena,
+  bool,
+) {
+  st = loop i {
+    initial .ar = arena0;
+    initial .rem = error_ty;
+    while i < concrete_tags.len;
+    t = concrete_tags[i] else #outOfBounds -> SymId(raw: 0);
+    w = without_atom_tag(ar, rem, t.raw);
+    ar' = w.arena;
+    rem' = w.id;
+  };
+  (st.ar, has_explicit_loose_atoms(st.ar, st.rem))
+}
+
+/// Emits `E_UNHANDLED_FAILURE` with a local fallback `else` repair when decode failure atoms escape.
+local check_unhandled_decode_atoms(
+  chk: ViaViewCheck,
+  exposed: [SymId],
+  has_wild: bool,
+  interner: StringInterner,
+  diags: [DiagDoc],
+) -> [DiagDoc] {
+  handled_raw = loop i {
+    initial .acc: [int] = [];
+    while i < chk.handled_decode_atoms.len;
+    acc' = acc.push((chk.handled_decode_atoms[i] else #outOfBounds -> SymId(raw: -1)).raw);
+  }.acc;
+  names0 = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < exposed.len;
+    a = exposed[i] else #outOfBounds -> SymId(raw: -1);
+    if !s5a_contains_int(handled_raw, a.raw) {
+      acc' = acc.push("#" ++ (interner_resolve(interner, a) else #none -> "error"));
+    };
+  }.acc;
+  names = if has_wild then names0.push("#_") else names0;
+  if names.len == 0 { diags } else {
+    pname = interner_resolve(interner, chk.port_stream.port.name) else #none -> "port";
+    cname = interner_resolve(interner, chk.codec.name) else #none -> "codec";
+    joined = s5a_join_strs(names, " | ");
+    ins_sp = span_new(chk.via_span.file, chk.via_span.end, chk.via_span.end);
+    d0 = diag_error(
+      "E_UNHANDLED_FAILURE",
+      chk.via_span,
+      "unhandled decode failure " ++ joined ++ " on `" ++ pname ++ " via " ++ cname ++ "`",
+    );
+    d1 = diag_with_secondary_label(d0, chk.codec.span, "codec `" ++ cname ++ "` can emit " ++ joined);
+    d2 = diag_with_note(
+      d1,
+      "handle decode failures with `else` or include them in the function return union (`design/03-03 §3.8`)",
+    );
+    rep = repair_with_safety(
+      repair_single(
+        ins_sp,
+        " else (" ++ joined ++ ") -> ...",
+        "handle codec decode failure " ++ joined ++ " with `else`",
+      ),
+      #localControlOrFallback,
+    );
+    diags.push(diag_with_repair(d2, rep))
+  }
+}
+
+/// Unions [value_ty] with [error_ty] unless [error_ty] is `never`.
+local union_val_err(arena: TypeArena, value_ty: TypeId, error_ty: TypeId) -> (
+  TypeArena,
+  TypeId,
+) = if type_id_eq(error_ty, arena.never) { (arena, value_ty) } else {
+  u = ty_union(arena, [value_ty, error_ty]);
+  (u.arena, u.id)
+};

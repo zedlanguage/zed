@@ -1,0 +1,415 @@
+//! Surface `xs.splice(delta)` checking, `Edit(V)` delta analysis, and rank-level `[0..<n]` / `[0..=n]`
+//! `#outOfBounds` domain pruning (`design/03-04 §4.5`).
+//!
+//! Mirrors: crates/zed-check/src/coll_ops/splice.rs
+
+import check.coll_seq.{expect_arity, split_arg};
+
+import check.diag.{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import domains.product.{IntDomain};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.subtype.{arena_is_subtype};
+
+/// Unpacked delta value shape for `.patch` / `.splice`.
+///
+/// ## Fields
+/// - [key_ty]: Delta key domain `TypeId`.
+/// - [edit_ty]: Delta edit value `TypeId`.
+/// - [ranked]: `true` when delta carries an outer rank level.
+/// - [array_edits]: `true` when each delta entry holds `[Edit(V)]` (splice).
+struct DeltaShape { key_ty: TypeId, edit_ty: TypeId, ranked: bool, array_edits: bool }
+
+/// Summary of `Edit(V)` variants present in a delta value type.
+///
+/// ## Fields
+/// - [has_set]: `true` when `#set(...)` may appear.
+/// - [has_insert]: `true` when `#insert(...)` may appear.
+/// - [has_delete]: `true` when `#delete` may appear.
+/// - [has_update]: `true` when `#update(...)` may appear.
+/// - [inserted_vals]: Value types carried by `#set` / `#insert`.
+/// - [update_fns]: Callback function types carried by `#update`.
+struct EditSummary {
+  has_set: bool,
+  has_insert: bool,
+  has_delete: bool,
+  has_update: bool,
+  inserted_vals: [TypeId],
+  update_fns: [TypeId],
+}
+
+/// Checks `xs.splice(delta)` on rank-level arrays `[V]` (`design/03-04 §4.5`).
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [call_id]: Call expression handle.
+/// - [elem]: Array element `TypeId`.
+/// - [len]: Optional array length `IntDomain`.
+/// - [args]: Explicit call arguments (excluding receiver).
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Triple `(updated_env, bubbled_atoms, result_ty)`.
+check_array_splice(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  elem: TypeId,
+  len: IntDomain | #none,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, [TypeId], TypeId) {
+  fb = arena_array(env0.arena, elem);
+  env_fb = env0 with { arena = fb.arena };
+  (env1, ok) = expect_arity(env_fb, "splice", 1, args.len, span);
+  if !ok { (env1, [], fb.id) } else {
+    a0 = args[0]
+      else #outOfBounds -> ResolvedCallArg(label: #none, ty: env1.arena.never, span: span_synthetic());
+    (env2, atoms, delta_ty) = split_arg(env1, a0.ty);
+    (env3, sh_opt) = unpack_delta_map(env2, interner, "splice", delta_ty, true, a0.span);
+    match sh_opt {
+      #none -> (env3, atoms, fb.id),
+      shape -> {
+        env4 = check_rank_int_keys(env3, interner, "splice", shape.key_ty, a0.span);
+        (env5, summary) = analyze_edit_type(env4, interner, shape.edit_ty, a0.span, "splice");
+        (env6, out_elems) = collect_edit_out_vals(env5, interner, elem, summary, a0.span);
+        eu = ty_union(env6.arena, out_elems);
+        ar_r = arena_array(eu.arena, eu.id);
+        env7 = env6 with { arena = ar_r.arena };
+        allow_gap = summary.has_insert;
+        gap_only = summary.has_insert && !summary.has_set && !summary.has_delete && !summary.has_update;
+        (env8, check_oob, res_ty) = prune_rank_oob(
+          env7,
+          interner,
+          "splice",
+          shape.key_ty,
+          len,
+          allow_gap,
+          gap_only,
+          ar_r.id,
+          a0.span,
+        );
+        env9 = env8 with {
+          coll_ops = env8.coll_ops.set(call_id, #arraySplice(shape.ranked, shape.array_edits, check_oob)),
+        };
+        (env9, atoms, res_ty)
+      },
+    }
+  }
+}
+
+/// Verifies that array `.patch`/`.splice` delta keys are subtypes of `int`.
+check_rank_int_keys(
+  env: TypeEnv,
+  interner: StringInterner,
+  op_name: Utf8String,
+  key_ty: TypeId,
+  span: Span,
+) -> TypeEnv = if type_id_eq(key_ty, env.arena.never)
+  || arena_is_subtype(env.arena, key_ty.raw, env.arena.int_ty.raw) { env } else {
+  ctx = if op_name == "splice" { "array `splice` delta keys must be `int` positions" } else {
+    "array `patch` delta keys must be `int` positions"
+  };
+  d = type_mismatch_diag(
+    env.arena,
+    interner,
+    MismatchDiag(
+      code: E_TYPE_MISMATCH,
+      span:,
+      expected: env.arena.int_ty,
+      found: key_ty,
+      context: ctx,
+      expected_span: #none,
+      repairs: [],
+    ),
+  );
+  push_constrained_diag(env, interner, d)
+};
+
+/// Prunes `#outOfBounds` statically when delta integer keys are proved in `[0..<n]` (or `[0..=n]` for
+/// insert-only splice), and emits an always-out-of-bounds error when statically disjoint.
+prune_rank_oob(
+  env: TypeEnv,
+  interner: StringInterner,
+  op_name: Utf8String,
+  key_ty: TypeId,
+  len: IntDomain | #none,
+  allow_tail_gap: bool,
+  tail_gap_always_ok: bool,
+  arr_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, bool, TypeId) = if type_id_eq(key_ty, env.arena.never) { (env, false, arr_ty) } else {
+  match extract_int_bounds(env.arena, key_ty) {
+    #none -> {
+      u = ty_union(env.arena, [arr_ty, env.out_of_bounds_ty]);
+      (env with { arena = u.arena }, true, u.id)
+    },
+    (k_lo, k_hi) -> {
+      neg_oob = match k_hi { #none -> false, kh -> kh < 0 };
+      hi_oob = match k_lo {
+        #none -> false,
+        kl -> match len {
+          #none -> false,
+          ld -> match ld.interval {
+            #range(_, hi_b) -> match hi_b {
+              #finite(n_hi) -> if allow_tail_gap then kl > n_hi else kl >= n_hi,
+              _ -> false,
+            },
+            #empty -> true,
+          },
+        },
+      };
+      if neg_oob || hi_oob {
+        d = invalid_op_diag(
+          env.arena,
+          interner,
+          span,
+          op_name,
+          [arr_ty, key_ty],
+          "delta index is statically proved out of bounds for this array",
+        );
+        (push_constrained_diag(env, interner, d), true, env.out_of_bounds_ty)
+      } else {
+        in_bounds = match k_lo {
+          #none -> false,
+          kl -> match k_hi {
+            #none -> false,
+            kh -> if kl < 0 { false } else {
+              match len {
+                #none -> false,
+                ld -> match ld.interval {
+                  #range(lo_b, _) -> match lo_b {
+                    #finite(n_lo) -> if tail_gap_always_ok then kh <= n_lo else kh < n_lo,
+                    _ -> false,
+                  },
+                  #empty -> false,
+                },
+              }
+            },
+          },
+        };
+        if in_bounds { (env, false, arr_ty) } else {
+          u = ty_union(env.arena, [arr_ty, env.out_of_bounds_ty]);
+          (env with { arena = u.arena }, true, u.id)
+        }
+      }
+    },
+  }
+};
+
+/// Extracts finite `(lo_opt, hi_opt)` endpoints from an integer domain `TypeId`.
+local extract_int_bounds(arena: TypeArena, ty: TypeId) -> (int | #none, int | #none)
+  | #none = match arena_get(arena, ty) {
+  #int(dom) -> match dom.interval {
+    #empty -> #none,
+    #range(lo, hi) -> {
+      lo_v: int | #none = match lo { #finite(v) -> v, _ -> #none };
+      hi_v: int | #none = match hi { #finite(v) -> v, _ -> #none };
+      (lo_v, hi_v)
+    },
+  },
+  _ -> #none,
+};
+
+/// Unpacks a delta map `Map(K, Edit(V))` / `Map(K, [Edit(V)])` / ranked `[Map(K, Edit(V))]`.
+unpack_delta_map(
+  env: TypeEnv,
+  interner: StringInterner,
+  op_name: Utf8String,
+  delta_ty: TypeId,
+  allow_array_edits: bool,
+  span: Span,
+) -> (TypeEnv, DeltaShape | #none) = if type_id_eq(delta_ty, env.arena.never) { (env, #none) } else {
+  match arena_get(env.arena, delta_ty) {
+    #morphism(_, perm, val, _) -> match arena_get(env.arena, val) {
+      #array(el, _) -> if allow_array_edits {
+        (env, DeltaShape(key_ty: perm, edit_ty: el, ranked: false, array_edits: true))
+      } else { (env, DeltaShape(key_ty: perm, edit_ty: val, ranked: false, array_edits: false)) },
+      _ -> (env, DeltaShape(key_ty: perm, edit_ty: val, ranked: false, array_edits: false)),
+    },
+    #array(elem, _) -> match arena_get(env.arena, elem) {
+      #morphism(_, perm, val, _) -> (
+        env,
+        DeltaShape(key_ty: perm, edit_ty: val, ranked: true, array_edits: false),
+      ),
+      _ -> {
+        d = invalid_op_diag(
+          env.arena,
+          interner,
+          span,
+          op_name,
+          [delta_ty],
+          "delta argument must be a map of edits `Map(K, Edit(V))`",
+        );
+        (push_constrained_diag(env, interner, d), #none)
+      },
+    },
+    _ -> {
+      d = invalid_op_diag(
+        env.arena,
+        interner,
+        span,
+        op_name,
+        [delta_ty],
+        "delta argument must be a map of edits `Map(K, Edit(V))`",
+      );
+      (push_constrained_diag(env, interner, d), #none)
+    },
+  }
+};
+
+/// Analyzes an `Edit(V)` union (`#set(v) | #insert(v) | #delete | #update(f)`).
+analyze_edit_type(
+  env0: TypeEnv,
+  interner: StringInterner,
+  edit_ty: TypeId,
+  span: Span,
+  op_name: Utf8String,
+) -> (TypeEnv, EditSummary) {
+  members: [TypeId] = match arena_get(env0.arena, edit_ty) { #union(ms) -> ms, #never -> [], _ -> [edit_ty] };
+  st = loop i {
+    initial .env = env0;
+    initial .hs = false;
+    initial .hi = false;
+    initial .hd = false;
+    initial .hu = false;
+    initial .vals: [TypeId] = [];
+    initial .fns: [TypeId] = [];
+    while i < members.len;
+    m = members[i] else #outOfBounds -> env.arena.never;
+    match arena_get(env.arena, m) {
+      #atom(tag) -> {
+        nm = interner_resolve(interner, SymId(raw: tag)) else #none -> "";
+        if nm == "delete" {
+          hd' = true;
+        } else {
+          d = invalid_op_diag(env.arena, interner, span, op_name, [m], "unknown edit atom in delta");
+          env' = push_constrained_diag(env, interner, d);
+        };
+      },
+      #atomPayload(tag, pay) -> {
+        nm = interner_resolve(interner, SymId(raw: tag)) else #none -> "";
+        if nm == "set" {
+          hs' = true;
+          vals' = vals.push(pay);
+        } else if nm == "insert" {
+          hi' = true;
+          vals' = vals.push(pay);
+        } else if nm == "update" {
+          hu' = true;
+          fns' = fns.push(pay);
+        } else {
+          d = invalid_op_diag(env.arena, interner, span, op_name, [m], "unknown edit atom in delta");
+          env' = push_constrained_diag(env, interner, d);
+        };
+      },
+      _ -> {
+        d = invalid_op_diag(
+          env.arena,
+          interner,
+          span,
+          op_name,
+          [m],
+          "delta edit entry must be `#set(v)`, `#insert(v)`, `#delete`, or `#update(f)`",
+        );
+        env' = push_constrained_diag(env, interner, d);
+      },
+    };
+  };
+  (
+    st.env,
+    EditSummary(
+      has_set: st.hs,
+      has_insert: st.hi,
+      has_delete: st.hd,
+      has_update: st.hu,
+      inserted_vals: st.vals,
+      update_fns: st.fns,
+    ),
+  )
+}
+
+/// Checks `#update(f)` callback functions and collects all output value types.
+collect_edit_out_vals(
+  env0: TypeEnv,
+  interner: StringInterner,
+  base_val: TypeId,
+  summary: EditSummary,
+  span: Span,
+) -> (TypeEnv, [TypeId]) {
+  out0 = [base_val].concat(summary.inserted_vals);
+  st = loop i {
+    initial .env = env0;
+    initial .out = out0;
+    while i < summary.update_fns.len;
+    fn_ty = summary.update_fns[i] else #outOfBounds -> env.arena.never;
+    (e1, rty) = check_update_fn(env, interner, fn_ty, base_val, span);
+    env' = e1;
+    out' = out.push(rty);
+  };
+  (st.env, st.out)
+}
+
+/// Validates a unary `#update(f)` callback against current element type [val_ty].
+check_update_fn(env: TypeEnv, interner: StringInterner, fn_ty: TypeId, val_ty: TypeId, span: Span) -> (
+  TypeEnv,
+  TypeId,
+) = match arena_get(env.arena, fn_ty) {
+  #fnTy(params, ret) -> if params.len != 1 {
+    d = invalid_op_diag(
+      env.arena,
+      interner,
+      span,
+      "update",
+      [fn_ty],
+      "`#update(f)` requires a 1-arg function",
+    );
+    (push_constrained_diag(env, interner, d), env.arena.never)
+  } else {
+    p0 = params[0] else #outOfBounds -> env.arena.never;
+    if !arena_is_subtype(env.arena, val_ty.raw, p0.raw) {
+      d = type_mismatch_diag(
+        env.arena,
+        interner,
+        MismatchDiag(
+          code: E_TYPE_MISMATCH,
+          span:,
+          expected: p0,
+          found: val_ty,
+          context: "`#update(f)` callback parameter does not accept collection elements",
+          expected_span: #none,
+          repairs: [],
+        ),
+      );
+      (push_constrained_diag(env, interner, d), ret)
+    } else { (env, ret) }
+  },
+  _ -> {
+    d = invalid_op_diag(
+      env.arena,
+      interner,
+      span,
+      "update",
+      [fn_ty],
+      "`#update(f)` expects a function value",
+    );
+    (push_constrained_diag(env, interner, d), env.arena.never)
+  },
+};

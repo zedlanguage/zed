@@ -1,0 +1,118 @@
+//! Memoized loose failure-atom reachability shared by all tuple-slot element checks of one
+//! `tuple_slot_has_loose_atoms` traversal, so shared DAG subgraphs below `Union`, `Inter`, `Diff`, or `Mu`
+//! are walked once.
+//!
+//! Mirrors: crates/zed-check/src/infer_ctrl/wild_memo.rs
+
+import types.arena_node.{TypeArena, TypeId, arena_get, arena_unfolded_mu};
+
+import types.atoms.{has_atoms};
+
+/// Memoized `has_explicit_loose_atoms`: one iterative DFS per call over the same edges, caching every node
+/// whose answer that search settles.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Target `TypeId`.
+/// - [memo0]: Shared memo table (`TypeId.raw -> bool`).
+///
+/// ## Returns
+/// Pair `(updated_memo, has_loose_atoms)`.
+has_explicit_loose_atoms_memo(arena: TypeArena, ty: TypeId, memo0: Map(int, bool)) -> (
+  Map(int, bool),
+  bool,
+) = match memo0.get(ty.raw) {
+  #notFound -> {
+    es: [TypeId | #none] = [];
+    st = loop {
+      initial work: [TypeId | #none] = [ty];
+      initial .open: [TypeId] = [];
+      initial .closed: [TypeId] = [];
+      initial seen: Map(int, bool) = Map();
+      initial .found = false;
+      initial .cyclic = false;
+      while work.len > 0 && !found;
+      (wrest, step) = work.pop() else #empty -> (es, #none);
+      match step {
+        #none -> {
+          work' = wrest;
+          (no, ns, nc) = match open.pop() {
+            #empty -> (open, seen, closed),
+            (orest, done_id) -> (orest, seen.set(done_id.raw, false), closed.push(done_id)),
+          };
+          open' = no;
+          seen' = ns;
+          closed' = nc;
+        },
+        id -> {
+          cached_false = match memo0.get(id.raw) { #notFound -> false, v -> !v };
+          if !has_atoms(arena, id) || cached_false {
+            work' = wrest;
+          } else {
+            match seen.get(id.raw) {
+              #notFound -> {
+                seen' = seen.set(id.raw, true);
+                open' = open.push(id);
+                w0 = wrest.push(#none);
+                if memo0.contains(id.raw) {
+                  found' = true;
+                  work' = w0;
+                } else {
+                  (hit, w1) = step_loose_node(arena, id, w0);
+                  found' = hit;
+                  work' = w1;
+                };
+              },
+              is_open -> {
+                if is_open {
+                  cyclic' = true;
+                };
+                work' = wrest;
+              },
+            };
+          };
+        },
+      };
+    };
+    m1 = loop i {
+      initial .m = memo0;
+      while i < st.open.len;
+      oid = st.open[i] else #outOfBounds -> arena.never;
+      m' = m.set(oid.raw, true);
+    }.m;
+    m2 = if !(st.found && st.cyclic) {
+      loop i {
+        initial .m = m1;
+        while i < st.closed.len;
+        cid = st.closed[i] else #outOfBounds -> arena.never;
+        m' = m.set(cid.raw, false);
+      }.m
+    } else { m1 };
+    (m2, st.found)
+  },
+  cached -> (memo0, cached),
+};
+
+/// Inspects one type node for loose atom reachability and pushes children onto [work].
+local step_loose_node(arena: TypeArena, id: TypeId, work: [TypeId | #none]) -> (
+  bool,
+  [TypeId | #none],
+) = match arena_get(arena, id) {
+  #atom(_) -> (true, work),
+  #atomPayload(_, _) -> (true, work),
+  #anyAtom -> (true, work),
+  #any -> (true, work),
+  #neg(_) -> (true, work),
+  #union(sub) -> (false, push_opt_tids_rev(sub, work)),
+  #inter(sub) -> (false, push_opt_tids_rev(sub, work)),
+  #diff(lhs, _) -> (false, work.push(lhs)),
+  #mu(_, _) -> match arena_unfolded_mu(arena, id) { #none -> (false, work), u -> (false, work.push(u)) },
+  _ -> (false, work),
+};
+
+/// Pushes `[TypeId]` elements onto `[TypeId | #none]` in reverse order.
+local push_opt_tids_rev(sub: [TypeId], work: [TypeId | #none]) -> [TypeId | #none] = loop i {
+  initial .w = work;
+  while i < sub.len;
+  w' = w.push(sub[sub.len - 1 - i] else #outOfBounds -> TypeId(raw: 0));
+}.w;

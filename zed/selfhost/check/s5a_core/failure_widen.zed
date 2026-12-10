@@ -1,0 +1,102 @@
+//! Extracted escaped-atom repair widening helpers for `check.failure_else` (`s5a_core.failure_widen`).
+
+import domains.congruence.{cong_is_top};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import types.arena_ctors.{arena_array, arena_atom, arena_atom_payload, arena_int_interval, arena_set};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.print.{format_type};
+
+import types.record.{rec_open};
+
+import types.subtype.{arena_is_subtype, is_disjoint};
+
+import types.union_project.{project_atom_payload};
+
+/// Computes concrete escaped tags and parseable Zed surface strings for every bare or payload-carrying
+/// failure atom in `found_atoms \ exp_atoms`.
+failure_collect_escaped_repairs(
+  arena0: TypeArena,
+  interner: StringInterner,
+  found_atoms: TypeId,
+  exp_atoms: TypeId,
+  escaped: TypeId,
+  candidate_tags: [SymId],
+) -> (TypeArena, [SymId], [Utf8String]) {
+  st = loop i {
+    initial .ar = arena0;
+    initial .actual: [SymId] = [];
+    initial .fmt: [Utf8String] = [];
+    while i < candidate_tags.len;
+    tag = candidate_tags[i] else #outOfBounds -> SymId(raw: -1);
+    b_res = arena_atom(ar, tag.raw);
+    bare_esc = match is_disjoint(b_res.arena, escaped.raw, b_res.id.raw) {
+      #ok(d) -> !d,
+      #refusal(_) -> false,
+    };
+    p_found = project_atom_payload(b_res.arena, found_atoms.raw, tag.raw);
+    p_exp = project_atom_payload(p_found.arena, exp_atoms.raw, tag.raw);
+    pay_esc = p_found.id != p_exp.arena.never.raw && !arena_is_subtype(p_exp.arena, p_found.id, p_exp.id);
+    if !bare_esc && !pay_esc {
+      ar' = p_exp.arena;
+    } else {
+      nm = interner_resolve(interner, tag) else #none -> "error";
+      f1 = if bare_esc { fmt.push("#" ++ nm) } else { fmt };
+      (ar_end, f2) = if pay_esc {
+        (aw, wid) = widen_repair_payload(p_exp.arena, TypeId(raw: p_found.id));
+        s = if type_id_eq(wid, aw.any) { "#" ++ nm ++ "(any)" } else {
+          "#" ++ nm ++ "(" ++ format_type(aw, interner, wid.raw) ++ ")"
+        };
+        (aw, f1.push(s))
+      } else { (p_exp.arena, f1) };
+      ar' = ar_end;
+      actual' = actual.push(tag);
+      fmt' = f2;
+    };
+  };
+  (st.ar, st.actual, st.fmt)
+}
+
+/// Widens non-parseable internal refinements to valid Zed surface supertype strings.
+local widen_repair_payload(arena: TypeArena, root: TypeId) -> (TypeArena, TypeId) = match arena_get(
+  arena,
+  root,
+) {
+  #int(dom) -> match dom.finite {
+    #some(_) -> (arena, arena.int_ty),
+    #none -> if !cong_is_top(dom.congruence) {
+      r = arena_int_interval(arena, dom.interval);
+      (r.arena, r.id)
+    } else { (arena, root) },
+  },
+  #boolLit(_) -> (arena, arena.bool_ty),
+  #float(fd) -> (
+    arena,
+    match fd.kind {
+      #f64 -> arena.f64_ty,
+      #f32 -> arena.f32_ty,
+      #f16 -> arena.f16_ty,
+      #bf16 -> arena.bf16_ty,
+    },
+  ),
+  #array(el, _) -> {
+    r = arena_array(arena, el);
+    (r.arena, r.id)
+  },
+  #set(el) -> {
+    r = arena_set(arena, el);
+    (r.arena, r.id)
+  },
+  #record(rec) -> if rec.fields.len == 0 { (arena, arena.any) } else {
+    r = rec_open(arena, rec.fields);
+    (r.arena, r.id)
+  },
+  #atomPayload(tag, pay) -> {
+    r = arena_atom_payload(arena, tag, pay);
+    (r.arena, r.id)
+  },
+  _ -> (arena, root),
+};

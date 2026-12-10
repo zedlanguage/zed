@@ -1,0 +1,358 @@
+//! Codec class requirement verification and `then` meet-class composition (`compose_codec_then`,
+//! `compose_codec_chain`, `design/03-03 §§3.7-3.8`).
+//!
+//! Mirrors: crates/zed-check/src/codec/compose.rs
+
+import check.codec.{
+  CodecClass,
+  CodecProofRoute,
+  CodecSpec,
+  E_CODEC_CONTRACT,
+  codec_class_as_surface_name,
+  codec_class_default_invertibility,
+  codec_class_is_lossless,
+  codec_class_meet,
+  codec_class_satisfies,
+  codec_err_mask_union,
+  codec_proof_route_certifies,
+  invertibility_as_atom,
+  invertibility_meet,
+  invertibility_satisfies,
+};
+
+import check.s5a_core.arr.{s5a_merge_sorted_ints, s5a_sort_dedup_ints};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_secondary_label};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.print.{format_type};
+
+import types.subtype.{SubtypeChecker, checker_arena, checker_is_subtype, checker_new};
+
+/// Validates that [codec] soundly satisfies [required] (`CanonicalCodec > Codec > LossyCodec`) and that its
+/// certification route and invertibility tier do not violate class soundness.
+///
+/// ## Params
+/// - [codec]: Candidate `CodecSpec`.
+/// - [required]: Minimum required `CodecClass`.
+/// - [use_span]: Use-site span.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `#ok` or `#err(DiagDoc)`.
+check_codec_class_requirement(
+  codec: CodecSpec,
+  required: CodecClass,
+  use_span: Span,
+  interner: StringInterner,
+) -> #ok | #err(DiagDoc) {
+  cname = interner_resolve(interner, codec.name) else #none -> "codec";
+  csurf = codec_class_as_surface_name(codec.class);
+  if !codec_proof_route_certifies(codec.proof_route, codec.class) {
+    #err(
+      diag_with_note(
+        diag_with_secondary_label(
+          diag_error(
+            E_CODEC_CONTRACT,
+            use_span,
+            "codec `"
+              ++ cname
+              ++ "` claims `"
+              ++ csurf
+              ++ "` without a lossless certification proof (`UnprovedLossy`)",
+          ),
+          codec.span,
+          "codec `" ++ cname ++ "` defined here",
+        ),
+        "provide a static lossless proof route or downgrade to `LossyCodec` (`design/03-03 §3.8`)",
+      ),
+    )
+  } else {
+    min_tier = codec_class_default_invertibility(codec.class);
+    if !invertibility_satisfies(codec.invertibility, min_tier) {
+      #err(
+        diag_with_note(
+          diag_with_secondary_label(
+            diag_error(
+              E_CODEC_CONTRACT,
+              use_span,
+              "codec `"
+                ++ cname
+                ++ "` claims `"
+                ++ csurf
+                ++ "` with incompatible invertibility tier `"
+                ++ invertibility_as_atom(codec.invertibility)
+                ++ "` (requires at least `"
+                ++ invertibility_as_atom(min_tier)
+                ++ "`)",
+            ),
+            codec.span,
+            "codec `" ++ cname ++ "` defined here",
+          ),
+          "push-pull invertibility must satisfy the codec class floor (`design/03-03 §§3.7-3.8`)",
+        ),
+      )
+    } else if !codec_class_satisfies(codec.class, required) {
+      #err(
+        diag_with_note(
+          diag_with_secondary_label(
+            diag_error(
+              E_CODEC_CONTRACT,
+              use_span,
+              "cannot promote `"
+                ++ csurf
+                ++ "` `"
+                ++ cname
+                ++ "` to `"
+                ++ codec_class_as_surface_name(required)
+                ++ "`",
+            ),
+            codec.span,
+            "codec `" ++ cname ++ "` has class `" ++ csurf ++ "`",
+          ),
+          "`LossyCodec` cannot satisfy lossless `Codec` or `CanonicalCodec` "
+            ++ "requirements (`design/03-03 §3.8`)",
+        ),
+      )
+    } else { #ok }
+  }
+}
+
+/// Checks bidirectional wire compatibility at a `first.then(second)` junction using memoized [ck0].
+local check_junction_compat(
+  first: CodecSpec,
+  second: CodecSpec,
+  ck0: SubtypeChecker,
+  interner: StringInterner,
+  compose_span: Span,
+) -> #ok(SubtypeChecker) | #err(DiagDoc) {
+  f_name = interner_resolve(interner, first.name) else #none -> "first";
+  s_name = interner_resolve(interner, second.name) else #none -> "second";
+  (ck1, dec_ok) = match checker_is_subtype(ck0, first.value_ty.raw, second.wire_ty.raw) {
+    #ok(o) -> (o.checker, o.ans),
+    #refusal(_) -> (ck0, false),
+  };
+  if !dec_ok {
+    ar = checker_arena(ck1);
+    out_s = format_type(ar, interner, first.value_ty.raw);
+    in_s = format_type(ar, interner, second.wire_ty.raw);
+    d0 = diag_error(
+      E_CODEC_CONTRACT,
+      compose_span,
+      "`"
+        ++ f_name
+        ++ ".then("
+        ++ s_name
+        ++ ")` decode wire mismatch: `"
+        ++ f_name
+        ++ "` yields `"
+        ++ out_s
+        ++ "` which is not a subtype of `"
+        ++ s_name
+        ++ "` wire input `"
+        ++ in_s
+        ++ "`",
+    );
+    d1 = diag_with_secondary_label(d0, first.span, "`" ++ f_name ++ "` outputs `" ++ out_s ++ "`");
+    #err(diag_with_secondary_label(d1, second.span, "`" ++ s_name ++ "` expects wire `" ++ in_s ++ "`"))
+  } else {
+    (ck2, enc_ok) = match checker_is_subtype(ck1, second.wire_ty.raw, first.value_ty.raw) {
+      #ok(o) -> (o.checker, o.ans),
+      #refusal(_) -> (ck1, false),
+    };
+    if !enc_ok {
+      ar = checker_arena(ck2);
+      out_s = format_type(ar, interner, first.value_ty.raw);
+      in_s = format_type(ar, interner, second.wire_ty.raw);
+      d0 = diag_error(
+        E_CODEC_CONTRACT,
+        compose_span,
+        "`"
+          ++ f_name
+          ++ ".then("
+          ++ s_name
+          ++ ")` encode wire mismatch: `"
+          ++ s_name
+          ++ "` encodes to `"
+          ++ in_s
+          ++ "` which is not a subtype of `"
+          ++ f_name
+          ++ "` value input `"
+          ++ out_s
+          ++ "`",
+      );
+      d1 = diag_with_secondary_label(d0, first.span, "`" ++ f_name ++ "` encodes from `" ++ out_s ++ "`");
+      #err(diag_with_secondary_label(d1, second.span, "`" ++ s_name ++ "` emits wire `" ++ in_s ++ "`"))
+    } else { #ok(ck2) }
+  }
+}
+
+/// Composes `first.then(second)` with strict class/invertibility meet, bidirectional wire-type checks, and
+/// failure-atom unioning (`design/03-03 §3.8`).
+///
+/// ## Params
+/// - [first]: Inner codec layer.
+/// - [second]: Outer codec layer.
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [compose_span]: Composition span.
+///
+/// ## Returns
+/// `#ok((updated_arena, composed_spec))` or `#err(DiagDoc)`.
+compose_codec_then(
+  first: CodecSpec,
+  second: CodecSpec,
+  arena: TypeArena,
+  interner: StringInterner,
+  compose_span: Span,
+) -> #ok((TypeArena, CodecSpec)) | #err(DiagDoc) = match check_codec_class_requirement(
+  first,
+  first.class,
+  compose_span,
+  interner,
+) {
+  #err(d) -> #err(d),
+  #ok -> match check_codec_class_requirement(second, second.class, compose_span, interner) {
+    #err(d) -> #err(d),
+    #ok -> match check_junction_compat(first, second, checker_new(arena), interner, compose_span) {
+      #err(d) -> #err(d),
+      #ok(_) -> {
+        cls = codec_class_meet(first.class, second.class);
+        inv = invertibility_meet(first.invertibility, second.invertibility);
+        route: CodecProofRoute = if codec_class_is_lossless(cls) then #stackInduction else #unprovedLossy;
+        (ar1, err_ty) = union_error_ty(arena, first.error_ty, second.error_ty);
+        extra = s5a_merge_sorted_ints(first.extra_error_atoms, second.extra_error_atoms);
+        spec = CodecSpec(
+          name: second.name,
+          class: cls,
+          invertibility: inv,
+          proof_route: route,
+          wire_ty: first.wire_ty,
+          value_ty: second.value_ty,
+          error_ty: err_ty,
+          error_mask: codec_err_mask_union(first.error_mask, second.error_mask),
+          extra_error_atoms: extra,
+          count_unit: second.count_unit,
+          layer_count: first.layer_count + second.layer_count,
+          span: compose_span,
+        );
+        #ok((ar1, spec))
+      },
+    },
+  },
+};
+
+/// Composes an `N`-layer `then` chain iteratively in `$O(N)$` time using a single memoized `SubtypeChecker`.
+///
+/// ## Params
+/// - [layers]: Non-empty sequence of `CodecSpec` layers from wire to top value.
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [compose_span]: Composition span.
+///
+/// ## Returns
+/// `#ok((updated_arena, composed_spec))` or `#err(DiagDoc)`.
+compose_codec_chain(
+  layers: [CodecSpec],
+  arena: TypeArena,
+  interner: StringInterner,
+  compose_span: Span,
+) -> #ok((TypeArena, CodecSpec)) | #err(DiagDoc) = match layers[0] {
+  #outOfBounds -> #err(diag_error(E_CODEC_CONTRACT, compose_span, "cannot compose an empty codec chain")),
+  first -> match check_codec_class_requirement(first, first.class, compose_span, interner) {
+    #err(d) -> #err(d),
+    #ok -> if layers.len == 1 { #ok((arena, first)) } else {
+      st = loop i {
+        initial ck = checker_new(arena);
+        initial prev = first;
+        initial .err: DiagDoc | #none = #none;
+        while i < layers.len && err is #none;
+        if i >= 1 {
+          nxt = layers[i] else #outOfBounds -> first;
+          match check_codec_class_requirement(nxt, nxt.class, compose_span, interner) {
+            #err(d) -> {
+              err' = d;
+            },
+            #ok -> match check_junction_compat(prev, nxt, ck, interner, compose_span) {
+              #err(d) -> {
+                err' = d;
+              },
+              #ok(ck1) -> {
+                ck' = ck1;
+                prev' = nxt;
+              },
+            },
+          };
+        };
+      };
+      match st.err { #none -> aggregate_codec_chain(layers, first, arena, compose_span), d -> #err(d) }
+    },
+  },
+};
+
+/// Aggregates class, invertibility, error mask, error union, and layer count across verified [layers].
+local aggregate_codec_chain(
+  layers: [CodecSpec],
+  first: CodecSpec,
+  arena: TypeArena,
+  compose_span: Span,
+) -> #ok((TypeArena, CodecSpec)) | #err(DiagDoc) {
+  agg = loop i {
+    initial .ar = arena;
+    initial .cls = first.class;
+    initial .inv = first.invertibility;
+    initial .mask = first.error_mask;
+    initial .count = first.layer_count;
+    initial .ety = first.error_ty;
+    initial .extra = first.extra_error_atoms;
+    initial .last = first;
+    while i < layers.len;
+    if i >= 1 {
+      nxt = layers[i] else #outOfBounds -> first;
+      cls' = codec_class_meet(cls, nxt.class);
+      inv' = invertibility_meet(inv, nxt.invertibility);
+      mask' = codec_err_mask_union(mask, nxt.error_mask);
+      count' = count + nxt.layer_count;
+      (ar1, ety1) = union_error_ty(ar, ety, nxt.error_ty);
+      ar' = ar1;
+      ety' = ety1;
+      extra' = if nxt.extra_error_atoms.len > 0 { extra.concat(nxt.extra_error_atoms) } else { extra };
+      last' = nxt;
+    };
+  };
+  extra_dedup = if agg.extra.len > 1 then s5a_sort_dedup_ints(agg.extra) else agg.extra;
+  route: CodecProofRoute = if codec_class_is_lossless(agg.cls) then #stackInduction else #unprovedLossy;
+  #ok(
+    (
+      agg.ar,
+      CodecSpec(
+        name: agg.last.name,
+        class: agg.cls,
+        invertibility: agg.inv,
+        proof_route: route,
+        wire_ty: first.wire_ty,
+        value_ty: agg.last.value_ty,
+        error_ty: agg.ety,
+        error_mask: agg.mask,
+        extra_error_atoms: extra_dedup,
+        count_unit: agg.last.count_unit,
+        layer_count: agg.count,
+        span: compose_span,
+      ),
+    ),
+  )
+}
+
+/// Unions two error `TypeId`s while skipping `never` and identical pairs.
+local union_error_ty(arena: TypeArena, a: TypeId, b: TypeId) -> (TypeArena, TypeId) = if type_id_eq(a, b)
+  || type_id_eq(b, arena.never) { (arena, a) } else if type_id_eq(a, arena.never) { (arena, b) } else {
+  u = ty_union(arena, [a, b]);
+  (u.arena, u.id)
+};

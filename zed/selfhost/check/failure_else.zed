@@ -1,0 +1,431 @@
+//! Multi-tag `else` binder consistency/unioning and payload-preserving failure-atom repair synthesis helpers
+//! for `check.failure`.
+//!
+//! Mirrors: crates/zed-check/src/failure_else.rs
+
+import check.diag.{E_INVALID_ELSE_PAT, or_pat_binding_mismatch_diag};
+
+import check.env.{type_env_bind_scope_sym, type_env_push_diag};
+
+import check.env.tx_ops.{type_env_set_def_type};
+
+import check.s5a_core.arr.{s5a_join_strs, s5a_slice_span, s5a_sort_dedup_ints, s5a_str_contains};
+
+import check.s5a_core.failure_widen.{failure_collect_escaped_repairs};
+
+import check.s5a_core.types.{ResolvedUnitView, TypeEnv};
+
+import check.s5a_core.types_ops.{resolved_view_pat};
+
+import diag.model.{diag_error};
+
+import diag.repair.{RepairOption, TextEdit, repair_multi, repair_single, repair_with_safety};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_new};
+
+import syntax.ast.{AstArena, arena_pat, arena_pat_span};
+
+import syntax.ast.ids.{PatId};
+
+import types.arena_ctors.{arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.subtype.{arena_is_subtype, is_disjoint};
+
+import types.union_project.{project_tuple_elem};
+
+/// Diagnostic message when a payload binder in `else` encounters a bare payloadless atom.
+local MSG_BARE_ELSE_PAYLOAD: Utf8String = "payload binder in `else` handler cannot match "
+  ++ "a bare payloadless atom; bind the atom and use `match`";
+
+/// Diagnostic message when a refutable payload pattern appears inside an `else` handler.
+local MSG_REFUTABLE_ELSE_PAYLOAD: Utf8String = "refutable payload pattern is not allowed "
+  ++ "in `else` handler; bind the payload and use `match`";
+
+/// Validates that payload patterns [matched] for a tag in an `else` arm are irrefutable against
+/// `(remaining_atoms, bare_tag_ty, payload_ty)`.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [ast]: Parsed `AstArena`.
+/// - [matched]: Payload pattern IDs.
+/// - [remaining_atoms]: Remaining unhandled atoms before this arm.
+/// - [bare_tag_ty]: Bare `#tag` `TypeId`.
+/// - [payload_ty]: Projected payload `TypeId` for `#tag(...)`.
+/// - [arm_span]: Source span of the `else` arm.
+///
+/// ## Returns
+/// Pair `(updated_env, is_irrefutable)`.
+check_else_payload_irrefutable(
+  env0: TypeEnv,
+  ast: AstArena,
+  matched: [PatId],
+  remaining_atoms: TypeId,
+  bare_tag_ty: TypeId,
+  payload_ty: TypeId,
+  arm_span: Span,
+) -> (TypeEnv, bool) = if matched.len == 0 { (env0, true) } else {
+  disj_bare = match is_disjoint(env0.arena, remaining_atoms.raw, bare_tag_ty.raw) {
+    #ok(b) -> b,
+    #refusal(_) -> false,
+  };
+  if !disj_bare {
+    (type_env_push_diag(env0, diag_error(E_INVALID_ELSE_PAT, arm_span, MSG_BARE_ELSE_PAYLOAD)), false)
+  } else {
+    ep: [(PatId, TypeId)] = [];
+    (env1, init_work, init_ok) = if matched.len == 1 {
+      (env0, ep.push((matched[0] else #outOfBounds -> -1, payload_ty)), true)
+    } else { check_else_tuple_arity(env0, payload_ty, matched, arm_span, ep) };
+    if !init_ok { (env1, false) } else {
+      st = loop {
+        initial .env = env1;
+        initial work: [(PatId, TypeId)] = init_work;
+        initial .ok = true;
+        while work.len > 0;
+        (wrest, item) = work.pop() else #empty -> (ep, (-1, env.arena.never));
+        (pid, ty) = item;
+        sp = arena_pat_span(ast, pid) else #none -> arm_span;
+        match arena_pat(ast, pid) {
+          #wild -> {
+            work' = wrest;
+          },
+          #name(_) -> {
+            work' = wrest;
+          },
+          #tuple(items) -> {
+            (e2, w2, tup_ok) = check_else_tuple_arity(env, ty, items, sp, wrest);
+            env' = e2;
+            work' = w2;
+            if !tup_ok {
+              ok' = false;
+            };
+          },
+          _ -> {
+            env' = type_env_push_diag(env, diag_error(E_INVALID_ELSE_PAT, sp, MSG_REFUTABLE_ELSE_PAYLOAD));
+            work' = wrest;
+            ok' = false;
+          },
+        };
+      };
+      (st.env, st.ok)
+    }
+  }
+};
+
+/// Checks tuple arity and pushes projected sub-patterns onto [work].
+local check_else_tuple_arity(
+  env: TypeEnv,
+  ty: TypeId,
+  items: [PatId],
+  span: Span,
+  work: [(PatId, TypeId)],
+) -> (TypeEnv, [(PatId, TypeId)], bool) {
+  anys = loop k {
+    initial .acc: [TypeId] = [];
+    while k < items.len;
+    acc' = acc.push(env.arena.any);
+  }.acc;
+  sh = arena_tuple(env.arena, anys);
+  env1 = env with { arena = sh.arena };
+  if !arena_is_subtype(env1.arena, ty.raw, sh.id.raw) {
+    (type_env_push_diag(env1, diag_error(E_INVALID_ELSE_PAT, span, MSG_REFUTABLE_ELSE_PAYLOAD)), work, false)
+  } else {
+    st = loop i {
+      initial .ar = env1.arena;
+      initial .w = work;
+      while i < items.len;
+      idx = items.len - 1 - i;
+      sub = items[idx] else #outOfBounds -> -1;
+      proj = project_tuple_elem(ar, ty.raw, items.len, idx);
+      ar' = proj.arena;
+      w' = w.push((sub, TypeId(raw: proj.id)));
+    };
+    (env1 with { arena = st.ar }, st.w, true)
+  }
+}
+
+/// Formats an `else` atom-tag pattern (`#tag` or `(#a | #b)`).
+///
+/// ## Params
+/// - [interner]: Shared `StringInterner`.
+/// - [tags]: Atom tag symbols.
+///
+/// ## Returns
+/// Formatted pattern string.
+format_else_tag_pat(interner: StringInterner, tags: [SymId]) -> Utf8String = if tags.len <= 1 {
+  nm = match tags[0] { #outOfBounds -> "error", s -> interner_resolve(interner, s) else #none -> "error" };
+  "#" ++ nm
+} else {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < tags.len;
+    s = tags[i] else #outOfBounds -> SymId(raw: -1);
+    acc' = acc.push("#" ++ (interner_resolve(interner, s) else #none -> "error"));
+  }.acc;
+  "(" ++ s5a_join_strs(parts, " | ") ++ ")"
+};
+
+/// Builds an API-changing return-type widening repair appending escaped atoms onto [ret_sp].
+///
+/// ## Params
+/// - [interner]: Shared `StringInterner`.
+/// - [source]: Optional raw source text.
+/// - [ret_sp]: Return type annotation span.
+/// - [tags]: Escaped atom tag symbols.
+/// - [escaped_atom_strs]: Pre-formatted escaped atom type strings.
+///
+/// ## Returns
+/// Verified `RepairOption` marked `#apiChanging`.
+build_return_widen_repair(
+  interner: StringInterner,
+  source: Utf8String | #none,
+  ret_sp: Span,
+  tags: [SymId],
+  escaped_atom_strs: [Utf8String],
+) -> RepairOption {
+  suffix = if escaped_atom_strs.len > 0 {
+    loop i {
+      initial .s = "";
+      while i < escaped_atom_strs.len;
+      s' = s ++ " | " ++ (escaped_atom_strs[i] else #outOfBounds -> "#error");
+    }.s
+  } else {
+    loop i {
+      initial .s = "";
+      while i < tags.len;
+      t = tags[i] else #outOfBounds -> SymId(raw: -1);
+      s' = s ++ " | #" ++ (interner_resolve(interner, t) else #none -> "error");
+    }.s
+  };
+  needs_parens = match s5a_slice_span(source, ret_sp) {
+    #none -> false,
+    txt -> s5a_str_contains(txt, "->") || s5a_str_contains(txt, "\\"),
+  };
+  desc_s = "widen return type annotation with `" ++ suffix ++ "`";
+  raw_rep = if needs_parens {
+    edits = [
+      TextEdit(span: span_new(ret_sp.file, ret_sp.start, ret_sp.start), replacement: "("),
+      TextEdit(span: span_new(ret_sp.file, ret_sp.end, ret_sp.end), replacement: ")" ++ suffix),
+    ];
+    repair_multi(desc_s, edits)
+  } else { repair_single(span_new(ret_sp.file, ret_sp.end, ret_sp.end), suffix, desc_s) };
+  repair_with_safety(raw_rep, #apiChanging)
+}
+
+/// One tag alternative collected while checking an `else (#a(...) | #b(...))` arm.
+///
+/// ## Fields
+/// - [tag_present]: `true` when this tag occurs in the scrutinee's remaining atoms.
+/// - [payload_ty]: Projected payload `TypeId` for this tag.
+/// - [matched]: Payload binder pattern IDs for this tag.
+struct ElseTagArmEntry { tag_present: bool, payload_ty: TypeId, matched: [PatId] }
+
+/// Per-symbol collected bindings across one tag alternative.
+local struct ElseBindSlot { def_id: DefId | #none, tys: [TypeId] }
+
+/// Validates identical binder sets across all tags in a multi-tag `else` arm, unions each binder's types
+/// across tags, and binds the unified types in [env0].
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved unit view.
+/// - [interner]: Shared `StringInterner`.
+/// - [entries]: Per-tag [ElseTagArmEntry] list.
+/// - [arm_span]: Source span of the arm.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+bind_else_tag_entries(
+  env0: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  entries: [ElseTagArmEntry],
+  arm_span: Span,
+) -> TypeEnv {
+  any_present = loop i {
+    initial .hit = false;
+    while i < entries.len && !hit;
+    is_p = match entries[i] { #outOfBounds -> false, e -> e.tag_present };
+    if is_p {
+      hit' = true;
+    };
+  }.hit;
+  empty_m: Map(int, ElseBindSlot) = Map();
+  empty_ints: [int] = [];
+  built = loop i {
+    initial .ar = env0.arena;
+    initial .maps: [Map(int, ElseBindSlot)] = [];
+    initial .all_raw: [int] = [];
+    while i < entries.len;
+    (ar1, m1, keys1) = match entries[i] {
+      #outOfBounds -> (ar, empty_m, empty_ints),
+      ent -> {
+        eff = if entries.len > 1 && any_present && !ent.tag_present { ar.never } else { ent.payload_ty };
+        collect_entry_bindings(ar, ast, resolved, ent.matched, eff)
+      },
+    };
+    ar' = ar1;
+    maps' = maps.push(m1);
+    all_raw' = all_raw.concat(keys1);
+  };
+  env1 = env0 with { arena = built.ar };
+  all_names = s5a_sort_dedup_ints(built.all_raw);
+  if all_names.len == 0 { env1 } else {
+    env2 = if built.maps.len > 1 {
+      check_else_binder_sets(env1, interner, all_names, built.maps, arm_span)
+    } else { env1 };
+    bind_merged_else_names(env2, all_names, built.maps)
+  }
+}
+
+/// Collects pattern bindings for one tag's payload patterns.
+local collect_entry_bindings(
+  ar0: TypeArena,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  matched: [PatId],
+  eff_pay: TypeId,
+) -> (TypeArena, Map(int, ElseBindSlot), [int]) {
+  ep: [(PatId, TypeId)] = [];
+  init = if matched.len == 1 { (ar0, ep.push((matched[0] else #outOfBounds -> -1, eff_pay))) } else {
+    built = loop i {
+      initial .ar = ar0;
+      initial .stk: [(PatId, TypeId)] = [];
+      while i < matched.len;
+      proj = project_tuple_elem(ar, eff_pay.raw, matched.len, i);
+      ar' = proj.arena;
+      stk' = stk.push((matched[i] else #outOfBounds -> -1, TypeId(raw: proj.id)));
+    };
+    (built.ar, built.stk)
+  };
+  (ar_start, stk_start) = init;
+  st = loop {
+    initial .ar = ar_start;
+    initial stk: [(PatId, TypeId)] = stk_start;
+    initial .m: Map(int, ElseBindSlot) = Map();
+    initial .ks: [int] = [];
+    while stk.len > 0;
+    (srest, item) = stk.pop() else #empty -> (ep, (-1, ar.never));
+    (pid, ty) = item;
+    match arena_pat(ast, pid) {
+      #name(sym) -> {
+        def_opt: DefId | #none = match resolved_view_pat(resolved, pid) { #resSingle(d) -> d, _ -> #none };
+        slot = match m.get(sym.raw) {
+          #notFound -> ElseBindSlot(def_id: def_opt, tys: [ty]),
+          prev -> ElseBindSlot(
+            def_id: match prev.def_id { #none -> def_opt, d -> d },
+            tys: prev.tys.push(ty),
+          ),
+        };
+        m' = m.set(sym.raw, slot);
+        ks' = ks.push(sym.raw);
+        stk' = srest;
+      },
+      #tuple(items) -> {
+        sub = loop i {
+          initial .a = ar;
+          initial .w = srest;
+          while i < items.len;
+          idx = items.len - 1 - i;
+          proj = project_tuple_elem(a, ty.raw, items.len, idx);
+          a' = proj.arena;
+          w' = w.push((items[idx] else #outOfBounds -> -1, TypeId(raw: proj.id)));
+        };
+        ar' = sub.a;
+        stk' = sub.w;
+      },
+      _ -> {
+        stk' = srest;
+      },
+    };
+  };
+  (st.ar, st.m, st.ks)
+}
+
+/// Checks binder name parity across multi-tag `else` alternatives.
+local check_else_binder_sets(
+  env0: TypeEnv,
+  interner: StringInterner,
+  all_names: [int],
+  maps: [Map(int, ElseBindSlot)],
+  arm_span: Span,
+) -> TypeEnv = loop i {
+  initial .env = env0;
+  while i < all_names.len;
+  sym_raw = all_names[i] else #outOfBounds -> -1;
+  parts = loop j {
+    initial .bound_in: [int] = [];
+    initial .missing_in: [int] = [];
+    while j < maps.len;
+    has_k = match maps[j] { #outOfBounds -> false, m -> m.contains(sym_raw) };
+    if has_k {
+      bound_in' = bound_in.push(j);
+    } else {
+      missing_in' = missing_in.push(j);
+    };
+  };
+  env' = if parts.missing_in.len > 0 {
+    nm = interner_resolve(interner, SymId(raw: sym_raw)) else #none -> "?";
+    type_env_push_diag(env, or_pat_binding_mismatch_diag(arm_span, nm, parts.bound_in, parts.missing_in))
+  } else { env };
+}.env;
+
+/// Merges per-alternative types for every bound name and binds them in [env0].
+local bind_merged_else_names(
+  env0: TypeEnv,
+  all_names: [int],
+  maps: [Map(int, ElseBindSlot)],
+) -> TypeEnv = loop i {
+  initial .env = env0;
+  while i < all_names.len;
+  sym_raw = all_names[i] else #outOfBounds -> -1;
+  merged = loop j {
+    initial .def_opt: DefId | #none = #none;
+    initial .tys: [TypeId] = [];
+    while j < maps.len;
+    (nd, nt) = match maps[j] {
+      #outOfBounds -> (def_opt, tys),
+      m -> match m.get(sym_raw) {
+        #notFound -> (def_opt, tys),
+        slot -> (match def_opt { #none -> slot.def_id, d -> d }, tys.concat(slot.tys)),
+      },
+    };
+    def_opt' = nd;
+    tys' = nt;
+  };
+  env' = match merged.def_opt {
+    #none -> env,
+    def_id -> {
+      u = ty_union(env.arena, merged.tys);
+      e1 = type_env_set_def_type(env with { arena = u.arena }, def_id, u.id);
+      type_env_bind_scope_sym(e1, SymId(raw: sym_raw), def_id)
+    },
+  };
+}.env;
+
+/// Computes concrete escaped tags and parseable Zed surface strings for every bare or payload-carrying
+/// failure atom in `found_atoms \ exp_atoms`.
+collect_escaped_atom_repairs(
+  arena0: TypeArena,
+  interner: StringInterner,
+  found_atoms: TypeId,
+  exp_atoms: TypeId,
+  escaped: TypeId,
+  candidate_tags: [SymId],
+) -> (TypeArena, [SymId], [Utf8String]) = failure_collect_escaped_repairs(
+  arena0,
+  interner,
+  found_atoms,
+  exp_atoms,
+  escaped,
+  candidate_tags,
+);

@@ -1,0 +1,268 @@
+//! Constructors and accessors for auxiliary `s5a_core` types (`ExternalEffects`, `QuantityType`,
+//! `ResolvedUnitView`, `ArrowShapeTable`, `FnContext`, `UnitCheckEnv`).
+
+import check.s5a_core.types.{CallableFrame, FnContext, ResolvedUnitView};
+
+import check.s5a_core.types_aux.{
+  ArrowShapeTable,
+  BlockTable,
+  CheckConfig,
+  EffectTable,
+  ExternalEffects,
+  QuantityType,
+  UnitCheckEnv,
+  UnitOrigin,
+};
+
+import domains.units.ext_intern.{interner_new};
+
+import domains.units.prelude.{build_prelude_registry};
+
+import domains.units.registry.{reg_new};
+
+import domains.units.types.{Unit, unit_one};
+
+import domains.units_affine.types.{NumericKind};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId, DefInfo, OverloadSet, OverloadSetId, Resolution};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId};
+
+/// Creates a pure [ExternalEffects] summary (`reads_external = false`, `writes_external = false`).
+///
+/// ## Returns
+/// Pure [ExternalEffects].
+external_effects_pure() -> ExternalEffects = ExternalEffects(reads_external: false, writes_external: false);
+
+/// Joins two [ExternalEffects] summaries pointwise (`|`).
+///
+/// ## Params
+/// - [a]: First effect summary.
+/// - [b]: Second effect summary.
+///
+/// ## Returns
+/// Joined [ExternalEffects].
+external_effects_join(a: ExternalEffects, b: ExternalEffects) -> ExternalEffects = ExternalEffects(
+  reads_external: a.reads_external || b.reads_external,
+  writes_external: a.writes_external || b.writes_external,
+);
+
+/// Creates an empty [EffectTable].
+///
+/// ## Returns
+/// Empty [EffectTable].
+effect_table_new() -> EffectTable = EffectTable(
+  def_effects: Map(),
+  expr_effects: Map(),
+  lambda_effects: Map(),
+  dead_branches: Map(),
+);
+
+/// Creates a default [CheckConfig] (`enforce_uniform_blocks = false`, `dot_assign = false`).
+///
+/// ## Returns
+/// Default [CheckConfig].
+check_config_default() -> CheckConfig = CheckConfig(enforce_uniform_blocks: false, dot_assign: false);
+
+/// Creates a `DotAssign` [CheckConfig] (`enforce_uniform_blocks = true`, `dot_assign = true`).
+///
+/// ## Returns
+/// `DotAssign` [CheckConfig].
+check_config_dot_assign() -> CheckConfig = CheckConfig(enforce_uniform_blocks: true, dot_assign: true);
+
+/// Creates an empty [BlockTable].
+///
+/// ## Returns
+/// Empty [BlockTable].
+block_table_new() -> BlockTable = BlockTable(diverging_exprs: Set());
+
+/// Creates a strict [QuantityType] (`assumed = false`).
+///
+/// ## Params
+/// - [numeric]: Numeric carrier.
+/// - [unit]: Physical `Unit`.
+/// - [origin]: [UnitOrigin].
+///
+/// ## Returns
+/// Strict [QuantityType].
+quantity_strict(numeric: NumericKind, unit: Unit, origin: UnitOrigin) -> QuantityType = QuantityType(
+  numeric:,
+  unit:,
+  assumed: false,
+  origin:,
+);
+
+/// Creates an assumed [QuantityType] (`assumed = true`).
+///
+/// ## Params
+/// - [numeric]: Numeric carrier.
+/// - [unit]: Physical `Unit`.
+/// - [origin]: [UnitOrigin].
+///
+/// ## Returns
+/// Assumed [QuantityType].
+quantity_assumed(numeric: NumericKind, unit: Unit, origin: UnitOrigin) -> QuantityType = QuantityType(
+  numeric:,
+  unit:,
+  assumed: true,
+  origin:,
+);
+
+/// Creates a unitless [QuantityType] for [numeric].
+///
+/// ## Params
+/// - [numeric]: Numeric carrier.
+///
+/// ## Returns
+/// Dimensionless [QuantityType].
+quantity_unitless(numeric: NumericKind) -> QuantityType = QuantityType(
+  numeric:,
+  unit: unit_one(),
+  assumed: false,
+  origin: #derived,
+);
+
+/// Creates a [UnitCheckEnv] pre-populated with all prelude physical, information, and text units.
+///
+/// ## Returns
+/// Populated [UnitCheckEnv].
+unit_check_env_with_prelude() -> UnitCheckEnv = match build_prelude_registry(interner_new()) {
+  #ok(reg, _, _) -> UnitCheckEnv(registry: reg),
+  _ -> UnitCheckEnv(registry: reg_new()),
+};
+
+/// Encodes [sp] into a canonical `(file, start, end)` map/set key tuple.
+///
+/// ## Params
+/// - [sp]: Source span.
+///
+/// ## Returns
+/// Tuple `(file.raw, start.raw, end.raw)`.
+span_key(sp: Span) -> (int, int, int) = (sp.file.raw, sp.start.raw, sp.end.raw);
+
+/// Creates an empty [ArrowShapeTable] with wildcard symbol [wild_sym].
+///
+/// ## Params
+/// - [wild_sym]: Interned `"_"` wildcard symbol.
+///
+/// ## Returns
+/// Fresh [ArrowShapeTable].
+arrow_shape_table_new(wild_sym: SymId) -> ArrowShapeTable = ArrowShapeTable(
+  ast_type_shapes: Map(),
+  alias_shapes: Map(),
+  def_shapes: Map(),
+  fn_ret_shapes: Map(),
+  fn_param_shapes: Map(),
+  struct_field_shapes: Map(),
+  bind_shapes: Map(),
+  expr_shapes: Map(),
+  expected_expr_shapes: Map(),
+  indirect_call_arg_order: Map(),
+  wild_sym:,
+);
+
+/// Creates an empty [ResolvedUnitView].
+///
+/// ## Returns
+/// Empty [ResolvedUnitView].
+resolved_view_empty() -> ResolvedUnitView = ResolvedUnitView(
+  defs: [],
+  overloads: [],
+  expr_res: Map(),
+  type_res: Map(),
+  pat_res: Map(),
+  decl_defs: Map(),
+  call_arg_puns: Map(),
+  rec_field_puns: Map(),
+);
+
+/// Looks up `DefInfo` for [def_id] in [rv], or `#none`.
+///
+/// ## Params
+/// - [rv]: Resolved unit view.
+/// - [def_id]: Definition handle.
+///
+/// ## Returns
+/// `DefInfo` or `#none`.
+resolved_view_def(rv: ResolvedUnitView, def_id: DefId) -> DefInfo | #none = if def_id.raw >= 0
+  && def_id.raw < rv.defs.len { rv.defs[def_id.raw] else #outOfBounds -> #none } else { #none };
+
+/// Looks up `OverloadSet` for [set_id] in [rv], or `#none`.
+///
+/// ## Params
+/// - [rv]: Resolved unit view.
+/// - [set_id]: Overload-set handle.
+///
+/// ## Returns
+/// `OverloadSet` or `#none`.
+resolved_view_overload(rv: ResolvedUnitView, set_id: OverloadSetId) -> OverloadSet | #none = if set_id.raw
+  >= 0
+  && set_id.raw < rv.overloads.len { rv.overloads[set_id.raw] else #outOfBounds -> #none } else { #none };
+
+/// Looks up expression resolution for [eid] in [rv].
+///
+/// ## Params
+/// - [rv]: Resolved unit view.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `Resolution` or `#none`.
+resolved_view_expr(rv: ResolvedUnitView, eid: ExprId) -> Resolution | #none = rv.expr_res.get(eid)
+  else #notFound -> #none;
+
+/// Looks up type resolution for [tid] in [rv].
+///
+/// ## Params
+/// - [rv]: Resolved unit view.
+/// - [tid]: AST type handle.
+///
+/// ## Returns
+/// `Resolution` or `#none`.
+resolved_view_type(rv: ResolvedUnitView, tid: int) -> Resolution | #none = rv.type_res.get(tid)
+  else #notFound -> #none;
+
+/// Looks up pattern resolution for [pid] in [rv].
+///
+/// ## Params
+/// - [rv]: Resolved unit view.
+/// - [pid]: Pattern handle.
+///
+/// ## Returns
+/// `Resolution` or `#none`.
+resolved_view_pat(rv: ResolvedUnitView, pid: PatId) -> Resolution | #none = rv.pat_res.get(pid)
+  else #notFound -> #none;
+
+/// Looks up primary `DefId` for declaration [did] in [rv].
+///
+/// ## Params
+/// - [rv]: Resolved unit view.
+/// - [did]: Declaration handle.
+///
+/// ## Returns
+/// `DefId` or `#none`.
+resolved_view_decl_def(rv: ResolvedUnitView, did: DeclId) -> DefId | #none = rv.decl_defs.get(did)
+  else #notFound -> #none;
+
+/// Creates a default empty [FnContext].
+///
+/// ## Returns
+/// Default [FnContext].
+fn_context_default() -> FnContext = FnContext(ret_ty: #none, ret_span: #none, this_ty: #none);
+
+/// Creates a [CallableFrame] with context [ctx] and optional callable [def_id].
+///
+/// ## Params
+/// - [ctx]: Enclosing [FnContext].
+/// - [def_id]: Optional callable `DefId`.
+///
+/// ## Returns
+/// Fresh [CallableFrame].
+callable_frame_new(ctx: FnContext, def_id: DefId | #none) -> CallableFrame = CallableFrame(
+  ctx:,
+  def_id:,
+  return_tys: [],
+);

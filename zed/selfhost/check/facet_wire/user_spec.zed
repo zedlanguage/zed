@@ -1,0 +1,425 @@
+//! Builds a declared user facet's finite transfer tables and verifies its lattice/monotonicity/soundness laws
+//! (`design/04-04 §2.2`).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/user_spec.rs
+
+import check.facet.{E_FACET_DECL_INVALID, E_FACET_UNCHECKABLE};
+
+import check.facet.laws.{verify_facet_laws};
+
+import check.facet.laws_sound.{law_counterexample_to_diag};
+
+import check.facet.stage.{CheckerStageProfile, check_extension_stage};
+
+import check.facet_wire.user_eval.{user_eval_apply, user_val_display};
+
+import check.s5a_core.arr.{s5a_contains_str};
+
+import check.s5a_core.facet_sound_aux.{FiniteFacetSpec};
+
+import check.s5a_core.user_eval_ops.{UserVal};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId};
+
+import types.facet.defs.{FacetDef, FacetDefInput, facet_def_new};
+
+import types.facet.error.{facet_error_display};
+
+import types.facet.lattice.{lattice_flat};
+
+import types.facet.target.{
+  FacetOpBinary,
+  FacetOpUnary,
+  facet_op_binary_tag,
+  facet_op_unary_tag,
+  facet_target_type,
+  facet_target_union,
+  facet_target_value,
+};
+
+import types.facet.types.{FacetKind};
+
+/// Evaluated field names supported on user `Facet(...)` declarations.
+local EVALUATED_FIELDS: [Utf8String] = ["kind", "lattice", "holds", "transfer", "evalUnary", "evalBinary"];
+
+/// Parsed form of `name: Facet(E, V) = Facet(...)`.
+///
+/// ## Fields
+/// - [name]: Facet identifier symbol.
+/// - [kind]: `FacetKind` (`#semantic`, `#evidence`, `#hint`).
+/// - [atoms]: Lattice elements in `flat([...], top:)` order, top last.
+/// - [fields]: `(field_name, value_expr, arg_span)` entries in source order.
+/// - [v_int]: `true` when carrier `V` is `int`.
+/// - [span]: Declaration span.
+struct DeclForm {
+  name: SymId,
+  kind: FacetKind,
+  atoms: [SymId],
+  fields: [(Utf8String, ExprId, Span)],
+  v_int: bool,
+  span: Span,
+}
+
+/// Accepted user facet with its flat lattice and compiled transfer tables.
+///
+/// ## Fields
+/// - [kind]: `FacetKind`.
+/// - [atoms]: Lattice element symbols (top last).
+/// - [holds]: Optional `holds` lambda `ExprId`.
+/// - [un]: Flat unary transfer table (`3 * n`).
+/// - [bin]: Flat binary transfer table (`7 * n * n`).
+struct UserFacet { kind: FacetKind, atoms: [SymId], holds: ExprId | #none, un: [int], bin: [int] }
+
+/// Returns the `top` lattice element index of [f].
+user_facet_top(f: UserFacet) -> int = max(0, f.atoms.len - 1);
+
+/// Evaluates partial order `le(a, b)` on flat lattice [f].
+user_facet_le(f: UserFacet, a: int, b: int) -> bool = a == b || b == user_facet_top(f);
+
+/// Evaluates `join(a, b)` on flat lattice [f].
+user_facet_join(f: UserFacet, a: int, b: int) -> int = if a == b then a else user_facet_top(f);
+
+/// Evaluates unary abstract transfer `transfer(op, (a,))` on [f].
+user_facet_unary(f: UserFacet, op: FacetOpUnary, a: int) -> int {
+  idx = facet_op_unary_tag(op) * f.atoms.len + a;
+  f.un[idx] else #outOfBounds -> user_facet_top(f)
+}
+
+/// Evaluates binary abstract transfer `transfer(op, (a, b))` on [f].
+user_facet_binary(f: UserFacet, op: FacetOpBinary, a: int, b: int) -> int {
+  n = f.atoms.len;
+  idx = (facet_op_binary_tag(op) * n + a) * n + b;
+  f.bin[idx] else #outOfBounds -> user_facet_top(f)
+}
+
+/// Finds lattice element index for [atom] in [f], or `#none`.
+user_facet_elem(f: UserFacet, atom: SymId) -> int | #none = loop i {
+  initial .found: int | #none = #none;
+  while i < f.atoms.len && found is #none;
+  if (f.atoms[i] else #outOfBounds -> SymId(raw: -1)).raw == atom.raw {
+    found' = i;
+  };
+}.found;
+
+/// Looks up field [name] on [form].
+local decl_form_field(form: DeclForm, name: Utf8String) -> ExprId | #none = loop i {
+  initial .found: ExprId | #none = #none;
+  while i < form.fields.len && found is #none;
+  (fnm, eid, _) = form.fields[i] else #outOfBounds -> ("", -1, form.span);
+  if fnm == name {
+    found' = eid;
+  };
+}.found;
+
+/// Builds and law-checks the user facet declared by [form] (`design/04-04 §2.2`).
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [form]: Parsed [DeclForm].
+///
+/// ## Returns
+/// `#ok(UserFacet)` or `#err([DiagDoc])`.
+build_user_facet(ast: AstArena, interner: StringInterner, form: DeclForm) -> #ok(UserFacet)
+  | #err([DiagDoc]) = match check_form_fields(form) {
+  #err(ds) -> #err(ds),
+  #ok -> {
+    names = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < form.atoms.len;
+      s = form.atoms[i] else #outOfBounds -> SymId(raw: -1);
+      acc' = acc.push(interner_resolve(interner, s) else #none -> "");
+    }.acc;
+    match build_transfer_tables(ast, interner, form, names) {
+      #err(d) -> #err([d]),
+      #ok(pair) -> {
+        (un, bin) = pair;
+        facet = UserFacet(
+          kind: form.kind,
+          atoms: form.atoms,
+          holds: decl_form_field(form, "holds"),
+          un:,
+          bin:,
+        );
+        verify_built_user_facet(ast, interner, form, names, facet)
+      },
+    }
+  },
+};
+
+/// Validates supported `Facet(...)` fields and `#evidence` `holds` contract.
+local check_form_fields(form: DeclForm) -> #ok | #err([DiagDoc]) {
+  bad_f = loop i {
+    initial .bad: (Utf8String, Span) | #none = #none;
+    while i < form.fields.len && bad is #none;
+    (fnm, _, sp) = form.fields[i] else #outOfBounds -> ("", -1, form.span);
+    if !s5a_contains_str(EVALUATED_FIELDS, fnm) {
+      bad' = (fnm, sp);
+    };
+  }.bad;
+  match bad_f {
+    #none -> {
+      has_h = decl_form_field(form, "holds") is not #none;
+      if has_h != (form.kind == #evidence) {
+        #err(
+          [
+            diag_error(
+              E_FACET_DECL_INVALID,
+              form.span,
+              "`holds` is given exactly when `kind` is `#evidence` (design/04-04 §2.2)",
+            ),
+          ],
+        )
+      } else if form.kind == #evidence && !form.v_int {
+        #err(
+          [
+            diag_error(
+              E_FACET_UNCHECKABLE,
+              form.span,
+              "the checker evaluates `#evidence` user facets over `V = int` only",
+            ),
+          ],
+        )
+      } else { #ok }
+    },
+    (fnm, sp) -> #err(
+      [
+        diag_error(
+          E_FACET_UNCHECKABLE,
+          sp,
+          "the checker does not evaluate field `" ++ fnm ++ "` of a user facet; omit it to keep its default",
+        ),
+      ],
+    ),
+  }
+}
+
+/// Evaluates `transfer(op, (a,))` and `transfer(op, (a, b))` tables across all operators and lattice pairs.
+local build_transfer_tables(
+  ast: AstArena,
+  interner: StringInterner,
+  form: DeclForm,
+  names: [Utf8String],
+) -> #ok(([int], [int])) | #err(DiagDoc) {
+  n = names.len;
+  top = max(0, n - 1);
+  match decl_form_field(form, "transfer") {
+    #none -> {
+      un = fill_const_table(3 * n, top);
+      bin = fill_const_table(7 * n * n, top);
+      #ok((un, bin))
+    },
+    lam -> {
+      uops = ["neg", "abs", "not"];
+      u_st = loop idx {
+        initial .out: [int] = [];
+        initial .err: DiagDoc | #none = #none;
+        while idx < 3 * n && err is #none;
+        op_nm = uops[idx div n else #divByZero -> 0] else #outOfBounds -> "neg";
+        a_nm = names[idx mod n else #divByZero -> 0] else #outOfBounds -> "";
+        args: [UserVal] = [#atom(op_nm), #tuple([#atom(a_nm)])];
+        match eval_transfer_entry(ast, interner, lam, args, names, form.span) {
+          #err(d) -> {
+            err' = d;
+          },
+          #ok(v) -> {
+            out' = out.push(v);
+          },
+        };
+      };
+      match u_st.err {
+        #none -> {
+          bops = ["add", "sub", "mul", "div", "mod", "and", "or"];
+          b_st = loop idx {
+            initial .out: [int] = [];
+            initial .err: DiagDoc | #none = #none;
+            while idx < 7 * n * n && err is #none;
+            oi = idx div (n * n) else #divByZero -> 0;
+            rem = idx mod (n * n) else #divByZero -> 0;
+            op_nm = bops[oi] else #outOfBounds -> "add";
+            a_nm = names[rem div n else #divByZero -> 0] else #outOfBounds -> "";
+            b_nm = names[rem mod n else #divByZero -> 0] else #outOfBounds -> "";
+            args: [UserVal] = [#atom(op_nm), #tuple([#atom(a_nm), #atom(b_nm)])];
+            match eval_transfer_entry(ast, interner, lam, args, names, form.span) {
+              #err(d) -> {
+                err' = d;
+              },
+              #ok(v) -> {
+                out' = out.push(v);
+              },
+            };
+          };
+          match b_st.err { #none -> #ok((u_st.out, b_st.out)), d -> #err(d) }
+        },
+        d -> #err(d),
+      }
+    },
+  }
+}
+
+/// Evaluates one `transfer` entry and resolves the resulting atom index in [names].
+local eval_transfer_entry(
+  ast: AstArena,
+  interner: StringInterner,
+  lam: ExprId,
+  args: [UserVal],
+  names: [Utf8String],
+  span: Span,
+) -> #ok(int) | #err(DiagDoc) = match user_eval_apply(ast, interner, lam, args) {
+  #err(x) -> #err(
+    diag_error(
+      E_FACET_DECL_INVALID,
+      x.span,
+      "`transfer" ++ user_val_display(#tuple(args)) ++ "` has no definite value: " ++ x.msg,
+    ),
+  ),
+  #ok(v) -> match v {
+    #atom(a) -> {
+      idx = loop i {
+        initial .hit = -1;
+        while i < names.len && hit < 0;
+        if (names[i] else #outOfBounds -> "") == a {
+          hit' = i;
+        };
+      }.hit;
+      if idx >= 0 { #ok(idx) } else {
+        #err(
+          diag_error(
+            E_FACET_DECL_INVALID,
+            span,
+            "`transfer"
+              ++ user_val_display(#tuple(args))
+              ++ "` is `#"
+              ++ a
+              ++ "`, not an element of the lattice",
+          ),
+        )
+      }
+    },
+    other -> #err(
+      diag_error(
+        E_FACET_DECL_INVALID,
+        span,
+        "`transfer"
+          ++ user_val_display(#tuple(args))
+          ++ "` is `"
+          ++ user_val_display(other)
+          ++ "`, not an element of the lattice",
+      ),
+    ),
+  },
+};
+
+/// Verifies checker-stage profile, lattice laws, transfer monotonicity, and sample `holds` soundness.
+local verify_built_user_facet(
+  ast: AstArena,
+  interner: StringInterner,
+  form: DeclForm,
+  names: [Utf8String],
+  facet: UserFacet,
+) -> #ok(UserFacet) | #err([DiagDoc]) {
+  n = names.len;
+  top_nm = names[max(0, n - 1)] else #outOfBounds -> "top";
+  match lattice_flat(names.slice(0, max(0, n - 1)), top_nm) {
+    #err(e) -> #err([diag_error(E_FACET_DECL_INVALID, form.span, facet_error_display(e))]),
+    #ok(lat) -> {
+      fname = interner_resolve(interner, form.name) else #none -> "facet";
+      def_in = FacetDefInput(
+        name: fname,
+        kind: form.kind,
+        transfer_class: #evidenceHint,
+        lattice: lat,
+        has_holds: facet.holds is not #none,
+        printed_form: #with,
+        targets: facet_target_union(facet_target_value(), facet_target_type()),
+        type_change: #identity,
+        removable: false,
+        repeatable: false,
+      );
+      match facet_def_new(def_in) {
+        #err(e) -> #err([diag_error(E_FACET_DECL_INVALID, form.span, facet_error_display(e))]),
+        #ok(def) -> verify_user_facet_stage_and_laws(ast, interner, form, fname, names, top_nm, def, facet),
+      }
+    },
+  }
+}
+
+/// Checks stage profile and exhaustive finite-lattice laws for a constructed `FacetDef`.
+local verify_user_facet_stage_and_laws(
+  ast: AstArena,
+  interner: StringInterner,
+  form: DeclForm,
+  fname: Utf8String,
+  names: [Utf8String],
+  top_nm: Utf8String,
+  def: FacetDef,
+  facet: UserFacet,
+) -> #ok(UserFacet) | #err([DiagDoc]) {
+  stage = CheckerStageProfile(
+    name: fname,
+    is_evidence: form.kind == #evidence,
+    uses_fuel: false,
+    has_unproved_cycle: false,
+    reaches_ports: false,
+    has_residual_dynamic_branch: false,
+    claims_axiom: false,
+    soundness_grade: #checkedExhaustive,
+    span: form.span,
+  );
+  match check_extension_stage(stage) {
+    #err(ds) -> #err(ds),
+    #ok(_) -> {
+      holds_cb: ((int, int) -> bool) | #none = match facet.holds {
+        #none -> #none,
+        hlam -> (el: int, x: int) -> {
+          anm = names[el] else #outOfBounds -> top_nm;
+          match user_eval_apply(ast, interner, hlam, [#atom(anm), #int(x)]) { #ok(#bool(b)) -> b, _ -> false }
+        },
+      };
+      spec = FiniteFacetSpec(
+        def:,
+        values: [-4, -3, -2, -1, 0, 1, 2, 3, 4],
+        domain_complete: false,
+        holds: holds_cb,
+        eval_unary: (op: FacetOpUnary, x: int) -> match op {
+          #neg -> 0 - x,
+          #abs -> if x < 0 then 0 - x else x,
+          #not -> 0 - x - 1,
+        },
+        eval_binary: (op: FacetOpBinary, x: int, y: int) -> match op {
+          #add -> x + y,
+          #sub -> x - y,
+          #mul -> x * y,
+          #div -> if y == 0 then 0 else x div y,
+          #mod -> if y <= 0 then 0 else x mod y,
+          #and -> bitAnd(x, y),
+          #or -> bitOr(x, y),
+        },
+        transfer_unary: (op: FacetOpUnary, a: int) -> user_facet_unary(facet, op, a),
+        transfer_binary: (op: FacetOpBinary, a: int, b: int) -> user_facet_binary(facet, op, a, b),
+        project1: #none,
+        project2: #none,
+        shares: #none,
+      );
+      match verify_facet_laws(spec) {
+        #err(ce) -> #err([law_counterexample_to_diag(ce, fname, form.span)]),
+        #ok(_) -> #ok(facet),
+      }
+    },
+  }
+}
+
+/// Fills a length-[n] integer table with [v].
+local fill_const_table(n: int, v: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(v);
+}.out;

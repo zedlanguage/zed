@@ -1,0 +1,482 @@
+//! Obligations of `#evidence` and `#semantic` user facets and static `x::facet` read rewrites
+//! (`design/04-04 §2.2`).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/user_flow.rs
+
+import check.facet_wire.user_eval.{user_eval_apply};
+
+import check.facet_wire.user_spec.{UserFacet, user_facet_le, user_facet_top};
+
+import check.s5a_core.arr.{s5a_sort_dedup_ints};
+
+import check.s5a_core.types.{ResolvedUnitView};
+
+import check.s5a_core.types_aux.{AstTypeId, RwProgram, UnitRewrite};
+
+import check.s5a_core.types_ops.{resolved_view_decl_def, resolved_view_def, resolved_view_expr};
+
+import check.s5a_core.user_flow_derive.{FlowSig, uflow_arg_elem, uflow_derive_elem, uflow_eval_int_lit};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import types.arena_node.{TypeArena};
+
+/// Diagnostic code when a literal directly refutes a user facet `holds` obligation.
+E_OBLIGATION_REFUTED: Utf8String = "E_OBLIGATION_REFUTED";
+
+/// Diagnostic code when a derived lattice element fails to satisfy a required user facet obligation.
+E_OBLIGATION_UNPROVED: Utf8String = "E_OBLIGATION_UNPROVED";
+
+/// Obligation site `(value_expr, required_elem, primary_span, may_attach)`.
+local struct ObligSite { val: ExprId, req: int, span: Span, may_attach: bool }
+
+/// Checks every obligation of each `#evidence` and `#semantic` user facet and collects static `x::facet` read
+/// rewrites for all accepted user facets.
+check_user_facet_flow(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  types: TypeArena,
+  interner: StringInterner,
+  facets: Map(int, UserFacet),
+) -> ([DiagDoc], [(ExprId, UnitRewrite)]) {
+  order = s5a_sort_dedup_ints(facets.keys());
+  st = loop i {
+    initial .diags: [DiagDoc] = [];
+    initial .rws: [(ExprId, UnitRewrite)] = [];
+    while i < order.len;
+    sym_raw = order[i] else #outOfBounds -> -1;
+    (nd, nr) = match facets.get(sym_raw) {
+      #notFound -> (diags, rws),
+      f -> {
+        (fd, fr) = run_one_facet_flow(ast, resolved, types, interner, SymId(raw: sym_raw), f);
+        (diags.concat(fd), rws.concat(fr))
+      },
+    };
+    diags' = nd;
+    rws' = nr;
+  };
+  (st.diags, st.rws)
+}
+
+/// Runs obligation checking and static read lowering for a single user facet [f].
+local run_one_facet_flow(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  types: TypeArena,
+  interner: StringInterner,
+  sym: SymId,
+  f: UserFacet,
+) -> ([DiagDoc], [(ExprId, UnitRewrite)]) {
+  binders = build_flow_binders(resolved);
+  coll = collect_flow_tables(ast, resolved, binders, sym, f);
+  check_obligs = f.kind != #hint;
+  scan = scan_facet_expr_sites(ast, resolved, sym, f, coll.sigs, coll.sites, check_obligs);
+  ob_res = if check_obligs {
+    loop i {
+      initial .memo: Map(ExprId, int) = Map();
+      initial .diags: [DiagDoc] = [];
+      while i < scan.sites.len;
+      def_s = ObligSite(val: -1, req: 0, span: span_synthetic(), may_attach: false);
+      s = scan.sites[i] else #outOfBounds -> def_s;
+      (m1, d_opt) = check_one_obligation(
+        ast,
+        resolved,
+        interner,
+        sym,
+        f,
+        coll.declared,
+        coll.values,
+        coll.sigs,
+        memo,
+        s,
+      );
+      memo' = m1;
+      diags' = match d_opt { #none -> diags, d -> diags.push(d) };
+    }
+  } else { { memo: Map(), diags: [] } };
+  rw_res = loop i {
+    initial .memo = ob_res.memo;
+    initial .rws: [(ExprId, UnitRewrite)] = [];
+    while i < scan.reads.len;
+    (read_e, recv_e) = scan.reads[i] else #outOfBounds -> (-1, -1);
+    (m1, el) = uflow_derive_elem(
+      ast,
+      resolved,
+      interner,
+      sym,
+      f,
+      coll.declared,
+      coll.values,
+      coll.sigs,
+      memo,
+      recv_e,
+    );
+    atom = f.atoms[el] else #outOfBounds -> SymId(raw: 0);
+    rw: UnitRewrite = #staticVal(types.any_atom, RwProgram(nodes: [#konst(#atom(atom))]));
+    memo' = m1;
+    rws' = rws.push((read_e, rw));
+  };
+  (ob_res.diags, rw_res.rws)
+}
+
+/// Scans AST expressions for `#withFacet` / `#call` obligation sites and `#readFacet` static reads.
+local scan_facet_expr_sites(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  sym: SymId,
+  f: UserFacet,
+  sigs: Map(int, FlowSig),
+  sites0: [ObligSite],
+  check_obligs: bool,
+) = loop raw {
+  initial .sites = sites0;
+  initial .reads: [(ExprId, ExprId)] = [];
+  while raw < ast.exprs.len;
+  sp = arena_expr_span(ast, raw) else #none -> span_synthetic();
+  (ns, nr) = match arena_expr(ast, raw) {
+    #withFacet(wf) -> if wf.facet.raw == sym.raw && check_obligs {
+      match uflow_arg_elem(ast, f, wf.args) {
+        #none -> (sites, reads),
+        a -> (sites.push(ObligSite(val: wf.base, req: a, span: sp, may_attach: f.kind == #semantic)), reads),
+      }
+    } else { (sites, reads) },
+    #call(c) -> if check_obligs {
+      (add_call_sites(resolved, sigs, c.callee, c.args, ast, f, sites), reads)
+    } else { (sites, reads) },
+    #readFacet(rf) -> if rf.facet.raw == sym.raw { (sites, reads.push((raw, rf.receiver))) } else {
+      (sites, reads)
+    },
+    _ -> (sites, reads),
+  };
+  sites' = ns;
+  reads' = nr;
+};
+
+/// Indexes `(name_raw, file, start, end) -> DefId` from [resolved].
+local build_flow_binders(resolved: ResolvedUnitView) -> Map((int, int, int, int), DefId) = loop i {
+  initial .m: Map((int, int, int, int), DefId) = Map();
+  while i < resolved.defs.len;
+  m' = match resolved_view_def(resolved, DefId(raw: i)) {
+    #none -> m,
+    info -> {
+      sp = info.span;
+      m.set((info.name.raw, sp.file.raw, sp.start.raw, sp.end.raw), DefId(raw: i))
+    },
+  };
+}.m;
+
+/// Extracts the lattice element declared on AST type [ty_opt] for facet [sym].
+local ty_elem(ast: AstArena, sym: SymId, f: UserFacet, ty_opt: AstTypeId | #none) -> int
+  | #none = match ty_opt {
+  #none -> #none,
+  tid -> match arena_type_facets(ast, tid) {
+    #none -> #none,
+    tfs -> loop i {
+      initial .found: int | #none = #none;
+      while i < tfs.len && found is #none;
+      found' = match tfs[i] {
+        #outOfBounds -> #none,
+        tf -> if tf.facet.raw == sym.raw then uflow_arg_elem(ast, f, tf.args) else #none,
+      };
+    }.found,
+  },
+};
+
+/// Collects declared parameter/binding elements, value definitions, signatures, and obligation sites.
+local collect_flow_tables(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  binders: Map((int, int, int, int), DefId),
+  sym: SymId,
+  f: UserFacet,
+) {
+  d_st = collect_decl_flow_tables(ast, resolved, binders, sym, f);
+  s_st = collect_stmt_flow_tables(ast, binders, sym, f, d_st.declared, d_st.values, d_st.sites, d_st.sigs);
+  .declared = s_st.declared;
+  .values = s_st.values;
+  .sigs = d_st.sigs;
+  .sites = s_st.sites;
+}
+
+/// Scans top-level declarations for flow tables and obligation sites.
+local collect_decl_flow_tables(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  binders: Map((int, int, int, int), DefId),
+  sym: SymId,
+  f: UserFacet,
+) = loop raw {
+  initial .declared: Map(int, int) = Map();
+  initial .values: Map(int, ExprId) = Map();
+  initial .sigs: Map(int, FlowSig) = Map();
+  initial .sites: [ObligSite] = [];
+  while raw < ast.decls.len;
+  (nd, nv, ns, nsi) = match arena_decl(ast, raw) {
+    #function(fn_d) -> collect_fn_flow(
+      ast,
+      resolved,
+      binders,
+      sym,
+      f,
+      raw,
+      fn_d.params,
+      fn_d.ret_ty,
+      fn_d.body,
+      declared,
+      sigs,
+      sites,
+      values,
+    ),
+    #method(md) -> collect_fn_flow(
+      ast,
+      resolved,
+      binders,
+      sym,
+      f,
+      raw,
+      md.params,
+      md.ret_ty,
+      md.body,
+      declared,
+      sigs,
+      sites,
+      values,
+    ),
+    #bind(b) -> collect_bind_flow(
+      ast,
+      sym,
+      f,
+      b.targets,
+      b.ty,
+      b.value,
+      resolved_view_decl_def(resolved, raw),
+      declared,
+      values,
+      sites,
+      sigs,
+    ),
+    _ -> (declared, values, sigs, sites),
+  };
+  declared' = nd;
+  values' = nv;
+  sigs' = ns;
+  sites' = nsi;
+};
+
+/// Scans block-level statements for binding flow declarations and obligation sites.
+local collect_stmt_flow_tables(
+  ast: AstArena,
+  binders: Map((int, int, int, int), DefId),
+  sym: SymId,
+  f: UserFacet,
+  declared0: Map(int, int),
+  values0: Map(int, ExprId),
+  sites0: [ObligSite],
+  sigs: Map(int, FlowSig),
+) = loop raw {
+  initial .declared = declared0;
+  initial .values = values0;
+  initial .sites = sites0;
+  while raw < ast.stmts.len;
+  sp = arena_stmt_span(ast, raw) else #none -> span_synthetic();
+  (nd, nv, nsi) = match arena_stmt(ast, raw) {
+    #bind(b) -> {
+      d_opt = if b.targets.len == 1 {
+        match b.targets[0] {
+          #name(nm) -> binders.get((nm.raw, sp.file.raw, sp.start.raw, sp.end.raw)) else #notFound -> #none,
+          _ -> #none,
+        }
+      } else { #none };
+      (d1, v1, _, si1) = collect_bind_flow(
+        ast,
+        sym,
+        f,
+        b.targets,
+        b.ty,
+        b.value,
+        d_opt,
+        declared,
+        values,
+        sites,
+        sigs,
+      );
+      (d1, v1, si1)
+    },
+    _ -> (declared, values, sites),
+  };
+  declared' = nd;
+  values' = nv;
+  sites' = nsi;
+};
+
+/// Collects parameter and return facet declarations for one callable.
+local collect_fn_flow(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  binders: Map((int, int, int, int), DefId),
+  sym: SymId,
+  f: UserFacet,
+  did: int,
+  params: [Param],
+  ret_ty: AstTypeId | #none,
+  body: ExprId,
+  declared: Map(int, int),
+  sigs: Map(int, FlowSig),
+  sites: [ObligSite],
+  values: Map(int, ExprId),
+) -> (Map(int, int), Map(int, ExprId), Map(int, FlowSig), [ObligSite]) {
+  p_st = loop i {
+    initial .dec = declared;
+    initial .ps: [(SymId, int)] = [];
+    while i < params.len;
+    (nd, np) = match params[i] {
+      #outOfBounds -> (dec, ps),
+      p -> {
+        el = match ty_elem(ast, sym, f, p.ty) { #none -> user_facet_top(f), x -> x };
+        k = (p.name.raw, p.span.file.raw, p.span.start.raw, p.span.end.raw);
+        dec1 = match binders.get(k) { #notFound -> dec, d -> dec.set(d.raw, el) };
+        (dec1, ps.push((p.name, el)))
+      },
+    };
+    dec' = nd;
+    ps' = np;
+  };
+  (ret_el, sites1) = match ty_elem(ast, sym, f, ret_ty) {
+    #none -> (user_facet_top(f), sites),
+    r -> {
+      bsp = arena_expr_span(ast, body) else #none -> span_synthetic();
+      (r, sites.push(ObligSite(val: body, req: r, span: bsp, may_attach: false)))
+    },
+  };
+  sigs1 = match resolved_view_decl_def(resolved, did) {
+    #none -> sigs,
+    d -> sigs.set(d.raw, FlowSig(params: p_st.ps, ret: ret_el)),
+  };
+  (p_st.dec, values, sigs1, sites1)
+}
+
+/// Collects binding facet declaration or initializer expression.
+local collect_bind_flow(
+  ast: AstArena,
+  sym: SymId,
+  f: UserFacet,
+  targets: [BindTarget],
+  ty: AstTypeId | #none,
+  value: ExprId,
+  def_opt: DefId | #none,
+  declared: Map(int, int),
+  values: Map(int, ExprId),
+  sites: [ObligSite],
+  sigs: Map(int, FlowSig),
+) -> (Map(int, int), Map(int, ExprId), Map(int, FlowSig), [ObligSite]) = match def_opt {
+  #none -> (declared, values, sigs, sites),
+  def_id -> if targets.len != 1 { (declared, values, sigs, sites) } else {
+    match ty_elem(ast, sym, f, ty) {
+      #none -> (declared, values.set(def_id.raw, value), sigs, sites),
+      el -> {
+        vsp = arena_expr_span(ast, value) else #none -> span_synthetic();
+        (
+          declared.set(def_id.raw, el),
+          values,
+          sigs,
+          sites.push(ObligSite(val: value, req: el, span: vsp, may_attach: f.kind == #semantic)),
+        )
+      },
+    }
+  },
+};
+
+/// Appends call-argument obligation sites for a call to a function with parameter facet constraints.
+local add_call_sites(
+  resolved: ResolvedUnitView,
+  sigs: Map(int, FlowSig),
+  callee: ExprId,
+  args: [CallArg],
+  ast: AstArena,
+  f: UserFacet,
+  sites0: [ObligSite],
+) -> [ObligSite] = match resolved_view_expr(resolved, callee) {
+  #resSingle(d) -> match sigs.get(d.raw) {
+    #notFound -> sites0,
+    sig -> loop i {
+      initial .sites = sites0;
+      while i < args.len && i < sig.params.len;
+      (_, req) = sig.params[i] else #outOfBounds -> (SymId(raw: 0), user_facet_top(f));
+      sites' = if req == user_facet_top(f) { sites } else {
+        match args[i] {
+          #outOfBounds -> sites,
+          a -> match a.value {
+            #none -> sites,
+            ve -> {
+              sp = arena_expr_span(ast, ve) else #none -> a.span;
+              sites.push(ObligSite(val: ve, req:, span: sp, may_attach: false))
+            },
+          },
+        }
+      };
+    }.sites,
+  },
+  _ -> sites0,
+};
+
+/// Checks a single obligation site [site] against derived element or literal `holds` evaluation.
+local check_one_obligation(
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  sym: SymId,
+  f: UserFacet,
+  declared: Map(int, int),
+  values: Map(int, ExprId),
+  sigs: Map(int, FlowSig),
+  memo: Map(ExprId, int),
+  site: ObligSite,
+) -> (Map(ExprId, int), DiagDoc | #none) {
+  (m1, derived) = uflow_derive_elem(ast, resolved, interner, sym, f, declared, values, sigs, memo, site.val);
+  if user_facet_le(f, derived, site.req) { (m1, #none) } else if site.may_attach
+    && derived == user_facet_top(f) { (m1, #none) } else {
+    lit_int = uflow_eval_int_lit(ast, interner, site.val);
+    fname = interner_resolve(interner, sym) else #none -> "facet";
+    req_sym = f.atoms[site.req] else #outOfBounds -> SymId(raw: -1);
+    req_nm = interner_resolve(interner, req_sym) else #none -> "?";
+    match lit_int {
+      #none -> (
+        m1,
+        diag_error(E_OBLIGATION_UNPROVED, site.span, "cannot prove `" ++ fname ++ "(#" ++ req_nm ++ ")`"),
+      ),
+      n -> match f.holds {
+        #none -> (
+          m1,
+          diag_error(E_OBLIGATION_UNPROVED, site.span, "cannot prove `" ++ fname ++ "(#" ++ req_nm ++ ")`"),
+        ),
+        hlam -> match user_eval_apply(ast, interner, hlam, [#atom(req_nm), #int(n)]) {
+          #ok(#bool(true)) -> (m1, #none),
+          _ -> (
+            m1,
+            diag_error(
+              E_OBLIGATION_REFUTED,
+              site.span,
+              "literal refutes `" ++ fname ++ "(#" ++ req_nm ++ ")`",
+            ),
+          ),
+        },
+      },
+    }
+  }
+}

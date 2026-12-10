@@ -1,0 +1,470 @@
+//! Universal named/unlabeled call argument resolution and orthogonal `ArrowNameShape` name-overlap
+//! disambiguation (`R9-04c` Bucket `A7`).
+//!
+//! Keeps `TypeArena` `Fn` subtyping purely structural and transitive while enforcing
+//! `E_PARAM_NAME_OVERLAP_MISMATCH` at every binding, return, argument, default, struct/record field, and
+//! overload-value selection site.
+//!
+//! Mirrors: crates/zed-check/src/arrow_names.rs
+
+import check.s5a_core.arr.{s5a_contains_int, s5a_join_strs};
+
+import check.s5a_core.types.{FnSig, TypeEnv};
+
+import check.s5a_core.types_aux.{ArrowNameMismatch, ArrowNameShape};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_secondary_label};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+/// Unlabeled argument appears after a named or punned argument in a call.
+E_POSITIONAL_AFTER_NAMED: Utf8String = "E_POSITIONAL_AFTER_NAMED";
+
+/// Same parameter supplied more than once (duplicate label or slot collision).
+E_DUPLICATE_ARG: Utf8String = "E_DUPLICATE_ARG";
+
+/// Named argument label matches no parameter on the callee (or callee arrow is unnamed).
+E_UNKNOWN_ARG: Utf8String = "E_UNKNOWN_ARG";
+
+/// Arrow type mixes named (`a: T`) and unnamed (`U`) parameters.
+E_HALF_NAMED_ARROW: Utf8String = "E_HALF_NAMED_ARROW";
+
+/// Call matches multiple overloads with distinct parameter name sets.
+E_AMBIGUOUS_OVERLOAD: Utf8String = "E_AMBIGUOUS_OVERLOAD";
+
+/// Overlapping parameter names between actual and expected arrow types do not align by slot.
+E_PARAM_NAME_OVERLAP_MISMATCH: Utf8String = "E_PARAM_NAME_OVERLAP_MISMATCH";
+
+/// Returns `true` when [sh] carries no arrow-parameter metadata anywhere.
+///
+/// ## Params
+/// - [sh]: Target `ArrowNameShape`.
+///
+/// ## Returns
+/// `true` iff `#none`.
+arrow_shape_is_none(sh: ArrowNameShape) -> bool = match sh { #none -> true, _ -> false };
+
+/// Returns top-level arrow parameter names if [sh] is a named arrow shape.
+///
+/// ## Params
+/// - [sh]: Target `ArrowNameShape`.
+///
+/// ## Returns
+/// `[SymId]` or `#none`.
+arrow_shape_param_names(sh: ArrowNameShape) -> [SymId] | #none = match sh {
+  #arrow(names, _, _) -> names,
+  _ -> #none,
+};
+
+/// Returns the return shape if [sh] is an arrow shape.
+///
+/// ## Params
+/// - [sh]: Target `ArrowNameShape`.
+///
+/// ## Returns
+/// Nested `ArrowNameShape` or `#none`.
+arrow_shape_ret(sh: ArrowNameShape) -> ArrowNameShape | #none = match sh {
+  #arrow(_, _, ret) -> ret,
+  _ -> #none,
+};
+
+/// Looks up a record field shape by sorted binary search in `$O(\log k)$`.
+///
+/// ## Params
+/// - [sh]: Candidate record `ArrowNameShape`.
+/// - [field]: Interned field `SymId`.
+///
+/// ## Returns
+/// Field `ArrowNameShape` or `#none`.
+arrow_shape_record_field(sh: ArrowNameShape, field: SymId) -> ArrowNameShape | #none = match sh {
+  #record(fields) -> {
+    idx = loop {
+      initial .lo = 0;
+      initial hi = fields.len;
+      while lo < hi;
+      mid = lo + (hi - lo) div 2;
+      (k, _) = fields[mid] else #outOfBounds -> (-1, #none);
+      if k < field.raw {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+    }.lo;
+    if idx < fields.len {
+      (k, v) = fields[idx] else #outOfBounds -> (-1, #none);
+      if k == field.raw then v else #none
+    } else { #none }
+  },
+  _ -> #none,
+};
+
+/// Iteratively checks compatibility between [actual] and [expected] `ArrowNameShape`s in
+/// `$O(|\text{actual}| + |\text{expected}|)$` time (contravariant on parameter shapes, covariant on return).
+///
+/// ## Params
+/// - [actual]: Actual callable/value shape.
+/// - [expected]: Expected arrow/record/tuple shape.
+/// - [wild_sym]: Interned `"_"` wildcard symbol.
+///
+/// ## Returns
+/// `#ok` or `#err(ArrowNameMismatch)`.
+check_arrow_name_compat(actual: ArrowNameShape, expected: ArrowNameShape, wild_sym: SymId) -> #ok
+  | #err(ArrowNameMismatch) {
+  ep: [(ArrowNameShape, ArrowNameShape)] = [];
+  st = loop {
+    initial work: [(ArrowNameShape, ArrowNameShape)] = [(actual, expected)];
+    initial .err: ArrowNameMismatch | #none = #none;
+    while work.len > 0 && err is #none;
+    (wrest, pair) = work.pop() else #empty -> (ep, (#none, #none));
+    (act, exp) = pair;
+    (w1, er1) = step_arrow_compat(act, exp, wild_sym, wrest);
+    work' = w1;
+    if er1 is not #none {
+      err' = er1;
+    };
+  };
+  match st.err { #none -> #ok, m -> #err(m) }
+}
+
+/// Processes one `(act, exp)` pair for [check_arrow_name_compat].
+local step_arrow_compat(
+  act: ArrowNameShape,
+  exp: ArrowNameShape,
+  wild_sym: SymId,
+  wrest: [(ArrowNameShape, ArrowNameShape)],
+) -> ([(ArrowNameShape, ArrowNameShape)], ArrowNameMismatch | #none) = match act {
+  #arrow(ap, aps, ar) -> match exp {
+    #arrow(ep_names, eps, er) -> {
+      mm = match ap {
+        #none -> #none,
+        p_names -> match ep_names {
+          #none -> #none,
+          e_names -> if p_names.len == e_names.len {
+            match check_flat_param_names(p_names, e_names, wild_sym) { #ok -> #none, #err(m) -> m }
+          } else { #none },
+        },
+      };
+      match mm {
+        #none -> {
+          n = min(aps.len, eps.len);
+          w1 = loop i {
+            initial .w = wrest.push((ar, er));
+            while i < n;
+            a_sub = aps[i] else #outOfBounds -> #none;
+            e_sub = eps[i] else #outOfBounds -> #none;
+            w' = w.push((e_sub, a_sub));
+          }.w;
+          (w1, #none)
+        },
+        m -> (wrest, m),
+      }
+    },
+    _ -> (wrest, #none),
+  },
+  #tuple(as_) -> match exp {
+    #tuple(es) -> if as_.len == es.len {
+      (
+        loop i {
+          initial .w = wrest;
+          while i < as_.len;
+          w' = w.push((as_[i] else #outOfBounds -> #none, es[i] else #outOfBounds -> #none));
+        }.w,
+        #none,
+      )
+    } else { (wrest, #none) },
+    _ -> (wrest, #none),
+  },
+  #record(af) -> match exp {
+    #record(ef) -> {
+      amap = loop i {
+        initial .m: Map(int, ArrowNameShape) = Map();
+        while i < af.len;
+        (k, v) = af[i] else #outOfBounds -> (-1, #none);
+        m' = m.set(k, v);
+      }.m;
+      (
+        loop i {
+          initial .w = wrest;
+          while i < ef.len;
+          (sym_raw, e_sub) = ef[i] else #outOfBounds -> (-1, #none);
+          w' = match amap.get(sym_raw) { #notFound -> w, a_sub -> w.push((a_sub, e_sub)) };
+        }.w,
+        #none,
+      )
+    },
+    _ -> (wrest, #none),
+  },
+  #none -> (wrest, #none),
+};
+
+/// Checks flat parameter name overlap alignment between [p_names] and [e_names] in `$O(k)$` time.
+local check_flat_param_names(p_names: [SymId], e_names: [SymId], wild_sym: SymId) -> #ok
+  | #err(ArrowNameMismatch) {
+  p_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < p_names.len;
+    p = p_names[i] else #outOfBounds -> wild_sym;
+    if p.raw != wild_sym.raw {
+      s' = s.insert(p.raw);
+    };
+  }.s;
+  scan = loop i {
+    initial .overlap: [SymId] = [];
+    initial seen: Set(int) = Set();
+    initial .misaligned = false;
+    while i < e_names.len;
+    e = e_names[i] else #outOfBounds -> wild_sym;
+    if e.raw != wild_sym.raw && p_set.contains(e.raw) {
+      if !seen.contains(e.raw) {
+        seen' = seen.insert(e.raw);
+        overlap' = overlap.push(e);
+      };
+      p_i = p_names[i] else #outOfBounds -> wild_sym;
+      if p_i.raw != e.raw {
+        misaligned' = true;
+      };
+    };
+  };
+  if scan.overlap.len == 0 { #ok } else {
+    aligned = !scan.misaligned
+      && loop i {
+        initial .ok = true;
+        while i < p_names.len && ok;
+        p = p_names[i] else #outOfBounds -> wild_sym;
+        e = e_names[i] else #outOfBounds -> wild_sym;
+        if p.raw != e.raw && p.raw != wild_sym.raw && e.raw != wild_sym.raw {
+          ok' = false;
+        };
+      }.ok;
+    if aligned { #ok } else {
+      #err(ArrowNameMismatch(overlap: scan.overlap, actual: p_names, expected: e_names))
+    }
+  }
+}
+
+/// Formats an `E_PARAM_NAME_OVERLAP_MISMATCH` diagnostic without a secondary annotation label.
+arrow_name_mismatch_diag_plain(interner: StringInterner, mismatch: ArrowNameMismatch, span: Span) -> DiagDoc {
+  ov = fmt_sym_list(interner, mismatch.overlap);
+  act = fmt_sym_list(interner, mismatch.actual);
+  exp = fmt_sym_list(interner, mismatch.expected);
+  d0 = diag_error(
+    E_PARAM_NAME_OVERLAP_MISMATCH,
+    span,
+    "parameter names overlap (`"
+      ++ ov
+      ++ "`), making binding intent ambiguous: found `("
+      ++ act
+      ++ ")`, expected `("
+      ++ exp
+      ++ ")`",
+  );
+  diag_with_note(
+    d0,
+    "either match all parameter names in exact order `("
+      ++ exp
+      ++ ")`, use completely disjoint names, or target an unnamed arrow type",
+  )
+}
+
+/// Formats an `E_PARAM_NAME_OVERLAP_MISMATCH` diagnostic for [mismatch].
+arrow_name_mismatch_diag(
+  interner: StringInterner,
+  mismatch: ArrowNameMismatch,
+  span: Span,
+  annot_span: Span | #none,
+) -> DiagDoc {
+  base = arrow_name_mismatch_diag_plain(interner, mismatch, span);
+  match annot_span {
+    #none -> base,
+    asp -> {
+      exp = fmt_sym_list(interner, mismatch.expected);
+      diag_with_secondary_label(base, asp, "expected parameter order `(" ++ exp ++ ")`")
+    },
+  }
+}
+
+/// Formats `[SymId]` as comma-separated identifier names.
+local fmt_sym_list(interner: StringInterner, syms: [SymId]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < syms.len;
+    s = syms[i] else #outOfBounds -> SymId(raw: -1);
+    acc' = acc.push(interner_resolve(interner, s) else #none -> "?");
+  }.acc;
+  s5a_join_strs(parts, ", ")
+}
+
+/// Worklist frame for [join_arrow_shapes].
+local type JoinStep = #enter(ArrowNameShape, ArrowNameShape)
+  | #finishArrow([SymId] | #none, int)
+  | #finishTuple(int)
+  | #finishRecord([int]);
+
+/// Iteratively joins two branch `ArrowNameShape` values: keeps top-level parameter names iff both arms agree
+/// exactly; otherwise drops names to unnamed while joining nested shapes in `$O(N)$`.
+///
+/// ## Params
+/// - [a]: Left branch shape.
+/// - [b]: Right branch shape.
+///
+/// ## Returns
+/// Joined `ArrowNameShape`.
+join_arrow_shapes(a: ArrowNameShape, b: ArrowNameShape) -> ArrowNameShape {
+  ej: [JoinStep] = [];
+  st = loop {
+    initial work: [JoinStep] = [#enter(a, b)];
+    initial .out: [ArrowNameShape] = [];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ej, #enter(#none, #none));
+    match step {
+      #enter(x, y) -> {
+        (w1, o1) = step_join_enter(x, y, wrest, out);
+        work' = w1;
+        out' = o1;
+      },
+      #finishArrow(pnames, arity) -> {
+        empty_sh: [ArrowNameShape] = [];
+        (r1, ret_sh) = match out.pop() { #empty -> (empty_sh, #none), p -> p };
+        start = max(0, r1.len - arity);
+        pshapes = r1.slice(start, r1.len);
+        work' = wrest;
+        out' = r1.slice(0, start).push(#arrow(pnames, pshapes, ret_sh));
+      },
+      #finishTuple(n) -> {
+        start = max(0, out.len - n);
+        elems = out.slice(start, out.len);
+        sh: ArrowNameShape = if all_shapes_none(elems) then #none else #tuple(elems);
+        work' = wrest;
+        out' = out.slice(0, start).push(sh);
+      },
+      #finishRecord(names) -> {
+        start = max(0, out.len - names.len);
+        vals = out.slice(start, out.len);
+        pairs = loop i {
+          initial .ps: [(int, ArrowNameShape)] = [];
+          while i < names.len;
+          v = vals[i] else #outOfBounds -> #none;
+          if !arrow_shape_is_none(v) {
+            ps' = ps.push((names[i] else #outOfBounds -> 0, v));
+          };
+        }.ps;
+        sh: ArrowNameShape = if pairs.len == 0 then #none else #record(pairs);
+        work' = wrest;
+        out' = out.slice(0, start).push(sh);
+      },
+    };
+  };
+  st.out[st.out.len - 1] else #outOfBounds -> #none
+}
+
+/// Processes one `#enter` frame of [join_arrow_shapes].
+local step_join_enter(x: ArrowNameShape, y: ArrowNameShape, work: [JoinStep], out: [ArrowNameShape]) -> (
+  [JoinStep],
+  [ArrowNameShape],
+) = match x {
+  #arrow(ap, aps, ar) -> match y {
+    #arrow(bp, bps, br) -> if aps.len == bps.len {
+      pnames = if opt_sym_lists_eq(ap, bp) then ap else #none;
+      w0 = work.push(#finishArrow(pnames, aps.len)).push(#enter(ar, br));
+      w1 = loop i {
+        initial .w = w0;
+        while i < aps.len;
+        idx = aps.len - 1 - i;
+        w' = w.push(#enter(aps[idx] else #outOfBounds -> #none, bps[idx] else #outOfBounds -> #none));
+      }.w;
+      (w1, out)
+    } else { (work, out.push(#none)) },
+    _ -> (work, out.push(#none)),
+  },
+  #tuple(as_) -> match y {
+    #tuple(bs) -> if as_.len == bs.len {
+      w1 = loop i {
+        initial .w = work.push(#finishTuple(as_.len));
+        while i < as_.len;
+        idx = as_.len - 1 - i;
+        w' = w.push(#enter(as_[idx] else #outOfBounds -> #none, bs[idx] else #outOfBounds -> #none));
+      }.w;
+      (w1, out)
+    } else { (work, out.push(#none)) },
+    _ -> (work, out.push(#none)),
+  },
+  #record(af) -> match y {
+    #record(bf) -> {
+      matched = loop i {
+        initial .ns: [int] = [];
+        initial .ps: [(ArrowNameShape, ArrowNameShape)] = [];
+        while i < af.len;
+        (k, a_sub) = af[i] else #outOfBounds -> (-1, #none);
+        (next_ns, next_ps) = match arrow_shape_record_field(#record(bf), SymId(raw: k)) {
+          #none -> (ns, ps),
+          b_sub -> (ns.push(k), ps.push((a_sub, b_sub))),
+        };
+        ns' = next_ns;
+        ps' = next_ps;
+      };
+      w1 = loop i {
+        initial .w = work.push(#finishRecord(matched.ns));
+        while i < matched.ps.len;
+        (xs, ys) = matched.ps[matched.ps.len - 1 - i] else #outOfBounds -> (#none, #none);
+        w' = w.push(#enter(xs, ys));
+      }.w;
+      (w1, out)
+    },
+    _ -> (work, out.push(#none)),
+  },
+  #none -> (work, out.push(#none)),
+};
+
+/// Returns `true` iff every element in [xs] is `#none`.
+local all_shapes_none(xs: [ArrowNameShape]) -> bool = loop i {
+  initial .ok = true;
+  while i < xs.len && ok;
+  if !arrow_shape_is_none(xs[i] else #outOfBounds -> #none) {
+    ok' = false;
+  };
+}.ok;
+
+/// Compares two optional `[SymId]` lists for exact equality.
+local opt_sym_lists_eq(a: [SymId] | #none, b: [SymId] | #none) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  sa -> match b {
+    #none -> false,
+    sb -> if sa.len != sb.len { false } else {
+      loop i {
+        initial .ok = true;
+        while i < sa.len && ok;
+        if (sa[i] else #outOfBounds -> SymId(raw: -1)).raw
+          != (sb[i] else #outOfBounds -> SymId(raw: -2)).raw {
+          ok' = false;
+        };
+      }.ok
+    },
+  },
+};
+
+/// Builds an `ArrowNameShape` from a callable `FnSig` and any recorded higher-order parameter/return shapes.
+///
+/// ## Params
+/// - [sig]: Callable `FnSig`.
+/// - [env]: Active `TypeEnv`.
+///
+/// ## Returns
+/// Canonical `#arrow(...)` shape for [sig].
+shape_from_fn_sig(sig: FnSig, env: TypeEnv) -> ArrowNameShape {
+  _ = s5a_contains_int;
+  names = loop i {
+    initial .acc: [SymId] = [];
+    while i < sig.params.len;
+    acc' = acc.push(match sig.params[i] { #outOfBounds -> SymId(raw: 0), p -> p.name });
+  }.acc;
+  pshapes = loop i {
+    initial .acc: [ArrowNameShape] = [];
+    while i < sig.params.len;
+    sh = env.arrow_shapes.fn_param_shapes.get((sig.def_id.raw, i)) else #notFound -> #none;
+    acc' = acc.push(sh);
+  }.acc;
+  ret_sh = env.arrow_shapes.fn_ret_shapes.get(sig.def_id.raw) else #notFound -> #none;
+  #arrow(names, pshapes, ret_sh)
+}

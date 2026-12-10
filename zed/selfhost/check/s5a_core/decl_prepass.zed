@@ -1,0 +1,140 @@
+//! Extracted struct/alias prepass and UFCS indexing helpers for `check.infer_decl` (`s5a_core.decl_prepass`).
+
+import check.s5a_core.bridge_lower.{lower_ast_type};
+
+import check.s5a_core.env_ops.{unwrap_annotated_decl};
+
+import check.s5a_core.types.{CheckInputs, StructFieldInfo, StructInfo, TypeEnv};
+
+import check.s5a_core.types_ops.{resolved_view_decl_def};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span};
+
+import syntax.ast.decl_item.{StructField};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_node.{RecordField, TypeId};
+
+import types.record.{rec_open};
+
+/// Pre-interns standard edit/patch keywords matching Rust `check_unit_with_config`.
+decl_seed_patch_keywords(it0: StringInterner) -> StringInterner {
+  kws = ["set", "insert", "delete", "update", "exists", "missing", "end", "fuelExhausted"];
+  loop i {
+    initial .it = it0;
+    while i < kws.len;
+    (it1, _) = interner_intern(it, kws[i] else #outOfBounds -> "");
+    it' = it1;
+  }.it
+}
+
+/// Registers top-level `struct` definitions and `type` aliases before signature collection.
+decl_register_structs_and_aliases(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  top_decls: [DeclId],
+) -> TypeEnv = loop i {
+  initial .env = env0;
+  while i < top_decls.len;
+  did = unwrap_annotated_decl(inputs.ast, top_decls[i] else #outOfBounds -> -1);
+  sp = arena_decl_span(inputs.ast, did) else #none -> span_synthetic();
+  env' = match arena_decl(inputs.ast, did) {
+    #typeAlias(ta) -> match resolved_view_decl_def(inputs.resolved, did) {
+      #none -> env,
+      d -> {
+        e1 = env with {
+          type_aliases = env.type_aliases.set(d.raw, ta.ty),
+          type_alias_by_name = env.type_alias_by_name.set(ta.name.raw, d),
+        };
+        (e2, lowered) = lower_ast_type(e1, inputs.ast, inputs.resolved, inputs.interner, ta.ty);
+        e2 with { lowered_aliases = e2.lowered_aliases.set(d.raw, lowered) }
+      },
+    },
+    #struct(sd) -> match resolved_view_decl_def(inputs.resolved, did) {
+      #none -> env,
+      d -> lower_struct_header(env, inputs, did, d, sd.name, sd.fields, sp),
+    },
+    _ -> env,
+  };
+}.env;
+
+/// Lowers a top-level `struct` declaration's typed fields into a `StructInfo`.
+local lower_struct_header(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  did: DeclId,
+  def_id: DefId,
+  name: SymId,
+  fields: [StructField],
+  span: Span,
+) -> TypeEnv {
+  st = loop i {
+    initial .env = env0;
+    initial .infos: [StructFieldInfo] = [];
+    initial .fidx: Map(int, int) = Map();
+    initial .pairs: [RecordField] = [];
+    while i < fields.len;
+    (e1, ni, nf, np) = match fields[i] {
+      #typed(tf) -> {
+        (ea, fty) = lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, tf.ty);
+        slot = infos.len;
+        fi = StructFieldInfo(
+          name: tf.name,
+          ty: fty,
+          has_default: tf.default is not #none,
+          is_local: tf.is_local,
+          span: tf.span,
+        );
+        (ea, infos.push(fi), fidx.set(tf.name.raw, slot), pairs.push(RecordField(name: tf.name.raw, ty: fty)))
+      },
+      _ -> (env, infos, fidx, pairs),
+    };
+    env' = e1;
+    infos' = ni;
+    fidx' = nf;
+    pairs' = np;
+  };
+  rr = rec_open(st.env.arena, st.pairs);
+  si = StructInfo(def_id:, name:, fields: st.infos, field_index: st.fidx, record_ty: rr.id, span:);
+  st.env with {
+    arena = rr.arena,
+    struct_ast_decls = st.env.struct_ast_decls.set(def_id.raw, did),
+    struct_by_name = st.env.struct_by_name.set(name.raw, def_id),
+    struct_defs = st.env.struct_defs.set(def_id.raw, si),
+  }
+}
+
+/// Resolves a method receiver type name to its lowered struct or alias `TypeId`.
+decl_resolve_receiver_ty(env: TypeEnv, recv: SymId) -> TypeId = match env.struct_by_name.get(recv.raw) {
+  #notFound -> match env.type_alias_by_name.get(recv.raw) {
+    #notFound -> env.arena.any,
+    ad -> env.lowered_aliases.get(ad.raw) else #notFound -> env.arena.any,
+  },
+  sd -> match env.struct_defs.get(sd.raw) { #notFound -> env.arena.any, si -> si.record_ty },
+};
+
+/// Populates `env.ufcs_by_name` from all collected `env.fn_sigs`.
+decl_index_ufcs_table(env0: TypeEnv) -> TypeEnv {
+  ks = env0.fn_sigs.keys();
+  empty_defs: [DefId] = [];
+  tbl = loop i {
+    initial .m: Map(int, [DefId]) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    m' = match env0.fn_sigs.get(k) {
+      #notFound -> m,
+      sig -> {
+        cur = m.get(sig.name.raw) else #notFound -> empty_defs;
+        m.set(sig.name.raw, cur.push(sig.def_id))
+      },
+    };
+  }.m;
+  env0 with { ufcs_by_name = tbl }
+}

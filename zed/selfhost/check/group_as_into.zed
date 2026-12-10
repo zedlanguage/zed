@@ -1,0 +1,377 @@
+//! Calculus-register `as`/`into` nested morphism typechecker, conservation-law verifier, and level-name
+//! propagator (`R3-02a` `group-check`).
+//!
+//! Mirrors: crates/zed-check/src/group_as_into.rs
+
+import check.coll_ops.{check_key_type};
+
+import check.env.{type_env_bind_scope_sym};
+
+import check.env.tx_ops.{type_env_begin_tx, type_env_rollback_tx, type_env_set_def_type};
+
+import check.group.{
+  LevelNameSource,
+  MorphismLevel,
+  infer_nested_morphism,
+  peel_morphism_levels,
+  propagate_level_names,
+};
+
+import check.group_parse.{AsIntoClause, parse_as_into_clause};
+
+import check.infer.{check_expr_iter};
+
+import check.s5a_core.arr.{s5a_join_strs};
+
+import check.s5a_core.types.{CheckInputs, ResolvedUnitView, TypeEnv};
+
+import check.s5a_core.types_ops.{fn_context_default, resolved_view_empty};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.model.{DefId, DefInfo, ScopeId, UnitId};
+
+import span.types.{FileId, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.parser.{parse_module};
+
+import types.arena_ctors.{arena_tuple};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import zir.keypath.{LineageTransform};
+
+import zir.remap.{RemapMoveKind};
+
+/// Typechecked, conservation-law classified elaboration of a calculus-register `as`/`into` clause.
+///
+/// ## Fields
+/// - [clause]: Original parsed `AsIntoClause`.
+/// - [source_ty]: Source collection `TypeId`.
+/// - [result_ty]: Inferred output nested morphism `TypeId` (or `... | #collision`).
+/// - [move_kind]: Conservation law structural move classification (`#repack`, `#widen`, `#truncate`).
+/// - [lineage]: Structural `LineageTransform`.
+/// - [may_collide]: `true` iff runtime `#collision` atoms may surface.
+/// - [level_names]: Propagated canonical level and leaf names (`design/04-01 §6.3`).
+/// - [out_key_tys]: Synthesized types for each output key level.
+/// - [out_val_ty]: Synthesized output leaf value type.
+/// - [diags]: Diagnostics emitted during checking.
+struct CheckedAsInto {
+  clause: AsIntoClause,
+  source_ty: TypeId,
+  result_ty: TypeId,
+  move_kind: RemapMoveKind,
+  lineage: LineageTransform,
+  may_collide: bool,
+  level_names: [Utf8String],
+  out_key_tys: [TypeId],
+  out_val_ty: TypeId,
+  diags: [DiagDoc],
+}
+
+/// Parses, typechecks, classifies conservation-law moves, and infers nested morphism types and propagated
+/// level names for a calculus-register `as`/`into` remap clause.
+///
+/// ## Params
+/// - [file]: Source `FileId`.
+/// - [source]: Raw `as`/`into` clause text.
+/// - [source_ty]: Semantic `TypeId` of the source collection.
+/// - [env0]: Active `TypeEnv`.
+/// - [it0]: Active `StringInterner`.
+///
+/// ## Returns
+/// `#ok((updated_env, updated_interner, CheckedAsInto))` or `#err(Utf8String)`.
+check_as_into_source(
+  file: FileId,
+  source: Utf8String,
+  source_ty: TypeId,
+  env0: TypeEnv,
+  it0: StringInterner,
+) -> #ok((TypeEnv, StringInterner, CheckedAsInto)) | #err(Utf8String) = match parse_as_into_clause(
+  file,
+  source,
+  it0,
+) {
+  #err(m) -> #err(m),
+  #ok(cp) -> {
+    (it1, clause) = cp;
+    match extract_as_input_types(env0, source_ty, clause) {
+      #err(m) -> #err(m),
+      #ok(in_info) -> {
+        (env1, in_key_tys, in_val_ty, finite) = in_info;
+        wrapper = build_as_into_wrapper(clause, it1);
+        (it2, parsed) = parse_module(file, wrapper, it1);
+        if parsed.errors.len > 0 { #err("failed to parse `into` expressions") } else {
+          match extract_wrapper_exprs(parsed.arena, parsed.top_decls) {
+            #err(m) -> #err(m),
+            #ok(w) -> finish_as_into_check(
+              env1,
+              it2,
+              parsed.arena,
+              wrapper,
+              clause,
+              source_ty,
+              in_key_tys,
+              in_val_ty,
+              finite,
+              w.params,
+              w.key_elem_ids,
+              w.val_expr_id,
+            ),
+          }
+        }
+      },
+    }
+  },
+};
+
+/// Completes checking of parsed wrapper expressions, conservation-law move classification, and level names.
+local finish_as_into_check(
+  env0: TypeEnv,
+  interner: StringInterner,
+  ast: AstArena,
+  wrapper: Utf8String,
+  clause: AsIntoClause,
+  source_ty: TypeId,
+  in_key_tys: [TypeId],
+  in_val_ty: TypeId,
+  finite: bool,
+  params: [Param],
+  key_elem_ids: [ExprId],
+  val_expr_id: ExprId,
+) -> #ok((TypeEnv, StringInterner, CheckedAsInto)) | #err(Utf8String) {
+  (env1, mark) = type_env_begin_tx(env0);
+  diag_start = env1.diags.len;
+  (env2, resolved) = bind_as_into_params(env1, params, in_key_tys, in_val_ty);
+  inputs = CheckInputs(ast:, resolved:, interner:, source: wrapper);
+  st_k = loop i {
+    initial .e = env2;
+    initial .ktys: [TypeId] = [];
+    while i < key_elem_ids.len;
+    ke = key_elem_ids[i] else #outOfBounds -> -1;
+    (e1, kt) = check_expr_iter(e, inputs, ke, #synth, fn_context_default());
+    ksp = arena_expr_span(ast, ke) else #none -> span_synthetic();
+    e2 = check_key_type(e1, interner, kt, ksp);
+    e' = e2;
+    ktys' = ktys.push(kt);
+  };
+  (env3, out_val_ty) = check_expr_iter(st_k.e, inputs, val_expr_id, #synth, fn_context_default());
+  (move_kind, lineage, may_collide) = classify_as_into_move(clause);
+  diags = env3.diags.slice(diag_start, env3.diags.len);
+  env4 = type_env_rollback_tx(env3, mark);
+  (env5, core_ty) = build_as_into_result_ty(env4, clause, st_k.ktys, out_val_ty, finite);
+  (env6, result_ty) = if may_collide {
+    u = ty_union(env5.arena, [core_ty, env5.remaps.collision_ty]);
+    (env5 with { arena = u.arena }, u.id)
+  } else { (env5, core_ty) };
+  level_names = compute_as_into_level_names(clause, interner);
+  #ok(
+    (
+      env6,
+      interner,
+      CheckedAsInto(
+        clause:,
+        source_ty:,
+        result_ty:,
+        move_kind:,
+        lineage:,
+        may_collide:,
+        level_names:,
+        out_key_tys: st_k.ktys,
+        out_val_ty:,
+        diags:,
+      ),
+    ),
+  )
+}
+
+/// Extracts input key level types, leaf value type, and finiteness from [source_ty].
+local extract_as_input_types(env0: TypeEnv, source_ty: TypeId, clause: AsIntoClause) -> #ok(
+  (TypeEnv, [TypeId], TypeId, bool),
+)
+  | #err(Utf8String) = if clause.input_tupled {
+  (ar1, lvls, leaf) = peel_morphism_levels(env0.arena, source_ty, 1);
+  if lvls.len == 0 { #err("source expression is not a collection or morphism") } else {
+    lv0 = lvls[0] else #outOfBounds -> MorphismLevel(guarantee: ar1.never, permission: ar1.any, finite: true);
+    match arena_get(ar1, lv0.permission) {
+      #tuple(items) -> if items.len == clause.key_binders.len {
+        #ok((env0 with { arena = ar1 }, items, leaf, lv0.finite))
+      } else { #err("tupled `as` key binders do not match source key arity") },
+      _ -> {
+        (ar2, nl, nleaf) = peel_morphism_levels(ar1, source_ty, clause.key_binders.len);
+        if nl.len == clause.key_binders.len {
+          ks = loop i {
+            initial .acc: [TypeId] = [];
+            while i < nl.len;
+            acc' = acc.push(match nl[i] { #outOfBounds -> ar2.any, l -> l.permission });
+          }.acc;
+          all_fin = loop i {
+            initial .ok = true;
+            while i < nl.len && ok;
+            f = match nl[i] { #outOfBounds -> false, l -> l.finite };
+            if !f {
+              ok' = false;
+            };
+          }.ok;
+          #ok((env0 with { arena = ar2 }, ks, nleaf, all_fin))
+        } else { #err("tupled `as` key binders do not match source key arity") }
+      },
+    }
+  }
+} else {
+  (ar1, lvls, leaf) = peel_morphism_levels(env0.arena, source_ty, clause.key_binders.len);
+  if lvls.len != clause.key_binders.len {
+    #err("source collection level count does not match `as` binders")
+  } else {
+    ks = loop i {
+      initial .acc: [TypeId] = [];
+      while i < lvls.len;
+      acc' = acc.push(match lvls[i] { #outOfBounds -> ar1.any, l -> l.permission });
+    }.acc;
+    all_fin = loop i {
+      initial .ok = true;
+      while i < lvls.len && ok;
+      f = match lvls[i] { #outOfBounds -> false, l -> l.finite };
+      if !f {
+        ok' = false;
+      };
+    }.ok;
+    #ok((env0 with { arena = ar1 }, ks, leaf, all_fin))
+  }
+};
+
+/// Builds a synthetic single-function wrapper module for parsing `into` key and value expressions.
+local build_as_into_wrapper(clause: AsIntoClause, interner: StringInterner) -> Utf8String {
+  ps = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < clause.key_binders.len;
+    k = clause.key_binders[i] else #outOfBounds -> SymId(raw: -1);
+    acc' = acc.push(interner_resolve_or_empty(interner, k));
+  }.acc.push(interner_resolve_or_empty(interner, clause.val_binder));
+  kparts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < clause.into_keys.len;
+    acc' = acc.push(match clause.into_keys[i] { #outOfBounds -> "_", l -> l.expr_src });
+  }.acc;
+  key_expr = if kparts.len == 1 { kparts[0] else #outOfBounds -> "_" } else {
+    "(" ++ s5a_join_strs(kparts, ", ") ++ ")"
+  };
+  "__as_into(" ++ s5a_join_strs(ps, ", ") ++ ") = (" ++ key_expr ++ ", " ++ clause.into_val_src ++ ");\n"
+}
+
+/// Extracted wrapper function AST parts.
+local struct WrapperParts { params: [Param], key_elem_ids: [ExprId], val_expr_id: ExprId }
+
+/// Extracts parameter list, output key expressions, and output value expression from parsed wrapper AST.
+local extract_wrapper_exprs(ast: AstArena, top_decls: [DeclId]) -> #ok(WrapperParts)
+  | #err(Utf8String) = match top_decls[0] {
+  #outOfBounds -> #err("empty `as`/`into` wrapper"),
+  d0 -> match arena_decl(ast, d0) {
+    #function(f) -> match arena_expr(ast, f.body) {
+      #tuple(items) -> if items.len >= 2 {
+        k0 = items[0] else #outOfBounds -> -1;
+        v0 = items[1] else #outOfBounds -> -1;
+        kelems = match arena_expr(ast, k0) { #tuple(ks) -> ks, _ -> [k0] };
+        #ok(WrapperParts(params: f.params, key_elem_ids: kelems, val_expr_id: v0))
+      } else { #err("malformed `as`/`into` wrapper tuple") },
+      _ -> #err("malformed `as`/`into` wrapper body"),
+    },
+    _ -> #err("malformed `as`/`into` wrapper declaration"),
+  },
+};
+
+/// Binds synthetic wrapper parameters into [env0] and returns `(updated_env, ResolvedUnitView)`.
+local bind_as_into_params(env0: TypeEnv, params: [Param], in_key_tys: [TypeId], in_val_ty: TypeId) -> (
+  TypeEnv,
+  ResolvedUnitView,
+) {
+  all_tys = in_key_tys.push(in_val_ty);
+  st = loop i {
+    initial .env = env0;
+    initial .defs: [DefInfo] = [];
+    while i < params.len && i < all_tys.len;
+    ty = all_tys[i] else #outOfBounds -> env.arena.any;
+    (ne, nd) = match params[i] {
+      #outOfBounds -> (env, defs),
+      p -> {
+        d = DefId(raw: defs.len);
+        di = DefInfo(
+          name: p.name,
+          kind: #dkParam,
+          visibility: #visLocal,
+          unit: UnitId(raw: 0),
+          scope: ScopeId(raw: 0),
+          span: p.span,
+          is_top: false,
+        );
+        e1 = type_env_bind_scope_sym(type_env_set_def_type(env, d, ty), p.name, d);
+        (e1, defs.push(di))
+      },
+    };
+    env' = ne;
+    defs' = nd;
+  };
+  (st.env, resolved_view_empty() with { defs = st.defs })
+}
+
+/// Classifies the Remap Conservation Law move (`#repack`, `#widen`, `#truncate`) for [clause].
+local classify_as_into_move(clause: AsIntoClause) -> (RemapMoveKind, LineageTransform, bool) {
+  in_n = clause.key_binders.len;
+  out_n = clause.into_keys.len;
+  if out_n > in_n { (#widen, #widen, false) } else if out_n < in_n {
+    reduced = clause.reduced_op is not #none;
+    (#truncate(reduced), #truncate(out_n), false)
+  } else { (#repack, #preserve, false) }
+}
+
+/// Builds the nested morphism or tupled-key morphism result `TypeId`.
+local build_as_into_result_ty(
+  env: TypeEnv,
+  clause: AsIntoClause,
+  out_key_tys: [TypeId],
+  out_val_ty: TypeId,
+  finite: bool,
+) -> (TypeEnv, TypeId) = if clause.output_tupled && out_key_tys.len >= 2 {
+  tr = arena_tuple(env.arena, out_key_tys);
+  (ar1, res) = infer_nested_morphism(tr.arena, [(tr.arena.never, tr.id)], out_val_ty, finite);
+  (env with { arena = ar1 }, res)
+} else {
+  lvls = loop i {
+    initial .acc: [(TypeId, TypeId)] = [];
+    while i < out_key_tys.len;
+    kt = out_key_tys[i] else #outOfBounds -> env.arena.any;
+    acc' = acc.push((env.arena.never, kt));
+  }.acc;
+  (ar1, res) = infer_nested_morphism(env.arena, lvls, out_val_ty, finite);
+  (env with { arena = ar1 }, res)
+};
+
+/// Computes propagated level and leaf names for [clause] per `design/04-01 §6.3`.
+local compute_as_into_level_names(clause: AsIntoClause, interner: StringInterner) -> [Utf8String] {
+  ksrcs = loop i {
+    initial .acc: [LevelNameSource] = [];
+    while i < clause.into_keys.len;
+    acc' = match clause.into_keys[i] {
+      #outOfBounds -> acc.push(#unnamed),
+      kl -> match kl.label {
+        #none -> acc.push(#sourceBinder(kl.expr_src)),
+        lbl -> acc.push(#explicit(interner_resolve_or_empty(interner, lbl))),
+      },
+    };
+  }.acc;
+  val_src: LevelNameSource = match clause.reduced_op {
+    #none -> #sourceBinder(clause.into_val_src),
+    op -> #reductionOp(op, clause.into_val_src),
+  };
+  propagate_level_names(ksrcs.push(val_src))
+}

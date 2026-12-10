@@ -1,0 +1,267 @@
+//! Turns the unit checker's side tables for one body into runtime `UnitRewrite` entries attached to AST
+//! expressions (`design/04-04 §4.7`, `§4.9`–`§4.11`).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower/rewrites.rs
+
+import check.facet_wire.units_lower.plan.{cmp_prog, compose_rw_prog, conversion_prog, point_scale_prog};
+
+import check.facet_wire.units_lower.sigs.{carrier_ty};
+
+import check.facet_wire.units_lower.walk_build.{UnitExprId, UnitSite};
+
+import check.s5a_core.types_aux.{RwProgram, UnitRewrite};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units.ext_rat.{Rat};
+
+import domains.units_affine.cmp.{CrossUnitCmpPlan};
+
+import domains.units_affine.convert_types.{ConversionPlan};
+
+import domains.units_affine.types.{ConstNumericVal, NumericKind};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena};
+
+/// Diagnostic code emitted when a cross-unit float comparison has no exact runtime scaling.
+E_UNIT_COMPARISON_REJECTED: Utf8String = "E_UNIT_COMPARISON_REJECTED";
+
+/// Checked cross-unit comparison side-table entry.
+///
+/// ## Fields
+/// - [id]: Unit-IR node handle.
+/// - [plan]: Compiled `CrossUnitCmpPlan`.
+/// - [folded_bool]: Optional compile-time folded comparison truth value.
+struct CheckedCmpEntry { id: UnitExprId, plan: CrossUnitCmpPlan, folded_bool: bool | #none }
+
+/// Checked explicit `.to(...)` conversion side-table entry.
+///
+/// ## Fields
+/// - [id]: Unit-IR node handle.
+/// - [plan]: Compiled `ConversionPlan`.
+struct CheckedConvEntry { id: UnitExprId, plan: ConversionPlan }
+
+/// Checked implicit argument-rescale side-table entry.
+///
+/// ## Fields
+/// - [id]: Call Unit-IR node handle.
+/// - [plan]: Compiled `ConversionPlan`.
+/// - [folded_const]: Optional compile-time folded constant value.
+struct CheckedRescaleEntry { id: UnitExprId, plan: ConversionPlan, folded_const: ConstNumericVal | #none }
+
+/// Checked unit-IR side tables produced for one function/binding body.
+///
+/// ## Fields
+/// - [conversions]: Explicit `.to(...)` conversion entries.
+/// - [comparisons]: Cross-unit comparison entries.
+/// - [point_scales]: Affine point-scale entries `(id, scale_rat)`.
+/// - [unit_reads]: Static `::units` read entries `(id, formatted_text)`.
+/// - [rescales]: Implicit argument-rescale entries.
+struct CheckedUnitTables {
+  conversions: [CheckedConvEntry],
+  comparisons: [CheckedCmpEntry],
+  point_scales: [(UnitExprId, Rat)],
+  unit_reads: [(UnitExprId, Utf8String)],
+  rescales: [CheckedRescaleEntry],
+}
+
+/// Rewrites, carrier widenings, and diagnostics collected over all bodies in a unit.
+///
+/// ## Fields
+/// - [diags]: Accumulated unit diagnostics.
+/// - [rewrites]: Map from AST `ExprId` to `UnitRewrite`.
+/// - [widen]: `(ExprId, NumericKind)` pairs whose expression type widens after rewriting.
+struct UnitOutcome { diags: [DiagDoc], rewrites: Map(ExprId, UnitRewrite), widen: [(ExprId, NumericKind)] }
+
+/// Creates an empty [UnitOutcome].
+unit_outcome_new() -> UnitOutcome = UnitOutcome(diags: [], rewrites: Map(), widen: []);
+
+/// Identity unary `RwProgram` (`[#input(0)]`).
+local rw_identity() -> RwProgram = RwProgram(nodes: [#input(0)]);
+
+/// Composes [prog] after any existing `UnitRewrite` on [eid].
+local outcome_add_value(
+  out: UnitOutcome,
+  types: TypeArena,
+  eid: ExprId,
+  numeric: NumericKind,
+  prog: RwProgram,
+) -> UnitOutcome {
+  carrier = carrier_ty(types, numeric);
+  w1 = out.widen.push((eid, numeric));
+  next_rw: UnitRewrite = match out.rewrites.get(eid) {
+    #notFound -> #value(carrier, prog),
+    prev -> match prev {
+      #value(c, p0) -> #value(c, compose_rw_prog(p0, prog)),
+      #receiver(r, c, p0) -> #receiver(r, c, compose_rw_prog(p0, prog)),
+      #compare(l, r, c, p0) -> #compare(l, r, c, compose_rw_prog(p0, prog)),
+      #staticVal(c, p0) -> #staticVal(c, compose_rw_prog(p0, prog)),
+    },
+  };
+  out with { widen = w1, rewrites = out.rewrites.set(eid, next_rw) }
+}
+
+/// Translates checked side tables [tbl] using [sites] into runtime rewrites on [out0].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [types]: Semantic `TypeArena`.
+/// - [sites]: AST site map produced by the body walker.
+/// - [tbl]: [CheckedUnitTables] for the checked body.
+/// - [out0]: Accumulating [UnitOutcome].
+///
+/// ## Returns
+/// Updated [UnitOutcome].
+translate_unit_rewrites(
+  ast: AstArena,
+  types: TypeArena,
+  sites: Map(UnitExprId, UnitSite),
+  tbl: CheckedUnitTables,
+  out0: UnitOutcome,
+) -> UnitOutcome {
+  o1 = translate_conversions(types, sites, tbl.conversions, out0);
+  o2 = translate_comparisons(ast, types, sites, tbl.comparisons, o1);
+  o3 = translate_point_scales(types, sites, tbl.point_scales, o2);
+  o4 = translate_unit_reads(types, sites, tbl.unit_reads, o3);
+  translate_rescales(types, sites, tbl.rescales, o4)
+}
+
+/// Translates explicit `.to(...)` conversions into `#receiver` rewrites.
+local translate_conversions(
+  types: TypeArena,
+  sites: Map(UnitExprId, UnitSite),
+  convs: [CheckedConvEntry],
+  out0: UnitOutcome,
+) -> UnitOutcome = loop i {
+  initial .out = out0;
+  while i < convs.len;
+  out' = match convs[i] {
+    #outOfBounds -> out,
+    c -> match sites.get(c.id) {
+      #to(eid, recv) -> {
+        n = c.plan.numeric_kind;
+        prog = match conversion_prog(c.plan.transform, #none, n) { #none -> rw_identity(), p -> p };
+        rw: UnitRewrite = #receiver(recv, carrier_ty(types, n), prog);
+        out with { rewrites = out.rewrites.set(eid, rw) }
+      },
+      _ -> out,
+    },
+  };
+}.out;
+
+/// Translates cross-unit comparisons into `#compare` rewrites or rejects inexact float comparisons.
+local translate_comparisons(
+  ast: AstArena,
+  types: TypeArena,
+  sites: Map(UnitExprId, UnitSite),
+  cmps: [CheckedCmpEntry],
+  out0: UnitOutcome,
+) -> UnitOutcome = loop i {
+  initial .out = out0;
+  while i < cmps.len;
+  out' = match cmps[i] {
+    #outOfBounds -> out,
+    c -> match sites.get(c.id) {
+      #cmp(eid, lhs, rhs, op) -> {
+        cross = match c.plan.strategy { #sameUnit -> false, _ -> true };
+        folded = if cross then c.folded_bool else #none;
+        match cmp_prog(c.plan, folded, op) {
+          #ok(prog_opt) -> match prog_opt {
+            #none -> out,
+            prog -> {
+              rw: UnitRewrite = #compare(lhs, rhs, carrier_ty(types, c.plan.numeric_kind), prog);
+              out with { rewrites = out.rewrites.set(eid, rw) }
+            },
+          },
+          #err(msg) -> {
+            sp = arena_expr_span(ast, eid) else #none -> span_synthetic();
+            out with { diags = out.diags.push(diag_error(E_UNIT_COMPARISON_REJECTED, sp, msg)) }
+          },
+        }
+      },
+      _ -> out,
+    },
+  };
+}.out;
+
+/// Translates affine point-scale entries into `#value` rewrites.
+local translate_point_scales(
+  types: TypeArena,
+  sites: Map(UnitExprId, UnitSite),
+  scales: [(UnitExprId, Rat)],
+  out0: UnitOutcome,
+) -> UnitOutcome = loop i {
+  initial .out = out0;
+  while i < scales.len;
+  (id, scale) = scales[i] else #outOfBounds -> (-1, Rat(num: 1, den: 1));
+  out' = match sites.get(id) {
+    #bin(eid, nk) -> match point_scale_prog(scale, nk) {
+      #none -> out,
+      prog -> outcome_add_value(out, types, eid, nk, prog),
+    },
+    _ -> out,
+  };
+}.out;
+
+/// Translates static `::units` reads into `#staticVal` string-constant rewrites.
+local translate_unit_reads(
+  types: TypeArena,
+  sites: Map(UnitExprId, UnitSite),
+  reads: [(UnitExprId, Utf8String)],
+  out0: UnitOutcome,
+) -> UnitOutcome = loop i {
+  initial .out = out0;
+  while i < reads.len;
+  (id, text) = reads[i] else #outOfBounds -> (-1, "");
+  out' = match sites.get(id) {
+    #units(eid) -> {
+      rw: UnitRewrite = #staticVal(types.str_ty, RwProgram(nodes: [#konst(#str(text))]));
+      out with { rewrites = out.rewrites.set(eid, rw) }
+    },
+    _ -> out,
+  };
+}.out;
+
+/// Translates implicit argument-rescale entries into `#value` rewrites on each rescaled call argument.
+local translate_rescales(
+  types: TypeArena,
+  sites: Map(UnitExprId, UnitSite),
+  rescales: [CheckedRescaleEntry],
+  out0: UnitOutcome,
+) -> UnitOutcome {
+  loop i {
+    initial .out = out0;
+    initial nth: Map(UnitExprId, int) = Map();
+    while i < rescales.len;
+    (nout, nnth) = match rescales[i] {
+      #outOfBounds -> (out, nth),
+      r -> {
+        idx = nth.get(r.id) else #notFound -> 0;
+        nth1 = nth.set(r.id, idx + 1);
+        n = r.plan.numeric_kind;
+        o1 = match sites.get(r.id) {
+          #call(arg_opts) -> match arg_opts[idx] {
+            #outOfBounds -> out,
+            opt -> match opt {
+              #none -> out,
+              x -> match conversion_prog(r.plan.transform, r.folded_const, n) {
+                #none -> out,
+                prog -> outcome_add_value(out, types, x, n, prog),
+              },
+            },
+          },
+          _ -> out,
+        };
+        (o1, nth1)
+      },
+    };
+    out' = nout;
+    nth' = nnth;
+  }.out
+}

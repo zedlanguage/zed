@@ -1,0 +1,230 @@
+//! Type-checking helpers for block-local `Stmt::Decl` statements (`Decl::Function`, `Decl::Method`,
+//! `Decl::Bind`, `Decl::TypeAlias`, `Decl::Struct`, `Decl::Signature`, `Decl::Expr`, `Decl::Push`, and
+//! contract predicate verification).
+//!
+//! Mirrors: crates/zed-check/src/infer_local_decl.rs
+
+import check.arrow_names.sites.{record_bind_shape};
+
+import check.diag.{E_CONTRACT_NOT_BOOL, MismatchDiag, type_mismatch_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.{type_env_bind_scope_sym, type_env_binder_def};
+
+import check.env.tx_ops.{type_env_set_def_type};
+
+import check.infer_decl.order.{invalidate_overload_cache};
+
+import check.infer_local_decl.prepass.{lower_local_callable_sig};
+
+import check.s5a_core.bridge_lower.{lower_ast_type};
+
+import check.s5a_core.env_ops.{unwrap_annotated_decl};
+
+import check.s5a_core.types.{CheckInputs, FnSig, TypeEnv};
+
+import check.s5a_core.types_aux.{AstTypeId};
+
+import check.s5a_core.types_ops.{resolved_view_decl_def};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_type_span};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_ctors.{arena_func};
+
+import types.arena_node.{TypeId};
+
+import types.atoms.{without_atoms};
+
+import types.subtype.{arena_is_subtype};
+
+/// Action returned by [prepare_local_decl] for `check.infer` to schedule iteratively.
+type LocalDeclAction = #none
+  | #bind([BindTarget], (TypeId, Span) | #none, ExprId, Span)
+  | #discardExpr(ExprId)
+  | #localFn(DefId | #none, [Param], [TypeId], (TypeId, Span) | #none, ExprId, Span);
+
+/// Unwraps chained `#annotated` wrappers around [raw_decl_id], collecting annotations in source order.
+unwrap_decl_annots(inputs: CheckInputs, raw_decl_id: DeclId) -> (DeclId, [Annot]) {
+  st = loop {
+    initial .cur = raw_decl_id;
+    initial .annots: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(inputs.ast, cur) {
+      #annotated(an) -> {
+        annots' = annots.concat(an.annots);
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (st.cur, st.annots)
+}
+
+/// Processes a block-local `Stmt::Decl` header on [env0] and returns `(updated_env, LocalDeclAction)`.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [raw_decl_id]: Declaration handle.
+/// - [stmt_span]: Enclosing statement span.
+///
+/// ## Returns
+/// Pair `(updated_env, LocalDeclAction)`.
+prepare_local_decl(env0: TypeEnv, inputs: CheckInputs, raw_decl_id: DeclId, stmt_span: Span) -> (
+  TypeEnv,
+  LocalDeclAction,
+) {
+  did = unwrap_annotated_decl(inputs.ast, raw_decl_id);
+  dsp = arena_decl_span(inputs.ast, did) else #none -> stmt_span;
+  match arena_decl(inputs.ast, did) {
+    #bind(b) -> {
+      (env1, ann) = match b.ty {
+        #none -> (env0, #none),
+        tid -> {
+          (e1, lowered) = lower_ast_type(env0, inputs.ast, inputs.resolved, inputs.interner, tid);
+          e2 = record_bind_shape(e1, tid, dsp, b.value);
+          tsp = arena_type_span(inputs.ast, tid) else #none -> dsp;
+          (e2, (lowered, tsp))
+        },
+      };
+      (env1, #bind(b.targets, ann, b.value, dsp))
+    },
+    #function(f) -> {
+      (e1, psigs, ptys, decl_ret) = lower_local_callable_sig(env0, inputs, f.params, f.ret_ty, dsp);
+      ret = match decl_ret { #none -> e1.arena.any, (t, _) -> t };
+      def_opt = resolved_view_decl_def(inputs.resolved, did);
+      e2 = match def_opt {
+        #none -> e1,
+        def_id -> {
+          fr = arena_func(e1.arena, ptys, ret);
+          rspan = match f.ret_ty { #none -> #none, t -> arena_type_span(inputs.ast, t) };
+          sig = FnSig(
+            def_id:,
+            name: f.name,
+            params: psigs,
+            ret_ty: ret,
+            is_method: false,
+            is_prelude: false,
+            span: dsp,
+            ret_span: rspan,
+          );
+          e_s = type_env_set_def_type(
+            e1 with { arena = fr.arena, fn_sigs = e1.fn_sigs.set(def_id.raw, sig) },
+            def_id,
+            fr.id,
+          );
+          type_env_bind_scope_sym(e_s, f.name, def_id)
+        },
+      };
+      (e2, #localFn(def_opt, f.params, ptys, decl_ret, f.body, dsp))
+    },
+    #typeAlias(ta) -> (exec_local_type_alias(env0, inputs, did, ta.ty), #none),
+    #signature(sg) -> (exec_local_sig(env0, inputs, did, sg.ty), #none),
+    #expr(e) -> (env0, #discardExpr(e)),
+    #push(p) -> (env0, #discardExpr(p.value)),
+    _ -> (env0, #none),
+  }
+}
+
+/// Lowers and caches a block-local `type Alias = T;`.
+local exec_local_type_alias(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  did: DeclId,
+  ty: AstTypeId,
+) -> TypeEnv = match resolved_view_decl_def(inputs.resolved, did) {
+  #none -> env,
+  def_id -> {
+    e1 = env with { type_aliases = env.type_aliases.set(def_id.raw, ty) };
+    (e2, lowered) = lower_ast_type(e1, inputs.ast, inputs.resolved, inputs.interner, ty);
+    e2 with { lowered_aliases = e2.lowered_aliases.set(def_id.raw, lowered) }
+  },
+};
+
+/// Lowers and records a block-local standalone type signature `name: T;`.
+local exec_local_sig(env: TypeEnv, inputs: CheckInputs, did: DeclId, ty: AstTypeId) -> TypeEnv {
+  (e1, lowered) = lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, ty);
+  match resolved_view_decl_def(inputs.resolved, did) {
+    #none -> e1,
+    def_id -> type_env_set_def_type(e1, def_id, lowered),
+  }
+}
+
+/// Updates an unannotated local callable's inferred return type and invalidates cached overload types.
+finish_local_fn_inferred(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  def_opt: DefId | #none,
+  param_tys: [TypeId],
+  inferred_ret: TypeId,
+) -> TypeEnv = match def_opt {
+  #none -> env,
+  def_id -> match env.fn_sigs.get(def_id.raw) {
+    #notFound -> env,
+    sig -> {
+      fr = arena_func(env.arena, param_tys, inferred_ret);
+      sig1 = sig with { ret_ty = inferred_ret };
+      e1 = type_env_set_def_type(
+        env with { arena = fr.arena, fn_sigs = env.fn_sigs.set(def_id.raw, sig1) },
+        def_id,
+        fr.id,
+      );
+      invalidate_overload_cache(e1, inputs.resolved, def_id)
+    },
+  },
+};
+
+/// Validates that a `@ensure` / `@invariant` / `@checked` contract predicate synthesizes `bool`.
+check_local_contract_pred(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  annot_name: SymId,
+  pred_ty: TypeId,
+  span: Span,
+) -> TypeEnv {
+  pu = without_atoms(env.arena, pred_ty);
+  env1 = env with { arena = pu.arena };
+  if arena_is_subtype(env1.arena, pu.id.raw, env1.arena.bool_ty.raw) { env1 } else {
+    nm = interner_resolve(inputs.interner, annot_name) else #none -> "";
+    d = type_mismatch_diag(
+      env1.arena,
+      inputs.interner,
+      MismatchDiag(
+        code: E_CONTRACT_NOT_BOOL,
+        span:,
+        expected: env1.arena.bool_ty,
+        found: pu.id,
+        context: "`@" ++ nm ++ "` contract predicate must be `bool`",
+        expected_span: #none,
+        repairs: [],
+      ),
+    );
+    push_constrained_diag(env1, inputs.interner, d)
+  }
+}
+
+/// Binds a local push acknowledgment binder `ack = port <- v;` to `()`.
+bind_local_push_ack(env: TypeEnv, ack_sym: SymId, span: Span) -> TypeEnv = match type_env_binder_def(
+  env,
+  ack_sym,
+  span,
+) {
+  #none -> env,
+  def_id -> type_env_bind_scope_sym(type_env_set_def_type(env, def_id, env.arena.unit), ack_sym, def_id),
+};

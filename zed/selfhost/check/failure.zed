@@ -1,0 +1,421 @@
+//! Failure-atom bubbling (`else #atom -> handler`), atom pattern extraction, exhaustiveness checking, and
+//! subtype expectation verification with verified surface repairs.
+//!
+//! Mirrors: crates/zed-check/src/failure.rs
+
+import check.diag.{
+  E_INVALID_ELSE_PAT,
+  E_RETURN_TYPE_MISMATCH,
+  E_TYPE_MISMATCH,
+  MismatchDiag,
+  UnhandledFailureDiag,
+  W_UNREACHABLE_HANDLER,
+  refusal_diag,
+  type_mismatch_diag,
+  unhandled_failure_diag,
+};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.{type_env_bind_scope_sym, type_env_push_diag};
+
+import check.env.tx_ops.{type_env_set_def_type};
+
+import check.failure_else.{
+  ElseTagArmEntry,
+  bind_else_tag_entries,
+  build_return_widen_repair,
+  check_else_payload_irrefutable,
+  collect_escaped_atom_repairs,
+  format_else_tag_pat,
+};
+
+import check.s5a_core.arr.{s5a_contains_int, s5a_join_strs};
+
+import check.s5a_core.failure_pat.{failure_bind_pat_type, failure_extract_payload_for_tag};
+
+import check.s5a_core.types.{ResolvedUnitView, TypeEnv};
+
+import check.s5a_core.types_ops.{resolved_view_pat};
+
+import diag.model.{diag_error, diag_warning};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_pat, arena_pat_span};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import types.arena_ctors.{arena_atom};
+
+import types.arena_node.{TypeArena, TypeId, type_id_eq};
+
+import types.arena_ops.{ty_diff};
+
+import types.atoms.{atom_tags, extract_atoms, without_atom_tag, without_atoms};
+
+import types.subtype.{arena_is_subtype, is_subtype};
+
+/// Classification of what failure atoms an `else` arm pattern catches.
+///
+/// ## Variants
+/// - [#catchAll]: Catches every remaining failure atom (optional `(pat_id, binder_sym)`).
+/// - [#tags]: Concrete atom tags `(tags, payload_binders)` in source order.
+/// - [#invalid]: Unsupported non-atom pattern after `else` (`span`).
+type ElsePatKind = #catchAll((PatId, SymId) | #none) | #tags([SymId], [(PatId, SymId)]) | #invalid(Span);
+
+/// Inspects an `else` arm's optional pattern and returns the tags/binders it handles iteratively.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [pat]: Optional pattern handle (`#none` for catch-all).
+///
+/// ## Returns
+/// Classified [ElsePatKind].
+classify_else_pat(ast: AstArena, pat: PatId | #none) -> ElsePatKind = match pat {
+  #none -> #catchAll(#none),
+  root -> {
+    ep: [PatId] = [];
+    st = loop {
+      initial stk: [PatId] = [root];
+      initial .tags: [SymId] = [];
+      initial seen: Set(int) = Set();
+      initial .binders: [(PatId, SymId)] = [];
+      initial saw_or = false;
+      initial .result: ElsePatKind | #none = #none;
+      while stk.len > 0 && result is #none;
+      (srest, pid) = stk.pop() else #empty -> (ep, -1);
+      sp = arena_pat_span(ast, pid) else #none -> span_synthetic();
+      match arena_pat(ast, pid) {
+        #none -> {
+          stk' = srest;
+        },
+        #wild -> if !saw_or {
+          result' = #catchAll(#none);
+          stk' = srest;
+        } else {
+          result' = #invalid(sp);
+          stk' = srest;
+        },
+        #name(sym) -> if !saw_or {
+          result' = #catchAll((pid, sym));
+          stk' = srest;
+        } else {
+          result' = #invalid(sp);
+          stk' = srest;
+        },
+        #atom(ap) -> if ap.fields.len > 0 || seen.contains(ap.name.raw) {
+          result' = #invalid(sp);
+          stk' = srest;
+        } else {
+          seen' = seen.insert(ap.name.raw);
+          tags' = tags.push(ap.name);
+          binders' = loop k {
+            initial .bs = binders;
+            while k < ap.ordered.len;
+            bs' = bs.push((ap.ordered[k] else #outOfBounds -> -1, ap.name));
+          }.bs;
+          stk' = srest;
+        },
+        #or(items) -> if items.len == 0 {
+          result' = #invalid(sp);
+          stk' = srest;
+        } else {
+          saw_or' = true;
+          stk' = loop k {
+            initial .s = srest;
+            while k < items.len;
+            s' = s.push(items[items.len - 1 - k] else #outOfBounds -> -1);
+          }.s;
+        },
+        _ -> {
+          result' = #invalid(sp);
+          stk' = srest;
+        },
+      };
+    };
+    match st.result { #none -> #tags(st.tags, st.binders), res -> res }
+  },
+};
+
+/// Unsupported pattern diagnostic headline.
+local MSG_UNSUPPORTED_ELSE: Utf8String = "unsupported pattern in `else` handler: "
+  ++ "expected `#tag`, `#tag(x, ...)`, `|`, `_`, or a binder";
+
+/// Applies an `else` arm pattern against [remaining_atoms], binding pattern variables into [env] and
+/// returning `(updated_env, next_remaining_atoms)`.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved unit view.
+/// - [interner]: Shared `StringInterner`.
+/// - [remaining_atoms]: Unhandled failure atom union before this arm.
+/// - [pat]: Optional arm pattern handle.
+/// - [arm_span]: Source span of the arm.
+///
+/// ## Returns
+/// Pair `(updated_env, remaining_atoms)`.
+apply_else_arm_pat(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  remaining_atoms: TypeId,
+  pat: PatId | #none,
+  arm_span: Span,
+) -> (TypeEnv, TypeId) = match classify_else_pat(ast, pat) {
+  #catchAll(binder) -> {
+    e1 = if type_id_eq(remaining_atoms, env.arena.never) { warn_unreachable_else(env, arm_span) } else {
+      env
+    };
+    e2 = match binder {
+      #none -> e1,
+      (pid, sym) -> match resolved_view_pat(resolved, pid) {
+        #resSingle(def_id) -> type_env_bind_scope_sym(
+          type_env_set_def_type(e1, def_id, remaining_atoms),
+          sym,
+          def_id,
+        ),
+        _ -> e1,
+      },
+    };
+    (e2, e2.arena.never)
+  },
+  #invalid(sp) -> (
+    type_env_push_diag(env, diag_error(E_INVALID_ELSE_PAT, sp, MSG_UNSUPPORTED_ELSE)),
+    remaining_atoms,
+  ),
+  #tags(tags, payload_binders) -> apply_else_tag_arm(
+    env,
+    ast,
+    resolved,
+    interner,
+    remaining_atoms,
+    tags,
+    payload_binders,
+    arm_span,
+  ),
+};
+
+/// Checks a concrete tag-arm `#a | #b(...)` against [remaining_atoms].
+local apply_else_tag_arm(
+  env0: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  remaining_atoms: TypeId,
+  tags: [SymId],
+  payload_binders: [(PatId, SymId)],
+  arm_span: Span,
+) -> (TypeEnv, TypeId) {
+  present_tags = atom_tags(env0.arena, remaining_atoms);
+  st = loop i {
+    initial .env = env0;
+    initial .next_rem = remaining_atoms;
+    initial .matched_any = false;
+    initial .entries: [ElseTagArmEntry] = [];
+    while i < tags.len;
+    tag = tags[i] else #outOfBounds -> SymId(raw: -1);
+    at = arena_atom(env.arena, tag.raw);
+    env1 = env with { arena = at.arena };
+    tag_present = s5a_contains_int(present_tags, tag.raw)
+      || type_id_eq(remaining_atoms, env1.arena.any_atom)
+      || arena_is_subtype(env1.arena, at.id.raw, remaining_atoms.raw);
+    if tag_present {
+      matched_any' = true;
+    };
+    matched = loop k {
+      initial .ms: [PatId] = [];
+      while k < payload_binders.len;
+      (pid, t) = payload_binders[k] else #outOfBounds -> (-1, SymId(raw: -1));
+      if t.raw == tag.raw {
+        ms' = ms.push(pid);
+      };
+    }.ms;
+    (ar2, pay_ty) = extract_payload_for_tag(env1.arena, remaining_atoms, tag);
+    (env2, irref) = check_else_payload_irrefutable(
+      env1 with { arena = ar2 },
+      ast,
+      matched,
+      remaining_atoms,
+      at.id,
+      pay_ty,
+      arm_span,
+    );
+    (env3, rem3) = if irref {
+      w = without_atom_tag(env2.arena, next_rem, tag.raw);
+      (env2 with { arena = w.arena }, w.id)
+    } else { (env2, next_rem) };
+    env' = env3;
+    next_rem' = rem3;
+    entries' = entries.push(ElseTagArmEntry(tag_present:, payload_ty: pay_ty, matched:));
+  };
+  env_b = bind_else_tag_entries(st.env, ast, resolved, interner, st.entries, arm_span);
+  env_f = if !st.matched_any && !type_id_eq(remaining_atoms, env_b.arena.never) {
+    nms = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < tags.len;
+      s = tags[i] else #outOfBounds -> SymId(raw: -1);
+      acc' = acc.push("#" ++ (interner_resolve(interner, s) else #none -> "?"));
+    }.acc;
+    type_env_push_diag(
+      env_b,
+      diag_warning(
+        W_UNREACHABLE_HANDLER,
+        arm_span,
+        "`else` handler for "
+          ++ s5a_join_strs(nms, " | ")
+          ++ " does not match any failure atom of this expression",
+      ),
+    )
+  } else if type_id_eq(remaining_atoms, env_b.arena.never) { warn_unreachable_else(env_b, arm_span) } else {
+    env_b
+  };
+  (env_f, st.next_rem)
+}
+
+/// Emits `W_UNREACHABLE_HANDLER` on an expression producing zero failure atoms.
+local warn_unreachable_else(env: TypeEnv, span: Span) -> TypeEnv = type_env_push_diag(
+  env,
+  diag_warning(
+    W_UNREACHABLE_HANDLER,
+    span,
+    "unreachable `else` handler: expression cannot produce any failure atom",
+  ),
+);
+
+/// Extracts the union of all payload types carried by `#target(...)` inside [ty].
+extract_payload_for_tag(arena: TypeArena, ty: TypeId, target: SymId) -> (
+  TypeArena,
+  TypeId,
+) = failure_extract_payload_for_tag(arena, ty, target);
+
+/// Iteratively binds variable names inside a simple pattern (`#name`, `#tuple`, `#atom`, `#or`, `#is`).
+bind_pat_type(
+  env0: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  root: PatId,
+  root_ty: TypeId,
+) -> TypeEnv = failure_bind_pat_type(env0, ast, resolved, root, root_ty);
+
+/// Expectation context passed when verifying `found <: expected`.
+///
+/// ## Fields
+/// - [expected]: Expected semantic `TypeId`.
+/// - [expr_id]: Optional expression handle.
+/// - [span]: Primary source span.
+/// - [annot_span]: Optional expected-type annotation span.
+/// - [context]: Human-readable context phrase.
+/// - [is_return]: `true` when checking a function/method return value.
+struct CheckExpectation {
+  expected: TypeId,
+  expr_id: ExprId | #none,
+  span: Span,
+  annot_span: Span | #none,
+  context: Utf8String,
+  is_return: bool,
+}
+
+/// Verifies `found <: exp.expected`, emitting `E_UNHANDLED_FAILURE` (when only unhandled failure atoms
+/// violate [exp]) or `E_TYPE_MISMATCH` / `E_RETURN_TYPE_MISMATCH` with verified repairs.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [source]: Optional raw source text.
+/// - [found]: Synthesized semantic `TypeId`.
+/// - [exp]: [CheckExpectation].
+///
+/// ## Returns
+/// Pair `(updated_env, satisfied)`.
+check_subtype_with_repairs(
+  env: TypeEnv,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  found: TypeId,
+  exp: CheckExpectation,
+) -> (TypeEnv, bool) = match is_subtype(env.arena, found.raw, exp.expected.raw) {
+  #ok(ok) -> if ok { (env, true) } else { (emit_subtype_failure(env, interner, source, found, exp), false) },
+  #refusal(r) -> (push_constrained_diag(env, interner, refusal_diag(exp.span, r)), false),
+};
+
+/// Emits `E_UNHANDLED_FAILURE` or `E_TYPE_MISMATCH` / `E_RETURN_TYPE_MISMATCH` on subtype failure.
+local emit_subtype_failure(
+  env: TypeEnv,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  found: TypeId,
+  exp: CheckExpectation,
+) -> TypeEnv {
+  fa = extract_atoms(env.arena, found);
+  ea = extract_atoms(fa.arena, exp.expected);
+  esc = ty_diff(ea.arena, fa.id, ea.id);
+  esc_raw = atom_tags(esc.arena, esc.id);
+  na = without_atoms(esc.arena, found);
+  env1 = env with { arena = na.arena };
+  non_atom_ok = arena_is_subtype(env1.arena, na.id.raw, exp.expected.raw);
+  if esc_raw.len > 0 && non_atom_ok {
+    esc_syms = loop i {
+      initial .acc: [SymId] = [];
+      while i < esc_raw.len;
+      acc' = acc.push(SymId(raw: esc_raw[i] else #outOfBounds -> 0));
+    }.acc;
+    (ar2, act_tags, esc_strs) = collect_escaped_atom_repairs(
+      env1.arena,
+      interner,
+      fa.id,
+      ea.id,
+      esc.id,
+      esc_syms,
+    );
+    env2 = env1 with { arena = ar2 };
+    report_tags = if act_tags.len == 0 then esc_syms else act_tags;
+    end_sp = span_new(exp.span.file, exp.span.end, exp.span.end);
+    pat_s = format_else_tag_pat(interner, report_tags);
+    rep0 = [
+      repair_with_safety(
+        repair_single(end_sp, " else " ++ pat_s ++ " -> ...", "handle failure " ++ pat_s ++ " with `else`"),
+        #localControlOrFallback,
+      ),
+    ];
+    reps = match exp.annot_span {
+      #none -> rep0,
+      rsp -> rep0.push(build_return_widen_repair(interner, source, rsp, report_tags, esc_strs)),
+    };
+    diag = unhandled_failure_diag(
+      env2.arena,
+      interner,
+      UnhandledFailureDiag(
+        span: exp.span,
+        expected: exp.expected,
+        found:,
+        unhandled_tags: report_tags,
+        expected_span: exp.annot_span,
+        repairs: reps,
+      ),
+    );
+    push_constrained_diag(env2, interner, diag)
+  } else {
+    code = if exp.is_return then E_RETURN_TYPE_MISMATCH else E_TYPE_MISMATCH;
+    diag = type_mismatch_diag(
+      env1.arena,
+      interner,
+      MismatchDiag(
+        code:,
+        span: exp.span,
+        expected: exp.expected,
+        found:,
+        context: exp.context,
+        expected_span: exp.annot_span,
+        repairs: [],
+      ),
+    );
+    push_constrained_diag(env1, interner, diag)
+  }
+}

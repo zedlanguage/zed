@@ -1,0 +1,213 @@
+//! Extracted `match`/key/finiteness diagnostic builders for `check.diag` (`s5a_core.diag_match`).
+
+import check.s5a_core.arr.{s5a_int_to_str, s5a_join_strs};
+
+import diag.model.{
+  DiagDoc,
+  derivation_step_new,
+  diag_code_new,
+  diag_error,
+  diag_with_note,
+  label_primary,
+  label_secondary,
+};
+
+import diag.repair.{RepairOption};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.print.{format_type};
+
+/// Builds a non-exhaustive `match` diagnostic listing missing-case witnesses and repairs.
+diag_non_exhaustive_match(
+  code: Utf8String,
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  uncovered_ty: TypeId,
+  witnesses: [Utf8String],
+  repairs: [RepairOption],
+) -> DiagDoc {
+  uncovered_s = format_type(arena, interner, uncovered_ty.raw);
+  quoted = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < witnesses.len;
+    acc' = acc.push("`" ++ (witnesses[i] else #outOfBounds -> "") ++ "`");
+  }.acc;
+  ws = if witnesses.len == 0 { "`" ++ uncovered_s ++ "`" } else { s5a_join_strs(quoted, ", ") };
+  cw = if witnesses.len <= 1 then "case" else "cases";
+  DiagDoc(
+    code: diag_code_new(code),
+    severity: #error,
+    headline: "non-exhaustive `match`: missing " ++ cw ++ " " ++ ws,
+    labels: [label_primary(span, "unmatched " ++ cw ++ ": " ++ ws)],
+    derivation: [derivation_step_new(span, "uncovered scrutinee residue is `" ++ uncovered_s ++ "`")],
+    notes: ["add an arm covering " ++ ws ++ " or a trailing `_ -> ...` catch-all"],
+    repairs:,
+    active_constraints: [],
+    target_blocker: #none,
+  )
+}
+
+/// Builds an unreachable `match` arm diagnostic naming earlier covering arms.
+diag_unreachable_match_arm(
+  code: Utf8String,
+  span: Span,
+  subject: Utf8String,
+  covering: [(Span, Utf8String)],
+  repairs: [RepairOption],
+) -> DiagDoc {
+  names = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < covering.len;
+    (_, desc_s) = covering[i] else #outOfBounds -> (span, "");
+    acc' = acc.push(desc_s);
+  }.acc;
+  headline = if covering.len == 0 {
+    "unreachable " ++ subject ++ ": pattern cannot match the scrutinee type"
+  } else { "unreachable " ++ subject ++ ": already covered by " ++ s5a_join_strs(names, ", ") };
+  labels = loop i {
+    initial .ls = [label_primary(span, "this " ++ subject ++ " can never match")];
+    while i < covering.len;
+    (csp, desc_s) = covering[i] else #outOfBounds -> (span, "");
+    ls' = ls.push(label_secondary(csp, "covered here (" ++ desc_s ++ ")"));
+  }.ls;
+  DiagDoc(
+    code: diag_code_new(code),
+    severity: #error,
+    headline:,
+    labels:,
+    derivation: [],
+    notes: [],
+    repairs:,
+    active_constraints: [],
+    target_blocker: #none,
+  )
+}
+
+/// Builds an or-pattern binder-mismatch diagnostic listing bound and missing alternative indices.
+diag_or_pat_binding_mismatch(
+  code: Utf8String,
+  span: Span,
+  name: Utf8String,
+  bound_in: [int],
+  missing_in: [int],
+) -> DiagDoc {
+  headline = "or-pattern alternatives must bind the same names: `"
+    ++ name
+    ++ "` is bound in alternative(s) "
+    ++ fmt_alt_indices(bound_in)
+    ++ " but missing in "
+    ++ fmt_alt_indices(missing_in);
+  diag_with_note(
+    diag_error(code, span, headline),
+    "bind the same variables in every alternative of an `|` pattern, or split into separate arms",
+  )
+}
+
+/// Formats 0-based alternative indices as `"#1, #2"`.
+local fmt_alt_indices(xs: [int]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < xs.len;
+    acc' = acc.push("#" ++ s5a_int_to_str((xs[i] else #outOfBounds -> 0) + 1));
+  }.acc;
+  s5a_join_strs(parts, ", ")
+}
+
+/// Builds a guarded or-pattern overlap diagnostic.
+diag_guarded_or_pat_overlap(
+  code: Utf8String,
+  span: Span,
+  witness: Utf8String,
+  repairs: [RepairOption],
+) -> DiagDoc = DiagDoc(
+  code: diag_code_new(code),
+  severity: #error,
+  headline: "guarded or-pattern alternatives that bind names must be disjoint: `"
+    ++ witness
+    ++ "` matches multiple alternatives",
+  labels: [
+    label_primary(span, "value `" ++ witness ++ "` matches more than one alternative under this guard"),
+  ],
+  derivation: [derivation_step_new(span, "concrete overlap witness: `" ++ witness ++ "`")],
+  notes: ["split the alternatives into separate guarded arms so binding order is unambiguous"],
+  repairs:,
+  active_constraints: [],
+  target_blocker: #none,
+);
+
+/// Builds a `where`-guard non-`bool` diagnostic.
+diag_match_guard_not_bool(
+  code: Utf8String,
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  found: TypeId,
+) -> DiagDoc = diag_error(
+  code,
+  span,
+  "`match` guard must have type `bool`, found `" ++ format_type(arena, interner, found.raw) ++ "`",
+);
+
+/// Builds an undiscriminated pattern diagnostic.
+diag_undiscriminated_pat(
+  code: Utf8String,
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  reason: Utf8String,
+  rem_ty: TypeId,
+) -> DiagDoc = diag_with_note(
+  diag_error(
+    code,
+    span,
+    "pattern cannot be distinguished from remaining scrutinee `"
+      ++ format_type(arena, interner, rem_ty.raw)
+      ++ "`: "
+      ++ reason,
+  ),
+  "discriminate union variants with a shared tag field (e.g., `tag: #variant`) or tagged atoms",
+);
+
+/// Builds an invalid-key-type diagnostic for `Map`, `Set`, or morphism domains.
+diag_invalid_key_type(
+  code: Utf8String,
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  key_ty: TypeId,
+  reason: Utf8String,
+) -> DiagDoc = diag_with_note(
+  diag_error(
+    code,
+    span,
+    "invalid collection key type `" ++ format_type(arena, interner, key_ty.raw) ++ "`: " ++ reason,
+  ),
+  "exclude `NaN` (e.g. `f64[0.0..=1.0]` or `f64 \\ NaN`) or use a comparable key type",
+);
+
+/// Builds a non-finite collection operation diagnostic.
+diag_non_finite_op(
+  code: Utf8String,
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  op_name: Utf8String,
+  ty: TypeId,
+) -> DiagDoc = diag_with_note(
+  diag_error(
+    code,
+    span,
+    "operation `"
+      ++ op_name
+      ++ "` requires a finite collection, found `"
+      ++ format_type(arena, interner, ty.raw)
+      ++ "`",
+  ),
+  "bound the collection domain (e.g. a finite range `a..=b`, `Map`, `Set`, or `[T]`)",
+);

@@ -1,0 +1,284 @@
+//! Closed-form call/step complexity bounds (`CallBound`) and memory verdicts (`MemoryVerdict`) derived
+//! deterministically from termination proofs (`design/05-02 §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/call_bound.rs
+
+import check.s5a_core.types.{FnSig, ParamSig};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import types.arena_node.{TypeId};
+
+/// Static stack-frame word size in bytes (matches `zed-rt::Word` 16-byte ABI).
+local WORD_BYTES: int = 16;
+
+/// Closed-form recurrence / step complexity bound (`design/05-02 §4.4`).
+///
+/// ## Variants
+/// - [#constant]: `O(1)` constant call/step count.
+/// - [#log]: `O(log n)` logarithmic call/step count.
+/// - [#linear]: `O(n)` linear call/step count.
+/// - [#linearLog]: `O(n log n)` divide-and-conquer bound.
+/// - [#poly]: `O(n^k)` polynomial step bound (`k >= 2`).
+/// - [#lexBound]: Multi-parameter lexicographic terminating bound.
+/// - [#unbounded]: No closed-form bound (unproved termination).
+type CallBound = #constant | #log | #linear | #linearLog | #poly(int) | #lexBound | #unbounded;
+
+/// Static memory usage verdict per definition (`design/05-02 §4.4`).
+///
+/// ## Variants
+/// - [#staticBytes]: Constant static stack frame of `b` bytes with zero heap allocation.
+/// - [#linearIn]: Stack or heap usage grows linearly in the named parameter `SymId`.
+/// - [#bounded]: Statically bounded non-constant memory.
+/// - [#unbounded]: Unbounded or unproved memory consumption.
+type MemoryVerdict = #staticBytes(int) | #linearIn(SymId) | #bounded | #unbounded;
+
+/// Origin of a strict size-change descent edge.
+type DescentOrigin = #structural | #numericSub | #numericDiv(int) | #measure;
+
+/// Size-change edge relation (`#strict` or `#weak`).
+type SizeRel = #strict | #weak;
+
+/// One size-change edge `(src_param, dst_param, rel, origin)`.
+///
+/// ## Fields
+/// - [src_param]: Source parameter index.
+/// - [dst_param]: Destination parameter index.
+/// - [rel]: [SizeRel].
+/// - [origin]: [DescentOrigin].
+struct SizeChangeEdge { src_param: int, dst_param: int, rel: SizeRel, origin: DescentOrigin }
+
+/// Intra-SCC size-change graph for one call site.
+///
+/// ## Fields
+/// - [edges]: Size-change edges across parameters.
+/// - [is_tail_call]: `true` when this recursive call is in tail position.
+struct SizeChangeGraph { edges: [SizeChangeEdge], is_tail_call: bool }
+
+/// Termination proof classification carried on [EndingVerdict].
+type TerminationProofKind = #acyclic
+  | #finiteCombinator
+  | #boundedLoop(int, int)
+  | #structuralDescent(SymId)
+  | #numericDescent(int, SymId)
+  | #lexicographic(int)
+  | #explicitMeasure;
+
+/// Per-definition termination ending verdict.
+type EndingVerdict = #unproved | #fuelBounded(int) | #alwaysEnds(TerminationProofKind);
+
+/// Per-function body analysis summary feeding bound synthesis.
+///
+/// ## Fields
+/// - [max_loop_depth]: Deepest loop nesting depth.
+/// - [max_branch_rec_calls]: Maximum recursive call fanout along one branch.
+/// - [measure_origins]: Origins of explicit `@measure` descent steps.
+/// - [local_binding_count]: Count of local stack slots.
+/// - [has_heap_alloc]: `true` when body allocates on the heap.
+struct FnBodyAnalysis {
+  max_loop_depth: int,
+  max_branch_rec_calls: int,
+  measure_origins: [DescentOrigin],
+  local_binding_count: int,
+  has_heap_alloc: bool,
+}
+
+/// Computes the static stack-frame byte footprint for one callable (`(params + locals + 1) * 16`).
+///
+/// ## Params
+/// - [sig]: Callable `FnSig`.
+/// - [analysis]: [FnBodyAnalysis].
+///
+/// ## Returns
+/// Static stack frame footprint in bytes.
+static_frame_bytes(sig: FnSig, analysis: FnBodyAnalysis) -> int {
+  frame_words = sig.params.len + analysis.local_binding_count + 1;
+  frame_words * WORD_BYTES
+}
+
+/// Synthesizes `(CallBound, MemoryVerdict)` from a definition's verified [ending], [sig], [analysis],
+/// intra-SCC [scc_graphs], [has_log_loop], and optional [callee_static_bytes].
+///
+/// ## Params
+/// - [ending]: Verified [EndingVerdict].
+/// - [sig]: Callable `FnSig`.
+/// - [analysis]: [FnBodyAnalysis].
+/// - [scc_graphs]: Intra-SCC `[SizeChangeGraph]` edges.
+/// - [has_log_loop]: `true` when loop halves/scales logarithmically.
+/// - [callee_static_bytes]: Optional transitive callee static stack bytes.
+///
+/// ## Returns
+/// Pair `(CallBound, MemoryVerdict)`.
+synthesize_call_and_memory_bounds(
+  ending: EndingVerdict,
+  sig: FnSig,
+  analysis: FnBodyAnalysis,
+  scc_graphs: [SizeChangeGraph],
+  has_log_loop: bool,
+  callee_static_bytes: int | #none,
+) -> (CallBound, MemoryVerdict) {
+  cb = synthesize_call_bound(ending, analysis, scc_graphs, has_log_loop);
+  mv = synthesize_memory_verdict(ending, cb, sig, analysis, scc_graphs, callee_static_bytes);
+  (cb, mv)
+}
+
+/// Synthesizes [CallBound] from [ending] and recurrence fanout/origin metadata.
+local synthesize_call_bound(
+  ending: EndingVerdict,
+  analysis: FnBodyAnalysis,
+  scc_graphs: [SizeChangeGraph],
+  has_log_loop: bool,
+) -> CallBound = match ending {
+  #unproved -> #unbounded,
+  #fuelBounded(_) -> #constant,
+  #alwaysEnds(kind) -> match kind {
+    #acyclic -> #constant,
+    #finiteCombinator -> #linear,
+    #boundedLoop(loop_count, fix_count) -> if analysis.max_loop_depth >= 2 {
+      #poly(analysis.max_loop_depth)
+    } else if fix_count == loop_count && fix_count > 0 { #constant } else if has_log_loop { #log } else {
+      #linear
+    },
+    #structuralDescent(_) -> #linear,
+    #numericDescent(param_idx, _) -> numeric_recurrence_bound(
+      scc_graphs,
+      param_idx,
+      analysis.max_branch_rec_calls,
+    ),
+    #lexicographic(level_count) -> lex_recurrence_bound(
+      level_count,
+      scc_graphs,
+      analysis.max_branch_rec_calls,
+    ),
+    #explicitMeasure -> {
+      all_div = analysis.measure_origins.len > 0 && all_origins_div(analysis.measure_origins);
+      if all_div {
+        if analysis.max_branch_rec_calls >= 2 then #linearLog else #log
+      } else if analysis.max_branch_rec_calls >= 2 { #lexBound } else { #linear }
+    },
+  },
+};
+
+/// Returns `true` iff every element in [origins] is `#numericDiv(_)`.
+local all_origins_div(origins: [DescentOrigin]) -> bool = loop i {
+  initial .ok = true;
+  while i < origins.len && ok;
+  is_div = match origins[i] else #outOfBounds -> #structural { #numericDiv(_) -> true, _ -> false };
+  if !is_div {
+    ok' = false;
+  };
+}.ok;
+
+/// Classifies numeric recursion recurrence complexity (`#log`, `#linearLog`, `#linear`, `#lexBound`).
+local numeric_recurrence_bound(
+  scc_graphs: [SizeChangeGraph],
+  param_idx: int,
+  branch_fanout: int,
+) -> CallBound {
+  st = scan_scc_strict_div(scc_graphs, param_idx, true);
+  if st.saw_strict && st.all_div { if branch_fanout >= 2 then #linearLog else #log } else if branch_fanout
+    >= 2 { #lexBound } else { #linear }
+}
+
+/// Classifies lexicographic recursion recurrence complexity.
+local lex_recurrence_bound(
+  level_count: int,
+  scc_graphs: [SizeChangeGraph],
+  branch_fanout: int,
+) -> CallBound = if level_count == 1 && branch_fanout <= 1 {
+  st = scan_scc_strict_div(scc_graphs, -1, false);
+  if st.saw_strict && st.all_div then #log else #linear
+} else { #lexBound };
+
+/// Scans strict edges across [scc_graphs] checking whether all strict edges are `#numericDiv(_)`.
+local scan_scc_strict_div(scc_graphs: [SizeChangeGraph], param_idx: int, filter_param: bool) {
+  empty_edges: [SizeChangeEdge] = [];
+  def_g = SizeChangeGraph(edges: empty_edges, is_tail_call: true);
+  loop gi {
+    initial .saw_strict = false;
+    initial .all_div = true;
+    while gi < scc_graphs.len;
+    g = scc_graphs[gi] else #outOfBounds -> def_g;
+    sub = loop ei {
+      initial .s = saw_strict;
+      initial .ad = all_div;
+      while ei < g.edges.len;
+      e = g.edges[ei]
+        else #outOfBounds -> SizeChangeEdge(src_param: 0, dst_param: 0, rel: #weak, origin: #structural);
+      match_p = !filter_param || e.src_param == param_idx && e.dst_param == param_idx;
+      if match_p && e.rel == #strict {
+        s' = true;
+        is_d = match e.origin { #numericDiv(_) -> true, _ -> false };
+        if !is_d {
+          ad' = false;
+        };
+      };
+    };
+    saw_strict' = sub.s;
+    all_div' = sub.ad;
+  }
+}
+
+/// Synthesizes [MemoryVerdict] from [ending], [call_bound], [sig], [analysis], and [callee_static_bytes].
+local synthesize_memory_verdict(
+  ending: EndingVerdict,
+  call_bound: CallBound,
+  sig: FnSig,
+  analysis: FnBodyAnalysis,
+  scc_graphs: [SizeChangeGraph],
+  callee_static_bytes: int | #none,
+) -> MemoryVerdict = match ending {
+  #unproved -> #unbounded,
+  _ -> {
+    frame_b = static_frame_bytes(sig, analysis);
+    is_rec = scc_graphs.len > 0;
+    all_tail = loop i {
+      initial .ok = true;
+      while i < scc_graphs.len && ok;
+      g = scc_graphs[i] else #outOfBounds -> SizeChangeGraph(edges: [], is_tail_call: true);
+      if !g.is_tail_call {
+        ok' = false;
+      };
+    }.ok;
+    is_comb = match ending { #alwaysEnds(#finiteCombinator) -> true, _ -> false };
+    static_ok = !analysis.has_heap_alloc && (!is_rec || all_tail) && !is_comb;
+    match callee_static_bytes {
+      #none -> fallback_memory_verdict(ending, call_bound, sig),
+      callee_b -> if static_ok { #staticBytes(frame_b + callee_b) } else {
+        fallback_memory_verdict(ending, call_bound, sig)
+      },
+    }
+  },
+};
+
+/// Fallback memory verdict for allocating, non-tail, or fuel-bounded callables.
+local fallback_memory_verdict(
+  ending: EndingVerdict,
+  call_bound: CallBound,
+  sig: FnSig,
+) -> MemoryVerdict = match ending {
+  #fuelBounded(_) -> #bounded,
+  #alwaysEnds(#structuralDescent(pname)) -> if call_bound == #linear then #linearIn(pname) else #bounded,
+  #alwaysEnds(#numericDescent(_, pname)) -> if call_bound == #linear then #linearIn(pname) else #bounded,
+  #alwaysEnds(#finiteCombinator) -> if sig.params.len > 0 {
+    #linearIn((sig.params[0] else #outOfBounds -> dummy_psig()).name)
+  } else { #bounded },
+  #alwaysEnds(#acyclic) -> #bounded,
+  _ -> match call_bound {
+    #linear -> if sig.params.len > 0 {
+      #linearIn((sig.params[0] else #outOfBounds -> dummy_psig()).name)
+    } else { #bounded },
+    #unbounded -> #unbounded,
+    _ -> #bounded,
+  },
+};
+
+/// Sentinel `ParamSig` for unreachable `#outOfBounds` arms.
+local dummy_psig() -> ParamSig = ParamSig(
+  name: SymId(raw: 0),
+  ty: TypeId(raw: 0),
+  has_default: false,
+  span: span_synthetic(),
+);

@@ -1,0 +1,261 @@
+//! Shard 5A umbrella facade exposing entry points across all 75 ported `crates/zed-check/src/` modules (`ad`,
+//! `arrow_names`, `atom_bubble`, `atom_split_policy`, `call_bound`, `calls*`, `codec*`, `coll_*`, `compat`,
+//! `cone*`, `diag*`, `env*`, `facet*`, `facet_wire*`, `failure*`, `group*`, `infer*`), keeping
+//! `PortCaps = []` and leaving `zed/selfhost/check/lib.zed` untouched for clean shard integration.
+
+import check.ad.{ad_classify, ad_tangent_space};
+
+import check.arrow_names.{check_arrow_name_compat, join_arrow_shapes};
+
+import check.atom_bubble.{merge_operand_atoms, split_arg_atoms};
+
+import check.atom_split_policy.{AtomSplitOut, conservative_bubble_all_atoms, has_any_atom_carrier};
+
+import check.call_bound.{
+  CallBound,
+  EndingVerdict,
+  FnBodyAnalysis,
+  MemoryVerdict,
+  SizeChangeGraph,
+  static_frame_bytes,
+  synthesize_call_and_memory_bounds,
+};
+
+import check.codec.{
+  CodecClass,
+  CodecErrorMask,
+  CodecSpec,
+  codec_class_meet,
+  codec_class_rank,
+  codec_err_mask_bad_encoding,
+  codec_spec_new,
+};
+
+import check.codec.compose.{check_codec_class_requirement, compose_codec_chain};
+
+import check.codec.offset.{
+  OffsetMapError,
+  OffsetStack,
+  layer_offset_affine,
+  offset_stack_map_to_base,
+  offset_stack_new,
+  offset_stack_push,
+};
+
+import check.codec.surface.{CodecFacts, codec_facts_new, codec_surface_constructor};
+
+import check.codec.via.{CheckedViaPort, ViaViewCheck, check_port_via_codec};
+
+import check.compat.{CheckError, CheckSession, CheckedExpr, check_session_check_expr, check_session_new};
+
+import check.cone.{
+  ConstVal,
+  PendingPeBarrier,
+  const_val_to_type,
+  extract_singleton_const,
+  pending_barrier_new,
+};
+
+import check.diag.{E_NON_EXHAUSTIVE_MATCH, E_TYPE_MISMATCH, E_UNHANDLED_FAILURE};
+
+import check.env.{type_env_effective_type, typed_unit_expr_type};
+
+import check.facet.{facet_check_stage, facet_diag_codes, facet_verify_laws};
+
+import check.facet.stage.{CheckerStageProfile, ProofGrade};
+
+import check.group_as_into.{check_as_into_source};
+
+import check.group_parse.{AsIntoClause, parse_as_into_clause};
+
+import check.infer_decl.{check_unit, check_unit_with_config};
+
+import check.s5a_core.facet_sound_aux.{FiniteFacetSpec};
+
+import check.s5a_core.types.{FnSig, ResolvedUnitView, TypeEnv, TypedUnit};
+
+import check.s5a_core.types_aux.{ArrowNameMismatch, ArrowNameShape, CheckConfig};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{FileId, Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.compat as compat_syn;
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Runs the full Shard 5A unit checker over [ast], [top_decls], and [resolved] with [config].
+shard5a_check_unit(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  config: CheckConfig,
+) -> (TypedUnit, StringInterner) = check_unit_with_config(ast, top_decls, resolved, interner, source, config);
+
+/// Runs the Shard 5A unit checker using default `CheckConfig`.
+shard5a_check_unit_default(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  source: Utf8String | #none,
+) -> (TypedUnit, StringInterner) = check_unit(ast, top_decls, resolved, interner, source);
+
+/// Classifies [ty] for AD differentiability and computes its tangent space.
+shard5a_ad_tangent(arena: TypeArena, ty: TypeId) -> (TypeArena, bool) {
+  (ar1, cls) = ad_classify(arena, ty);
+  match ad_tangent_space(ar1, ty) {
+    #ok(res) -> {
+      (ar2, _) = res;
+      (ar2, cls != #nonDifferentiable)
+    },
+    #err(_) -> (ar1, false),
+  }
+}
+
+/// Checks arrow parameter-name compatibility between [actual] and [expected].
+shard5a_arrow_compat(actual: ArrowNameShape, expected: ArrowNameShape, wild_sym: SymId) -> #ok
+  | #err(ArrowNameMismatch) = check_arrow_name_compat(actual, expected, wild_sym);
+
+/// Joins two [ArrowNameShape] descriptions across control-flow branches.
+shard5a_arrow_join(a: ArrowNameShape, b: ArrowNameShape) -> ArrowNameShape = join_arrow_shapes(a, b);
+
+/// Splits failure atoms out of [arg_ty] relative to [expected_ty].
+shard5a_split_atoms(arena: TypeArena, arg_ty: TypeId, expected_ty: TypeId) -> AtomSplitOut
+  | #none = split_arg_atoms(arena, arg_ty, expected_ty);
+
+/// Merges operand failure atoms using `#errs` set-flattening semantics.
+shard5a_merge_atoms(arena: TypeArena, errs_sym: SymId, ops: [TypeId]) -> (
+  TypeArena,
+  TypeId,
+) = merge_operand_atoms(arena, errs_sym, ops);
+
+/// Reports whether [ty] may carry any failure atom and runs conservative atom splitting.
+shard5a_atom_policy_check(arena: TypeArena, ty: TypeId) -> bool {
+  has = has_any_atom_carrier(arena, ty);
+  sp = conservative_bubble_all_atoms(arena, ty);
+  has && sp is not #none
+}
+
+/// Synthesizes `(CallBound, MemoryVerdict)` and static frame bytes for a callable.
+shard5a_call_bounds(
+  ending: EndingVerdict,
+  sig: FnSig,
+  analysis: FnBodyAnalysis,
+  scc_graphs: [SizeChangeGraph],
+  has_log_loop: bool,
+) -> (CallBound, MemoryVerdict, int) {
+  (cb, mv) = synthesize_call_and_memory_bounds(ending, sig, analysis, scc_graphs, has_log_loop, #none);
+  (cb, mv, static_frame_bytes(sig, analysis))
+}
+
+/// Composes a chain of codec layers and validates required [CodecClass].
+shard5a_compose_codecs(
+  layers: [CodecSpec],
+  required: CodecClass,
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+) -> #ok((TypeArena, CodecSpec)) | #err(DiagDoc) = match compose_codec_chain(layers, arena, interner, span) {
+  #err(d) -> #err(d),
+  #ok(res) -> {
+    (ar1, spec) = res;
+    match check_codec_class_requirement(spec, required, span, interner) {
+      #err(d) -> #err(d),
+      #ok -> #ok((ar1, spec)),
+    }
+  },
+};
+
+/// Pushes an affine offset layer onto an empty stack and maps [pos] back to base coordinates.
+shard5a_offset_map(base_start: int, stride: int, pos: int) -> #ok(int) | #err(OffsetMapError) {
+  st: OffsetStack = offset_stack_push(offset_stack_new(), layer_offset_affine(base_start, stride));
+  offset_stack_map_to_base(st, pos)
+}
+
+/// Looks up a prelude codec surface constructor and initializes empty `CodecFacts`.
+shard5a_codec_surface(env: TypeEnv, name: Utf8String, sym: SymId, span: Span) -> (
+  CodecFacts,
+  TypeEnv,
+  CodecSpec | #none,
+) {
+  (e1, sp_opt) = codec_surface_constructor(env, name, sym, span);
+  (codec_facts_new(), e1, sp_opt)
+}
+
+/// Checks a `port via codec` attachment and returns the typed view.
+shard5a_check_via(chk: ViaViewCheck, arena: TypeArena, interner: StringInterner) -> #ok(
+  (TypeArena, StringInterner, CheckedViaPort),
+)
+  | #err((TypeArena, StringInterner, [DiagDoc])) = check_port_via_codec(chk, arena, interner);
+
+/// Evaluates one legacy compat expression in a fresh [CheckSession].
+shard5a_compat_eval(ast: compat_syn.AstArena, it0: StringInterner, eid: compat_syn.ExprId) -> #ok(
+  (CheckSession, StringInterner, CheckedExpr),
+)
+  | #err(CheckError) = match check_session_check_expr(check_session_new(), ast, it0, eid) {
+  #err(e) -> #err(e),
+  #ok(o) -> #ok((o.session, o.interner, o.checked)),
+};
+
+/// Round-trips a `ConstVal` through `const_val_to_type` and `extract_singleton_const`.
+shard5a_cone_const_roundtrip(arena: TypeArena, val: ConstVal) -> (TypeArena, ConstVal | #none) {
+  _b: PendingPeBarrier = pending_barrier_new();
+  (ar1, ty) = const_val_to_type(arena, val);
+  (ar1, extract_singleton_const(ar1, ty))
+}
+
+/// Parses an `as ... into ...` clause from [source].
+shard5a_parse_as_into(file: FileId, source: Utf8String, it0: StringInterner) -> #ok(
+  (StringInterner, AsIntoClause),
+)
+  | #err(Utf8String) = parse_as_into_clause(file, source, it0);
+
+/// Checks an `as ... into ...` remap clause against [source_ty].
+shard5a_check_as_into(
+  file: FileId,
+  source: Utf8String,
+  source_ty: TypeId,
+  env0: TypeEnv,
+  it0: StringInterner,
+) -> #ok((TypeEnv, StringInterner, TypeId)) | #err(Utf8String) = match check_as_into_source(
+  file,
+  source,
+  source_ty,
+  env0,
+  it0,
+) {
+  #err(m) -> #err(m),
+  #ok(r) -> {
+    (e1, it1, out) = r;
+    #ok((e1, it1, out.result_ty))
+  },
+};
+
+/// Verifies a finite-lattice user facet specification and checker-stage profile.
+shard5a_verify_facet(stage: CheckerStageProfile, spec: FiniteFacetSpec) -> #ok(ProofGrade)
+  | #err(Utf8String) = match facet_check_stage(stage) {
+  #err(_) -> #err("stage_rejected"),
+  #ok(_) -> match facet_verify_laws(spec) { #ok(g) -> #ok(g), #err(ce) -> #err(ce.detail) },
+};
+
+/// Returns summary metadata counts confirming Shard 5A facade linkage.
+shard5a_summary_codes() -> (int, int, int, Utf8String) {
+  _ = (type_env_effective_type, typed_unit_expr_type, codec_spec_new);
+  _m: CodecErrorMask = codec_err_mask_bad_encoding();
+  r = codec_class_rank(codec_class_meet(#canonicalCodec, #codec));
+  (
+    r,
+    facet_diag_codes().len,
+    75,
+    E_TYPE_MISMATCH ++ "|" ++ E_UNHANDLED_FAILURE ++ "|" ++ E_NON_EXHAUSTIVE_MATCH,
+  )
+}

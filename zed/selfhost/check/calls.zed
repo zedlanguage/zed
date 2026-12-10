@@ -1,0 +1,478 @@
+//! Type-directed overload and UFCS call resolution backed by transactional slot matching, label validation,
+//! specificity ordering, atom constructors, and struct constructors.
+//!
+//! Mirrors: crates/zed-check/src/calls.rs
+
+import check.arrow_names.dispatch.{try_emit_ambiguous_overload_by_names};
+
+import check.arrow_names.sites.{check_direct_call_arrow_shapes};
+
+import check.arrow_names.slots.{assign_sig_slots, format_slot_error_reason, validate_call_arg_order};
+
+import check.atom_bubble.{split_arg_atoms};
+
+import check.calls_builtin.{try_check_builtin_callee, try_check_builtin_method, try_prelude_len_shortcut};
+
+import check.calls_match.{
+  format_arg_list,
+  format_sig,
+  pick_most_specific_param_lists,
+  resolve_indirect_call,
+  union_with_atoms,
+};
+
+import check.diag.{E_NOT_CALLABLE, ambiguous_call_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.env.{type_env_set_call_arg_bubbles};
+
+import check.env.tx_ops.{type_env_set_selected_call};
+
+import check.s5a_core.calls_aux.{calls_check_struct_ctor, calls_emit_no_match, calls_expected_param_types};
+
+import check.s5a_core.types.{
+  CallSite,
+  CheckInputs,
+  FnSig,
+  MatchedCandidate,
+  ResolvedCallArg,
+  ResolvedUnitView,
+  TypeEnv,
+};
+
+import check.s5a_core.types_aux.{AtomBubblePolicy};
+
+import check.s5a_core.types_ops.{resolved_view_expr, resolved_view_overload};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId, OverloadSetId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_atom, arena_atom_payload, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{without_atoms};
+
+import types.subtype.{arena_is_subtype};
+
+/// Resolves a direct call, UFCS call, or infix call against [resolved] and [env].
+resolve_call(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  site: CallSite,
+  args: [ResolvedCallArg],
+) -> (TypeEnv, TypeId) = resolve_call_with_source(
+  env,
+  CheckInputs(ast:, resolved:, interner:, source: #none),
+  site,
+  args,
+);
+
+/// Resolves a call, struct constructor, UFCS method call, or infix call with access to optional raw source.
+resolve_call_with_source(env: TypeEnv, inputs: CheckInputs, site: CallSite, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId,
+) {
+  atom_tag = match site.callee_expr {
+    #none -> #none,
+    ce -> match arena_expr(inputs.ast, ce) { #atom(tag) -> tag, _ -> #none },
+  };
+  match atom_tag {
+    #none -> match resolve_struct_ctor_def(env, inputs, site.callee_expr) {
+      #none -> resolve_non_ctor_call(env, inputs, site, args),
+      struct_def -> calls_check_struct_ctor(env, inputs, site.call_id, struct_def, args, site.span),
+    },
+    tag -> synth_atom_ctor(env, tag, args),
+  }
+}
+
+/// Resolves non-atom, non-struct-ctor calls.
+local resolve_non_ctor_call(env0: TypeEnv, inputs: CheckInputs, site: CallSite, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId,
+) {
+  (env1, bc_opt) = try_check_builtin_callee(env0, inputs, site, args);
+  match bc_opt {
+    #none -> {
+      (env2, dr_opt) = try_resolve_direct_call(env1, inputs, site, args);
+      match dr_opt {
+        #none -> {
+          (env3, bm_opt) = if site.callee_expr is #none {
+            try_check_builtin_method(env2, inputs, site, args)
+          } else { (env2, #none) };
+          match bm_opt {
+            #none -> match site.callee_ty {
+              #none -> {
+                nm = interner_resolve(inputs.interner, site.callee_name) else #none -> "?";
+                d = diag_error(E_NOT_CALLABLE, site.span, "cannot call non-function `" ++ nm ++ "`");
+                env4 = push_constrained_diag(env3, inputs.interner, d);
+                (env4, env4.arena.never)
+              },
+              cty -> {
+                (env4, ok) = validate_call_arg_order(env3, inputs.interner, args);
+                if !ok { (env4, env4.arena.never) } else {
+                  resolve_indirect_call(env4, inputs, site, cty, args)
+                }
+              },
+            },
+            ty -> (env3, ty),
+          }
+        },
+        ty -> (env2, ty),
+      }
+    },
+    ty -> (env1, ty),
+  }
+}
+
+/// Attempts direct, overload-set, or UFCS candidate-set call resolution.
+local try_resolve_direct_call(env: TypeEnv, inputs: CheckInputs, site: CallSite, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId | #none,
+) = match resolved_view_expr(inputs.resolved, site.call_id) {
+  #resSingle(def_id) -> if env.fn_sigs.contains(def_id.raw) {
+    (e1, len_opt) = try_prelude_len_shortcut(env, inputs, site, def_id, args);
+    match len_opt {
+      #none -> {
+        (e2, ty) = resolve_overload_candidates(e1, inputs, site, [def_id], args);
+        (e2, ty)
+      },
+      ty -> (e1, ty),
+    }
+  } else { try_ufcs_by_name(env, inputs, site, args) },
+  #resOverload(set_id) -> match resolved_view_overload(inputs.resolved, set_id) {
+    #none -> try_ufcs_by_name(env, inputs, site, args),
+    ov -> if ov.candidates.defs.len > 0 {
+      (e1, ty) = resolve_overload_candidates(env, inputs, site, raw_to_def_ids(ov.candidates.defs), args);
+      (e1, ty)
+    } else { try_ufcs_by_name(env, inputs, site, args) },
+  },
+  #resUfcs(u) -> match resolved_view_overload(inputs.resolved, u.candidates) {
+    #none -> try_ufcs_by_name(env, inputs, site, args),
+    ov -> {
+      cands = raw_to_def_ids(ov.candidates.defs);
+      has_sig = loop i {
+        initial .hit = false;
+        while i < cands.len && !hit;
+        if env.fn_sigs.contains((cands[i] else #outOfBounds -> DefId(raw: -1)).raw) {
+          hit' = true;
+        };
+      }.hit;
+      if !has_sig { try_ufcs_by_name(env, inputs, site, args) } else if cands.len == 1 {
+        d0 = cands[0] else #outOfBounds -> DefId(raw: -1);
+        (e1, len_opt) = try_prelude_len_shortcut(env, inputs, site, d0, args);
+        match len_opt {
+          #none -> {
+            (e2, ty) = resolve_overload_candidates(e1, inputs, site, cands, args);
+            (e2, ty)
+          },
+          ty -> (e1, ty),
+        }
+      } else {
+        (e1, ty) = resolve_overload_candidates(env, inputs, site, cands, args);
+        (e1, ty)
+      }
+    },
+  },
+  _ -> try_ufcs_by_name(env, inputs, site, args),
+};
+
+/// Falls back to `env.ufcs_by_name` when `callee_expr` is `#none`.
+local try_ufcs_by_name(env: TypeEnv, inputs: CheckInputs, site: CallSite, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId | #none,
+) = if site.callee_expr is not #none { (env, #none) } else {
+  match env.ufcs_by_name.get(site.callee_name.raw) {
+    #notFound -> (env, #none),
+    ufcs -> if ufcs.len == 0 { (env, #none) } else {
+      (e1, ty) = resolve_overload_candidates(env, inputs, site, ufcs, args);
+      (e1, ty)
+    },
+  }
+};
+
+/// Resolves a direct call against an explicit `OverloadSetId`.
+resolve_overload_set_by_id(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  site: CallSite,
+  set_id: OverloadSetId,
+  args: [ResolvedCallArg],
+) -> (TypeEnv, TypeId) = match resolved_view_overload(inputs.resolved, set_id) {
+  #none -> (env, env.arena.never),
+  ov -> resolve_overload_candidates(env, inputs, site, raw_to_def_ids(ov.candidates.defs), args),
+};
+
+/// Resolves call [site] against candidate `DefId` slice [candidates] (Phase 1 raw, Phase 2 bubbled).
+resolve_overload_candidates(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  site: CallSite,
+  candidates: [DefId],
+  args: [ResolvedCallArg],
+) -> (TypeEnv, TypeId) {
+  (env1, ok) = validate_call_arg_order(env0, inputs.interner, args);
+  if !ok { (env1, env1.arena.never) } else {
+    (matched1, fails1) = match_candidates(env1, inputs.interner, candidates, args);
+    if matched1.len > 0 { select_matched_candidate(env1, inputs, site, args, matched1, false) } else {
+      (ar_p, pure_args) = strip_args_atoms(env1.arena, args);
+      env2 = env1 with { arena = ar_p };
+      (matched2, _) = match_candidates(env2, inputs.interner, candidates, pure_args);
+      if matched2.len > 0 { select_matched_candidate(env2, inputs, site, args, matched2, true) } else {
+        env3 = emit_no_match_diag(env2, inputs.interner, site, candidates, pure_args, fails1);
+        (env3, env3.arena.never)
+      }
+    }
+  }
+}
+
+/// Collects matching candidates and mismatch explanations for [candidates] against [args].
+local match_candidates(
+  env: TypeEnv,
+  interner: StringInterner,
+  candidates: [DefId],
+  args: [ResolvedCallArg],
+) -> ([MatchedCandidate], [(Span, Utf8String)]) {
+  st = loop i {
+    initial .matched: [MatchedCandidate] = [];
+    initial .fails: [(Span, Utf8String)] = [];
+    while i < candidates.len;
+    def_id = candidates[i] else #outOfBounds -> DefId(raw: -1);
+    (nm, nf) = match env.fn_sigs.get(def_id.raw) {
+      #notFound -> (matched, fails),
+      sig -> match assign_sig_slots(sig, args) {
+        #err(e) -> (matched, fails.push((sig.span, format_slot_error_reason(interner, e)))),
+        #ok(assigned) -> {
+          ok_ty = loop slot {
+            initial .ok = true;
+            while slot < assigned.len && ok;
+            aidx = assigned[slot] else #outOfBounds -> -1;
+            if aidx >= 0 {
+              arg = args[aidx] else #outOfBounds -> dummy_arg();
+              p_ty = match sig.params[slot] { #outOfBounds -> env.arena.never, p -> p.ty };
+              if !arena_is_subtype(env.arena, arg.ty.raw, p_ty.raw) {
+                ok' = false;
+              };
+            };
+          }.ok;
+          if ok_ty { (matched.push(MatchedCandidate(sig:, assigned:)), fails) } else {
+            msg = "argument types do not match `" ++ format_sig(env.arena, interner, sig) ++ "`";
+            (matched, fails.push((sig.span, msg)))
+          }
+        },
+      },
+    };
+    matched' = nm;
+    fails' = nf;
+  };
+  (st.matched, st.fails)
+}
+
+/// Finalizes candidate selection, specificity ranking, atom bubbling, and arrow-shape checks.
+local select_matched_candidate(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  site: CallSite,
+  raw_args: [ResolvedCallArg],
+  matched: [MatchedCandidate],
+  bubble_atoms: bool,
+) -> (TypeEnv, TypeId) {
+  best_opt: MatchedCandidate | #none = if matched.len == 1 { matched[0] else #outOfBounds -> #none } else {
+    lists = loop i {
+      initial .acc: [[TypeId]] = [];
+      while i < matched.len;
+      mc = matched[i] else #outOfBounds -> dummy_matched(env0);
+      ps = loop s {
+        initial .pt: [TypeId] = [];
+        while s < mc.sig.params.len;
+        pt' = pt.push(match mc.sig.params[s] { #outOfBounds -> env0.arena.never, p -> p.ty });
+      }.pt;
+      acc' = acc.push(ps);
+    }.acc;
+    match pick_most_specific_param_lists(env0.arena, lists) {
+      #none -> #none,
+      idx -> matched[idx] else #outOfBounds -> #none,
+    }
+  };
+  match best_opt {
+    #none -> {
+      (env1, emitted) = try_emit_ambiguous_overload_by_names(env0, inputs.interner, site, raw_args, matched);
+      if emitted { (env1, env1.arena.never) } else {
+        nm = interner_resolve(inputs.interner, site.callee_name) else #none -> "?";
+        arg_s = format_arg_list(env1.arena, inputs.interner, raw_args);
+        info = loop i {
+          initial .acc: [(Span, Utf8String)] = [];
+          while i < matched.len;
+          mc = matched[i] else #outOfBounds -> dummy_matched(env1);
+          acc' = acc.push((mc.sig.span, format_sig(env1.arena, inputs.interner, mc.sig)));
+        }.acc;
+        env2 = push_constrained_diag(env1, inputs.interner, ambiguous_call_diag(site.span, nm, arg_s, info));
+        (env2, env2.arena.never)
+      }
+    },
+    chosen -> {
+      env1 = type_env_set_selected_call(env0, site.call_id, chosen.sig.def_id);
+      env2 = check_direct_call_arrow_shapes(
+        env1,
+        inputs,
+        site.call_id,
+        chosen.sig,
+        chosen.assigned,
+        raw_args,
+      );
+      if !bubble_atoms { (type_env_set_call_arg_bubbles(env2, site.call_id, []), chosen.sig.ret_ty) } else {
+        (ar1, bubs, bub_ty) = compute_slot_bubbles(env2.arena, chosen.sig, chosen.assigned, raw_args);
+        env3 = type_env_set_call_arg_bubbles(env2 with { arena = ar1 }, site.call_id, bubs);
+        (ar_f, res) = union_with_atoms(env3.arena, chosen.sig.ret_ty, bub_ty);
+        (env3 with { arena = ar_f }, res)
+      }
+    },
+  }
+}
+
+/// Computes per-slot bubbling policies and unioned bubbled atoms for [sig].
+local compute_slot_bubbles(ar0: TypeArena, sig: FnSig, assigned: [int], args: [ResolvedCallArg]) -> (
+  TypeArena,
+  [AtomBubblePolicy],
+  TypeId,
+) {
+  st = loop slot {
+    initial .ar = ar0;
+    initial .pols: [AtomBubblePolicy] = [];
+    initial .bubs: [TypeId] = [];
+    while slot < assigned.len;
+    aidx = assigned[slot] else #outOfBounds -> -1;
+    if aidx < 0 {
+      pols' = pols.push(#none);
+    } else {
+      arg = args[aidx] else #outOfBounds -> dummy_arg();
+      p_ty = match sig.params[slot] { #outOfBounds -> ar.any, p -> p.ty };
+      if arena_is_subtype(ar, arg.ty.raw, p_ty.raw) {
+        pols' = pols.push(#none);
+      } else {
+        match split_arg_atoms(ar, arg.ty, p_ty) {
+          #none -> {
+            pols' = pols.push(#none);
+          },
+          sp -> {
+            ar' = sp.arena;
+            pols' = pols.push(sp.policy);
+            bubs' = bubs.push(sp.bubbled);
+          },
+        };
+      };
+    };
+  };
+  u = ty_union(st.ar, st.bubs);
+  (u.arena, st.pols, u.id)
+}
+
+/// Strips failure atoms from every argument in [args].
+local strip_args_atoms(ar0: TypeArena, args: [ResolvedCallArg]) -> (TypeArena, [ResolvedCallArg]) {
+  st = loop i {
+    initial .ar = ar0;
+    initial .out: [ResolvedCallArg] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> dummy_arg();
+    pu = without_atoms(ar, a.ty);
+    ar' = pu.arena;
+    out' = out.push(a with { ty = pu.id });
+  };
+  (st.ar, st.out)
+}
+
+/// Converts raw `DefId` integers to `[DefId]`.
+local raw_to_def_ids(raws: [int]) -> [DefId] = loop i {
+  initial .acc: [DefId] = [];
+  while i < raws.len;
+  acc' = acc.push(DefId(raw: raws[i] else #outOfBounds -> -1));
+}.acc;
+
+/// Returns the target `struct` `DefId` if [callee_expr] refers to a known structural `struct` constructor.
+resolve_struct_ctor_def(env: TypeEnv, inputs: CheckInputs, callee_expr: ExprId | #none) -> DefId
+  | #none = match callee_expr {
+  #none -> #none,
+  ce -> match resolved_view_expr(inputs.resolved, ce) {
+    #resSingle(def_id) -> if env.struct_defs.contains(def_id.raw) then def_id else #none,
+    _ -> #none,
+  },
+};
+
+/// Synthesizes payload atom constructor `#tag(a0, a1, ...)`.
+local synth_atom_ctor(env: TypeEnv, tag: SymId, args: [ResolvedCallArg]) -> (TypeEnv, TypeId) {
+  tys = loop i {
+    initial .acc: [TypeId] = [];
+    while i < args.len;
+    acc' = acc.push((args[i] else #outOfBounds -> dummy_arg()).ty);
+  }.acc;
+  r = if tys.len == 0 { arena_atom(env.arena, tag.raw) } else if tys.len == 1 {
+    arena_atom_payload(env.arena, tag.raw, tys[0] else #outOfBounds -> env.arena.never)
+  } else {
+    t = arena_tuple(env.arena, tys);
+    arena_atom_payload(t.arena, tag.raw, t.id)
+  };
+  (env with { arena = r.arena }, r.id)
+}
+
+/// Emits the most specific diagnostic when zero overload candidates match [pure_args].
+emit_no_match_diag(
+  env: TypeEnv,
+  interner: StringInterner,
+  site: CallSite,
+  candidates: [DefId],
+  pure_args: [ResolvedCallArg],
+  failures: [(Span, Utf8String)],
+) -> TypeEnv = calls_emit_no_match(env, interner, site, candidates, pure_args, failures);
+
+/// Assigns call argument slots for [sig] returning a formatted error string on failure.
+assign_arg_slots(interner: StringInterner, sig: FnSig, args: [ResolvedCallArg]) -> #ok([int])
+  | #err(Utf8String) = match assign_sig_slots(sig, args) {
+  #ok(slots) -> #ok(slots),
+  #err(e) -> #err(format_slot_error_reason(interner, e)),
+};
+
+/// Returns expected parameter types for bidirectional lambda argument checking when unambiguous.
+expected_call_param_types(
+  env: TypeEnv,
+  resolved: ResolvedUnitView,
+  call_id: ExprId,
+  callee_ty: TypeId | #none,
+  arg_count: int,
+) -> [TypeId] | #none = calls_expected_param_types(env, resolved, call_id, callee_ty, arg_count);
+
+/// Sentinel `ResolvedCallArg` for unreachable `#outOfBounds` fallbacks.
+local dummy_arg() -> ResolvedCallArg = ResolvedCallArg(
+  label: #none,
+  ty: TypeId(raw: 0),
+  span: span_synthetic(),
+);
+
+/// Sentinel `MatchedCandidate` for unreachable `#outOfBounds` fallbacks.
+local dummy_matched(env: TypeEnv) -> MatchedCandidate {
+  sp = span_synthetic();
+  sig = FnSig(
+    def_id: DefId(raw: -1),
+    name: SymId(raw: 0),
+    params: [],
+    ret_ty: env.arena.never,
+    is_method: false,
+    is_prelude: false,
+    span: sp,
+    ret_span: #none,
+  );
+  MatchedCandidate(sig:, assigned: [])
+}

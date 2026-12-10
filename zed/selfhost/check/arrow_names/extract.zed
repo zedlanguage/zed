@@ -1,0 +1,403 @@
+//! Iterative AST `ArrowNameShape` extraction and arrow-parameter validation (`R9-04c` Bucket `A7`).
+//!
+//! Mirrors: crates/zed-check/src/arrow_names/extract.rs
+
+import check.arrow_names.{E_HALF_NAMED_ARROW, arrow_shape_is_none};
+
+import check.diag.{E_DUPLICATE_FIELD};
+
+import check.env.{type_env_binder_def, type_env_push_diag};
+
+import check.s5a_core.types.{ResolvedUnitView, TypeEnv};
+
+import check.s5a_core.types_aux.{ArrowNameShape, AstTypeId};
+
+import check.s5a_core.types_ops.{resolved_view_type};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_ty, arena_type_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ty_pat.{ArrowParam, TypeField};
+
+/// Iterative worklist frame for [extract_ast_type_shape].
+local type ExtractStep = #enter(AstTypeId)
+  | #finishArrow(AstTypeId, [SymId] | #none, int)
+  | #finishTuple(AstTypeId, int)
+  | #finishRecord(AstTypeId, [int])
+  | #finishAlias(DefId, AstTypeId);
+
+/// Iteratively extracts and caches `ArrowNameShape` for [root] (and emits `E_HALF_NAMED_ARROW` or
+/// `E_DUPLICATE_FIELD` diagnostics if malformed).
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved unit view.
+/// - [interner]: Shared `StringInterner`.
+/// - [root]: Surface `AstTypeId`.
+///
+/// ## Returns
+/// Pair `(updated_env, ArrowNameShape)`.
+extract_ast_type_shape(
+  env0: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  root: AstTypeId,
+) -> (TypeEnv, ArrowNameShape) = match env0.arrow_shapes.ast_type_shapes.get(root) {
+  #notFound -> run_extract_loop(env0, ast, resolved, interner, root),
+  cached -> (env0, cached),
+};
+
+/// Runs the iterative extraction worklist starting from [root].
+local run_extract_loop(
+  env0: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  root: AstTypeId,
+) -> (TypeEnv, ArrowNameShape) {
+  es: [ExtractStep] = [];
+  st = loop {
+    initial .env = env0;
+    initial work: [ExtractStep] = [#enter(root)];
+    initial .out: [ArrowNameShape] = [];
+    initial active_aliases: Set(int) = Set();
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (es, #enter(-1));
+    match step {
+      #enter(tid) -> {
+        (e1, aa1, w1, o1) = step_enter_ast_shape(
+          env,
+          ast,
+          resolved,
+          interner,
+          tid,
+          active_aliases,
+          wrest,
+          out,
+        );
+        env' = e1;
+        active_aliases' = aa1;
+        work' = w1;
+        out' = o1;
+      },
+      #finishArrow(tid, pnames, arity) -> {
+        (e1, o1) = finish_arrow_step(env, tid, pnames, arity, out);
+        env' = e1;
+        work' = wrest;
+        out' = o1;
+      },
+      #finishTuple(tid, n) -> {
+        (e1, o1) = finish_tuple_step(env, tid, n, out);
+        env' = e1;
+        work' = wrest;
+        out' = o1;
+      },
+      #finishRecord(tid, names) -> {
+        (e1, o1) = finish_record_step(env, tid, names, out);
+        env' = e1;
+        work' = wrest;
+        out' = o1;
+      },
+      #finishAlias(def_id, use_tid) -> {
+        active_aliases' = active_aliases.remove(def_id.raw);
+        sh = out[out.len - 1] else #outOfBounds -> #none;
+        tbl = env.arrow_shapes;
+        tbl1 = tbl with {
+          alias_shapes = tbl.alias_shapes.set(def_id.raw, sh),
+          ast_type_shapes = tbl.ast_type_shapes.set(use_tid, sh),
+        };
+        env' = env with { arrow_shapes = tbl1 };
+        work' = wrest;
+      },
+    };
+  };
+  (st.env, st.out[st.out.len - 1] else #outOfBounds -> #none)
+}
+
+/// Completes an `#arrow` extraction step and caches it in `env.arrow_shapes`.
+local finish_arrow_step(
+  env: TypeEnv,
+  tid: AstTypeId,
+  pnames: [SymId] | #none,
+  arity: int,
+  out: [ArrowNameShape],
+) -> (TypeEnv, [ArrowNameShape]) {
+  empty_sh: [ArrowNameShape] = [];
+  (r1, ret_sh) = match out.pop() { #empty -> (empty_sh, #none), p -> p };
+  start = max(0, r1.len - arity);
+  pshapes = r1.slice(start, r1.len);
+  sh: ArrowNameShape = #arrow(pnames, pshapes, ret_sh);
+  tbl = env.arrow_shapes;
+  env1 = env with { arrow_shapes = tbl with { ast_type_shapes = tbl.ast_type_shapes.set(tid, sh) } };
+  (env1, r1.slice(0, start).push(sh))
+}
+
+/// Completes a `#tuple` extraction step.
+local finish_tuple_step(env: TypeEnv, tid: AstTypeId, n: int, out: [ArrowNameShape]) -> (
+  TypeEnv,
+  [ArrowNameShape],
+) {
+  start = max(0, out.len - n);
+  elems = out.slice(start, out.len);
+  all_none = loop i {
+    initial .ok = true;
+    while i < elems.len && ok;
+    if !arrow_shape_is_none(elems[i] else #outOfBounds -> #none) {
+      ok' = false;
+    };
+  }.ok;
+  sh: ArrowNameShape = if all_none then #none else #tuple(elems);
+  tbl = env.arrow_shapes;
+  env1 = env with { arrow_shapes = tbl with { ast_type_shapes = tbl.ast_type_shapes.set(tid, sh) } };
+  (env1, out.slice(0, start).push(sh))
+}
+
+/// Completes a `#record` extraction step with canonical sorted field keys.
+local finish_record_step(env: TypeEnv, tid: AstTypeId, names: [int], out: [ArrowNameShape]) -> (
+  TypeEnv,
+  [ArrowNameShape],
+) {
+  start = max(0, out.len - names.len);
+  vals = out.slice(start, out.len);
+  pairs = loop i {
+    initial .ps: [(int, ArrowNameShape)] = [];
+    while i < names.len;
+    v = vals[i] else #outOfBounds -> #none;
+    if !arrow_shape_is_none(v) {
+      ps' = insert_sorted_field_shape(ps, names[i] else #outOfBounds -> 0, v);
+    };
+  }.ps;
+  sh: ArrowNameShape = if pairs.len == 0 then #none else #record(pairs);
+  tbl = env.arrow_shapes;
+  env1 = env with { arrow_shapes = tbl with { ast_type_shapes = tbl.ast_type_shapes.set(tid, sh) } };
+  (env1, out.slice(0, start).push(sh))
+}
+
+/// Inserts `(key, val)` into sorted unique `[(int, ArrowNameShape)]`.
+local insert_sorted_field_shape(xs: [(int, ArrowNameShape)], key: int, val: ArrowNameShape) -> [(
+  int,
+  ArrowNameShape,
+)] {
+  pos = loop i {
+    initial .idx = xs.len;
+    while i < xs.len && idx == xs.len;
+    k = match xs[i] { #outOfBounds -> -1, (ki, _vi) -> ki };
+    if k >= key {
+      idx' = i;
+    };
+  }.idx;
+  k_at = if pos < xs.len { match xs[pos] { #outOfBounds -> -1, (ki, _vi) -> ki } } else { -1 };
+  if pos < xs.len && k_at == key { xs } else {
+    xs.slice(0, pos).push((key, val)).concat(xs.slice(pos, xs.len))
+  }
+}
+
+/// Processes one `#enter` frame in [run_extract_loop].
+local step_enter_ast_shape(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  tid: AstTypeId,
+  active_aliases: Set(int),
+  work: [ExtractStep],
+  out: [ArrowNameShape],
+) -> (TypeEnv, Set(int), [ExtractStep], [ArrowNameShape]) = match env.arrow_shapes.ast_type_shapes.get(tid) {
+  #notFound -> match arena_ty(ast, tid) {
+    #none -> (env, active_aliases, work, out.push(#none)),
+    #arrow(aw) -> {
+      sp = arena_type_span(ast, tid) else #none -> span_synthetic();
+      (env1, pnames) = validate_arrow_param_names(env, interner, aw.params, sp);
+      w0 = work.push(#finishArrow(tid, pnames, aw.params.len)).push(#enter(aw.ret));
+      w1 = loop i {
+        initial .w = w0;
+        while i < aw.params.len;
+        p_ty = match aw.params[aw.params.len - 1 - i] { #outOfBounds -> -1, p -> p.ty };
+        w' = w.push(#enter(p_ty));
+      }.w;
+      (env1, active_aliases, w1, out)
+    },
+    #tuple(items) -> {
+      w1 = loop i {
+        initial .w = work.push(#finishTuple(tid, items.len));
+        while i < items.len;
+        w' = w.push(#enter(items[items.len - 1 - i] else #outOfBounds -> -1));
+      }.w;
+      (env, active_aliases, w1, out)
+    },
+    #record(fields) -> {
+      def_tf = TypeField(name: SymId(raw: 0), ty: -1, span: span_synthetic());
+      names = loop i {
+        initial .ns: [int] = [];
+        while i < fields.len;
+        ns' = ns.push((fields[i] else #outOfBounds -> def_tf).name.raw);
+      }.ns;
+      w1 = loop i {
+        initial .w = work.push(#finishRecord(tid, names));
+        while i < fields.len;
+        w' = w.push(#enter((fields[fields.len - 1 - i] else #outOfBounds -> def_tf).ty));
+      }.w;
+      (env, active_aliases, w1, out)
+    },
+    #name(_) -> step_named_or_struct_shape(env, resolved, tid, active_aliases, work, out),
+    #apply(_) -> step_named_or_struct_shape(env, resolved, tid, active_aliases, work, out),
+    _ -> (env, active_aliases, work, out.push(#none)),
+  },
+  cached -> (env, active_aliases, work, out.push(cached)),
+};
+
+/// Resolves `#name` / `#apply` through type aliases or lowered structs.
+local step_named_or_struct_shape(
+  env: TypeEnv,
+  resolved: ResolvedUnitView,
+  tid: AstTypeId,
+  active_aliases: Set(int),
+  work: [ExtractStep],
+  out: [ArrowNameShape],
+) -> (TypeEnv, Set(int), [ExtractStep], [ArrowNameShape]) = match resolved_view_type(resolved, tid) {
+  #resSingle(def_id) -> match env.arrow_shapes.alias_shapes.get(def_id.raw) {
+    #notFound -> match env.type_aliases.get(def_id.raw) {
+      #notFound -> match env.struct_defs.get(def_id.raw) {
+        #notFound -> (env, active_aliases, work, out.push(#none)),
+        info -> {
+          pairs = loop i {
+            initial .ps: [(int, ArrowNameShape)] = [];
+            while i < info.fields.len;
+            ps' = match info.fields[i] {
+              #outOfBounds -> ps,
+              f -> match env.arrow_shapes.struct_field_shapes.get((def_id.raw, f.name.raw)) {
+                #notFound -> ps,
+                s -> if arrow_shape_is_none(s) then ps else insert_sorted_field_shape(ps, f.name.raw, s),
+              },
+            };
+          }.ps;
+          sh: ArrowNameShape = if pairs.len == 0 then #none else #record(pairs);
+          tbl = env.arrow_shapes;
+          env1 = env with { arrow_shapes = tbl with { ast_type_shapes = tbl.ast_type_shapes.set(tid, sh) } };
+          (env1, active_aliases, work, out.push(sh))
+        },
+      },
+      alias_ast -> if active_aliases.contains(def_id.raw) {
+        (env, active_aliases, work, out.push(#none))
+      } else {
+        (
+          env,
+          active_aliases.insert(def_id.raw),
+          work.push(#finishAlias(def_id, tid)).push(#enter(alias_ast)),
+          out,
+        )
+      },
+    },
+    cached -> {
+      tbl = env.arrow_shapes;
+      env1 = env with { arrow_shapes = tbl with { ast_type_shapes = tbl.ast_type_shapes.set(tid, cached) } };
+      (env1, active_aliases, work, out.push(cached))
+    },
+  },
+  _ -> (env, active_aliases, work, out.push(#none)),
+};
+
+/// Validates all-named vs all-unnamed arrow parameters and duplicate parameter names.
+local validate_arrow_param_names(
+  env: TypeEnv,
+  interner: StringInterner,
+  params: [ArrowParam],
+  span: Span,
+) -> (TypeEnv, [SymId] | #none) {
+  flags = loop i {
+    initial .has_n = false;
+    initial .has_u = false;
+    while i < params.len;
+    (hn, hu) = match params[i] {
+      #outOfBounds -> (has_n, has_u),
+      p -> match p.name { #none -> (has_n, true), _ -> (true, has_u) },
+    };
+    has_n' = hn;
+    has_u' = hu;
+  };
+  if flags.has_n && flags.has_u {
+    d = diag_error(E_HALF_NAMED_ARROW, span, "arrow type parameters must be either all named or all unnamed");
+    (type_env_push_diag(env, d), #none)
+  } else if !flags.has_n { (env, #none) } else {
+    wild = env.arrow_shapes.wild_sym;
+    st = loop i {
+      initial .cur_env = env;
+      initial seen: Set(int) = Set();
+      initial .names: [SymId] = [];
+      while i < params.len;
+      p_opt = match params[i] { #outOfBounds -> #none, p -> p.name };
+      (ne, ns, nn) = match p_opt {
+        #none -> (cur_env, seen, names),
+        sym -> if sym.raw != wild.raw && seen.contains(sym.raw) {
+          nm = interner_resolve(interner, sym) else #none -> "?";
+          d = diag_error(E_DUPLICATE_FIELD, span, "duplicate parameter name `" ++ nm ++ "` in arrow type");
+          (type_env_push_diag(cur_env, d), seen, names.push(sym))
+        } else { (cur_env, seen.insert(sym.raw), names.push(sym)) },
+      };
+      cur_env' = ne;
+      seen' = ns;
+      names' = nn;
+    };
+    (st.cur_env, st.names)
+  }
+}
+
+/// Binds [shape] onto destructuring or single-name binding targets in [env].
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [targets]: Binding targets.
+/// - [shape]: Resulting `ArrowNameShape`.
+/// - [stmt_span]: Binding statement span.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+bind_targets_arrow_shape(
+  env: TypeEnv,
+  targets: [BindTarget],
+  shape: ArrowNameShape,
+  stmt_span: Span,
+) -> TypeEnv = if arrow_shape_is_none(shape) { env } else if targets.len == 1 {
+  match targets[0] {
+    #name(sym) -> match type_env_binder_def(env, sym, stmt_span) {
+      #none -> env,
+      def_id -> {
+        tbl = env.arrow_shapes;
+        env with { arrow_shapes = tbl with { def_shapes = tbl.def_shapes.set(def_id.raw, shape) } }
+      },
+    },
+    _ -> env,
+  }
+} else {
+  match shape {
+    #tuple(elems) -> loop i {
+      initial .cur_env = env;
+      while i < targets.len && i < elems.len;
+      sub = elems[i] else #outOfBounds -> #none;
+      cur_env' = match targets[i] {
+        #name(sym) -> if arrow_shape_is_none(sub) { cur_env } else {
+          match type_env_binder_def(cur_env, sym, stmt_span) {
+            #none -> cur_env,
+            def_id -> {
+              tbl = cur_env.arrow_shapes;
+              cur_env with { arrow_shapes = tbl with { def_shapes = tbl.def_shapes.set(def_id.raw, sub) } }
+            },
+          }
+        },
+        _ -> cur_env,
+      };
+    }.cur_env,
+    _ -> env,
+  }
+};

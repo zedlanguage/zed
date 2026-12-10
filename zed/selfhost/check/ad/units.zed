@@ -1,0 +1,373 @@
+//! Physical-unit propagation, affine point-vs-delta validation, and static tensor/array shape preservation
+//! for forward-mode `jvp` (`design/04-04 §4.10`, `design/04-05 §9.3`).
+//!
+//! Mirrors: crates/zed-check/src/ad/units.rs
+
+import check.s5a_core.arr.{s5a_int_to_str, s5a_join_strs};
+
+import check.s5a_core.types_aux.{QuantityType, UnitCheckEnv};
+
+import check.s5a_core.types_ops.{quantity_strict};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import domains.units.base_exp.{FracFactor};
+
+import domains.units.expand.{expand_vec_to_base};
+
+import domains.units.ext_rat.{rat_eq, rat_zero};
+
+import domains.units.registry.{UnitRegistry, reg_resolved_by_axis};
+
+import domains.units.types.{Unit, unit_linear, unit_one};
+
+import domains.units.vec.{uvec_div, uvec_eq, uvec_mul};
+
+import domains.units_affine.types.{NumericKind};
+
+import span.types.{Span};
+
+/// Permanent diagnostic code for incompatible physical units or affine point tangents in `jvp`.
+E_AD_UNIT_MISMATCH: Utf8String = "E_AD_UNIT_MISMATCH";
+
+/// Permanent diagnostic code for tensor/array rank or dimension mismatch between primal and tangent.
+E_AD_SHAPE_MISMATCH: Utf8String = "E_AD_SHAPE_MISMATCH";
+
+/// Static shape descriptor for multidimensional array/tensor operands in `jvp`.
+///
+/// ## Fields
+/// - [dims]: Ordered axis lengths (e.g. `[3, 4]` for a `3 x 4` matrix).
+struct AdShape { dims: [int] }
+
+/// Creates an [AdShape] descriptor from axis lengths [dims].
+///
+/// ## Params
+/// - [dims]: Axis length array.
+///
+/// ## Returns
+/// Constructed [AdShape].
+ad_shape_new(dims: [int]) -> AdShape = AdShape(dims:);
+
+/// Returns the tensor rank (number of axes) of [sh].
+///
+/// ## Params
+/// - [sh]: Shape descriptor.
+///
+/// ## Returns
+/// `sh.dims.len`.
+ad_shape_rank(sh: AdShape) -> int = sh.dims.len;
+
+/// Compares two [AdShape] values for exact rank and extent equality.
+///
+/// ## Params
+/// - [a]: Left shape.
+/// - [b]: Right shape.
+///
+/// ## Returns
+/// `true` iff identical.
+ad_shape_eq(a: AdShape, b: AdShape) -> bool = if a.dims.len != b.dims.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.dims.len && ok;
+    if (a.dims[i] else #outOfBounds -> -1) != (b.dims[i] else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Formats [sh] as `"[d0, d1, ...]"` for diagnostics.
+local fmt_shape_dims(sh: AdShape) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < sh.dims.len;
+    acc' = acc.push(s5a_int_to_str(sh.dims[i] else #outOfBounds -> 0));
+  }.acc;
+  "[" ++ s5a_join_strs(parts, ", ") ++ "]"
+}
+
+/// Unit-checking policy governing tangent inputs `dx` vs primal inputs `x`.
+///
+/// ## Variants
+/// - [#strictSameUnit]: Each `dx_i` must match `delta_unit(x_i)` (rejecting affine point units on `dx_i`).
+/// - [#directionalScale]: Computes `(U_dy / U_dx_i) * U_seed_i` and checks agreement across all slots.
+type JvpUnitMode = #strictSameUnit | #directionalScale;
+
+/// Validates physical units on `jvp(f, x, dx)` and derives the tangent output [QuantityType].
+///
+/// ## Params
+/// - [env]: Physical-unit checking environment.
+/// - [mode]: [JvpUnitMode].
+/// - [primal_units]: Optional per-primal-input physical quantities.
+/// - [tangent_units]: Optional per-tangent-input physical quantities.
+/// - [return_unit]: Optional primal return quantity.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// `#ok(QuantityType | #none)` or `#err(DiagDoc)`.
+check_jvp_units(
+  env: UnitCheckEnv,
+  mode: JvpUnitMode,
+  primal_units: [QuantityType | #none],
+  tangent_units: [QuantityType | #none],
+  return_unit: QuantityType | #none,
+  span: Span,
+) -> #ok(QuantityType | #none) | #err(DiagDoc) {
+  if primal_units.len == 0 && tangent_units.len == 0 && return_unit is #none { #ok(#none) } else {
+    reg = env.registry;
+    y_res: #ok((NumericKind, Unit) | #none) | #err(DiagDoc) = match return_unit {
+      #none -> #ok(#none),
+      q -> match extract_delta_unit(reg, q.unit, span, "output") {
+        #err(d) -> #err(d),
+        #ok(du) -> #ok((q.numeric, du)),
+      },
+    };
+    match y_res {
+      #err(d) -> #err(d),
+      #ok(y_delta) -> check_jvp_unit_slots(reg, mode, primal_units, tangent_units, y_delta, span),
+    }
+  }
+}
+
+/// Validates every primal/tangent unit slot pair and assembles the derived tangent return quantity.
+local check_jvp_unit_slots(
+  reg: UnitRegistry,
+  mode: JvpUnitMode,
+  primal_units: [QuantityType | #none],
+  tangent_units: [QuantityType | #none],
+  y_delta: (NumericKind, Unit) | #none,
+  span: Span,
+) -> #ok(QuantityType | #none) | #err(DiagDoc) {
+  slots = max(primal_units.len, tangent_units.len);
+  y_u = match y_delta { #none -> unit_one(), (_, u) -> u };
+  st = loop idx {
+    initial .derived_dy: Unit | #none = #none;
+    initial .err: DiagDoc | #none = #none;
+    while idx < slots && err is #none;
+    x_opt = if idx < primal_units.len { primal_units[idx] else #outOfBounds -> #none } else { #none };
+    dx_opt = if idx < tangent_units.len { tangent_units[idx] else #outOfBounds -> #none } else { #none };
+    step = check_one_unit_slot(reg, mode, idx, y_u, x_opt, dx_opt, derived_dy, span);
+    match step {
+      #err(d) -> {
+        err' = d;
+      },
+      #ok(next_dy) -> {
+        derived_dy' = next_dy;
+      },
+    };
+  };
+  match st.err {
+    #none -> match y_delta {
+      #none -> #ok(#none),
+      (num, yu) -> match mode {
+        #directionalScale -> match st.derived_dy {
+          #none -> #ok(quantity_strict(num, yu, #derived)),
+          du -> #ok(quantity_strict(num, du, #derived)),
+        },
+        #strictSameUnit -> #ok(quantity_strict(num, yu, #derived)),
+      },
+    },
+    d -> #err(d),
+  }
+}
+
+/// Validates a single input slot `(x_opt, dx_opt)` under [mode].
+local check_one_unit_slot(
+  reg: UnitRegistry,
+  mode: JvpUnitMode,
+  idx: int,
+  y_u: Unit,
+  x_opt: QuantityType | #none,
+  dx_opt: QuantityType | #none,
+  derived_dy: Unit | #none,
+  span: Span,
+) -> #ok(Unit | #none) | #err(DiagDoc) {
+  dx_chk = match dx_opt { #none -> #ok, q -> reject_non_linear_tangent(q.unit, idx, span) };
+  match dx_chk {
+    #err(d) -> #err(d),
+    #ok -> {
+      x_res: #ok(Unit | #none) | #err(DiagDoc) = match x_opt {
+        #none -> #ok(#none),
+        q -> match extract_delta_unit(reg, q.unit, span, "primal input") {
+          #err(d) -> #err(d),
+          #ok(u) -> #ok(u),
+        },
+      };
+      match x_res {
+        #err(d) -> #err(d),
+        #ok(x_delta) -> {
+          x_eff = match x_delta { #none -> unit_one(), u -> u };
+          dx_eff = match dx_opt { #none -> unit_one(), q -> q.unit };
+          match mode {
+            #strictSameUnit -> if units_dimensionally_equal(reg, x_eff, dx_eff) { #ok(derived_dy) } else {
+              #err(
+                diag_with_note(
+                  diag_error(
+                    E_AD_UNIT_MISMATCH,
+                    span,
+                    "jvp tangent argument #"
+                      ++ s5a_int_to_str(idx)
+                      ++ " unit does not match primal delta unit",
+                  ),
+                  "In jvp(f, x, dx), each tangent dx must match the linear delta dimension and kind of x.",
+                ),
+              )
+            },
+            #directionalScale -> {
+              slot_dy = compute_directional_unit(y_u, x_eff, dx_eff);
+              match derived_dy {
+                #none -> #ok(slot_dy),
+                prev -> if units_dimensionally_equal(reg, prev, slot_dy) { #ok(prev) } else {
+                  #err(
+                    diag_with_note(
+                      diag_error(
+                        E_AD_UNIT_MISMATCH,
+                        span,
+                        "jvp directional tangent unit mismatch across inputs at slot " ++ s5a_int_to_str(idx),
+                      ),
+                      "All input tangent slots in jvp must produce the same physical output "
+                        ++ "tangent dimension.",
+                    ),
+                  )
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Rejects affine `#point` and `#log` units on tangent arguments `dx`.
+local reject_non_linear_tangent(dx_u: Unit, slot: int, span: Span) -> #ok | #err(DiagDoc) = match dx_u.form {
+  #linear -> #ok,
+  #point(_, _) -> #err(
+    diag_with_note(
+      diag_error(
+        E_AD_UNIT_MISMATCH,
+        span,
+        "jvp tangent argument #" ++ s5a_int_to_str(slot) ++ " cannot have affine point unit",
+      ),
+      "Tangents represent differential displacements (deltas); use the underlying linear unit instead.",
+    ),
+  ),
+  #log(_) -> #err(
+    diag_with_note(
+      diag_error(
+        E_AD_UNIT_MISMATCH,
+        span,
+        "jvp tangent argument #" ++ s5a_int_to_str(slot) ++ " cannot carry logarithmic unit",
+      ),
+      "Convert logarithmic quantities to linear units before differentiating.",
+    ),
+  ),
+};
+
+/// Extracts the linear displacement delta unit of [unit], rejecting logarithmic units.
+local extract_delta_unit(reg: UnitRegistry, unit: Unit, span: Span, role: Utf8String) -> #ok(Unit)
+  | #err(DiagDoc) = match unit.form {
+  #linear -> #ok(unit),
+  #point(axis, _) -> match reg_resolved_by_axis(reg, axis) {
+    #none -> #err(
+      diag_error(E_AD_UNIT_MISMATCH, span, "jvp " ++ role ++ " point unit axis is not registered"),
+    ),
+    res -> #ok(res.underlying_linear),
+  },
+  #log(_) -> #err(
+    diag_error(
+      E_AD_UNIT_MISMATCH,
+      span,
+      "jvp " ++ role ++ " uses logarithmic unit; linear or affine point unit required",
+    ),
+  ),
+};
+
+/// Returns `true` iff two units [a] and [b] agree on semantic kind and exact base-expanded dimensions.
+local units_dimensionally_equal(reg: UnitRegistry, a: Unit, b: Unit) -> bool {
+  same_kind = match a.kind {
+    #none -> match b.kind { #none -> true, _ -> false },
+    ka -> match b.kind { #none -> false, kb -> ka.raw == kb.raw },
+  };
+  if !same_kind { false } else {
+    ea = expand_vec_to_base(reg, a.vec);
+    eb = expand_vec_to_base(reg, b.vec);
+    uvec_eq(ea.base_vec, eb.base_vec)
+      && rat_eq(ea.rational_factor, eb.rational_factor)
+      && rat_eq(ea.pi_power, eb.pi_power)
+      && frac_factors_eq(ea.fractional_factors, eb.fractional_factors)
+  }
+}
+
+/// Exact equality of two canonical `[FracFactor]` lists.
+local frac_factors_eq(a: [FracFactor], b: [FracFactor]) -> bool = if a.len != b.len { false } else {
+  def_f = FracFactor(base: rat_zero(), exp: rat_zero());
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    fa = a[i] else #outOfBounds -> def_f;
+    fb = b[i] else #outOfBounds -> def_f;
+    if !rat_eq(fa.base, fb.base) || !rat_eq(fa.exp, fb.exp) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Computes directional derivative output unit `(y_u / x_u) * dx_u`.
+local compute_directional_unit(y_u: Unit, x_u: Unit, dx_u: Unit) -> Unit {
+  out_vec = uvec_mul(uvec_div(y_u.vec, x_u.vec), dx_u.vec);
+  same_kind = match x_u.kind {
+    #none -> match dx_u.kind { #none -> true, _ -> false },
+    ka -> match dx_u.kind { #none -> false, kb -> ka.raw == kb.raw },
+  };
+  unit_linear(out_vec, if same_kind then y_u.kind else #none)
+}
+
+/// Verifies static tensor/array shapes across primal and tangent inputs (`shape(dx_i) == shape(x_i)`).
+///
+/// ## Params
+/// - [primal_shapes]: Per-primal-input optional shapes.
+/// - [tangent_shapes]: Per-tangent-input optional shapes.
+/// - [return_shape]: Optional primal return shape.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// `#ok(AdShape | #none)` or `#err(DiagDoc)`.
+check_jvp_shapes(
+  primal_shapes: [AdShape | #none],
+  tangent_shapes: [AdShape | #none],
+  return_shape: AdShape | #none,
+  span: Span,
+) -> #ok(AdShape | #none) | #err(DiagDoc) {
+  slots = max(primal_shapes.len, tangent_shapes.len);
+  err = loop idx {
+    initial .bad: DiagDoc | #none = #none;
+    while idx < slots && bad is #none;
+    xs = if idx < primal_shapes.len { primal_shapes[idx] else #outOfBounds -> #none } else { #none };
+    dxs = if idx < tangent_shapes.len { tangent_shapes[idx] else #outOfBounds -> #none } else { #none };
+    mismatch = match xs {
+      #none -> #none,
+      x_sh -> match dxs {
+        #none -> #none,
+        dx_sh -> if ad_shape_eq(x_sh, dx_sh) { #none } else {
+          diag_with_note(
+            diag_error(
+              E_AD_SHAPE_MISMATCH,
+              span,
+              "jvp tangent argument #"
+                ++ s5a_int_to_str(idx)
+                ++ " has shape "
+                ++ fmt_shape_dims(dx_sh)
+                ++ ", expected primal shape "
+                ++ fmt_shape_dims(x_sh),
+            ),
+            "Forward-mode tangent vectors must have identical rank and axis extents to their primal values.",
+          )
+        },
+      },
+    };
+    if mismatch is not #none {
+      bad' = mismatch;
+    };
+  }.bad;
+  match err { #none -> #ok(return_shape), d -> #err(d) }
+}

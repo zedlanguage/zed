@@ -1,0 +1,250 @@
+//! Extracted `Map`/`Morphism` and `Set` method checkers for `check.coll_methods` (`s5a_core.coll_map_set`).
+
+import check.coll_ops.{check_key_type, miss_atom_ty};
+
+import check.coll_ops.patch_splice.{check_map_patch};
+
+import check.coll_seq.{expect_arity, require_finite, split_arg};
+
+import check.diag.{invalid_op_diag};
+
+import check.env.{type_env_push_diag};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import domains.interval.{iv_at_least};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_int_interval, arena_map, arena_set};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.arena_ops.{ty_inter, ty_union};
+
+import types.coll_lookup.{classify_lookup};
+
+/// Checks `Map`/`Morphism` methods (`patch`, `get`, `set`, `remove`, `contains`, `keys`, `values`, `len`,
+/// `count`).
+coll_check_map_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  name: Utf8String,
+  recv_ty: TypeId,
+  guarantee: TypeId,
+  perm: TypeId,
+  val: TypeId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) = match name {
+  "patch" -> {
+    (e1, ats, ty) = check_map_patch(env0, interner, call_id, recv_ty, guarantee, perm, val, args, span);
+    (e1, (ats, ty))
+  },
+  "get" -> check_map_get(env0, call_id, recv_ty, val, args, span),
+  "set" -> check_map_set(env0, interner, call_id, recv_ty, perm, val, args, span),
+  "remove" -> {
+    (e1, _) = expect_arity(env0, name, 1, args.len, span);
+    mr = arena_map(e1.arena, perm, val);
+    (e1 with { arena = mr.arena, coll_ops = e1.coll_ops.set(call_id, #mapRemove) }, ([], mr.id))
+  },
+  "contains" -> {
+    (e1, _) = expect_arity(env0, name, 1, args.len, span);
+    (e1 with { coll_ops = e1.coll_ops.set(call_id, #mapContains) }, ([], e1.arena.bool_ty))
+  },
+  "keys" -> {
+    (e1, _) = expect_arity(env0, name, 0, args.len, span);
+    e2 = require_finite(e1, interner, name, recv_ty, span);
+    r = arena_array(e2.arena, perm);
+    (e2 with { arena = r.arena, coll_ops = e2.coll_ops.set(call_id, #mapKeys) }, ([], r.id))
+  },
+  "values" -> {
+    (e1, _) = expect_arity(env0, name, 0, args.len, span);
+    e2 = require_finite(e1, interner, name, recv_ty, span);
+    r = arena_array(e2.arena, val);
+    (e2 with { arena = r.arena, coll_ops = e2.coll_ops.set(call_id, #mapValues) }, ([], r.id))
+  },
+  "len" -> check_map_len(env0, interner, call_id, name, recv_ty, args, span),
+  "count" -> check_map_len(env0, interner, call_id, name, recv_ty, args, span),
+  _ -> (env0, #none),
+};
+
+/// Checks `m.get(k)`.
+local check_map_get(
+  env0: TypeEnv,
+  call_id: ExprId,
+  recv_ty: TypeId,
+  val: TypeId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (e1, ok) = expect_arity(env0, "get", 1, args.len, span);
+  if !ok {
+    u = ty_union(e1.arena, [val, e1.not_found_ty]);
+    (e1 with { arena = u.arena, coll_ops = e1.coll_ops.set(call_id, #mapGet) }, ([], u.id))
+  } else {
+    a0 = args[0] else #outOfBounds -> dummy_arg();
+    lo = classify_lookup(e1.arena, recv_ty.raw, a0.ty.raw);
+    (ar_f, res) = match lo.outcome {
+      #total(v) -> (lo.arena, TypeId(raw: v)),
+      #fallible(fp) -> {
+        (v, miss) = fp;
+        u = ty_union(lo.arena, [TypeId(raw: v), miss_atom_ty(e1, miss)]);
+        (u.arena, u.id)
+      },
+      #alwaysMiss -> (lo.arena, e1.not_found_ty),
+      #invalidReceiver -> (lo.arena, lo.arena.never),
+    };
+    (e1 with { arena = ar_f, coll_ops = e1.coll_ops.set(call_id, #mapGet) }, ([], res))
+  }
+}
+
+/// Checks `m.set(k, v)`.
+local check_map_set(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  recv_ty: TypeId,
+  perm: TypeId,
+  val: TypeId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (e1, ok) = expect_arity(env0, "set", 2, args.len, span);
+  if !ok { (e1, ([], recv_ty)) } else {
+    a0 = args[0] else #outOfBounds -> dummy_arg();
+    a1 = args[1] else #outOfBounds -> dummy_arg();
+    e2 = check_key_type(e1, interner, a0.ty, a0.span);
+    ku = ty_union(e2.arena, [perm, a0.ty]);
+    vu = ty_union(ku.arena, [val, a1.ty]);
+    mr = arena_map(vu.arena, ku.id, vu.id);
+    (e2 with { arena = mr.arena, coll_ops = e2.coll_ops.set(call_id, #mapSet) }, ([], mr.id))
+  }
+}
+
+/// Shared `Map.len()` / `Map.count()` checker.
+local check_map_len(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  name: Utf8String,
+  recv_ty: TypeId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (e1, _) = expect_arity(env0, name, 0, args.len, span);
+  e2 = require_finite(e1, interner, name, recv_ty, span);
+  nn = arena_int_interval(e2.arena, iv_at_least(0));
+  (e2 with { arena = nn.arena, coll_ops = e2.coll_ops.set(call_id, #mapLen) }, ([], nn.id))
+}
+
+/// Checks `Set` methods (`insert`, `remove`, `contains`, `union`, `inter`, `diff`, `len`/`count`).
+coll_check_set_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  name: Utf8String,
+  elem: TypeId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) = match name {
+  "insert" -> {
+    (e1, ok) = expect_arity(env0, name, 1, args.len, span);
+    if !ok {
+      sr = arena_set(e1.arena, elem);
+      (e1 with { arena = sr.arena }, ([], sr.id))
+    } else {
+      a0 = args[0] else #outOfBounds -> dummy_arg();
+      e2 = check_key_type(e1, interner, a0.ty, a0.span);
+      eu = ty_union(e2.arena, [elem, a0.ty]);
+      sr = arena_set(eu.arena, eu.id);
+      (e2 with { arena = sr.arena, coll_ops = e2.coll_ops.set(call_id, #setInsert) }, ([], sr.id))
+    }
+  },
+  "remove" -> {
+    (e1, _) = expect_arity(env0, name, 1, args.len, span);
+    sr = arena_set(e1.arena, elem);
+    (e1 with { arena = sr.arena, coll_ops = e1.coll_ops.set(call_id, #setRemove) }, ([], sr.id))
+  },
+  "contains" -> {
+    (e1, _) = expect_arity(env0, name, 1, args.len, span);
+    (e1 with { coll_ops = e1.coll_ops.set(call_id, #setContains) }, ([], e1.arena.bool_ty))
+  },
+  "union" -> check_set_algebra(env0, interner, call_id, name, elem, args, span),
+  "inter" -> check_set_algebra(env0, interner, call_id, name, elem, args, span),
+  "diff" -> check_set_algebra(env0, interner, call_id, name, elem, args, span),
+  "len" -> check_set_len(env0, call_id, name, args, span),
+  "count" -> check_set_len(env0, call_id, name, args, span),
+  _ -> (env0, #none),
+};
+
+/// Checks `Set.union` / `Set.inter` / `Set.diff`.
+local check_set_algebra(
+  env0: TypeEnv,
+  interner: StringInterner,
+  call_id: ExprId,
+  name: Utf8String,
+  elem: TypeId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (e1, ok) = expect_arity(env0, name, 1, args.len, span);
+  if !ok {
+    sr = arena_set(e1.arena, elem);
+    (e1 with { arena = sr.arena }, ([], sr.id))
+  } else {
+    a0 = args[0] else #outOfBounds -> dummy_arg();
+    (e2, atoms, other_p) = split_arg(e1, a0.ty);
+    (e3, other_elem) = match arena_get(e2.arena, other_p) {
+      #set(el) -> (e2, el),
+      _ -> (
+        type_env_push_diag(
+          e2,
+          invalid_op_diag(
+            e2.arena,
+            interner,
+            a0.span,
+            name,
+            [other_p],
+            "set algebra methods require a `Set(...)` argument",
+          ),
+        ),
+        e2.arena.never,
+      ),
+    };
+    (cop, res_ar, res_el) = if name == "union" {
+      u = ty_union(e3.arena, [elem, other_elem]);
+      (#setUnion, u.arena, u.id)
+    } else if name == "inter" {
+      ix = ty_inter(e3.arena, [elem, other_elem]);
+      (#setInter, ix.arena, ix.id)
+    } else { (#setDiff, e3.arena, elem) };
+    sr = arena_set(res_ar, res_el);
+    (e3 with { arena = sr.arena, coll_ops = e3.coll_ops.set(call_id, cop) }, (atoms, sr.id))
+  }
+}
+
+/// Shared `Set.len()` / `Set.count()` checker.
+local check_set_len(
+  env0: TypeEnv,
+  call_id: ExprId,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, ([TypeId], TypeId) | #none) {
+  (e1, _) = expect_arity(env0, name, 0, args.len, span);
+  nn = arena_int_interval(e1.arena, iv_at_least(0));
+  (e1 with { arena = nn.arena, coll_ops = e1.coll_ops.set(call_id, #setLen) }, ([], nn.id))
+}
+
+/// Sentinel `ResolvedCallArg` for unreachable `#outOfBounds` fallbacks.
+local dummy_arg() -> ResolvedCallArg = ResolvedCallArg(
+  label: #none,
+  ty: TypeId(raw: 0),
+  span: span_synthetic(),
+);

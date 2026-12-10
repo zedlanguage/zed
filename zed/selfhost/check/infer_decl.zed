@@ -1,0 +1,411 @@
+//! Two-pass unit declaration checking (`check_unit`, `check_unit_with_config`).
+//!
+//! Mirrors: crates/zed-check/src/infer_decl.rs
+
+import check.arrow_names.sites.{
+  bind_param_shape,
+  check_fn_ret_arrow_compat,
+  record_callable_shapes,
+  record_def_ast_shape,
+  record_inferred_fn_ret_shape,
+  set_expected_fn_ret_shape,
+};
+
+import check.env.{type_env_bind_scope_sym, type_env_binder_def, type_env_set_active_fn_def};
+
+import check.env.tx_ops.{type_env_begin_tx, type_env_rollback_branch_narrowings, type_env_set_def_type};
+
+import check.facet_wire.{check_typed_unit_facets};
+
+import check.facet_wire.user_facets.{register_user_facet_decl_type};
+
+import check.failure.{CheckExpectation, check_subtype_with_repairs};
+
+import check.infer.{check_expr_iter};
+
+import check.infer_ctrl.{bind_targets_to_type};
+
+import check.infer_ctrl.wild.{check_top_level_discard_atoms};
+
+import check.infer_decl.order.{
+  emit_value_cycle_diag,
+  invalidate_overload_cache,
+  is_value_bind_decl,
+  order_top_decls_sccs,
+};
+
+import check.infer_decl.spec_decls.{check_unit_spec_decls, lower_all_interfaces, lower_params};
+
+import check.infer_local_decl.prepass.{check_local_callable_defaults_with};
+
+import check.s5a_core.bridge_lower.{lower_ast_type};
+
+import check.s5a_core.decl_prepass.{
+  decl_index_ufcs_table,
+  decl_register_structs_and_aliases,
+  decl_resolve_receiver_ty,
+  decl_seed_patch_keywords,
+};
+
+import check.s5a_core.env_ops.{type_env_into_typed_unit, type_env_new, unwrap_annotated_decl};
+
+import check.s5a_core.types.{
+  CheckInputs,
+  CheckMode,
+  FnContext,
+  FnSig,
+  ParamSig,
+  ResolvedUnitView,
+  TypeEnv,
+  TypedUnit,
+};
+
+import check.s5a_core.types_aux.{AstTypeId, CheckConfig};
+
+import check.s5a_core.types_ops.{check_config_default, fn_context_default, resolved_view_decl_def};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr_span, arena_type_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_ctors.{arena_func};
+
+import types.arena_node.{TypeId};
+
+/// Checks a complete parsed and resolved compilation unit using default `CheckConfig`.
+check_unit(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitView,
+  interner: StringInterner,
+  source: Utf8String | #none,
+) -> (TypedUnit, StringInterner) = check_unit_with_config(
+  ast,
+  top_decls,
+  resolved,
+  interner,
+  source,
+  check_config_default(),
+);
+
+/// Checks a complete parsed and resolved compilation unit with explicit `CheckConfig`.
+check_unit_with_config(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitView,
+  it0: StringInterner,
+  source: Utf8String | #none,
+  config: CheckConfig,
+) -> (TypedUnit, StringInterner) {
+  (env0, it1) = type_env_new(resolved, it0);
+  it2 = decl_seed_patch_keywords(it1);
+  inputs = CheckInputs(ast:, resolved:, interner: it2, source:);
+  env2 = decl_register_structs_and_aliases(env0 with { config = config }, inputs, top_decls);
+  env3 = lower_all_interfaces(env2, inputs, top_decls);
+  env4 = loop i {
+    initial .e = env3;
+    while i < top_decls.len;
+    e' = collect_decl_signature(e, inputs, top_decls[i] else #outOfBounds -> -1);
+  }.e;
+  env5 = decl_index_ufcs_table(env4);
+  sccs = order_top_decls_sccs(ast, top_decls, resolved);
+  env6 = loop si {
+    initial .e = env5;
+    while si < sccs.len;
+    e' = match sccs[si] {
+      #outOfBounds -> e,
+      scc -> {
+        has_bind = scc.is_recursive
+          && loop k {
+            initial .hit = false;
+            while k < scc.decl_indices.len && !hit;
+            did = top_decls[scc.decl_indices[k] else #outOfBounds -> 0] else #outOfBounds -> -1;
+            if is_value_bind_decl(ast, did) {
+              hit' = true;
+            };
+          }.hit;
+        if has_bind { emit_value_cycle_diag(e, inputs, top_decls, scc) } else {
+          loop k {
+            initial .ce = e;
+            while k < scc.decl_indices.len;
+            did = top_decls[scc.decl_indices[k] else #outOfBounds -> 0] else #outOfBounds -> -1;
+            ce' = check_top_decl(ce, inputs, did);
+          }.ce
+        }
+      },
+    };
+  }.e;
+  env7 = check_unit_spec_decls(env6, inputs, top_decls);
+  check_typed_unit_facets(type_env_into_typed_unit(env7), ast, top_decls, resolved, it2)
+}
+
+/// Pass 1: collects top-level callable signatures, typed bindings, and user-facet element types.
+collect_decl_signature(env0: TypeEnv, inputs: CheckInputs, raw_did: DeclId) -> TypeEnv {
+  did = unwrap_annotated_decl(inputs.ast, raw_did);
+  sp = arena_decl_span(inputs.ast, did) else #none -> span_synthetic();
+  match arena_decl(inputs.ast, did) {
+    #function(f) -> match resolved_view_decl_def(inputs.resolved, did) {
+      #none -> env0,
+      def_id -> {
+        (e1, psigs) = lower_params(env0, inputs, f.params);
+        e2 = insert_fn_sig(e1, inputs, def_id, f.name, f.ret_ty, false, sp, psigs);
+        record_callable_shapes(e2, def_id, f.params, 0, f.ret_ty)
+      },
+    },
+    #method(m) -> match resolved_view_decl_def(inputs.resolved, did) {
+      #none -> env0,
+      def_id -> {
+        rty = decl_resolve_receiver_ty(env0, m.receiver);
+        recv_sig = ParamSig(name: m.receiver, ty: rty, has_default: false, span: sp);
+        (e1, psigs) = lower_params(env0, inputs, m.params);
+        e2 = insert_fn_sig(e1, inputs, def_id, m.name, m.ret_ty, true, sp, [recv_sig].concat(psigs));
+        record_callable_shapes(e2, def_id, m.params, 1, m.ret_ty)
+      },
+    },
+    #signature(sg) -> match resolved_view_decl_def(inputs.resolved, did) {
+      #none -> env0,
+      def_id -> {
+        (e1, ty) = lower_ast_type(env0, inputs.ast, inputs.resolved, inputs.interner, sg.ty);
+        record_def_ast_shape(type_env_set_def_type(e1, def_id, ty), def_id, sg.ty)
+      },
+    },
+    #bind(b) -> {
+      e1 = match b.ty {
+        #none -> env0,
+        tid -> match resolved_view_decl_def(inputs.resolved, did) {
+          #none -> env0,
+          def_id -> {
+            (ea, ty) = lower_ast_type(env0, inputs.ast, inputs.resolved, inputs.interner, tid);
+            record_def_ast_shape(type_env_set_def_type(ea, def_id, ty), def_id, tid)
+          },
+        },
+      };
+      register_user_facet_decl_type(e1, inputs, did)
+    },
+    _ -> env0,
+  }
+}
+
+/// Inserts a lowered `FnSig` into `env.fn_sigs` and binds top-level function scope.
+local insert_fn_sig(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  def_id: DefId,
+  name: SymId,
+  ret_ty_ast: AstTypeId | #none,
+  is_method: bool,
+  span: Span,
+  param_sigs: [ParamSig],
+) -> TypeEnv {
+  (e1, ret_ty, ret_span) = match ret_ty_ast {
+    #none -> (env0, env0.arena.any, #none),
+    tid -> {
+      (ea, rty) = lower_ast_type(env0, inputs.ast, inputs.resolved, inputs.interner, tid);
+      (ea, rty, arena_type_span(inputs.ast, tid))
+    },
+  };
+  ptys = loop i {
+    initial .acc: [TypeId] = [];
+    while i < param_sigs.len;
+    acc' = acc.push(match param_sigs[i] { #outOfBounds -> e1.arena.any, p -> p.ty });
+  }.acc;
+  fr = arena_func(e1.arena, ptys, ret_ty);
+  sig = FnSig(def_id:, name:, params: param_sigs, ret_ty:, is_method:, is_prelude: false, span:, ret_span:);
+  e2 = type_env_set_def_type(
+    e1 with { arena = fr.arena, fn_sigs = e1.fn_sigs.set(def_id.raw, sig) },
+    def_id,
+    fr.id,
+  );
+  if !is_method then type_env_bind_scope_sym(e2, name, def_id) else e2
+}
+
+/// Pass 2: checks a single top-level declaration body (`function`, `method`, `bind`, `expr`).
+check_top_decl(env0: TypeEnv, inputs: CheckInputs, raw_did: DeclId) -> TypeEnv {
+  did = unwrap_annotated_decl(inputs.ast, raw_did);
+  sp = arena_decl_span(inputs.ast, did) else #none -> span_synthetic();
+  match arena_decl(inputs.ast, did) {
+    #function(f) -> check_callable_body(env0, inputs, did, f.params, f.ret_ty, f.body, #none, sp),
+    #method(m) -> check_callable_body(
+      env0,
+      inputs,
+      did,
+      m.params,
+      m.ret_ty,
+      m.body,
+      decl_resolve_receiver_ty(env0, m.receiver),
+      sp,
+    ),
+    #bind(b) -> check_top_bind(env0, inputs, did, b.targets, b.ty, b.value, sp),
+    #expr(e) -> {
+      (e1, _) = check_expr_iter(env0, inputs, e, #synth, fn_context_default());
+      e1
+    },
+    _ -> env0,
+  }
+}
+
+/// Checks a top-level value binding `targets [: T] = value;`.
+local check_top_bind(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  did: DeclId,
+  targets: [BindTarget],
+  ty_opt: AstTypeId | #none,
+  value: ExprId,
+  sp: Span,
+) -> TypeEnv {
+  (e1, exp_opt) = match ty_opt {
+    #none -> (env0, #none),
+    tid -> {
+      (ea, ty) = lower_ast_type(env0, inputs.ast, inputs.resolved, inputs.interner, tid);
+      (ea, (ty, arena_type_span(inputs.ast, tid) else #none -> sp))
+    },
+  };
+  m: CheckMode = match exp_opt { #none -> #synth, (t, _) -> #check(t) };
+  (e2, vty) = check_expr_iter(e1, inputs, value, m, fn_context_default());
+  e3 = match exp_opt {
+    #none -> e2,
+    (exp_ty, exp_sp) -> {
+      (ec, _) = check_subtype_with_repairs(
+        e2,
+        inputs.interner,
+        inputs.source,
+        vty,
+        CheckExpectation(
+          expected: exp_ty,
+          expr_id: value,
+          span: arena_expr_span(inputs.ast, value) else #none -> sp,
+          annot_span: exp_sp,
+          context: "top-level binding type mismatch",
+          is_return: false,
+        ),
+      );
+      ec
+    },
+  };
+  e4 = check_top_level_discard_atoms(e3, inputs, targets, value, sp);
+  eff = match exp_opt { #none -> vty, (t, _) -> t };
+  e5 = bind_targets_to_type(e4, targets, eff, sp);
+  match resolved_view_decl_def(inputs.resolved, did) { #none -> e5, d -> type_env_set_def_type(e5, d, eff) }
+}
+
+/// Checks a top-level function or method body, defaults, return type, and arrow-name compatibility.
+local check_callable_body(
+  env0: TypeEnv,
+  inputs: CheckInputs,
+  did: DeclId,
+  params: [Param],
+  ret_ty_ast: AstTypeId | #none,
+  body: ExprId,
+  this_ty: TypeId | #none,
+  span: Span,
+) -> TypeEnv {
+  def_opt = resolved_view_decl_def(inputs.resolved, did);
+  (e_lo, ptys) = lower_params(env0, inputs, params);
+  pt_ids = loop i {
+    initial .acc: [TypeId] = [];
+    while i < ptys.len;
+    acc' = acc.push(match ptys[i] { #outOfBounds -> e_lo.arena.any, p -> p.ty });
+  }.acc;
+  e_def = check_local_callable_defaults_with(e_lo, inputs, def_opt, params, pt_ids, this_ty, check_expr_iter);
+  (e1, mark) = type_env_begin_tx(type_env_set_active_fn_def(e_def, def_opt));
+  e2 = bind_callable_params(e1, def_opt, params, pt_ids);
+  (e3, exp_ret, ret_sp) = match ret_ty_ast {
+    #none -> (e2, #none, #none),
+    tid -> {
+      (ea, rty) = lower_ast_type(e2, inputs.ast, inputs.resolved, inputs.interner, tid);
+      (ea, rty, arena_type_span(inputs.ast, tid))
+    },
+  };
+  e4 = set_expected_fn_ret_shape(e3, def_opt, body);
+  mode: CheckMode = match exp_ret { #none -> #synth, r -> #check(r) };
+  ctx = FnContext(ret_ty: exp_ret, ret_span: ret_sp, this_ty:);
+  (e5, body_ty) = check_expr_iter(e4, inputs, body, mode, ctx);
+  bsp = arena_expr_span(inputs.ast, body) else #none -> span;
+  e6 = finish_callable_return(e5, inputs, def_opt, pt_ids, body, body_ty, exp_ret, ret_sp, bsp);
+  type_env_set_active_fn_def(type_env_rollback_branch_narrowings(e6, mark), #none)
+}
+
+/// Binds parameter defs and arrow shapes inside a callable's body transaction.
+local bind_callable_params(
+  env0: TypeEnv,
+  def_opt: DefId | #none,
+  params: [Param],
+  pt_ids: [TypeId],
+) -> TypeEnv = loop i {
+  initial .e = env0;
+  while i < params.len && i < pt_ids.len;
+  pty = pt_ids[i] else #outOfBounds -> e.arena.any;
+  e' = match params[i] {
+    #outOfBounds -> e,
+    p -> match type_env_binder_def(e, p.name, p.span) {
+      #none -> e,
+      pdef -> bind_param_shape(
+        type_env_bind_scope_sym(type_env_set_def_type(e, pdef, pty), p.name, pdef),
+        def_opt,
+        i,
+        pdef,
+      ),
+    },
+  };
+}.e;
+
+/// Finalizes inferred or checked return type for a top-level callable.
+local finish_callable_return(
+  e5: TypeEnv,
+  inputs: CheckInputs,
+  def_opt: DefId | #none,
+  pt_ids: [TypeId],
+  body: ExprId,
+  body_ty: TypeId,
+  exp_ret: TypeId | #none,
+  ret_sp: Span | #none,
+  bsp: Span,
+) -> TypeEnv = match exp_ret {
+  #none -> {
+    eu = record_inferred_fn_ret_shape(e5, inputs, def_opt, body);
+    match def_opt {
+      #none -> eu,
+      d -> match eu.fn_sigs.get(d.raw) {
+        #notFound -> eu,
+        sig -> {
+          fr = arena_func(eu.arena, pt_ids, body_ty);
+          sig1 = sig with { ret_ty = body_ty };
+          ei = type_env_set_def_type(
+            eu with { arena = fr.arena, fn_sigs = eu.fn_sigs.set(d.raw, sig1) },
+            d,
+            fr.id,
+          );
+          invalidate_overload_cache(ei, inputs.resolved, d)
+        },
+      },
+    }
+  },
+  exp -> {
+    (ec, _) = check_subtype_with_repairs(
+      e5,
+      inputs.interner,
+      inputs.source,
+      body_ty,
+      CheckExpectation(
+        expected: exp,
+        expr_id: body,
+        span: bsp,
+        annot_span: ret_sp,
+        context: "function return type mismatch",
+        is_return: true,
+      ),
+    );
+    check_fn_ret_arrow_compat(ec, inputs, def_opt, body, bsp, ret_sp)
+  },
+};

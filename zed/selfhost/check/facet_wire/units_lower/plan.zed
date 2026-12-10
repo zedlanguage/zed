@@ -1,0 +1,248 @@
+//! Translates compiled unit conversion, point-scale, and cross-unit comparison plans (`design/04-04 §4.7`,
+//! `§4.9`–`§4.11`) into flat `RwProgram`s that elaboration emits verbatim.
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower/plan.rs
+
+import check.s5a_core.types_aux.{RwConst, RwNode, RwOp, RwProgram};
+
+import domains.units.ext_rat.{Rat, rat_is_int, rat_is_one, rat_is_zero};
+
+import domains.units_affine.cmp.{CrossUnitCmpPlan};
+
+import domains.units_affine.convert_types.{AffineTransform, ConversionTransform, LogTransform};
+
+import domains.units_affine.float_core.{rat_to_f32_exact, rat_to_f64_exact};
+
+import domains.units_affine.types.{CmpKind, ConstNumericVal, NumericKind};
+
+/// Why a comparison plan has no exact runtime program.
+local INEXACT_FLOAT_CMP: Utf8String = "a cross-unit float comparison has no exact scaled form; "
+  ++ "convert one side explicitly with `.to(...)`";
+
+/// Appends [node] to [p] returning `(updated_prog, node_idx)`.
+rw_push(p: RwProgram, node: RwNode) -> (RwProgram, int) {
+  idx = p.nodes.len;
+  (RwProgram(nodes: p.nodes.push(node)), idx)
+}
+
+/// Returns `true` iff [p] is the single-node identity program `[#input(0)]`.
+rw_is_identity(p: RwProgram) -> bool = p.nodes.len == 1 && match p.nodes[0] { #input(0) -> true, _ -> false };
+
+/// Builds an `RwProgram` for converting input `0` under [transform] and optional [folded] constant, or
+/// `#none` for the identity.
+///
+/// ## Params
+/// - [transform]: Compiled `ConversionTransform`.
+/// - [folded]: Optional pre-folded constant override.
+/// - [numeric]: Numeric carrier kind.
+///
+/// ## Returns
+/// `RwProgram` or `#none` when identity.
+conversion_prog(
+  transform: ConversionTransform,
+  folded: ConstNumericVal | #none,
+  numeric: NumericKind,
+) -> RwProgram | #none {
+  p0 = RwProgram(nodes: [#input(0)]);
+  match folded {
+    #none -> {
+      p1 = match transform {
+        #identity -> p0,
+        #linear(t) -> apply_linear(p0, 0, t, numeric),
+        #log(t) -> apply_log(p0, 0, t, numeric),
+      };
+      if rw_is_identity(p1) then #none else p1
+    },
+    c -> {
+      (p1, _) = rw_push(p0, #konst(const_of(c)));
+      p1
+    },
+  }
+}
+
+/// Emits linear affine conversion `x * s + o` or `bit -> B` ceil division `-((-x) div 8)`.
+local apply_linear(p: RwProgram, x: int, t: AffineTransform, numeric: NumericKind) -> RwProgram = match t {
+  #exactInt(scale, offset) -> mul_add(p, x, #int(scale), #int(offset)),
+  #exactRat(scale, offset) -> mul_add(p, x, #rat(scale), #rat(offset)),
+  #bitToByteCeil -> {
+    (p1, neg) = rw_push(p, #un(#neg, x));
+    (p2, eight) = rw_push(p1, #konst(#int(8)));
+    (p3, q) = rw_push(p2, #bin(#div, neg, eight));
+    (p4, _) = rw_push(p3, #un(#neg, q));
+    p4
+  },
+  #floatSingleRounded(sf64, of64, sf32, of32) -> {
+    (s, o) = float_pair(numeric, sf64, of64, sf32, of32);
+    mul_add(p, x, s, o)
+  },
+};
+
+/// Emits logarithmic conversion `x * base_scale + shift`.
+local apply_log(p: RwProgram, x: int, t: LogTransform, numeric: NumericKind) -> RwProgram = match t {
+  #exactRat(bs, sh) -> mul_add(p, x, #rat(bs), #rat(sh)),
+  #exactInt(sh) -> mul_add(p, x, #int(1), #int(sh)),
+  #floatSingleRounded(sf64, of64, sf32, of32) -> {
+    (s, o) = float_pair(numeric, sf64, of64, sf32, of32);
+    mul_add(p, x, s, o)
+  },
+};
+
+/// Selects `f32` vs `f64` raw bit constants for [numeric].
+local float_pair(numeric: NumericKind, sf64: int, of64: int, sf32: int, of32: int) -> (
+  RwConst,
+  RwConst,
+) = match numeric { #f32 -> (#f32Bits(sf32), #f32Bits(of32)), _ -> (#f64Bits(sf64), #f64Bits(of64)) };
+
+/// Appends `x * s + o`, omitting multiply-by-1 and add-0.
+local mul_add(p: RwProgram, x: int, s: RwConst, o: RwConst) -> RwProgram {
+  (p1, m) = if const_is_one(s) { (p, x) } else {
+    (pk, k) = rw_push(p, #konst(s));
+    rw_push(pk, #bin(#mul, x, k))
+  };
+  if const_is_zero(o) { p1 } else {
+    (pk, k) = rw_push(p1, #konst(o));
+    (pf, _) = rw_push(pk, #bin(#add, m, k));
+    pf
+  }
+}
+
+/// Returns `true` when [c] equals multiplicative identity `1`.
+local const_is_one(c: RwConst) -> bool = match c {
+  #int(n) -> n == 1,
+  #rat(r) -> rat_is_one(r),
+  #f64Bits(b) -> b == 4607182418800017408,
+  #f32Bits(b) -> b == 1065353216,
+  _ -> false,
+};
+
+/// Returns `true` when [c] equals additive identity `0`.
+local const_is_zero(c: RwConst) -> bool = match c {
+  #int(n) -> n == 0,
+  #rat(r) -> rat_is_zero(r),
+  #f64Bits(b) -> b == 0,
+  #f32Bits(b) -> b == 0,
+  _ -> false,
+};
+
+/// Converts `ConstNumericVal` into `RwConst`.
+local const_of(c: ConstNumericVal) -> RwConst = match c {
+  #int(n) -> #int(n),
+  #rat(r) -> #rat(r),
+  #f64(f) -> #f64Bits(f.bits),
+  #f32(f) -> #f32Bits(f.bits),
+};
+
+/// Converts rational [r] into carrier [numeric]'s `RwConst`, or `#none` for non-integer `int`.
+local carrier_const(numeric: NumericKind, r: Rat) -> RwConst | #none = match numeric {
+  #int -> if rat_is_int(r) then #int(r.num) else #none,
+  #rat -> #rat(r),
+  #f64 -> #f64Bits(rat_to_f64_exact(r).bits),
+  #f32 -> #f32Bits(rat_to_f32_exact(r).bits),
+};
+
+/// Builds a program multiplying input `0` by affine point scale [scale], or `#none` when `scale == 1`.
+point_scale_prog(scale: Rat, numeric: NumericKind) -> RwProgram | #none = if rat_is_one(scale) {
+  #none
+} else {
+  match carrier_const(numeric, scale) {
+    #none -> #none,
+    c -> {
+      p0 = RwProgram(nodes: [#input(0)]);
+      (p1, k) = rw_push(p0, #konst(c));
+      (p2, _) = rw_push(p1, #bin(#mul, 0, k));
+      p2
+    },
+  }
+};
+
+/// Maps `CmpKind` to `RwOp`.
+local cmp_rw_op(op: CmpKind) -> RwOp = match op {
+  #eq -> #eq,
+  #ne -> #ne,
+  #lt -> #lt,
+  #le -> #le,
+  #gt -> #gt,
+  #ge -> #ge,
+};
+
+/// Builds a program comparing inputs `0` and `1` under [plan], returning `#ok(#none)` when already direct,
+/// `#ok(RwProgram)` when scaled, or `#err(INEXACT_FLOAT_CMP)` when float scaling is inexact.
+cmp_prog(plan: CrossUnitCmpPlan, folded: bool | #none, op: CmpKind) -> #ok(RwProgram | #none)
+  | #err(Utf8String) = match folded {
+  #none -> match plan.strategy {
+    #sameUnit -> #ok(#none),
+    #scaleLhsByInt(m) -> if plan.numeric_kind == #f64 || plan.numeric_kind == #f32 {
+      #err(INEXACT_FLOAT_CMP)
+    } else {
+      p0 = RwProgram(nodes: [#input(0), #input(1)]);
+      c = if plan.numeric_kind == #int then #int(m) else #rat(Rat(num: m, den: 1));
+      (p1, k) = rw_push(p0, #konst(c));
+      (p2, lhs) = rw_push(p1, #bin(#mul, 0, k));
+      (p3, _) = rw_push(p2, #bin(cmp_rw_op(op), lhs, 1));
+      #ok(p3)
+    },
+    #scaleRhsByInt(m) -> if plan.numeric_kind == #f64 || plan.numeric_kind == #f32 {
+      #err(INEXACT_FLOAT_CMP)
+    } else {
+      p0 = RwProgram(nodes: [#input(0), #input(1)]);
+      c = if plan.numeric_kind == #int then #int(m) else #rat(Rat(num: m, den: 1));
+      (p1, k) = rw_push(p0, #konst(c));
+      (p2, rhs) = rw_push(p1, #bin(#mul, 1, k));
+      (p3, _) = rw_push(p2, #bin(cmp_rw_op(op), 0, rhs));
+      #ok(p3)
+    },
+    #scaleBoth(lm, rm) -> if plan.numeric_kind == #f64 || plan.numeric_kind == #f32 {
+      #err(INEXACT_FLOAT_CMP)
+    } else {
+      p0 = RwProgram(nodes: [#input(0), #input(1)]);
+      cl = if plan.numeric_kind == #int then #int(lm) else #rat(Rat(num: lm, den: 1));
+      cr = if plan.numeric_kind == #int then #int(rm) else #rat(Rat(num: rm, den: 1));
+      (p1, kl) = rw_push(p0, #konst(cl));
+      (p2, lhs) = rw_push(p1, #bin(#mul, 0, kl));
+      (p3, kr) = rw_push(p2, #konst(cr));
+      (p4, rhs) = rw_push(p3, #bin(#mul, 1, kr));
+      (p5, _) = rw_push(p4, #bin(cmp_rw_op(op), lhs, rhs));
+      #ok(p5)
+    },
+    #affinePointExact(ls, lo, rs, ro) -> if plan.numeric_kind == #f64 || plan.numeric_kind == #f32 {
+      #err(INEXACT_FLOAT_CMP)
+    } else {
+      p0 = RwProgram(nodes: [#input(0), #input(1)]);
+      p1 = mul_add(p0, 0, #rat(ls), #rat(lo));
+      l_id = p1.nodes.len - 1;
+      p2 = mul_add(p1, 1, #rat(rs), #rat(ro));
+      r_id = p2.nodes.len - 1;
+      (p3, _) = rw_push(p2, #bin(cmp_rw_op(op), l_id, r_id));
+      #ok(p3)
+    },
+  },
+  b -> #ok(RwProgram(nodes: [#konst(#bool(b))])),
+};
+
+/// Sequentially composes two unary `RwProgram`s (`second(first(x))`) by rebasing node indices.
+compose_rw_prog(first: RwProgram, second: RwProgram) -> RwProgram {
+  first_out = max(0, first.nodes.len - 1);
+  base = first.nodes.len;
+  ns = loop i {
+    initial .out = first.nodes;
+    initial map_idx: [int] = [];
+    while i < second.nodes.len;
+    nd = second.nodes[i] else #outOfBounds -> #input(0);
+    (next_out, mapped) = match nd {
+      #input(_) -> (out, first_out),
+      #konst(c) -> (out.push(#konst(c)), out.len),
+      #un(op, a) -> {
+        ma = map_idx[a] else #outOfBounds -> base;
+        (out.push(#un(op, ma)), out.len)
+      },
+      #bin(op, a, b) -> {
+        ma = map_idx[a] else #outOfBounds -> base;
+        mb = map_idx[b] else #outOfBounds -> base;
+        (out.push(#bin(op, ma, mb)), out.len)
+      },
+    };
+    out' = next_out;
+    map_idx' = map_idx.push(mapped);
+  }.out;
+  RwProgram(nodes: ns)
+}

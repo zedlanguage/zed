@@ -1,0 +1,235 @@
+//! Extracted facet-attachment and facet-read use validation for `check.facet_wire.user_facets`
+//! (`s5a_core.user_facets_use`).
+
+import check.facet_wire.user_spec.{UserFacet, user_facet_elem};
+
+import check.s5a_core.arr.{s5a_contains_str};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.side.{arena_type_facets};
+
+/// Static structure, collection-level metadata, and target-intrinsic `::` reads.
+local READ_FACET_BUILTINS: [Utf8String] = [
+  "shape",
+  "fields",
+  "members",
+  "values",
+  "name",
+  "names",
+  "zir",
+  "residual",
+  "constraints",
+  "min",
+  "max",
+  "range",
+  "residue",
+  "minLen",
+  "maxLen",
+  "domain",
+  "card",
+  "count",
+  "len",
+  "u8",
+  "chars",
+  "codepoints",
+  "nfc",
+  "nfd",
+  "nfkc",
+  "nfkd",
+  "frames",
+  "reachableUses",
+  "costWithMultipliers",
+  "depthWithMultipliers",
+  "plan",
+  "effects",
+  "pure",
+  "total",
+  "target",
+  "isa",
+  "features",
+  "has_intrinsic",
+  "intrinsics",
+  "pointerWidth",
+  "endian",
+  "os",
+  "arch",
+  "stdin",
+  "stdout",
+  "stderr",
+  "args",
+  "env",
+  "files",
+  "dir",
+  "bytes",
+  "signals",
+  "clock",
+  "net",
+  "log",
+  "process",
+  "time",
+];
+
+/// Checks every type-level `T with facet(...)` clause in [ast].
+ufacets_check_type_uses(
+  ast: AstArena,
+  interner: StringInterner,
+  known: Set(Utf8String),
+  declared_names: Set(int),
+  facets: Map(int, UserFacet),
+  e_unknown: Utf8String,
+  e_arg: Utf8String,
+  diags0: [DiagDoc],
+) -> [DiagDoc] = loop i {
+  initial .diags = diags0;
+  while i < ast.types.len;
+  diags' = match arena_type_facets(ast, i) {
+    #none -> diags,
+    tfs -> loop j {
+      initial .d = diags;
+      while j < tfs.len;
+      d' = match tfs[j] {
+        #outOfBounds -> d,
+        tf -> check_one_use(
+          ast,
+          interner,
+          known,
+          declared_names,
+          facets,
+          tf.facet,
+          tf.args,
+          tf.span,
+          e_unknown,
+          e_arg,
+          d,
+        ),
+      };
+    }.d,
+  };
+}.diags;
+
+/// Checks every expression-level `with`, `without`, and `::` facet reference in [ast].
+ufacets_check_expr_uses(
+  ast: AstArena,
+  interner: StringInterner,
+  known: Set(Utf8String),
+  declared_names: Set(int),
+  facets: Map(int, UserFacet),
+  e_unknown: Utf8String,
+  e_arg: Utf8String,
+  diags0: [DiagDoc],
+) -> [DiagDoc] = loop i {
+  initial .diags = diags0;
+  while i < ast.exprs.len;
+  sp = arena_expr_span(ast, i) else #none -> span_synthetic();
+  diags' = match arena_expr(ast, i) {
+    #withFacet(wf) -> check_one_use(
+      ast,
+      interner,
+      known,
+      declared_names,
+      facets,
+      wf.facet,
+      wf.args,
+      sp,
+      e_unknown,
+      e_arg,
+      diags,
+    ),
+    #without(wo) -> check_one_use(
+      ast,
+      interner,
+      known,
+      declared_names,
+      facets,
+      wo.facet,
+      #none,
+      sp,
+      e_unknown,
+      e_arg,
+      diags,
+    ),
+    #readFacet(rf) -> {
+      nm = interner_resolve(interner, rf.facet) else #none -> "";
+      if s5a_contains_str(READ_FACET_BUILTINS, nm) { diags } else {
+        check_one_use(
+          ast,
+          interner,
+          known,
+          declared_names,
+          facets,
+          rf.facet,
+          #none,
+          sp,
+          e_unknown,
+          e_arg,
+          diags,
+        )
+      }
+    },
+    _ -> diags,
+  };
+}.diags;
+
+/// Validates one facet attachment/read against known/declared facets and lattice elements.
+local check_one_use(
+  ast: AstArena,
+  interner: StringInterner,
+  known: Set(Utf8String),
+  declared_names: Set(int),
+  facets: Map(int, UserFacet),
+  facet: SymId,
+  args_opt: [CallArg] | #none,
+  span: Span,
+  e_unknown: Utf8String,
+  e_arg: Utf8String,
+  diags: [DiagDoc],
+) -> [DiagDoc] {
+  nm = interner_resolve(interner, facet) else #none -> "";
+  if !known.contains(nm) && !declared_names.contains(facet.raw) {
+    d = diag_error(
+      e_unknown,
+      span,
+      "unknown facet `"
+        ++ nm
+        ++ "`; declare it as `"
+        ++ nm
+        ++ ": Facet(E, V) = Facet(...)` (design/04-04 §2.2)",
+    );
+    diags.push(d)
+  } else {
+    match facets.get(facet.raw) {
+      #notFound -> diags,
+      uf -> match args_opt {
+        #none -> diags,
+        args -> {
+          ok = args.len == 1
+            && match args[0] {
+              #outOfBounds -> false,
+              a -> a.label is #none
+                && match a.value {
+                  #none -> false,
+                  ve -> match arena_expr(ast, ve) {
+                    #atom(s) -> user_facet_elem(uf, s) is not #none,
+                    _ -> false,
+                  },
+                },
+            };
+          if ok { diags } else {
+            diags.push(
+              diag_error(e_arg, span, "argument to user facet `" ++ nm ++ "` is not a lattice element"),
+            )
+          }
+        },
+      },
+    }
+  }
+}

@@ -1,0 +1,334 @@
+//! Iterative lowering of one body from the parsed AST into `UnitArena` (`design/04-04 §4.6`, `§4.7`).
+//!
+//! Lowering never skips a body: expressions without a unit rule become `#opaque` with their sub-expressions
+//! lowered and checked in scope.
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower/walk.rs
+
+import check.cone_walk.{push_children_rev};
+
+import check.facet_wire.units_lower.sigs.{UnitWalkShared, shared_def_sym, shared_local_binding};
+
+import check.facet_wire.units_lower.walk_build.{
+  BinaryUnitOp,
+  LetEntry,
+  UnitArena,
+  UnitExprId,
+  UnitSite,
+  UnitVal,
+  UnitWalkNode,
+  UnitWalkState,
+  unit_arena_new,
+  walk_build_node,
+  walk_opaque,
+  walk_placeholder,
+  walk_push_val,
+  walk_span,
+};
+
+import check.facet_wire.units_lower.walk_call.{walk_build_call, walk_plan_call};
+
+import check.s5a_core.bridge.{extract_single_str_arg};
+
+import check.s5a_core.types_aux.{QuantityType};
+
+import check.s5a_core.types_ops.{resolved_view_expr};
+
+import domains.units_affine.types.{CmpKind};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Lowering output for one function or binding body.
+///
+/// ## Fields
+/// - [sh]: Updated `UnitWalkShared`.
+/// - [arena]: Lowered `UnitArena`.
+/// - [root]: Root `UnitVal`.
+/// - [sites]: AST landing site map.
+/// - [unknown_recv]: Unknown-receiver diagnostics for `.to`/`::units`.
+struct UnitLowered {
+  sh: UnitWalkShared,
+  arena: UnitArena,
+  root: UnitVal,
+  sites: Map(UnitExprId, UnitSite),
+  unknown_recv: [(Span, Utf8String)],
+}
+
+/// Worklist step for [walk_lower_body].
+local type WalkStep = #enter(ExprId)
+  | #build(ExprId, UnitWalkNode)
+  | #bind(DefId | #none, Utf8String | #none, Span)
+  | #lambda(bool);
+
+/// Iteratively lowers body expression [root] into a [UnitLowered] unit-checking IR tree.
+///
+/// ## Params
+/// - [sh]: Shared unit facts.
+/// - [known]: In-scope parameter `DefId.raw -> SymId` map.
+/// - [ret]: Optional expected return `QuantityType`.
+/// - [root]: Root body `ExprId`.
+///
+/// ## Returns
+/// [UnitLowered].
+walk_lower_body(
+  sh: UnitWalkShared,
+  known: Map(int, SymId),
+  ret: QuantityType | #none,
+  root: ExprId,
+) -> UnitLowered {
+  st0 = UnitWalkState(
+    sh:,
+    known:,
+    ret:,
+    lambda_depth: 0,
+    arena: unit_arena_new(),
+    vals: [],
+    lets: [],
+    sites: Map(),
+    unknown_recv: [],
+  );
+  ew: [WalkStep] = [];
+  fin = loop {
+    initial .st = st0;
+    initial work: [WalkStep] = [#enter(root)];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #lambda(false));
+    match step {
+      #enter(e) -> {
+        (st1, w1) = enter_expr_unit(st, e, wrest);
+        st' = st1;
+        work' = w1;
+      },
+      #build(e, node) -> {
+        st' = match node {
+          #call(plan) -> walk_build_call(st, e, plan),
+          other -> walk_build_node(st, e, other),
+        };
+        work' = wrest;
+      },
+      #bind(def_opt, decl_txt, sp) -> {
+        st' = step_bind_stmt(st, def_opt, decl_txt, sp);
+        work' = wrest;
+      },
+      #lambda(is_enter) -> {
+        nd = if is_enter then st.lambda_depth + 1 else max(0, st.lambda_depth - 1);
+        st' = st with { lambda_depth = nd };
+        work' = wrest;
+      },
+    };
+  }.st;
+  rv = fin.vals[fin.vals.len - 1] else #outOfBounds -> UnitVal(id: 0, unknown: true);
+  UnitLowered(sh: fin.sh, arena: fin.arena, root: rv, sites: fin.sites, unknown_recv: fin.unknown_recv)
+}
+
+/// Schedules children and post-order build action for expression [e].
+local enter_expr_unit(st: UnitWalkState, e: ExprId, work: [WalkStep]) -> (
+  UnitWalkState,
+  [WalkStep],
+) = match arena_expr(st.sh.ast, e) {
+  #int(_) -> {
+    (st1, _) = walk_push_val(st, e, #lit(walk_placeholder(st, e)), false);
+    (st1, work)
+  },
+  #float(_) -> {
+    (st1, _) = walk_push_val(st, e, #lit(walk_placeholder(st, e)), false);
+    (st1, work)
+  },
+  #rat(_) -> {
+    (st1, _) = walk_push_val(st, e, #lit(walk_placeholder(st, e)), false);
+    (st1, work)
+  },
+  #name(_) -> (enter_name_unit(st, e), work),
+  #annotated(an) -> (st, work.push(#enter(an.expr))),
+  #unary(u) -> match u.op {
+    #neg -> (st, work.push(#build(e, #neg)).push(#enter(u.operand))),
+    #not -> enter_opaque_expr(st, e, work),
+  },
+  #binary(b) -> match bin_unit_kind(b.op) {
+    #none -> enter_opaque_expr(st, e, work),
+    #arith(op) -> (st, work.push(#build(e, #bin(op))).push(#enter(b.rhs)).push(#enter(b.lhs))),
+    #cmp(op) -> (st, work.push(#build(e, #cmp(op))).push(#enter(b.rhs)).push(#enter(b.lhs))),
+  },
+  #withFacet(wf) -> {
+    nm = interner_resolve(st.sh.interner, wf.facet) else #none -> "";
+    if nm == "units" {
+      match extract_single_str_arg(st.sh.ast, wf.args, st.sh.interner) {
+        #none -> enter_opaque_expr(st, e, work),
+        txt -> (st, work.push(#build(e, #withUnits(txt))).push(#enter(wf.base))),
+      }
+    } else if nm == "assumedUnits" { enter_opaque_expr(st, e, work) } else {
+      (st, work.push(#enter(wf.base)))
+    }
+  },
+  #without(wo) -> {
+    nm = interner_resolve(st.sh.interner, wo.facet) else #none -> "";
+    txt = match wo.args { #none -> #none, a -> extract_single_str_arg(st.sh.ast, a, st.sh.interner) };
+    if nm == "units" {
+      match txt {
+        #none -> enter_opaque_expr(st, e, work),
+        t -> (st, work.push(#build(e, #withoutUnits(t))).push(#enter(wo.base))),
+      }
+    } else if nm == "assumedUnits" { enter_opaque_expr(st, e, work) } else {
+      (st, work.push(#enter(wo.base)))
+    }
+  },
+  #readFacet(rf) -> if (interner_resolve(st.sh.interner, rf.facet) else #none -> "") == "units" {
+    (st, work.push(#build(e, #readUnits)).push(#enter(rf.receiver)))
+  } else { enter_opaque_expr(st, e, work) },
+  #if(ie) -> match ie.else_branch {
+    #none -> enter_opaque_expr(st, e, work),
+    eb -> (
+      st,
+      work.push(#build(e, #ifNode)).push(#enter(eb)).push(#enter(ie.then_branch)).push(#enter(ie.cond)),
+    ),
+  },
+  #block(blk) -> enter_block_unit(st, e, blk.stmts, blk.tail, work),
+  #lambda(lam) -> (
+    st,
+    work.push(#build(e, #opaque(1))).push(#lambda(false)).push(#enter(lam.body)).push(#lambda(true)),
+  ),
+  #call(_) -> match walk_plan_call(st, e) {
+    #none -> enter_opaque_expr(st, e, work),
+    (nd, kids) -> (st, push_build_kids(e, nd, kids, work)),
+  },
+  #methodCall(_) -> match walk_plan_call(st, e) {
+    #none -> enter_opaque_expr(st, e, work),
+    (nd, kids) -> (st, push_build_kids(e, nd, kids, work)),
+  },
+  _ -> enter_opaque_expr(st, e, work),
+};
+
+/// Resolves `#name` expression [e] to a bound unit `#var` or top-level `#lit`, else `#opaque`.
+local enter_name_unit(st: UnitWalkState, e: ExprId) -> UnitWalkState = match resolved_view_expr(
+  st.sh.resolved,
+  e,
+) {
+  #resSingle(def_id) -> match st.known.get(def_id.raw) {
+    #notFound -> match st.sh.values.get(def_id.raw) {
+      #notFound -> {
+        (st1, _) = walk_opaque(st, e, []);
+        st1
+      },
+      q -> {
+        (st1, _) = walk_push_val(st, e, #lit(q), false);
+        st1
+      },
+    },
+    sym -> {
+      (st1, _) = walk_push_val(st, e, #var(sym), false);
+      st1
+    },
+  },
+  _ -> {
+    (st1, _) = walk_opaque(st, e, []);
+    st1
+  },
+};
+
+/// Schedules opaque lowering of expression [e]'s direct children.
+local enter_opaque_expr(st: UnitWalkState, e: ExprId, work: [WalkStep]) -> (UnitWalkState, [WalkStep]) {
+  kids = push_children_rev(st.sh.ast, e, []);
+  if kids.len == 0 {
+    (st1, _) = walk_opaque(st, e, []);
+    (st1, work)
+  } else {
+    w1 = loop i {
+      initial .w = work.push(#build(e, #opaque(kids.len)));
+      while i < kids.len;
+      w' = w.push(#enter(kids[i] else #outOfBounds -> -1));
+    }.w;
+    (st, w1)
+  }
+}
+
+/// Schedules a block's statements and tail expression into `#block` folding.
+local enter_block_unit(
+  st: UnitWalkState,
+  e: ExprId,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  work: [WalkStep],
+) -> (UnitWalkState, [WalkStep]) {
+  n = stmts.len;
+  w0 = work.push(#build(e, #block(n)));
+  w1: [WalkStep] = match tail { #none -> w0.push(#build(e, #opaque(0))), t -> w0.push(#enter(t)) };
+  w2 = loop i {
+    initial .w: [WalkStep] = w1;
+    while i < n;
+    sid = stmts[n - 1 - i] else #outOfBounds -> -1;
+    sp = arena_stmt_span(st.sh.ast, sid) else #none -> walk_span(st, e);
+    w' = match arena_stmt(st.sh.ast, sid) {
+      #bind(b) -> {
+        (d_opt, u_txt) = shared_local_binding(st.sh, b.targets, b.ty, sp);
+        w.push(#bind(d_opt, u_txt, sp)).push(#enter(b.value))
+      },
+      #return(es) -> if es.len == 1 {
+        e0 = es[0] else #outOfBounds -> -1;
+        w.push(#bind(#none, #none, sp)).push(#build(e0, #returnNode)).push(#enter(e0))
+      } else { w.push(#bind(#none, #none, sp)).push(#build(e, #opaque(0))) },
+      #expr(sub) -> w.push(#bind(#none, #none, sp)).push(#enter(sub)),
+      _ -> w.push(#bind(#none, #none, sp)).push(#build(e, #opaque(0))),
+    };
+  }.w;
+  (st, w2)
+}
+
+/// Records one `#bind` statement entry onto `st.lets` and binds `st.known` when unit is known.
+local step_bind_stmt(
+  st: UnitWalkState,
+  def_opt: DefId | #none,
+  decl_txt: Utf8String | #none,
+  sp: Span,
+) -> UnitWalkState {
+  top_unk = match st.vals[st.vals.len - 1] { #outOfBounds -> true, v -> v.unknown };
+  match def_opt {
+    #none -> st with { lets = st.lets.push(LetEntry(name: st.sh.hole_sym, declared: #none, span: sp)) },
+    def_id -> if top_unk && decl_txt is #none {
+      st with { lets = st.lets.push(LetEntry(name: st.sh.hole_sym, declared: #none, span: sp)) }
+    } else {
+      (sh1, sym) = shared_def_sym(st.sh, def_id);
+      st with {
+        sh = sh1,
+        known = st.known.set(def_id.raw, sym),
+        lets = st.lets.push(LetEntry(name: sym, declared: decl_txt, span: sp)),
+      }
+    },
+  }
+}
+
+/// Pushes a post-order `#build` step followed by `#enter` steps for [kids] in reverse order.
+local push_build_kids(e: ExprId, nd: UnitWalkNode, kids: [ExprId], work: [WalkStep]) -> [WalkStep] = loop i {
+  initial .w = work.push(#build(e, nd));
+  while i < kids.len;
+  w' = w.push(#enter(kids[kids.len - 1 - i] else #outOfBounds -> -1));
+}.w;
+
+/// Classification of AST `BinOp` into unit arithmetic or comparison operators.
+local type BinUnitKind = #none | #arith(BinaryUnitOp) | #cmp(CmpKind);
+
+/// Maps AST `BinOp` to [BinUnitKind].
+local bin_unit_kind(op: BinOp) -> BinUnitKind = match op {
+  #add -> #arith(#add),
+  #sub -> #arith(#sub),
+  #mul -> #arith(#mul),
+  #div -> #arith(#div),
+  #intDiv -> #arith(#div),
+  #pow -> #arith(#pow),
+  #eq -> #cmp(#eq),
+  #ne -> #cmp(#ne),
+  #lt -> #cmp(#lt),
+  #le -> #cmp(#le),
+  #gt -> #cmp(#gt),
+  #ge -> #cmp(#ge),
+  _ -> #none,
+};

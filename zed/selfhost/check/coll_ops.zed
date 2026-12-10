@@ -1,0 +1,405 @@
+//! Collection constructors (`Map`, `Set`, `Bytes`, `Seq`, `IntervalSet`), indexing miss-atom law, membership
+//! (`in` / `not in`), float-key NaN exclusion, and `finite()` enforcement.
+//!
+//! Mirrors: crates/zed-check/src/coll_ops.rs
+
+import check.atom_bubble.{merge_operand_atoms};
+
+import check.diag.{invalid_key_type_diag, invalid_op_diag, non_finite_op_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.s5a_core.types.{TypeEnv};
+
+import check.s5a_core.types_aux.{CollectionOp};
+
+import domains.interval.{iv_as_singleton};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.coll.key_valid.{MissAtomKind, is_valid_key_type, is_valid_key_type_declared_fields};
+
+import types.coll_lookup.{classify_lookup};
+
+import types.coll_rules.{is_finite_collection};
+
+import types.float_domain.{FloatKind};
+
+/// Returns `true` when [name] is one of the built-in polymorphic collection constructor names.
+///
+/// ## Params
+/// - [name]: Callee identifier spelling.
+///
+/// ## Returns
+/// `true` for `Map`, `Set`, `Bytes`, `Seq`, or `IntervalSet`.
+is_builtin_coll_ctor_name(name: Utf8String) -> bool = match name {
+  "Map" -> true,
+  "Set" -> true,
+  "Bytes" -> true,
+  "Seq" -> true,
+  "IntervalSet" -> true,
+  _ -> false,
+};
+
+/// Returns the human-readable float format name for [kind].
+local float_kind_name(kind: FloatKind) -> Utf8String = match kind {
+  #f16 -> "f16",
+  #bf16 -> "bf16",
+  #f32 -> "f32",
+  #f64 -> "f64",
+};
+
+/// Validates that [key_ty] is a legal map/set key type (rejecting NaN-capable floats, open records, and
+/// functions with `E_INVALID_KEY_TYPE`).
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [key_ty]: Candidate key `TypeId`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+check_key_type(
+  env: TypeEnv,
+  interner: StringInterner,
+  key_ty: TypeId,
+  span: Span,
+) -> TypeEnv = check_key_type_mode(env, interner, key_ty, false, span);
+
+/// Validates surface type annotations (`Set(Struct)`, `Map(Struct, V)`, `Struct ->? V`) through declared
+/// fields while rejecting `{..}`, functions, and NaN-capable floats.
+check_annotation_key_type(
+  env: TypeEnv,
+  interner: StringInterner,
+  key_ty: TypeId,
+  span: Span,
+) -> TypeEnv = check_key_type_mode(env, interner, key_ty, true, span);
+
+/// Shared implementation for [check_key_type] and [check_annotation_key_type].
+local check_key_type_mode(
+  env: TypeEnv,
+  interner: StringInterner,
+  key_ty: TypeId,
+  allow_open: bool,
+  span: Span,
+) -> TypeEnv {
+  v = if allow_open { is_valid_key_type_declared_fields(env.arena, key_ty.raw) } else {
+    is_valid_key_type(env.arena, key_ty.raw)
+  };
+  match v {
+    #valid -> env,
+    #mayContainNan(k) -> push_constrained_diag(
+      env,
+      interner,
+      invalid_key_type_diag(
+        env.arena,
+        interner,
+        span,
+        key_ty,
+        "floating-point key type `" ++ float_kind_name(k) ++ "` may contain `NaN`",
+      ),
+    ),
+    #containsFunction -> push_constrained_diag(
+      env,
+      interner,
+      invalid_key_type_diag(
+        env.arena,
+        interner,
+        span,
+        key_ty,
+        "function or open-record key types do not have decidable equality or ordering",
+      ),
+    ),
+  }
+}
+
+/// Enforces Zed's `finite()` requirement on `==` and `!=` operands.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [op]: Equality operator (`#eq` or `#ne`).
+/// - [lhs]: Left operand `TypeId`.
+/// - [rhs]: Right operand `TypeId`.
+/// - [span]: Operator span.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+check_eq_finiteness(
+  env0: TypeEnv,
+  interner: StringInterner,
+  op: BinOp,
+  lhs: TypeId,
+  rhs: TypeId,
+  span: Span,
+) -> TypeEnv {
+  op_s = bin_op_as_str(op);
+  e1 = if !is_finite_collection(env0.arena, lhs.raw) {
+    push_constrained_diag(env0, interner, non_finite_op_diag(env0.arena, interner, span, op_s, lhs))
+  } else { env0 };
+  if !is_finite_collection(e1.arena, rhs.raw) {
+    push_constrained_diag(e1, interner, non_finite_op_diag(e1.arena, interner, span, op_s, rhs))
+  } else { e1 }
+}
+
+/// Maps `MissAtomKind` to its pre-interned atom `TypeId` on [env].
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [miss]: Lookup miss-atom kind.
+///
+/// ## Returns
+/// `env.out_of_bounds_ty` or `env.not_found_ty`.
+miss_atom_ty(env: TypeEnv, miss: MissAtomKind) -> TypeId = match miss {
+  #outOfBounds -> env.out_of_bounds_ty,
+  #notFound -> env.not_found_ty,
+};
+
+/// Unions [base] with [atoms] unless [atoms] is `never`.
+coll_with_atoms(arena: TypeArena, base: TypeId, atoms: TypeId) -> (TypeArena, TypeId) = if type_id_eq(
+  atoms,
+  arena.never,
+) { (arena, base) } else {
+  u = ty_union(arena, [base, atoms]);
+  (u.arena, u.id)
+};
+
+/// Projects constant-index tuple indexing `(a, b)[0]`.
+local try_index_tuple_const(arena: TypeArena, pure_r: TypeId, idx_ty: TypeId) -> (TypeArena, TypeId | #none) {
+  pi = without_atoms(arena, idx_ty);
+  idx_opt = match arena_get(pi.arena, pi.id) {
+    #int(dom) -> match iv_as_singleton(dom.interval) { #none -> #none, n -> if n >= 0 then n else #none },
+    _ -> #none,
+  };
+  match idx_opt {
+    #none -> (pi.arena, #none),
+    idx -> match arena_get(pi.arena, pure_r) {
+      #tuple(items) -> if idx < items.len {
+        (pi.arena, items[idx] else #outOfBounds -> pi.arena.never)
+      } else { (pi.arena, #none) },
+      #union(members) -> if members.len == 0 { (pi.arena, #none) } else {
+        st = loop i {
+          initial .cols: [TypeId] = [];
+          initial .ok = true;
+          while i < members.len && ok;
+          m = members[i] else #outOfBounds -> pi.arena.never;
+          match arena_get(pi.arena, m) {
+            #tuple(items) -> if idx < items.len {
+              cols' = cols.push(items[idx] else #outOfBounds -> pi.arena.never);
+            } else {
+              ok' = false;
+            },
+            _ -> {
+              ok' = false;
+            },
+          };
+        };
+        if st.ok {
+          u = ty_union(pi.arena, st.cols);
+          (u.arena, u.id)
+        } else { (pi.arena, #none) }
+      },
+      _ -> (pi.arena, #none),
+    },
+  }
+}
+
+/// Maps receiver carrier [pure_r] to its indexing `CollectionOp`.
+local index_coll_op(arena: TypeArena, pure_r: TypeId) -> CollectionOp | #none = match arena_get(
+  arena,
+  pure_r,
+) {
+  #array(_, _) -> #arrayGet,
+  #bytes -> #bytesGet,
+  #range(_, _) -> #rangeGet,
+  #morphism(_, _, _, _) -> #mapGet,
+  #set(_) -> #setGet,
+  _ -> #none,
+};
+
+/// Checks `recv[idx]` using Zed's exact lookup miss-atom law (`#outOfBounds` on `Array`/`Bytes`/`Range`,
+/// `#notFound` on `Map`/`Morphism`/`Set`, total on proved-in-bounds accesses).
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [id]: Index expression handle.
+/// - [recv_ty]: Receiver `TypeId`.
+/// - [idx_ty]: Index `TypeId`.
+/// - [span]: Indexing expression span.
+///
+/// ## Returns
+/// Pair `(updated_env, result_ty)`.
+check_index_op(
+  env0: TypeEnv,
+  interner: StringInterner,
+  id: ExprId,
+  recv_ty: TypeId,
+  idx_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  ar_r = extract_atoms(env0.arena, recv_ty);
+  pr = without_atoms(ar_r.arena, recv_ty);
+  if type_id_eq(pr.id, pr.arena.never) { (env0 with { arena = pr.arena }, ar_r.id) } else {
+    (ar_t, tup_el) = try_index_tuple_const(pr.arena, pr.id, idx_ty);
+    match tup_el {
+      #none -> check_coll_index_op(
+        env0 with { arena = ar_t },
+        interner,
+        id,
+        recv_ty,
+        pr.id,
+        ar_r.id,
+        idx_ty,
+        span,
+      ),
+      elem_ty -> {
+        ai = extract_atoms(ar_t, idx_ty);
+        (ar_m, bub) = merge_operand_atoms(ai.arena, env0.errs_sym, [ar_r.id, ai.id]);
+        u = ty_union(ar_m, [elem_ty, bub]);
+        env1 = env0 with { arena = u.arena, coll_ops = env0.coll_ops.set(id, #arrayGet) };
+        (env1, u.id)
+      },
+    }
+  }
+}
+
+/// Checks collection indexing once tuple constant-indexing has been ruled out.
+local check_coll_index_op(
+  env: TypeEnv,
+  interner: StringInterner,
+  id: ExprId,
+  recv_ty: TypeId,
+  pure_r: TypeId,
+  atoms_r: TypeId,
+  idx_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, TypeId) = match index_coll_op(env.arena, pure_r) {
+  #none -> if type_id_eq(recv_ty, env.arena.any) {
+    ai = extract_atoms(env.arena, idx_ty);
+    (ar_m, bub) = merge_operand_atoms(ai.arena, env.errs_sym, [atoms_r, ai.id]);
+    u = ty_union(ar_m, [ar_m.any, env.out_of_bounds_ty, bub]);
+    (env with { arena = u.arena, coll_ops = env.coll_ops.set(id, #arrayGet) }, u.id)
+  } else {
+    d = invalid_op_diag(
+      env.arena,
+      interner,
+      span,
+      "[]",
+      [pure_r, idx_ty],
+      "indexing requires an array, `Bytes`, `Range`, `Map`, `Set`, or morphism",
+    );
+    (push_constrained_diag(env, interner, d), env.arena.never)
+  },
+  cop -> {
+    ai = extract_atoms(env.arena, idx_ty);
+    pi = without_atoms(ai.arena, idx_ty);
+    (ar_m, bub) = merge_operand_atoms(pi.arena, env.errs_sym, [atoms_r, ai.id]);
+    lo = classify_lookup(ar_m, pure_r.raw, pi.id.raw);
+    env1 = env with { arena = lo.arena, coll_ops = env.coll_ops.set(id, cop) };
+    match lo.outcome {
+      #total(v) -> {
+        (ar2, res) = coll_with_atoms(env1.arena, TypeId(raw: v), bub);
+        (env1 with { arena = ar2 }, res)
+      },
+      #fallible(fp) -> {
+        (v, miss) = fp;
+        u = ty_union(env1.arena, [TypeId(raw: v), miss_atom_ty(env1, miss), bub]);
+        (env1 with { arena = u.arena }, u.id)
+      },
+      #alwaysMiss -> {
+        d = invalid_op_diag(
+          env1.arena,
+          interner,
+          span,
+          "[]",
+          [pure_r, pi.id],
+          "key type is provably disjoint from the collection's permitted domain",
+        );
+        (push_constrained_diag(env1, interner, d), env1.arena.never)
+      },
+      #invalidReceiver -> {
+        d = invalid_op_diag(
+          env1.arena,
+          interner,
+          span,
+          "[]",
+          [pure_r, pi.id],
+          "receiver is not an indexable collection",
+        );
+        (push_constrained_diag(env1, interner, d), env1.arena.never)
+      },
+    }
+  },
+};
+
+/// Checks membership test `lhs in rhs` / `lhs not in rhs` across `Set`, `Map`/`Morphism`, `Range`, and
+/// `IntervalSet`.
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [id]: Binary membership expression handle.
+/// - [negated]: `true` for `not in`.
+/// - [lhs]: Element `TypeId`.
+/// - [rhs]: Collection `TypeId`.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// Pair `(updated_env, bool_or_atoms_ty)`.
+check_membership_op(
+  env0: TypeEnv,
+  interner: StringInterner,
+  id: ExprId,
+  negated: bool,
+  lhs: TypeId,
+  rhs: TypeId,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  al = extract_atoms(env0.arena, lhs);
+  ar = extract_atoms(al.arena, rhs);
+  pr = without_atoms(ar.arena, rhs);
+  (ar_m, bub) = merge_operand_atoms(pr.arena, env0.errs_sym, [al.id, ar.id]);
+  env1 = env0 with { arena = ar_m };
+  cop_opt: CollectionOp | #none = if type_id_eq(pr.id, env1.interval_set_ty) {
+    if negated then #intervalSetNotContains else #intervalSetContains
+  } else {
+    match arena_get(env1.arena, pr.id) {
+      #set(_) -> if negated then #setNotContains else #setContains,
+      #morphism(_, _, _, _) -> if negated then #mapNotContains else #mapContains,
+      #range(_, _) -> if negated then #rangeNotContains else #rangeContains,
+      _ -> #none,
+    }
+  };
+  match cop_opt {
+    #none -> {
+      op_s = if negated then "not in" else "in";
+      d = invalid_op_diag(
+        env1.arena,
+        interner,
+        span,
+        op_s,
+        [lhs, rhs],
+        "membership requires `Set`, `Map`, `Range`, or `IntervalSet` on the right-hand side",
+      );
+      (push_constrained_diag(env1, interner, d), env1.arena.never)
+    },
+    cop -> {
+      (ar2, res) = coll_with_atoms(env1.arena, env1.arena.bool_ty, bub);
+      (env1 with { arena = ar2, coll_ops = env1.coll_ops.set(id, cop) }, res)
+    },
+  }
+}

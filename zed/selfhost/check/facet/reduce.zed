@@ -1,0 +1,316 @@
+//! Deterministic content-addressed `Reduction(E, R, V)` fixpoint engine (`design/04-04 §2.2`).
+//!
+//! Reductions always execute in canonical ascending `ReductionId` digest order — independent of declaration
+//! or registration order — with an exact finite-lattice descending-chain convergence proof and fail-closed
+//! non-monotone / non-reductive refusal.
+//!
+//! Mirrors: crates/zed-check/src/facet/reduce.rs
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import span.types.{Span};
+
+import types.facet.defs.{ReductionDef, reduction_def_apply};
+
+import types.facet.lattice.{FiniteLattice, lattice_le, lattice_len};
+
+import types.facet.registry.{FacetRegistry, facet_registry_get_by_id, facet_registry_ordered_reductions};
+
+import types.facet.types.{FacetId, ReductionId, facet_id_display, facet_id_hex_key};
+
+/// Permanent diagnostic code for non-monotone or non-reductive `Reduction` execution (`design/04-04 §2.2`).
+E_FACET_REDUCTION_NON_MONOTONE: Utf8String = "E_FACET_REDUCTION_NON_MONOTONE";
+
+/// Single active `(FacetId, elem_idx)` entry used for deterministic reduction inputs and outputs.
+///
+/// ## Fields
+/// - [facet_id]: Content-addressed `FacetId`.
+/// - [elem]: Current lattice element index.
+struct FacetStateEntry { facet_id: FacetId, elem: int }
+
+/// Output of [apply_reductions] containing converged per-facet lattice state, pass count, applied reduction
+/// trace, and proven descent bound.
+///
+/// ## Fields
+/// - [state]: Map from 64-char hex `FacetId` key to converged element index.
+/// - [iterations]: Number of sweep iterations performed until stabilization.
+/// - [applied]: Exact sequence of `ReductionId`s producing a strict downward refinement.
+/// - [max_possible_descents]: Exact upper bound `sum(|E_f| - 1)` on strict lattice descents.
+struct ReductionReport {
+  state: Map(Utf8String, int),
+  iterations: int,
+  applied: [ReductionId],
+  max_possible_descents: int,
+}
+
+/// Checks `reduceMono` on [red] against [of_lat] and [from_lat].
+///
+/// ## Params
+/// - [red]: Validated `ReductionDef`.
+/// - [of_lat]: Target facet `FiniteLattice`.
+/// - [from_lat]: Source facet `FiniteLattice`.
+///
+/// ## Returns
+/// `true` iff `(of_lat.le(e, e2) && from_lat.le(r, r2)) => of_lat.le(reduce(e, r), reduce(e2, r2))`.
+is_reduction_monotone(red: ReductionDef, of_lat: FiniteLattice, from_lat: FiniteLattice) -> bool {
+  e_n = lattice_len(of_lat);
+  r_n = lattice_len(from_lat);
+  if red.of_len != e_n || red.from_len != r_n { false } else {
+    ep = comparable_pairs(of_lat, e_n);
+    rp = comparable_pairs(from_lat, r_n);
+    loop idx {
+      initial .ok = true;
+      while idx < ep.len * rp.len && ok;
+      (e, e2) = ep[idx div rp.len else #divByZero -> 0] else #outOfBounds -> (0, 0);
+      (r, r2) = rp[idx mod rp.len else #divByZero -> 0] else #outOfBounds -> (0, 0);
+      match reduction_def_apply(red, e, r) {
+        #none -> {
+          ok' = false;
+        },
+        o1 -> match reduction_def_apply(red, e2, r2) {
+          #none -> {
+            ok' = false;
+          },
+          o2 -> if !lattice_le(of_lat, o1, o2) {
+            ok' = false;
+          },
+        },
+      };
+    }.ok
+  }
+}
+
+/// Collects all ordered pairs `(a, b)` with `le(a, b)` in [lat].
+local comparable_pairs(lat: FiniteLattice, n: int) -> [(int, int)] = loop idx {
+  initial .out: [(int, int)] = [];
+  while idx < n * n;
+  a = idx div n else #divByZero -> 0;
+  b = idx mod n else #divByZero -> 0;
+  if lattice_le(lat, a, b) {
+    out' = out.push((a, b));
+  };
+}.out;
+
+/// Runs all active `ReductionDef`s in canonical ascending `ReductionId` digest order until stabilization
+/// (`design/04-04 §2.2`).
+///
+/// ## Params
+/// - [reg]: Facet registry containing facets and reductions.
+/// - [initial_entries]: Initial per-facet lattice elements.
+/// - [span]: Source span for diagnostics.
+///
+/// ## Returns
+/// `#ok(ReductionReport)` or `#err(DiagDoc)`.
+apply_reductions(reg: FacetRegistry, initial_entries: [FacetStateEntry], span: Span) -> #ok(ReductionReport)
+  | #err(DiagDoc) = match validate_initial_state(reg, initial_entries, span) {
+  #err(d) -> #err(d),
+  #ok(init) -> {
+    (init_map, max_descents) = init;
+    match collect_verified_active_reductions(reg, init_map, span) {
+      #err(d) -> #err(d),
+      #ok(active) -> run_fixpoint(active, init_map, max_descents, span),
+    }
+  },
+};
+
+/// Validates initial facet entries and computes `(state_map, max_possible_descents)`.
+local validate_initial_state(reg: FacetRegistry, entries: [FacetStateEntry], span: Span) -> #ok(
+  (Map(Utf8String, int), int),
+)
+  | #err(DiagDoc) {
+  st = loop i {
+    initial .m: Map(Utf8String, int) = Map();
+    initial .max_d = 0;
+    initial .err: DiagDoc | #none = #none;
+    while i < entries.len && err is #none;
+    (nm, nd, ne) = match entries[i] {
+      #outOfBounds -> (m, max_d, err),
+      ent -> match facet_registry_get_by_id(reg, ent.facet_id) {
+        #none -> (
+          m,
+          max_d,
+          diag_error(
+            E_FACET_REDUCTION_NON_MONOTONE,
+            span,
+            "unknown facet `" ++ facet_id_display(ent.facet_id) ++ "` in reduction state",
+          ),
+        ),
+        def -> {
+          n = lattice_len(def.lattice);
+          if ent.elem < 0 || ent.elem >= n {
+            (
+              m,
+              max_d,
+              diag_error(
+                E_FACET_REDUCTION_NON_MONOTONE,
+                span,
+                "facet `"
+                  ++ def.name
+                  ++ "` element index "
+                  ++ s5a_int_to_str(ent.elem)
+                  ++ " out of range 0.."
+                  ++ s5a_int_to_str(n),
+              ),
+            )
+          } else { (m.set(facet_id_hex_key(ent.facet_id), ent.elem), max_d + max(0, n - 1), err) }
+        },
+      },
+    };
+    m' = nm;
+    max_d' = nd;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((st.m, st.max_d)), d -> #err(d) }
+}
+
+/// Active verified reduction paired with its target lattice and hex keys.
+local struct ActiveReduction {
+  red: ReductionDef,
+  of_lat: FiniteLattice,
+  of_key: Utf8String,
+  from_key: Utf8String,
+}
+
+/// Collects and verifies monotonicity on every reduction whose `of` and `from` facets are present.
+local collect_verified_active_reductions(reg: FacetRegistry, state: Map(Utf8String, int), span: Span) -> #ok(
+  [ActiveReduction],
+)
+  | #err(DiagDoc) {
+  reds = facet_registry_ordered_reductions(reg);
+  st = loop i {
+    initial .out: [ActiveReduction] = [];
+    initial .err: DiagDoc | #none = #none;
+    while i < reds.len && err is #none;
+    (nout, nerr) = match reds[i] {
+      #outOfBounds -> (out, err),
+      red -> {
+        of_key = facet_id_hex_key(red.of);
+        from_key = facet_id_hex_key(red.from);
+        if state.contains(of_key) && state.contains(from_key) {
+          match facet_registry_get_by_id(reg, red.of) {
+            #none -> (out, err),
+            of_def -> match facet_registry_get_by_id(reg, red.from) {
+              #none -> (out, err),
+              from_def -> if !is_reduction_monotone(red, of_def.lattice, from_def.lattice) {
+                (
+                  out,
+                  diag_with_note(
+                    diag_error(
+                      E_FACET_REDUCTION_NON_MONOTONE,
+                      span,
+                      "reduction `" ++ red.name ++ "` violates `reduceMono`",
+                    ),
+                    "every reduction must be monotone in both its `of` and `from` lattices",
+                  ),
+                )
+              } else { (out.push(ActiveReduction(red:, of_lat: of_def.lattice, of_key:, from_key:)), err) },
+            },
+          }
+        } else { (out, err) }
+      },
+    };
+    out' = nout;
+    err' = nerr;
+  };
+  match st.err { #none -> #ok(st.out), d -> #err(d) }
+}
+
+/// Executes monotone descending sweeps until no facet changes.
+local run_fixpoint(
+  active: [ActiveReduction],
+  init_map: Map(Utf8String, int),
+  max_descents: int,
+  span: Span,
+) -> #ok(ReductionReport) | #err(DiagDoc) {
+  st = loop {
+    initial .state = init_map;
+    initial .applied: [ReductionId] = [];
+    initial .iters = 0;
+    initial .err: DiagDoc | #none = #none;
+    initial done = false;
+    while !done && err is #none;
+    iters' = iters + 1;
+    sw = run_reduction_sweep(active, state, applied, span);
+    match sw {
+      #err(d) -> {
+        err' = d;
+      },
+      #ok(res) -> {
+        (next_state, next_applied, changed) = res;
+        state' = next_state;
+        applied' = next_applied;
+        if !changed {
+          done' = true;
+        };
+      },
+    };
+  };
+  match st.err {
+    #none -> #ok(
+      ReductionReport(
+        state: st.state,
+        iterations: st.iters,
+        applied: st.applied,
+        max_possible_descents: max_descents,
+      ),
+    ),
+    d -> #err(d),
+  }
+}
+
+/// Runs one sweep over [active] in canonical ascending `ReductionId` order.
+local run_reduction_sweep(
+  active: [ActiveReduction],
+  state0: Map(Utf8String, int),
+  applied0: [ReductionId],
+  span: Span,
+) -> #ok((Map(Utf8String, int), [ReductionId], bool)) | #err(DiagDoc) {
+  st = loop i {
+    initial .state = state0;
+    initial .applied = applied0;
+    initial .changed = false;
+    initial .err: DiagDoc | #none = #none;
+    while i < active.len && err is #none;
+    (ns, na, nc, ne) = match active[i] {
+      #outOfBounds -> (state, applied, changed, err),
+      ar -> {
+        cur_e = state.get(ar.of_key) else #notFound -> -1;
+        cur_r = state.get(ar.from_key) else #notFound -> -1;
+        if cur_e >= 0 && cur_r >= 0 {
+          match reduction_def_apply(ar.red, cur_e, cur_r) {
+            #none -> (state, applied, changed, err),
+            next_e -> if !lattice_le(ar.of_lat, next_e, cur_e) {
+              d = diag_with_note(
+                diag_error(
+                  E_FACET_REDUCTION_NON_MONOTONE,
+                  span,
+                  "reduction `"
+                    ++ ar.red.name
+                    ++ "` is non-reductive: reduce("
+                    ++ s5a_int_to_str(cur_e)
+                    ++ ", "
+                    ++ s5a_int_to_str(cur_r)
+                    ++ ")="
+                    ++ s5a_int_to_str(next_e)
+                    ++ " is not <= "
+                    ++ s5a_int_to_str(cur_e),
+                ),
+                "reductions must monotonically refine down the finite lattice (`le(next, cur)`)",
+              );
+              (state, applied, changed, d)
+            } else if next_e != cur_e {
+              (state.set(ar.of_key, next_e), applied.push(ar.red.id), true, err)
+            } else { (state, applied, changed, err) },
+          }
+        } else { (state, applied, changed, err) }
+      },
+    };
+    state' = ns;
+    applied' = na;
+    changed' = nc;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((st.state, st.applied, st.changed)), d -> #err(d) }
+}

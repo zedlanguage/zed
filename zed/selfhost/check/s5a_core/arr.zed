@@ -1,0 +1,365 @@
+//! Linear-ownership `RC=1` array, sorting, string, and edit-distance helpers for `zed/selfhost/check/`.
+//!
+//! Shared Layer-0 utilities for Shard 5A modules (`PortCaps = []`, strictly iterative `<= O(n log n)`).
+
+import ds.id.{int_to_str, set_bool, set_int};
+
+import span.types.{Span};
+
+/// Updates [xs] at [idx] to [val] in-place (`RC=1`) when in bounds, else returns [xs] unchanged.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [idx]: Target zero-based index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated `[int]` array.
+s5a_set_int(xs: [int], idx: int, val: int) -> [int] = set_int(xs, idx, val);
+
+/// Updates [xs] at [idx] to [val] in-place (`RC=1`) when in bounds, else returns [xs] unchanged.
+///
+/// ## Params
+/// - [xs]: Source boolean array.
+/// - [idx]: Target zero-based index.
+/// - [val]: Replacement flag.
+///
+/// ## Returns
+/// Updated `[bool]` array.
+s5a_set_bool(xs: [bool], idx: int, val: bool) -> [bool] = set_bool(xs, idx, val);
+
+/// Formats exact integer [n] in base-10 decimal notation.
+///
+/// ## Params
+/// - [n]: Exact integer.
+///
+/// ## Returns
+/// Canonical decimal `Utf8String`.
+s5a_int_to_str(n: int) -> Utf8String = int_to_str(n);
+
+/// Joins [parts] with separator [sep] in `$O(n)$` iterations.
+///
+/// ## Params
+/// - [parts]: Ordered string fragments.
+/// - [sep]: Separator inserted between consecutive fragments.
+///
+/// ## Returns
+/// Joined `Utf8String`.
+s5a_join_strs(parts: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < parts.len;
+  cur = parts[i] else #outOfBounds -> "";
+  acc' = if i == 0 then cur else acc ++ sep ++ cur;
+}.acc;
+
+/// Returns `true` iff [xs] contains integer [target].
+///
+/// ## Params
+/// - [xs]: Integer array.
+/// - [target]: Target integer.
+///
+/// ## Returns
+/// `true` when [target] appears in [xs].
+s5a_contains_int(xs: [int], target: int) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  if (xs[i] else #outOfBounds -> -1) == target {
+    hit' = true;
+  };
+}.hit;
+
+/// Returns `true` iff [xs] contains string [target].
+///
+/// ## Params
+/// - [xs]: String array.
+/// - [target]: Target string.
+///
+/// ## Returns
+/// `true` when [target] appears in [xs].
+s5a_contains_str(xs: [Utf8String], target: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  if (xs[i] else #outOfBounds -> "") == target {
+    hit' = true;
+  };
+}.hit;
+
+/// Sorts [xs] in ascending order via iterative bottom-up merge sort (`O(n log n)`) and removes duplicates.
+///
+/// ## Params
+/// - [xs]: Arbitrary integer array.
+///
+/// ## Returns
+/// Strictly ascending unique `[int]` array.
+s5a_sort_dedup_ints(xs: [int]) -> [int] {
+  sorted = s5a_sort_ints(xs);
+  loop i {
+    initial .out: [int] = [];
+    while i < sorted.len;
+    v = sorted[i] else #outOfBounds -> 0;
+    keep = if out.len == 0 { true } else { (out[out.len - 1] else #outOfBounds -> 0) != v };
+    if keep {
+      out' = out.push(v);
+    };
+  }.out
+}
+
+/// Sorts [xs] in ascending numeric order using iterative bottom-up merge sort (`O(n log n)`).
+///
+/// ## Params
+/// - [xs]: Input integer array.
+///
+/// ## Returns
+/// Non-decreasing `[int]` array.
+s5a_sort_ints(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  loop {
+    initial .arr = xs;
+    initial width = 1;
+    while width < n;
+    arr' = merge_pass_ints(arr, width);
+    width' = width * 2;
+  }.arr
+};
+
+/// Performs one bottom-up merge pass of run length [width] over [arr].
+///
+/// ## Params
+/// - [arr]: Current array of sorted runs.
+/// - [width]: Run width (`>= 1`).
+///
+/// ## Returns
+/// Array with adjacent runs merged in ascending order.
+local merge_pass_ints(arr: [int], width: int) -> [int] {
+  n = arr.len;
+  loop {
+    initial start = 0;
+    initial .out: [int] = [];
+    while start < n;
+    mid = min(start + width, n);
+    end = min(start + width * 2, n);
+    out' = merge_two_runs(arr, start, mid, end, out);
+    start' = end;
+  }.out
+}
+
+/// Merges sorted runs `arr[lo..mid]` and `arr[mid..hi]` onto [out0].
+///
+/// ## Params
+/// - [arr]: Backing array.
+/// - [lo]: Left run start.
+/// - [mid]: Left run end / right run start.
+/// - [hi]: Right run end.
+/// - [out0]: Destination array.
+///
+/// ## Returns
+/// Extended `[int]` array.
+local merge_two_runs(arr: [int], lo: int, mid: int, hi: int, out0: [int]) -> [int] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .out = out0;
+  while i < mid || j < hi;
+  if i >= mid {
+    out' = out.push(arr[j] else #outOfBounds -> 0);
+    j' = j + 1;
+  } else if j >= hi {
+    out' = out.push(arr[i] else #outOfBounds -> 0);
+    i' = i + 1;
+  } else {
+    vi = arr[i] else #outOfBounds -> 0;
+    vj = arr[j] else #outOfBounds -> 0;
+    if vi <= vj {
+      out' = out.push(vi);
+      i' = i + 1;
+    } else {
+      out' = out.push(vj);
+      j' = j + 1;
+    };
+  };
+}.out;
+
+/// Merges two strictly ascending deduplicated integer arrays in `$O(|a| + |b|)$` time.
+///
+/// ## Params
+/// - [a]: First sorted unique integer array.
+/// - [b]: Second sorted unique integer array.
+///
+/// ## Returns
+/// Sorted unique union `[int]`.
+s5a_merge_sorted_ints(a: [int], b: [int]) -> [int] = loop {
+  initial i = 0;
+  initial j = 0;
+  initial .out: [int] = [];
+  while i < a.len || j < b.len;
+  if i >= a.len {
+    out' = out.push(b[j] else #outOfBounds -> 0);
+    j' = j + 1;
+  } else if j >= b.len {
+    out' = out.push(a[i] else #outOfBounds -> 0);
+    i' = i + 1;
+  } else {
+    va = a[i] else #outOfBounds -> 0;
+    vb = b[j] else #outOfBounds -> 0;
+    if va < vb {
+      out' = out.push(va);
+      i' = i + 1;
+    } else if vb < va {
+      out' = out.push(vb);
+      j' = j + 1;
+    } else {
+      out' = out.push(va);
+      i' = i + 1;
+      j' = j + 1;
+    };
+  };
+}.out;
+
+/// Computes bounded Levenshtein edit distance between UTF-8 strings [a] and [b], capping at `3` when lengths
+/// differ by more than `2` (`arrow_names/slots.rs::edit_distance_small`).
+///
+/// ## Params
+/// - [a]: First string.
+/// - [b]: Second string.
+///
+/// ## Returns
+/// Edit distance (`3` shortcut when `|a.byte_len - b.byte_len| > 2`).
+s5a_edit_distance_small(a: Utf8String, b: Utf8String) -> int {
+  la = a.byte_len;
+  lb = b.byte_len;
+  diff = if la >= lb then la - lb else lb - la;
+  if diff > 2 { 3 } else {
+    init_prev = loop k {
+      initial .row: [int] = [];
+      while k <= lb;
+      row' = row.push(k);
+    }.row;
+    final_row = loop i {
+      initial .prev = init_prev;
+      while i < la;
+      ca = a.byte_at(i) else #outOfBounds -> 0;
+      prev' = edit_dist_step(prev, ca, b, lb, i + 1);
+    }.prev;
+    final_row[lb] else #outOfBounds -> 3
+  }
+}
+
+/// Computes one DP row of [s5a_edit_distance_small] in `$O(|b|)$` time.
+///
+/// ## Params
+/// - [prev]: Previous DP row of length `lb + 1`.
+/// - [ca]: Current byte from left string.
+/// - [b]: Right string.
+/// - [lb]: Byte length of [b].
+/// - [row_idx]: 1-based row index.
+///
+/// ## Returns
+/// Next DP row of length `lb + 1`.
+local edit_dist_step(prev: [int], ca: int, b: Utf8String, lb: int, row_idx: int) -> [int] = loop j {
+  initial .curr: [int] = [row_idx];
+  while j < lb;
+  cb = b.byte_at(j) else #outOfBounds -> 0;
+  cost = if ca == cb then 0 else 1;
+  del_c = (prev[j + 1] else #outOfBounds -> 3) + 1;
+  ins_c = (curr[j] else #outOfBounds -> 3) + 1;
+  sub_c = (prev[j] else #outOfBounds -> 3) + cost;
+  best = min(min(del_c, ins_c), sub_c);
+  curr' = curr.push(best);
+}.curr;
+
+/// Extracts the byte slice covered by [sp] from [source], or `#none` if out of bounds.
+///
+/// ## Params
+/// - [source]: Optional UTF-8 source text.
+/// - [sp]: Source byte span.
+///
+/// ## Returns
+/// Sliced `Utf8String` or `#none`.
+s5a_slice_span(source: Utf8String | #none, sp: Span) -> Utf8String | #none = match source {
+  #none -> #none,
+  src -> {
+    lo = sp.start.raw;
+    hi = sp.end.raw;
+    if lo >= 0 && hi >= lo && hi <= src.byte_len { src.slice(lo, hi) } else { #none }
+  },
+};
+
+/// Returns `true` iff [haystack] contains substring [needle] using byte scanning.
+///
+/// ## Params
+/// - [haystack]: Text to search.
+/// - [needle]: Substring to locate.
+///
+/// ## Returns
+/// `true` iff [needle] occurs inside [haystack].
+s5a_str_contains(haystack: Utf8String, needle: Utf8String) -> bool {
+  hl = haystack.byte_len;
+  nl = needle.byte_len;
+  if nl == 0 { true } else if nl > hl { false } else {
+    loop i {
+      initial .found = false;
+      while i + nl <= hl && !found;
+      matched = loop j {
+        initial .ok = true;
+        while j < nl && ok;
+        hb = haystack.byte_at(i + j) else #outOfBounds -> -1;
+        nb = needle.byte_at(j) else #outOfBounds -> -2;
+        if hb != nb {
+          ok' = false;
+        };
+      }.ok;
+      if matched {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Returns `true` iff [text] starts with ASCII/UTF-8 prefix [prefix].
+///
+/// ## Params
+/// - [text]: Candidate string.
+/// - [prefix]: Prefix to test.
+///
+/// ## Returns
+/// `true` when [text] starts with [prefix].
+s5a_str_starts_with(text: Utf8String, prefix: Utf8String) -> bool {
+  tl = text.byte_len;
+  pl = prefix.byte_len;
+  if pl > tl { false } else {
+    loop j {
+      initial .ok = true;
+      while j < pl && ok;
+      tb = text.byte_at(j) else #outOfBounds -> -1;
+      pb = prefix.byte_at(j) else #outOfBounds -> -2;
+      if tb != pb {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Lexicographically compares two strings by unsigned UTF-8 byte order (`-1`, `0`, `1`).
+///
+/// ## Params
+/// - [a]: Left string.
+/// - [b]: Right string.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+s5a_str_cmp(a: Utf8String, b: Utf8String) -> int {
+  la = a.byte_len;
+  lb = b.byte_len;
+  lim = min(la, lb);
+  res = loop i {
+    initial .ord = 0;
+    while i < lim && ord == 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
+    if ba < bb {
+      ord' = -1;
+    } else if ba > bb {
+      ord' = 1;
+    };
+  }.ord;
+  if res != 0 then res else if la < lb then -1 else if la > lb then 1 else 0
+}

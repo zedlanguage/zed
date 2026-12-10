@@ -1,0 +1,196 @@
+//! Pure-Zed behavioral probes for Shard 5A `facet*`, `arrow_names*`, `cone*`, `diag*`, and `env*`.
+
+import check.arrow_names.{check_arrow_name_compat, join_arrow_shapes};
+
+import check.arrow_names.slots.{assign_sig_slots};
+
+import check.cone.{
+  const_val_to_type,
+  extract_singleton_const,
+  pending_barrier_block_def,
+  pending_barrier_new,
+};
+
+import check.env.{type_env_effective_type};
+
+import check.env.tx_ops.{
+  type_env_begin_tx,
+  type_env_rollback_branch_narrowings,
+  type_env_set_def_type,
+  type_env_set_narrowed,
+};
+
+import check.facet.{facet_check_stage, facet_diag_codes, facet_verify_laws};
+
+import check.facet.stage.{CheckerStageProfile};
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.env_ops.{type_env_new};
+
+import check.s5a_core.facet_sound_aux.{FiniteFacetSpec};
+
+import check.s5a_core.types.{FnSig, ParamSig, ResolvedCallArg};
+
+import check.s5a_core.types_aux.{ArrowNameShape};
+
+import check.s5a_core.types_ops.{resolved_view_empty};
+
+import intern.interner.{interner_intern, interner_new};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import types.arena.{ty_arena_new};
+
+import types.facet.defs.{FacetDefInput, facet_def_new};
+
+import types.facet.lattice.{lattice_flat};
+
+import types.facet.target.{FacetOpBinary, FacetOpUnary, facet_target_value};
+
+/// Probes `facet` law verification (sound parity facet passes; broken transfer fails closed with witness).
+probe_facet_laws() -> Utf8String {
+  sp = span_synthetic();
+  stage = CheckerStageProfile(
+    name: "parity",
+    is_evidence: true,
+    uses_fuel: false,
+    has_unproved_cycle: false,
+    reaches_ports: false,
+    has_residual_dynamic_branch: false,
+    claims_axiom: false,
+    soundness_grade: #checkedExhaustive,
+    span: sp,
+  );
+  st_ok = match facet_check_stage(stage) { #ok(_) -> "stage_ok", #err(_) -> "stage_err" };
+  lat_s = match lattice_flat(["even", "odd"], "top") {
+    #err(_) -> "lat_err",
+    #ok(lat) -> {
+      def_in = FacetDefInput(
+        name: "parity",
+        kind: #evidence,
+        transfer_class: #evidenceHint,
+        lattice: lat,
+        has_holds: true,
+        printed_form: #with,
+        targets: facet_target_value(),
+        type_change: #identity,
+        removable: false,
+        repeatable: false,
+      );
+      match facet_def_new(def_in) {
+        #err(_) -> "def_err",
+        #ok(def) -> {
+          good = FiniteFacetSpec(
+            def:,
+            values: [-2, -1, 0, 1, 2],
+            domain_complete: false,
+            holds: (e: int, x: int) -> if e == 0 { x mod 2 == 0 } else if e == 1 { x mod 2 != 0 } else {
+              true
+            },
+            eval_unary: (op: FacetOpUnary, x: int) -> match op {
+              #neg -> 0 - x,
+              #abs -> if x < 0 then 0 - x else x,
+              #not -> 0 - x - 1,
+            },
+            eval_binary: (op: FacetOpBinary, x: int, y: int) -> match op {
+              #add -> x + y,
+              #sub -> x - y,
+              #mul -> x * y,
+              #div -> if y == 0 then 0 else x div y,
+              #mod -> if y <= 0 then 0 else x mod y,
+              #and -> bitAnd(x, y),
+              #or -> bitOr(x, y),
+            },
+            transfer_unary: (op: FacetOpUnary, a: int) -> match op {
+              #not -> if a == 0 { 1 } else if a == 1 { 0 } else { 2 },
+              _ -> a,
+            },
+            transfer_binary: (op: FacetOpBinary, a: int, b: int) -> match op {
+              #add -> if a == 2 || b == 2 { 2 } else if a == b { 0 } else { 1 },
+              #sub -> if a == 2 || b == 2 { 2 } else if a == b { 0 } else { 1 },
+              #mul -> if a == 0 || b == 0 { 0 } else if a == 1 && b == 1 { 1 } else { 2 },
+              _ -> 2,
+            },
+            project1: #none,
+            project2: #none,
+            shares: #none,
+          );
+          bad = good with { transfer_unary = (_op: FacetOpUnary, _n: int) -> 0 };
+          g_res = match facet_verify_laws(good) { #ok(_) -> "good_ok", #err(_) -> "good_err" };
+          b_res = match facet_verify_laws(bad) { #ok(_) -> "bad_ok", #err(_) -> "bad_err" };
+          g_res ++ "|" ++ b_res
+        },
+      }
+    },
+  };
+  st_ok ++ "|" ++ lat_s ++ "|" ++ s5a_int_to_str(facet_diag_codes().len)
+}
+
+/// Probes `arrow_names` compatibility (accepts compatible, rejects swapped labels) and slot reordering.
+probe_arrow_names() -> Utf8String {
+  sp = span_synthetic();
+  it0 = interner_new();
+  (it1, s_x) = interner_intern(it0, "x");
+  (it2, s_y) = interner_intern(it1, "y");
+  (it3, s_w) = interner_intern(it2, "_");
+  (_, s_f) = interner_intern(it3, "f");
+  sh1: ArrowNameShape = #arrow([s_x, s_y], [#none, #none], #none);
+  sh2: ArrowNameShape = #arrow([s_y, s_x], [#none, #none], #none);
+  c_same = match check_arrow_name_compat(sh1, sh1, s_w) { #ok -> "ok", #err(_) -> "err" };
+  c_swap = match check_arrow_name_compat(sh1, sh2, s_w) { #ok -> "ok", #err(_) -> "err" };
+  joined = join_arrow_shapes(sh1, sh2);
+  j_s = match joined { #arrow(#none, _, _) -> "erased", _ -> "kept" };
+  ar = ty_arena_new();
+  sig = FnSig(
+    def_id: DefId(raw: 1),
+    name: s_f,
+    params: [
+      ParamSig(name: s_x, ty: ar.int_ty, has_default: false, span: sp),
+      ParamSig(name: s_y, ty: ar.int_ty, has_default: false, span: sp),
+    ],
+    ret_ty: ar.int_ty,
+    is_method: false,
+    is_prelude: false,
+    span: sp,
+    ret_span: #none,
+  );
+  args = [
+    ResolvedCallArg(label: s_y, ty: ar.int_ty, span: sp),
+    ResolvedCallArg(label: s_x, ty: ar.int_ty, span: sp),
+  ];
+  slot_s = match assign_sig_slots(sig, args) {
+    #err(_) -> "slot_err",
+    #ok(sl) -> s5a_int_to_str(sl[0] else #outOfBounds -> -1)
+      ++ ","
+      ++ s5a_int_to_str(sl[1] else #outOfBounds -> -1),
+  };
+  c_same ++ "|" ++ c_swap ++ "|" ++ j_s ++ "|" ++ slot_s
+}
+
+/// Probes `cone` singleton const round-trip and `env` transactional narrowing + rollback.
+probe_cone_and_env_tx() -> Utf8String {
+  ar0 = ty_arena_new();
+  (ar1, t42) = const_val_to_type(ar0, #int(42));
+  rt = match extract_singleton_const(ar1, t42) { #int(n) -> s5a_int_to_str(n), _ -> "none" };
+  bar = pending_barrier_block_def(pending_barrier_new(), DefId(raw: 7));
+  b_cnt = s5a_int_to_str(bar.blocked_defs.len);
+  (env0, _) = type_env_new(resolved_view_empty(), interner_new());
+  d0 = DefId(raw: 3);
+  e1 = type_env_set_def_type(env0, d0, env0.arena.int_ty);
+  (e2, mark) = type_env_begin_tx(e1);
+  e3 = type_env_set_narrowed(e2, d0, e2.arena.bool_true);
+  in_tx = match type_env_effective_type(e3, d0) { #none -> -1, t -> t.raw };
+  e4 = type_env_rollback_branch_narrowings(e3, mark);
+  after_tx = match type_env_effective_type(e4, d0) { #none -> -1, t -> t.raw };
+  ok_tx = if in_tx == e2.arena.bool_true.raw && after_tx == env0.arena.int_ty.raw then "tx_ok" else "tx_bad";
+  rt ++ "|" ++ b_cnt ++ "|" ++ ok_tx
+}
+
+/// Standalone summary entry for `probe_facets_arrow`.
+main() -> int {
+  _ = (probe_facet_laws(), probe_arrow_names(), probe_cone_and_env_tx());
+  1
+}

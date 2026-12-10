@@ -1,0 +1,316 @@
+//! Types the materialized wire and value types of calls to compiler-linked codec constructors (`bin_u8`,
+//! `utf8Text`, `lines`, `csv`, `then`, `via`, `decode`, `encode`).
+//!
+//! Mirrors: crates/zed-check/src/codec/surface.rs
+
+import check.arrow_names.slots.{assign_sig_slots};
+
+import check.codec.{
+  CodecClass,
+  CodecSpec,
+  E_CODEC_CONTRACT,
+  codec_err_mask_bad_encoding,
+  codec_spec_new,
+  codec_spec_with_errors,
+};
+
+import check.codec.compose.{compose_codec_then};
+
+import check.env.{type_env_binder_def, type_env_push_diag};
+
+import check.s5a_core.types.{CheckInputs, ResolvedCallArg, TypeEnv};
+
+import check.s5a_core.types_ops.{resolved_view_def, resolved_view_expr};
+
+import diag.model.{diag_error};
+
+import intern.interner.{SymId, interner_get, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_atom, arena_atom_payload, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{arena_is_subtype};
+
+/// Side table tracking inferred `CodecSpec` values across expressions, definitions, and `via` sites.
+///
+/// ## Fields
+/// - [exprs]: Map from `ExprId` to `CodecSpec`.
+/// - [via]: Map from `ExprId` to `(port_sym, wire_ty, CodecSpec)`.
+/// - [defs]: Map from `DefId.raw` to `CodecSpec`.
+struct CodecFacts {
+  exprs: Map(ExprId, CodecSpec),
+  via: Map(ExprId, (SymId, TypeId, CodecSpec)),
+  defs: Map(int, CodecSpec),
+}
+
+/// Creates an empty [CodecFacts] table.
+codec_facts_new() -> CodecFacts = CodecFacts(exprs: Map(), via: Map(), defs: Map());
+
+/// Looks up the tracked `CodecSpec` for expression [expr] (directly or via single resolved `DefId`).
+codec_facts_lookup(facts: CodecFacts, inputs: CheckInputs, expr: ExprId) -> CodecSpec
+  | #none = match facts.exprs.get(expr) {
+  #notFound -> match resolved_view_expr(inputs.resolved, expr) {
+    #resSingle(def_id) -> facts.defs.get(def_id.raw) else #notFound -> #none,
+    _ -> #none,
+  },
+  spec -> spec,
+};
+
+/// Propagates tracked `CodecSpec` across a single-name local binding `c = codec_expr;`.
+codec_surface_bind(
+  facts: CodecFacts,
+  env: TypeEnv,
+  inputs: CheckInputs,
+  targets: [BindTarget],
+  val: ExprId,
+  span: Span,
+) -> CodecFacts = if targets.len != 1 { facts } else {
+  match targets[0] {
+    #name(sym) -> match type_env_binder_def(env, sym, span) {
+      #none -> facts,
+      def_id -> match codec_facts_lookup(facts, inputs, val) {
+        #none -> facts,
+        spec -> facts with { defs = facts.defs.set(def_id.raw, spec) },
+      },
+    },
+    _ -> facts,
+  }
+};
+
+/// Synthesizes a built-in prelude codec constructor `CodecSpec` by [name], or `#none`.
+codec_surface_constructor(env: TypeEnv, name: Utf8String, sym: SymId, span: Span) -> (
+  TypeEnv,
+  CodecSpec | #none,
+) = match codec_ctor_shape(env.arena, name) {
+  #none -> (env, #none),
+  #ok(res) -> {
+    (ar1, wire, val, cls) = res;
+    pay = arena_tuple(ar1, [ar1.int_ty, ar1.str_ty, ar1.str_ty]);
+    bad = arena_atom_payload(pay.arena, env.bad_encoding_sym.raw, pay.id);
+    spec = codec_spec_with_errors(
+      codec_spec_new(sym, cls, #preludeLibraryProof, wire, val, bad.arena, span),
+      bad.id,
+      codec_err_mask_bad_encoding(),
+    );
+    (env with { arena = bad.arena }, spec)
+  },
+};
+
+/// Resolves wire/value types and codec class for built-in prelude codec constructor [name].
+local codec_ctor_shape(ar0: TypeArena, name: Utf8String) -> #ok((TypeArena, TypeId, TypeId, CodecClass))
+  | #none {
+  b = ar0.bytes_ty;
+  i = ar0.int_ty;
+  f = ar0.f64_ty;
+  s = ar0.str_ty;
+  match name {
+    ("bin_u8"
+    | "bin_i8"
+    | "bin_u16"
+    | "bin_i16"
+    | "bin_u32"
+    | "bin_i32"
+    | "bin_u64"
+    | "bin_i64"
+    | "bin_uleb128"
+    | "bin_sleb128") -> #ok((ar0, b, i, #canonicalCodec)),
+    ("bin_f32" | "bin_f64") -> #ok((ar0, b, f, #codec)),
+    ("bin_fixed_size" | "bin_length_prefixed" | "bin_delimited" | "bin_hex" | "bin_base64") -> #ok(
+      (ar0, b, b, #canonicalCodec),
+    ),
+    "utf8Text" -> #ok((ar0, b, s, #canonicalCodec)),
+    ("utf8TextReplace" | "utf16Text" | "utf32Text") -> #ok((ar0, b, s, #codec)),
+    "utf16Units" -> {
+      ai = arena_array(ar0, i);
+      #ok((ai.arena, ai.id, s, #canonicalCodec))
+    },
+    "escaped" -> #ok((ar0, s, s, #canonicalCodec)),
+    ("lines" | "linesCrlf" | "rawLines" | "textDelimited") -> {
+      sa = arena_array(ar0, s);
+      #ok((sa.arena, s, sa.id, #codec))
+    },
+    "textLines" -> {
+      sa = arena_array(ar0, s);
+      #ok((sa.arena, b, sa.id, #codec))
+    },
+    ("csv" | "tsv") -> {
+      row = arena_array(ar0, s);
+      rows = arena_array(row.arena, row.id);
+      #ok((rows.arena, s, rows.id, #codec))
+    },
+    ("gzip" | "bzip2" | "xz") -> #ok((ar0, b, b, #codec)),
+    ("tar" | "zipArchive") -> {
+      ent = arena_tuple(ar0, [s, i, b]);
+      ents = arena_array(ent.arena, ent.id);
+      #ok((ents.arena, b, ents.id, #codec))
+    },
+    _ -> #none,
+  }
+}
+
+/// Checks a surface call to a prelude codec constructor or `then`/`via`/`decode`/`encode` combinator.
+codec_surface_check_call(
+  facts: CodecFacts,
+  env: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  args: [ResolvedCallArg],
+  fallback: TypeId,
+) -> (CodecFacts, TypeEnv, TypeId | #none) = match env.selected_calls.get(id) {
+  #notFound -> (facts, env, #none),
+  def_id -> match resolved_view_def(inputs.resolved, def_id) {
+    #none -> (facts, env, #none),
+    info -> match arena_expr_span(inputs.ast, id) {
+      #none -> (facts, env, #none),
+      sp -> match interner_resolve(inputs.interner, SymId(raw: info.name.raw)) {
+        #none -> (facts, env, #none),
+        name -> {
+          (env1, ctor_opt) = codec_surface_constructor(env, name, SymId(raw: info.name.raw), sp);
+          match ctor_opt {
+            #none -> if name == "then" || name == "via" || name == "decode" || name == "encode" {
+              check_codec_combinator(facts, env1, inputs, id, def_id.raw, name, sp, args, fallback)
+            } else { (facts, env1, #none) },
+            spec -> (facts with { exprs = facts.exprs.set(id, spec) }, env1, fallback),
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Checks `then`, `via`, `decode`, or `encode` using assigned formal slots.
+local check_codec_combinator(
+  facts: CodecFacts,
+  env: TypeEnv,
+  inputs: CheckInputs,
+  id: ExprId,
+  def_raw: int,
+  name: Utf8String,
+  span: Span,
+  args: [ResolvedCallArg],
+  fallback: TypeId,
+) -> (CodecFacts, TypeEnv, TypeId | #none) = match env.fn_sigs.get(def_raw) {
+  #notFound -> (facts, env, #none),
+  sig -> match assign_sig_slots(sig, args) {
+    #err(_) -> (facts, env, #none),
+    #ok(slots) -> if slots.len != 2 { (facts, env, #none) } else {
+      a = slots[0] else #outOfBounds -> -1;
+      b = slots[1] else #outOfBounds -> -1;
+      if a < 0 || b < 0 { (facts, env, #none) } else {
+        (layer_pos, input_pos) = if name == "via" then (b, a) else (a, b);
+        first_opt = match call_expr_at(inputs, id, layer_pos) {
+          #none -> #none,
+          e -> codec_facts_lookup(facts, inputs, e),
+        };
+        match first_opt {
+          #none -> (facts, missing_contract(env, span), env.arena.never),
+          first -> if name == "then" {
+            second_opt = match call_expr_at(inputs, id, input_pos) {
+              #none -> #none,
+              e -> codec_facts_lookup(facts, inputs, e),
+            };
+            match second_opt {
+              #none -> (facts, missing_contract(env, span), env.arena.never),
+              second -> match compose_codec_then(first, second, env.arena, inputs.interner, span) {
+                #ok(pair) -> {
+                  (ar1, joined) = pair;
+                  (facts with { exprs = facts.exprs.set(id, joined) }, env with { arena = ar1 }, fallback)
+                },
+                #err(d) -> (facts, type_env_push_diag(env, d), fallback),
+              },
+            }
+          } else {
+            match args[input_pos] {
+              #outOfBounds -> (facts, env, #none),
+              arg -> {
+                (f1, e1) = if name == "via" {
+                  match call_expr_at(inputs, id, input_pos) {
+                    #none -> (facts, env),
+                    inp_e -> match arena_expr(inputs.ast, inp_e) {
+                      #name(sym) -> {
+                        w = without_atoms(env.arena, arg.ty);
+                        (
+                          facts with { via = facts.via.set(id, (sym, w.id, first)) },
+                          env with { arena = w.arena },
+                        )
+                      },
+                      _ -> (facts, env),
+                    },
+                  }
+                } else { (facts, env) };
+                (e2, res_ty) = check_operand(e1, inputs, name, span, arg.ty, first);
+                (f1, e2, res_ty)
+              },
+            }
+          },
+        }
+      }
+    },
+  },
+};
+
+/// Returns the AST argument expression at slot index [pos] of call [id].
+local call_expr_at(inputs: CheckInputs, id: ExprId, pos: int) -> ExprId | #none = match arena_expr(
+  inputs.ast,
+  id,
+) {
+  #call(c) -> match c.args[pos] { #outOfBounds -> #none, a -> a.value },
+  #methodCall(mc) -> if pos == 0 { mc.receiver } else {
+    match mc.args[pos - 1] { #outOfBounds -> #none, a -> a.value }
+  },
+  #infixCall(ic) -> if pos == 0 then ic.lhs else ic.rhs,
+  _ -> #none,
+};
+
+/// Validates operand wire/value compatibility for `decode`/`encode`/`via`.
+local check_operand(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  name: Utf8String,
+  span: Span,
+  ty: TypeId,
+  first: CodecSpec,
+) -> (TypeEnv, TypeId) {
+  p = without_atoms(env.arena, ty);
+  (expected, out) = if name == "encode" then (first.value_ty, first.wire_ty) else (
+    first.wire_ty,
+    first.value_ty,
+  );
+  env1 = env with { arena = p.arena };
+  env2 = if !arena_is_subtype(env1.arena, p.id.raw, expected.raw) {
+    kind_s = if name == "encode" then "value" else "wire";
+    type_env_push_diag(
+      env1,
+      diag_error(E_CODEC_CONTRACT, span, name ++ " operand does not match the codec's " ++ kind_s ++ " type"),
+    )
+  } else { env1 };
+  bub = extract_atoms(env2.arena, ty);
+  (ar_inv, inv_ty) = match interner_get(inputs.interner, "invalid") {
+    #none -> (bub.arena, bub.arena.never),
+    sym -> {
+      a = arena_atom(bub.arena, sym.raw);
+      (a.arena, a.id)
+    },
+  };
+  u = ty_union(ar_inv, [out, first.error_ty, inv_ty, bub.id]);
+  (env2 with { arena = u.arena }, u.id)
+}
+
+/// Emits missing-codec-contract diagnostic.
+local missing_contract(env: TypeEnv, span: Span) -> TypeEnv = type_env_push_diag(
+  env,
+  diag_error(E_CODEC_CONTRACT, span, "cannot establish wire and value types for this codec layer"),
+);

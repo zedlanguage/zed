@@ -1,0 +1,109 @@
+//! Pure-Zed `1x -> 8x` PMU scaling probes for Shard 5A (`arrow_names`, `codec/offset`, `codec/compose`, and
+//! `O(1)` zero-allocation `codec_class_rank` fast path). Setup runs strictly outside measured probes.
+
+import check.arrow_names.{check_arrow_name_compat};
+
+import check.codec.{CodecClass, CodecSpec, codec_class_rank, codec_spec_new};
+
+import check.codec.compose.{compose_codec_chain};
+
+import check.codec.offset.{
+  OffsetStack,
+  layer_offset_affine,
+  offset_stack_map_to_base,
+  offset_stack_new,
+  offset_stack_push,
+};
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.types_aux.{ArrowNameShape};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import types.arena.{ty_arena_new};
+
+import types.arena_node.{TypeArena};
+
+/// Setup data for `O(n)` `check_arrow_name_compat` scaling over a nested `n`-field record of arrows.
+struct BenchArrowInput { actual: ArrowNameShape, expected: ArrowNameShape, wild: SymId }
+
+/// Setup data for `O(n)` `compose_codec_chain` scaling over an `n`-layer lossless codec pipeline.
+struct BenchCodecInput { layers: [CodecSpec], arena: TypeArena, interner: StringInterner }
+
+/// Builds a [BenchArrowInput] with [n] identically named arrow elements (strictly outside measured closure).
+setup_arrow_compat(n: int) -> BenchArrowInput {
+  it0 = interner_new();
+  (it1, s_x) = interner_intern(it0, "x");
+  (it2, s_y) = interner_intern(it1, "y");
+  (_, s_w) = interner_intern(it2, "_");
+  leaf: ArrowNameShape = #arrow([s_x, s_y], [#none, #none], #none);
+  elems = loop i {
+    initial .acc: [ArrowNameShape] = [];
+    while i < n;
+    acc' = acc.push(leaf);
+  }.acc;
+  tup: ArrowNameShape = #tuple(elems);
+  BenchArrowInput(actual: tup, expected: tup, wild: s_w)
+}
+
+/// Measured `O(n)` probe: checks arrow-name compatibility across all `n` fields iteratively.
+probe_arrow_compat_n(inp: BenchArrowInput) -> int = match check_arrow_name_compat(
+  inp.actual,
+  inp.expected,
+  inp.wild,
+) {
+  #ok -> 1,
+  #err(_) -> 0,
+};
+
+/// Builds an [OffsetStack] of depth [n] (strictly outside measured closure).
+setup_offset_stack(n: int) -> OffsetStack = loop i {
+  initial .st = offset_stack_new();
+  while i < n;
+  st' = offset_stack_push(st, layer_offset_affine(1, 1));
+}.st;
+
+/// Measured `O(n)` probe: maps a local position through all `n` offset layers back to base coordinates.
+probe_offset_stack_n(st: OffsetStack) -> int = match offset_stack_map_to_base(st, 7) {
+  #ok(pos) -> pos,
+  #err(_) -> -1,
+};
+
+/// Builds a [BenchCodecInput] chain of [n] compatible `Bytes -> Bytes` canonical codec layers.
+setup_codec_chain(n: int) -> BenchCodecInput {
+  ar = ty_arena_new();
+  sp = span_synthetic();
+  st = loop i {
+    initial .it = interner_new();
+    initial .layers: [CodecSpec] = [];
+    while i < n;
+    (it1, sym) = interner_intern(it, "c" ++ s5a_int_to_str(i));
+    c = codec_spec_new(sym, #canonicalCodec, #preludeLibraryProof, ar.bytes_ty, ar.bytes_ty, ar, sp);
+    it' = it1;
+    layers' = layers.push(c);
+  };
+  BenchCodecInput(layers: st.layers, arena: ar, interner: st.it)
+}
+
+/// Measured `O(n)` probe: composes all `n` codec layers via `compose_codec_chain`.
+probe_codec_chain_n(inp: BenchCodecInput) -> int = match compose_codec_chain(
+  inp.layers,
+  inp.arena,
+  inp.interner,
+  span_synthetic(),
+) {
+  #ok(_) -> inp.layers.len,
+  #err(_) -> -1,
+};
+
+/// Measured `O(1)` zero-allocation fast-path probe: maps a `CodecClass` tag to its monotone lattice rank.
+probe_codec_rank_o1(k: int) -> int {
+  cls: CodecClass = if k mod 3 == 0 { #canonicalCodec } else if k mod 3 == 1 { #codec } else { #lossyCodec };
+  codec_class_rank(cls) + 1
+}
+
+/// Entry point required by workspace loader.
+main() -> int = probe_codec_rank_o1(3);
