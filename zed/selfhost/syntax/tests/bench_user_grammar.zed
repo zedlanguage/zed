@@ -1,0 +1,274 @@
+//! Measured entries for pinned hardware-PMU `1x -> 8x` scaling benchmarks of the pure-Zed user-grammar port
+//! (`zed/selfhost/syntax/tests/bench_user_grammar.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar.rs (scaling entries)
+//!
+//! Setup helpers (`bench_ug_compile_spec`, `bench_ug_parse_spec`) build compiled grammars and specs OUTSIDE
+//! the measured closures; measured entries execute strictly the hot operation and return compact integer
+//! summaries checked against live Rust `zed_syntax::user_grammar`.
+
+import syntax.user_grammar.{compile_corpus_json_grammar};
+
+import syntax.user_grammar.binary_scalar.{bsearch_tag_keys};
+
+import syntax.user_grammar.binary_validate.{compiled_ug_lookup_tagged_alt, compiled_ug_validate_bytes};
+
+import syntax.user_grammar.compile.{compiled_user_grammar_compile};
+
+import syntax.user_grammar.compile_types.{CompiledUserGrammar};
+
+import syntax.user_grammar.engine_recover.{compiled_ug_parse_text, compiled_ug_parse_text_recovering};
+
+import syntax.user_grammar.ir.{UserGrammarSpec};
+
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+import syntax.user_grammar.print.{compiled_ug_serialize_text};
+
+import syntax.user_grammar.value.{doc_node_count};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
+
+/// Setup helper: compiles Corpus `#7` JSON grammar outside measured loops.
+///
+/// ## Returns
+/// Compiled JSON grammar or `#none` on error.
+bench_ug_compile_json() -> CompiledUserGrammar | #none = match compile_corpus_json_grammar() {
+  CompiledUserGrammar(
+    mode:,
+    interner:,
+    sym_to_rule:,
+    rules:,
+    clauses:,
+    clause_first:,
+    clause_nullable:,
+    clause_continue:,
+    children:,
+    lit_bytes:,
+    binary_items:,
+    binary_plans:,
+    constraints:,
+    use_memo:,
+  ) -> CompiledUserGrammar(
+    mode:,
+    interner:,
+    sym_to_rule:,
+    rules:,
+    clauses:,
+    clause_first:,
+    clause_nullable:,
+    clause_continue:,
+    children:,
+    lit_bytes:,
+    binary_items:,
+    binary_plans:,
+    constraints:,
+    use_memo:,
+  ),
+  _ -> #none,
+};
+
+/// Setup helper: parses and compiles [src] outside measured loops.
+///
+/// ## Params
+/// - [src]: Grammar source text.
+///
+/// ## Returns
+/// Compiled grammar or `#none`.
+bench_ug_compile_spec(src: Utf8String) -> CompiledUserGrammar | #none = match bench_ug_parse_spec(src) {
+  #none -> #none,
+  spec -> match compiled_user_grammar_compile(spec) {
+    CompiledUserGrammar(
+      mode:,
+      interner:,
+      sym_to_rule:,
+      rules:,
+      clauses:,
+      clause_first:,
+      clause_nullable:,
+      clause_continue:,
+      children:,
+      lit_bytes:,
+      binary_items:,
+      binary_plans:,
+      constraints:,
+      use_memo:,
+    ) -> CompiledUserGrammar(
+      mode:,
+      interner:,
+      sym_to_rule:,
+      rules:,
+      clauses:,
+      clause_first:,
+      clause_nullable:,
+      clause_continue:,
+      children:,
+      lit_bytes:,
+      binary_items:,
+      binary_plans:,
+      constraints:,
+      use_memo:,
+    ),
+    _ -> #none,
+  },
+};
+
+/// Setup helper: parses [src] into a [UserGrammarSpec] outside measured loops.
+///
+/// ## Params
+/// - [src]: Grammar source text.
+///
+/// ## Returns
+/// Parsed spec or `#none`.
+bench_ug_parse_spec(src: Utf8String) -> UserGrammarSpec | #none = match parse_user_grammar_spec(src) {
+  #lex(_) -> #none,
+  #unexpectedToken(_) -> #none,
+  #invalidString(_) -> #none,
+  #invalidFacet(_) -> #none,
+  #emptySpec -> #none,
+  spec -> spec,
+};
+
+/// Measured: parses [input] and prints canonical text under precompiled [gram_opt].
+///
+/// ## Params
+/// - [gram_opt]: Precompiled text grammar.
+/// - [root]: Root rule name.
+/// - [input]: Input text.
+///
+/// ## Returns
+/// `printed_bytes * 1000 + node_count`, or `-1` on error.
+bench_ug_text_roundtrip(
+  gram_opt: CompiledUserGrammar | #none,
+  root: Utf8String,
+  input: Utf8String,
+) -> int = match gram_opt {
+  #none -> -3,
+  gram -> match compiled_ug_parse_text(gram, root, input) {
+    #err(_) -> -1,
+    #ok(doc) -> match compiled_ug_serialize_text(gram, doc) {
+      #err(_) -> -2,
+      #ok(printed) -> printed.bytes().len * 1000 + doc_node_count(doc),
+    },
+  },
+};
+
+/// Measured: runs linear-time stream error recovery over newline-delimited [input].
+///
+/// ## Params
+/// - [gram_opt]: Precompiled text grammar.
+/// - [root]: Root rule name.
+/// - [input]: Multi-line stream text.
+///
+/// ## Returns
+/// `ok_count * 1000 + error_count`, or `-1` on fatal error.
+bench_ug_text_recover(
+  gram_opt: CompiledUserGrammar | #none,
+  root: Utf8String,
+  input: Utf8String,
+) -> int = match gram_opt {
+  #none -> -3,
+  gram -> match compiled_ug_parse_text_recovering(gram, root, input, 10) {
+    #err(_) -> -1,
+    #ok(b) -> b.ok_count * 1000 + b.error_count,
+  },
+};
+
+/// Measured: runs static grammar verification on pre-parsed [spec_opt].
+///
+/// ## Params
+/// - [spec_opt]: Pre-parsed grammar spec.
+///
+/// ## Returns
+/// `rules * 1000 + constraints`, or `-1` on error.
+bench_ug_verify_spec(spec_opt: UserGrammarSpec | #none) -> int = match spec_opt {
+  #none -> -3,
+  spec -> match verify_user_grammar(spec) {
+    GrammarVerifyReport(
+      mode: _,
+      rules:,
+      expr_nullable: _,
+      expr_first: _,
+      expr_continue: _,
+      lr_scc_of_rule: _,
+      left_recursive_sccs: _,
+      constraints:,
+    ) -> rules.len * 1000 + constraints.len,
+    _ -> -1,
+  },
+};
+
+/// Measured: validates [wire] [reps] times in `O(1)` time and `O(1)` memory independent of payload length.
+///
+/// ## Params
+/// - [gram_opt]: Precompiled binary grammar.
+/// - [root]: Root binary rule name.
+/// - [wire]: Wire bytes (`0..=255`).
+/// - [reps]: Iteration count.
+///
+/// ## Returns
+/// Sum of validated byte lengths (`-1` on error).
+bench_ug_validate_bytes(
+  gram_opt: CompiledUserGrammar | #none,
+  root: Utf8String,
+  wire: [int],
+  reps: int,
+) -> int = match gram_opt {
+  #none -> -3,
+  gram -> loop i {
+    initial .acc = 0;
+    while i < reps;
+    step = match compiled_ug_validate_bytes(gram, root, wire) { #err(_) -> -1, #ok(n) -> n };
+    acc' = acc + step;
+  }.acc,
+};
+
+/// Measured: runs [reps] `O(log k)` tagged-union lookups over `n` tags via `compiled_ug_lookup_tagged_alt`.
+///
+/// ## Params
+/// - [gram_opt]: Precompiled binary grammar.
+/// - [rule]: Rule name.
+/// - [field]: Tagged union field name.
+/// - [n]: Number of declared tags.
+/// - [reps]: Iteration count.
+///
+/// ## Returns
+/// Sum of resolved branch indices.
+bench_ug_lookup_tagged(
+  gram_opt: CompiledUserGrammar | #none,
+  rule: Utf8String,
+  field: Utf8String,
+  n: int,
+  reps: int,
+) -> int = match gram_opt {
+  #none -> -3,
+  gram -> loop i {
+    initial .acc = 0;
+    while i < reps;
+    rem = i mod n else #divByZero -> 0;
+    tag = rem * 3 + 1;
+    alt = match compiled_ug_lookup_tagged_alt(gram, rule, field, tag) { #none -> 0, idx -> idx };
+    acc' = acc + alt;
+  }.acc,
+};
+
+/// Measured: single `O(log k)` zero-allocation tagged-union binary search (`bsearch_tag_keys`).
+///
+/// ## Params
+/// - [tag_keys]: Strictly ascending tag keys.
+/// - [tag_alts]: Parallel alternative indices.
+/// - [tag]: Target tag value.
+///
+/// ## Returns
+/// Resolved branch index (`>= 0`), or `-1` when absent.
+bench_ug_bsearch_tag_zero_alloc(tag_keys: [int], tag_alts: [int], tag: int) -> int = bsearch_tag_keys(
+  tag_keys,
+  tag_alts,
+  tag,
+);
+
+/// Entry point required by workspace loader.
+///
+/// ## Returns
+/// Summary for a tiny JSON value.
+main() -> int = bench_ug_text_roundtrip(bench_ug_compile_json(), "Json", "[1,true]");

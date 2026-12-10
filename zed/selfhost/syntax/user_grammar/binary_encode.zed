@@ -1,0 +1,474 @@
+//! Strictly iterative `O(N)` canonical binary serializer (`compiled_ug_serialize_bytes`) enforcing relational
+//! `length(f)` and `tagged(f, ...)` consistency.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/binary_encode.rs
+
+import ds.id.{int_to_str};
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.binary_bits.{
+  BitWriter,
+  bit_writer_new,
+  bit_writer_write_scalar,
+  bit_writer_write_slice,
+};
+
+import syntax.user_grammar.binary_scalar.{bsearch_tag_keys};
+
+import syntax.user_grammar.compile_types.{
+  BinItemCountedRepeat,
+  BinItemScalar,
+  BinItemTaggedUnion,
+  BinaryItemId,
+  CompiledClauseSlice,
+  CompiledUserGrammar,
+  UserRuleId,
+  ug_rule_id,
+  ug_rule_name,
+  ug_sym_str,
+};
+
+import syntax.user_grammar.error.{
+  ExecErrModeMismatch,
+  ExecErrSerializeMismatch,
+  ExecErrUnknownRule,
+  GrammarExecError,
+};
+
+import syntax.user_grammar.value.{
+  ParsedDocument,
+  ParsedValueId,
+  doc_byte_slice,
+  doc_field_by_name,
+  doc_node,
+  doc_sym_str,
+  scalar_as_i64,
+};
+
+/// Payload for `#rule` binary encode task.
+local struct EncRuleTask { rule: UserRuleId, val: ParsedValueId }
+
+/// Payload for `#item` binary encode task.
+local struct EncItemTask { item: BinaryItemId, val: ParsedValueId, struct_ctx: ParsedValueId | #none }
+
+/// Payload for `#listNext` binary encode task.
+local struct EncListTask { elem: BinaryItemId, items_end: int, next_idx: int }
+
+/// Explicit continuation task for iterative binary serialization.
+///
+/// Mirrors `EncTask`.
+local type EncTask = #rule(EncRuleTask) | #item(EncItemTask) | #listNext(EncListTask);
+
+/// Iterative binary serializer state with `O(1)` task stack reuse.
+local struct EncodeState {
+  gram: CompiledUserGrammar,
+  doc: ParsedDocument,
+  writer: BitWriter,
+  tasks: [EncTask],
+  tasks_len: int,
+}
+
+/// Deterministically serializes [doc] to canonical wire bytes (`0..=255`).
+///
+/// Mirrors `CompiledUserGrammar::serialize_bytes`.
+///
+/// ## Params
+/// - [gram]: Compiled binary user grammar.
+/// - [doc]: Parsed document to serialize.
+///
+/// ## Returns
+/// `#ok(wire_bytes)` or `#err(GrammarExecError)`.
+compiled_ug_serialize_bytes(gram: CompiledUserGrammar, doc: ParsedDocument) -> #ok([int])
+  | #err(GrammarExecError) = if gram.mode != #binary {
+  #err(#modeMismatch(ExecErrModeMismatch(grammar_mode: gram.mode, requested_mode: #binary)))
+} else {
+  root_name = doc_sym_str(doc, doc.root_rule);
+  match ug_rule_id(gram, root_name) {
+    #none -> #err(#unknownRule(ExecErrUnknownRule(name: root_name))),
+    root_id -> {
+      st0 = EncodeState(
+        gram:,
+        doc:,
+        writer: bit_writer_new(),
+        tasks: [#rule(EncRuleTask(rule: root_id, val: doc.root))],
+        tasks_len: 1,
+      );
+      run_encode(st0)
+    },
+  }
+};
+
+/// Executes the explicit-stack binary serialization loop.
+///
+/// Mirrors `CompiledUserGrammar::encode_rule_iterative`.
+local run_encode(st0: EncodeState) -> #ok([int]) | #err(GrammarExecError) {
+  r = loop {
+    initial .st: EncodeState = st0;
+    initial .err: GrammarExecError | #none = #none;
+    while st.tasks_len > 0 && match err { #none -> true, _ -> false };
+    idx = st.tasks_len - 1;
+    task = st.tasks[idx] else #outOfBounds -> #rule(EncRuleTask(rule: 0, val: 0));
+    st1 = st with { tasks_len = idx };
+    step = match task {
+      #rule(rt) -> enc_rule(st1, rt.rule, rt.val),
+      #listNext(lt) -> #ok(enc_list_next(st1, lt)),
+      #item(it) -> enc_item(st1, it.item, it.val, it.struct_ctx),
+    };
+    match step {
+      #ok(st2) -> {
+        st' = st2;
+      },
+      #err(e) -> {
+        err' = e;
+      },
+    };
+  };
+  match r.err { #none -> #ok(r.st.writer.bytes), e -> #err(e) }
+}
+
+/// Pushes [t] onto `st.tasks` in `O(1)`.
+local enc_push(st: EncodeState, t: EncTask) -> EncodeState {
+  n = st.tasks_len;
+  ts = if n < st.tasks.len { st.tasks.set(n, t) else #outOfBounds -> [] } else { st.tasks.push(t) };
+  st with { tasks = ts, tasks_len = n + 1 }
+}
+
+/// Schedules items of binary struct rule [rule] in reverse order onto `st.tasks`.
+local enc_rule(st: EncodeState, rule: UserRuleId, val: ParsedValueId) -> #ok(EncodeState)
+  | #err(GrammarExecError) = match st.gram.binary_plans[rule] else #outOfBounds -> #none {
+  #structPlan(items) -> {
+    st2 = loop {
+      initial i = items.len - 1;
+      initial .cur: EncodeState = st;
+      while i >= 0;
+      iid = items[i] else #outOfBounds -> 0;
+      cur' = enc_push(cur, #item(EncItemTask(item: iid, val:, struct_ctx: val)));
+      i' = i - 1;
+    }.cur;
+    #ok(st2)
+  },
+  _ -> #err(
+    #serializeMismatch(
+      ExecErrSerializeMismatch(rule: ug_rule_name(st.gram, rule), detail: "missing binary struct plan"),
+    ),
+  ),
+};
+
+/// Schedules the next list element iteratively.
+local enc_list_next(st: EncodeState, lt: EncListTask) -> EncodeState = if lt.next_idx >= lt.items_end {
+  st
+} else {
+  v = st.doc.items[lt.next_idx] else #outOfBounds -> 0;
+  st1 = if lt.next_idx + 1 < lt.items_end {
+    enc_push(st, #listNext(lt with { next_idx = lt.next_idx + 1 }))
+  } else { st };
+  enc_push(st1, #item(EncItemTask(item: lt.elem, val: v, struct_ctx: #none)))
+};
+
+/// Dispatches binary serialization for item handle [item_id].
+///
+/// Mirrors `CompiledUserGrammar::encode_item`.
+local enc_item(
+  st: EncodeState,
+  item_id: BinaryItemId,
+  val: ParsedValueId,
+  struct_ctx: ParsedValueId | #none,
+) -> #ok(EncodeState) | #err(GrammarExecError) = match st.gram.binary_items[item_id]
+  else #outOfBounds -> #binBytesLit(CompiledClauseSlice(start: 0, len: 0)) {
+  #binAtOffset(ao) -> if st.writer.bit_pos != ao.byte_offset * 8 {
+    #err(
+      #serializeMismatch(
+        ExecErrSerializeMismatch(
+          rule: "at",
+          detail: "expected bit offset " ++ int_to_str(ao.byte_offset * 8),
+        ),
+      ),
+    )
+  } else { #ok(enc_push(st, #item(EncItemTask(item: ao.inner, val:, struct_ctx:)))) },
+  #binBytesLit(sl) -> match bit_writer_write_slice(st.writer, st.gram.lit_bytes, sl.start, sl.len) {
+    #none -> #err(
+      #serializeMismatch(ExecErrSerializeMismatch(rule: "bytes", detail: "unaligned byte literal write")),
+    ),
+    w2 -> #ok(st with { writer = w2 }),
+  },
+  #binScalar(sc) -> enc_scalar(st, sc, val, struct_ctx),
+  #binRuleRef(rr) -> match resolve_field_val(st.gram, st.doc, rr.field, val, struct_ctx) {
+    #err(e) -> #err(e),
+    #ok(target) -> #ok(enc_push(st, #rule(EncRuleTask(rule: rr.rule, val: target)))),
+  },
+  #binCountedRepeat(cr) -> enc_counted(st, cr, val, struct_ctx),
+  #binTaggedUnion(tu) -> enc_tagged(st, tu, val, struct_ctx),
+  #binTerminatedBytes(tb) -> enc_terminated(st, tb.field, tb.sentinel, val, struct_ctx),
+};
+
+/// Serializes a binary scalar field.
+///
+/// Mirrors `CompiledUserGrammar::encode_scalar`.
+local enc_scalar(
+  st: EncodeState,
+  sc: BinItemScalar,
+  val: ParsedValueId,
+  struct_ctx: ParsedValueId | #none,
+) -> #ok(EncodeState) | #err(GrammarExecError) = match resolve_field_val(
+  st.gram,
+  st.doc,
+  sc.field,
+  val,
+  struct_ctx,
+) {
+  #err(e) -> #err(e),
+  #ok(target) -> match doc_node(st.doc, target) {
+    #scalar(sv) -> match bit_writer_write_scalar(st.writer, sv, sc.scalar, sc.bits, sc.endian, sc.bitorder) {
+      #none -> #err(
+        #serializeMismatch(
+          ExecErrSerializeMismatch(rule: ug_sym_str(st.gram, sc.field), detail: "scalar variant mismatch"),
+        ),
+      ),
+      w2 -> #ok(st with { writer = w2 }),
+    },
+    _ -> #err(
+      #serializeMismatch(
+        ExecErrSerializeMismatch(rule: ug_sym_str(st.gram, sc.field), detail: "expected Scalar node"),
+      ),
+    ),
+  },
+};
+
+/// Verifies `length(f)` count consistency and schedules element serialization.
+///
+/// Mirrors `CompiledUserGrammar::encode_counted`.
+local enc_counted(
+  st: EncodeState,
+  cr: BinItemCountedRepeat,
+  val: ParsedValueId,
+  struct_ctx: ParsedValueId | #none,
+) -> #ok(EncodeState) | #err(GrammarExecError) = match resolve_field_val(
+  st.gram,
+  st.doc,
+  cr.field,
+  val,
+  struct_ctx,
+) {
+  #err(e) -> #err(e),
+  #ok(list_val) -> match doc_node(st.doc, list_val) {
+    #list(l) -> if !counted_length_matches(st.gram, st.doc, struct_ctx, cr.count_field, l.items_len) {
+      #err(
+        #serializeMismatch(
+          ExecErrSerializeMismatch(
+            rule: ug_sym_str(st.gram, cr.field),
+            detail: "list count does not equal relational length field",
+          ),
+        ),
+      )
+    } else if l.items_len > 0 {
+      #ok(
+        enc_push(
+          st,
+          #listNext(
+            EncListTask(elem: cr.elem, items_end: l.items_start + l.items_len, next_idx: l.items_start),
+          ),
+        ),
+      )
+    } else { #ok(st) },
+    _ -> #err(
+      #serializeMismatch(
+        ExecErrSerializeMismatch(
+          rule: ug_sym_str(st.gram, cr.field),
+          detail: "expected List node for counted repeat",
+        ),
+      ),
+    ),
+  },
+};
+
+/// Checks whether a sibling relational `length(f)` scalar field (if present) equals [items_len].
+local counted_length_matches(
+  gram: CompiledUserGrammar,
+  doc: ParsedDocument,
+  struct_ctx: ParsedValueId | #none,
+  count_field: SymId,
+  items_len: int,
+) -> bool = match struct_ctx {
+  #none -> true,
+  sid -> match doc_field_by_name(doc, sid, ug_sym_str(gram, count_field)) {
+    #none -> true,
+    cf_val -> match doc_node(doc, cf_val) {
+      #scalar(sv) -> match scalar_as_i64(sv) { #none -> false, n -> n == items_len },
+      _ -> true,
+    },
+  },
+};
+
+/// Verifies `tagged(f, ...)` branch consistency and schedules the selected branch.
+///
+/// Mirrors `CompiledUserGrammar::encode_tagged`.
+local enc_tagged(
+  st: EncodeState,
+  tu: BinItemTaggedUnion,
+  val: ParsedValueId,
+  struct_ctx: ParsedValueId | #none,
+) -> #ok(EncodeState) | #err(GrammarExecError) = match resolve_field_val(
+  st.gram,
+  st.doc,
+  tu.field,
+  val,
+  struct_ctx,
+) {
+  #err(e) -> #err(e),
+  #ok(u_val) -> match doc_node(st.doc, u_val) {
+    #union(u) -> if u.alt_index < 0 || u.alt_index >= tu.alts.len {
+      #err(
+        #serializeMismatch(
+          ExecErrSerializeMismatch(
+            rule: ug_sym_str(st.gram, tu.field),
+            detail: "tagged branch index out of range",
+          ),
+        ),
+      )
+    } else if !tag_branch_matches(
+      st.gram,
+      st.doc,
+      struct_ctx,
+      tu.tag_field,
+      tu.tag_keys,
+      tu.tag_alts,
+      u.alt_index,
+    ) {
+      #err(
+        #serializeMismatch(
+          ExecErrSerializeMismatch(
+            rule: ug_sym_str(st.gram, tu.field),
+            detail: "tagged union branch disagrees with tag field",
+          ),
+        ),
+      )
+    } else {
+      alt_id = tu.alts[u.alt_index] else #outOfBounds -> 0;
+      #ok(enc_push(st, #item(EncItemTask(item: alt_id, val: u.inner, struct_ctx: #none))))
+    },
+    _ -> #err(
+      #serializeMismatch(
+        ExecErrSerializeMismatch(
+          rule: ug_sym_str(st.gram, tu.field),
+          detail: "expected Union node for tagged field",
+        ),
+      ),
+    ),
+  },
+};
+
+/// Checks whether a sibling `tagged(f, ...)` tag field (if present) maps to [alt_index].
+local tag_branch_matches(
+  gram: CompiledUserGrammar,
+  doc: ParsedDocument,
+  struct_ctx: ParsedValueId | #none,
+  tag_field: SymId,
+  tag_keys: [int],
+  tag_alts: [int],
+  alt_index: int,
+) -> bool = match struct_ctx {
+  #none -> true,
+  sid -> match doc_field_by_name(doc, sid, ug_sym_str(gram, tag_field)) {
+    #none -> true,
+    tf_val -> match doc_node(doc, tf_val) {
+      #scalar(sv) -> match scalar_as_i64(sv) {
+        #none -> true,
+        tag_num -> {
+          matched = bsearch_tag_keys(tag_keys, tag_alts, tag_num);
+          matched >= 0 && matched == alt_index
+        },
+      },
+      _ -> true,
+    },
+  },
+};
+
+/// Serializes a `terminated(sentinel)` byte slice after checking sentinel absence.
+///
+/// Mirrors `CompiledUserGrammar::encode_terminated`.
+local enc_terminated(
+  st: EncodeState,
+  field: SymId,
+  sentinel: int,
+  val: ParsedValueId,
+  struct_ctx: ParsedValueId | #none,
+) -> #ok(EncodeState) | #err(GrammarExecError) = match resolve_field_val(
+  st.gram,
+  st.doc,
+  field,
+  val,
+  struct_ctx,
+) {
+  #err(e) -> #err(e),
+  #ok(b_val) -> match doc_byte_slice(st.doc, b_val) {
+    #none -> #err(
+      #serializeMismatch(
+        ExecErrSerializeMismatch(rule: ug_sym_str(st.gram, field), detail: "expected Bytes node"),
+      ),
+    ),
+    slice -> {
+      has_sent = loop i {
+        initial .hit = false;
+        while !hit && i < slice.len;
+        hit' = (slice[i] else #outOfBounds -> -1) == sentinel;
+      }.hit;
+      if has_sent {
+        #err(
+          #serializeMismatch(
+            ExecErrSerializeMismatch(
+              rule: ug_sym_str(st.gram, field),
+              detail: "terminated byte payload contains sentinel byte",
+            ),
+          ),
+        )
+      } else {
+        match bit_writer_write_slice(st.writer, slice, 0, slice.len) {
+          #none -> #err(
+            #serializeMismatch(
+              ExecErrSerializeMismatch(
+                rule: ug_sym_str(st.gram, field),
+                detail: "unaligned terminated bytes write",
+              ),
+            ),
+          ),
+          w1 -> match bit_writer_write_slice(w1, [sentinel], 0, 1) {
+            #none -> #err(
+              #serializeMismatch(
+                ExecErrSerializeMismatch(
+                  rule: ug_sym_str(st.gram, field),
+                  detail: "unaligned terminated bytes write",
+                ),
+              ),
+            ),
+            w2 -> #ok(st with { writer = w2 }),
+          },
+        }
+      }
+    },
+  },
+};
+
+/// Resolves [field] from [struct_ctx] when inside a struct, or returns [val] directly.
+///
+/// Mirrors `resolve_field_val`.
+local resolve_field_val(
+  gram: CompiledUserGrammar,
+  doc: ParsedDocument,
+  field: SymId,
+  val: ParsedValueId,
+  struct_ctx: ParsedValueId | #none,
+) -> #ok(ParsedValueId) | #err(GrammarExecError) = match struct_ctx {
+  #none -> #ok(val),
+  sid -> {
+    fname = ug_sym_str(gram, field);
+    match doc_field_by_name(doc, sid, fname) {
+      #none -> #err(
+        #serializeMismatch(
+          ExecErrSerializeMismatch(rule: fname, detail: "missing binary field `" ++ fname ++ "`"),
+        ),
+      ),
+      v -> #ok(v),
+    }
+  },
+};

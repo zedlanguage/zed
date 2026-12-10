@@ -1,0 +1,498 @@
+//! Iterative expression formatting expansion helpers for [Fmt] (`zed/selfhost/syntax/format/expr.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/expr.rs
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{
+  BinOp,
+  DisplayExpr,
+  ElseArm,
+  FieldUpdate,
+  MatchArm,
+  ParBoolOp,
+  Param,
+  RecordField,
+  StringPart,
+  bin_op_as_str,
+  par_bool_op_as_str,
+  range_kind_as_str,
+};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import syntax.ast.side.{arena_expr_param_pat};
+
+import syntax.ast.spec_meta_arena.{arena_is_erased_param};
+
+import syntax.format.decl_spec.{fmt_expand_without};
+
+import syntax.format.dot_assign.{fmt_expand_if_with_style};
+
+import syntax.format.fmt_core.{
+  Fmt,
+  fmt_push_call_args_with,
+  fmt_push_expr,
+  fmt_push_expr_call_args,
+  fmt_push_expr_params,
+  fmt_push_indent,
+  fmt_push_pat,
+  fmt_push_path,
+  fmt_push_stmt,
+  fmt_push_str,
+  fmt_push_sym,
+  fmt_push_ty,
+  fmt_sym,
+};
+
+import syntax.format.gen.{fmt_expand_loop, fmt_expand_mut_method_call, fmt_expand_with_facet};
+
+import syntax.format.prec.{
+  binary_lhs_min_prec_of,
+  ends_with_open_if_of,
+  expr_prec_of,
+  head_unsafe_of,
+  infix_operand_needs_parens,
+  needs_brace_body_parens_of,
+};
+
+import syntax.format.prec_lead.{annot_operand_needs_parens};
+
+import syntax.format.prec_const.{
+  bin_prec_bounds,
+  par_bool_prec,
+  prec_else,
+  prec_infix,
+  prec_lambda,
+  prec_or,
+  prec_postfix,
+  prec_prefix,
+  prec_range,
+  prec_reduce,
+  prec_rel,
+  tprec_union,
+};
+
+import syntax.format.text_util.{interp_literal_escaped};
+
+/// Pushes an operand of an `~infix~` call, parenthesizing when required by non-transitive infix precedence.
+local fmt_push_infix_operand(f: Fmt, id: ExprId, min_prec: int, is_lhs: bool, ind: int) -> Fmt {
+  needs_guard = expr_prec_of(f.arena, id) >= min_prec && infix_operand_needs_parens(f.arena, id, is_lhs);
+  if needs_guard {
+    fmt_push_str(fmt_push_expr(fmt_push_str(f, "("), id, prec_lambda(), ind, false), ")")
+  } else { fmt_push_expr(f, id, min_prec, ind, false) }
+}
+
+/// Pushes a lambda or match-arm body, parenthesizing brace-starting non-blocks.
+local fmt_push_arrow_body(f: Fmt, body: ExprId, min_prec: int, ind: int) -> Fmt {
+  wrap = expr_prec_of(f.arena, body) >= min_prec && needs_brace_body_parens_of(f.arena, body);
+  if wrap { fmt_push_str(fmt_push_expr(fmt_push_str(f, "("), body, prec_lambda(), ind, false), ")") } else {
+    fmt_push_expr(f, body, min_prec, ind, false)
+  }
+}
+
+/// Formats a binary expression with canonical tight `^` and spaced other operators.
+local fmt_expand_binary(f: Fmt, op: BinOp, lhs: ExprId, rhs: ExprId, ind: int) -> Fmt {
+  (lp, rp) = bin_prec_bounds(op);
+  f1 = fmt_push_expr(f, lhs, binary_lhs_min_prec_of(f.arena, op, lhs, lp), ind, false);
+  f2 = if op == #pow then fmt_push_str(f1, "^") else fmt_push_str(f1, " " ++ bin_op_as_str(op) ++ " ");
+  fmt_push_expr(f2, rhs, rp, ind, false)
+}
+
+/// Formats unary, binary, `is`, range, and infix-call operators.
+local fmt_expand_operator(f: Fmt, expr: Expr, ind: int) -> Fmt = match expr {
+  #unary(u) -> {
+    op_str = match u.op { #neg -> "-", #not -> "!" };
+    fmt_push_expr(fmt_push_str(f, op_str), u.operand, prec_prefix(), ind, false)
+  },
+  #binary(b) -> fmt_expand_binary(f, b.op, b.lhs, b.rhs, ind),
+  #is(e) -> {
+    f1 = fmt_push_expr(f, e.expr, prec_rel() + 1, ind, false);
+    fmt_push_ty(fmt_push_str(f1, if e.negated then " is not " else " is "), e.ty, tprec_union())
+  },
+  #range(rg) -> {
+    f1 = fmt_push_str(fmt_push_expr(f, rg.start, prec_range() + 1, ind, false), range_kind_as_str(rg.kind));
+    match rg.end { #none -> f1, hi -> fmt_push_expr(f1, hi, prec_range() + 1, ind, false) }
+  },
+  #infixCall(ic) -> {
+    f1 = fmt_push_infix_operand(f, ic.lhs, prec_infix(), true, ind);
+    f2 = fmt_push_str(fmt_push_sym(fmt_push_str(f1, " ~"), ic.op), "~ ");
+    fmt_push_infix_operand(f2, ic.rhs, prec_infix() + 1, false, ind)
+  },
+  _ -> f,
+};
+
+/// Formats postfix calls, method calls, field/safe-field/facet reads, and indexing.
+local fmt_expand_postfix(f: Fmt, id: ExprId, expr: Expr, ind: int) -> Fmt = match expr {
+  #call(c) -> {
+    wrap_field = match arena_expr(f.arena, c.callee) { #field(_) -> true, _ -> false };
+    f1 = if wrap_field then fmt_push_str(f, "(") else f;
+    f2 = fmt_push_expr(f1, c.callee, prec_postfix(), ind, false);
+    f3 = if wrap_field then fmt_push_str(f2, ")") else f2;
+    fmt_push_expr_call_args(f3, id, c.args, ind)
+  },
+  #methodCall(mc) -> {
+    f1 = fmt_push_sym(
+      fmt_push_str(fmt_push_expr(f, mc.receiver, prec_postfix(), ind, false), "."),
+      mc.method,
+    );
+    fmt_push_expr_call_args(f1, id, mc.args, ind)
+  },
+  #mutMethodCall(mc) -> fmt_expand_mut_method_call(f, id, mc.receiver, mc.method, mc.args, ind),
+  #field(fld) -> fmt_push_sym(
+    fmt_push_str(fmt_push_expr(f, fld.receiver, prec_postfix(), ind, false), "."),
+    fld.field,
+  ),
+  #safeField(sf) -> fmt_push_sym(
+    fmt_push_str(fmt_push_expr(f, sf.receiver, prec_postfix(), ind, false), "?."),
+    sf.field,
+  ),
+  #readFacet(rf) -> fmt_push_sym(
+    fmt_push_str(fmt_push_expr(f, rf.receiver, prec_postfix(), ind, false), "::"),
+    rf.facet,
+  ),
+  #index(ix) -> fmt_push_str(
+    fmt_push_expr(
+      fmt_push_str(fmt_push_expr(f, ix.receiver, prec_postfix(), ind, false), "["),
+      ix.index,
+      prec_lambda(),
+      ind,
+      false,
+    ),
+    "]",
+  ),
+  _ -> f,
+};
+
+/// Formats a tuple expression `(a, b)`, `(a,)`, or `()`.
+local fmt_expand_tuple(f: Fmt, items: [ExprId], ind: int) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "(");
+    while i < items.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    cur' = fmt_push_expr(c1, items[i] else #outOfBounds -> -1, prec_lambda(), ind, false);
+  }.cur;
+  f2 = if items.len == 1 then fmt_push_str(f1, ",") else f1;
+  fmt_push_str(f2, ")")
+}
+
+/// Formats an array literal `[a, b]`.
+local fmt_expand_array(f: Fmt, items: [ExprId], ind: int) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "[");
+    while i < items.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    cur' = fmt_push_expr(c1, items[i] else #outOfBounds -> -1, prec_else(), ind, false);
+  }.cur;
+  fmt_push_str(f1, "]")
+}
+
+/// Formats a record display `{ a: 1, b: }`.
+local fmt_expand_record(f: Fmt, fields: [RecordField], ind: int) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "{ ");
+    while i < fields.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match fields[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      fld -> {
+        c2 = fmt_push_str(fmt_push_sym(c1, fld.name), ":");
+        cur' = match fld.value {
+          #none -> c2,
+          v -> fmt_push_expr(fmt_push_str(c2, " "), v, prec_lambda(), ind, false),
+        };
+      },
+    };
+  }.cur;
+  fmt_push_str(f1, " }")
+}
+
+/// Formats an empty, set, or map display `{ ... }`.
+local fmt_expand_display(f: Fmt, display: DisplayExpr, ind: int) -> Fmt = match display {
+  #empty -> fmt_push_str(f, "{}"),
+  #set(items) -> {
+    f1 = loop i {
+      initial .cur = fmt_push_str(f, "{ ");
+      while i < items.len;
+      c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+      cur' = fmt_push_expr(c1, items[i] else #outOfBounds -> -1, prec_else(), ind, false);
+    }.cur;
+    fmt_push_str(f1, " }")
+  },
+  #map(entries) -> {
+    f1 = loop i {
+      initial .cur = fmt_push_str(f, "{ ");
+      while i < entries.len;
+      c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+      pair = entries[i] else #outOfBounds -> (-1, -1);
+      (k, v) = pair;
+      c2 = fmt_push_str(fmt_push_expr(c1, k, prec_else(), ind, false), " -> ");
+      cur' = fmt_push_expr(c2, v, prec_else(), ind, false);
+    }.cur;
+    fmt_push_str(f1, " }")
+  },
+};
+
+/// Formats a block `{ stmts; tail }`.
+local fmt_expand_block(f: Fmt, stmts: [StmtId], tail: ExprId | #none, ind: int) -> Fmt = if stmts.len == 0
+  && match tail { #none -> true, _ -> false } { fmt_push_str(f, "{}") } else {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "{\n");
+    while i < stmts.len;
+    s = stmts[i] else #outOfBounds -> -1;
+    cur' = fmt_push_str(fmt_push_stmt(fmt_push_indent(cur, ind + 1), s, ind + 1), "\n");
+  }.cur;
+  f2 = match tail {
+    #none -> f1,
+    t -> fmt_push_str(fmt_push_expr(fmt_push_indent(f1, ind + 1), t, prec_lambda(), ind + 1, false), "\n"),
+  };
+  fmt_push_str(fmt_push_indent(f2, ind), "}")
+};
+
+/// Formats a lambda `x -> body` or `(a, b) -> body`.
+local fmt_expand_lambda(f: Fmt, id: ExprId, params: [Param], body: ExprId, ind: int) -> Fmt {
+  bare_single = if params.len == 1 {
+    match params[0] else #outOfBounds -> #none {
+      #none -> false,
+      p -> {
+        no_ty = match p.ty { #none -> true, _ -> false };
+        no_def = match p.default { #none -> true, _ -> false };
+        no_pat = match arena_expr_param_pat(f.arena, id, 0) { #none -> true, _ -> false };
+        no_ty && no_def && !arena_is_erased_param(f.arena, p) && no_pat
+      },
+    }
+  } else { false };
+  f1 = if bare_single {
+    match params[0] else #outOfBounds -> #none { #none -> f, p -> fmt_push_sym(f, p.name) }
+  } else { fmt_push_expr_params(f, id, params, ind) };
+  fmt_push_arrow_body(fmt_push_str(f1, " -> "), body, prec_lambda(), ind)
+}
+
+/// Formats an `else` failure-handling chain.
+local fmt_expand_else(f: Fmt, base: ExprId, arms: [ElseArm], ind: int) -> Fmt {
+  wrap_base = expr_prec_of(f.arena, base) >= prec_or() && ends_with_open_if_of(f.arena, base);
+  f0 = if wrap_base then fmt_push_str(f, "(") else f;
+  f1 = fmt_push_expr(f0, base, prec_or(), ind, false);
+  f2 = if wrap_base then fmt_push_str(f1, ")") else f1;
+  loop i {
+    initial .cur = f2;
+    while i < arms.len;
+    cur' = match arms[i] else #outOfBounds -> #none {
+      #none -> cur,
+      arm -> {
+        c1 = fmt_push_str(cur, " else ");
+        c2 = match arm.pat { #none -> c1, pat -> fmt_push_str(fmt_push_pat(c1, pat), " -> ") };
+        prec_ok = expr_prec_of(c2.arena, arm.body) >= prec_or();
+        wrap_arm = prec_ok
+          && (i + 1 < arms.len && ends_with_open_if_of(c2.arena, arm.body)
+            || needs_brace_body_parens_of(c2.arena, arm.body));
+        if wrap_arm {
+          fmt_push_str(fmt_push_expr(fmt_push_str(c2, "("), arm.body, prec_lambda(), ind, false), ")")
+        } else { fmt_push_expr(c2, arm.body, prec_or(), ind, false) }
+      },
+    };
+  }.cur
+}
+
+/// Formats a `match` expression.
+local fmt_expand_match(f: Fmt, scrutinee: ExprId, arms: [MatchArm], ind: int) -> Fmt {
+  f1 = fmt_push_str(fmt_push_expr(fmt_push_str(f, "match "), scrutinee, prec_else(), ind, true), " { ");
+  f2 = loop i {
+    initial .cur = f1;
+    while i < arms.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match arms[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      arm -> {
+        c2 = fmt_push_pat(c1, arm.pat);
+        c3 = match arm.guard {
+          #none -> c2,
+          g -> fmt_push_expr(fmt_push_str(c2, " where "), g, prec_or(), ind, false),
+        };
+        cur' = fmt_push_arrow_body(fmt_push_str(c3, " -> "), arm.body, prec_lambda(), ind);
+      },
+    };
+  }.cur;
+  fmt_push_str(f2, " }")
+}
+
+/// Formats a `base with { field = value }` functional update.
+local fmt_expand_with(f: Fmt, base: ExprId, updates: [FieldUpdate], ind: int) -> Fmt {
+  f1 = fmt_push_str(fmt_push_expr(f, base, prec_reduce(), ind, false), " with { ");
+  f2 = loop i {
+    initial .cur = f1;
+    while i < updates.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match updates[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      u -> {
+        cur' = fmt_push_expr(
+          fmt_push_str(fmt_push_path(c1, u.path), " = "),
+          u.value,
+          prec_lambda(),
+          ind,
+          false,
+        );
+      },
+    };
+  }.cur;
+  fmt_push_str(f2, " }")
+}
+
+/// Formats a `for` comprehension.
+local fmt_expand_for(f: Fmt, gens: [ForGen], guard: ExprId | #none, body: ExprId, ind: int) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "for ");
+    while i < gens.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match gens[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      g -> {
+        c2 = loop bi {
+          initial .b = c1;
+          while bi < g.binders.len;
+          b1 = if bi > 0 then fmt_push_str(b, " -> ") else b;
+          b' = match g.binders[bi] else #outOfBounds -> #wild {
+            #name(sym) -> fmt_push_sym(b1, sym),
+            #wild -> fmt_push_str(b1, "_"),
+          };
+        }.b;
+        cur' = fmt_push_expr(fmt_push_str(c2, " in "), g.iter, prec_else(), ind, true);
+      },
+    };
+  }.cur;
+  f2 = match guard {
+    #none -> f1,
+    gd -> fmt_push_expr(fmt_push_str(f1, " where "), gd, prec_else(), ind, true),
+  };
+  fmt_push_expr(fmt_push_str(f2, " "), body, prec_lambda(), ind, false)
+}
+
+/// Formats a parallel boolean chain `a &&& b` / `a ||| b`.
+local fmt_expand_par_bool(f: Fmt, op: ParBoolOp, operands: [ExprId], ind: int) -> Fmt {
+  child_prec = par_bool_prec(op) + 1;
+  sep = " " ++ par_bool_op_as_str(op) ++ " ";
+  loop i {
+    initial .cur = f;
+    while i < operands.len;
+    c1 = if i > 0 then fmt_push_str(cur, sep) else cur;
+    cur' = fmt_push_expr(c1, operands[i] else #outOfBounds -> -1, child_prec, ind, false);
+  }.cur
+}
+
+/// Formats an annotated expression `@a @b(x) expr`.
+local fmt_expand_annotated_expr(f: Fmt, id: ExprId, annots: [Annot], expr: ExprId, ind: int) -> Fmt {
+  f1 = loop ai {
+    initial .cur = f;
+    while ai < annots.len;
+    cur' = match annots[ai] else #outOfBounds -> #none {
+      #none -> cur,
+      a -> {
+        c1 = fmt_push_sym(fmt_push_str(cur, "@"), a.name);
+        c2 = if a.has_parens || a.args.len > 0 {
+          fmt_push_call_args_with(c1, a.args, ind, #exprAnnot((id, ai)))
+        } else { c1 };
+        fmt_push_str(c2, " ")
+      },
+    };
+  }.cur;
+  if annot_operand_needs_parens(f1.arena, annots, expr) {
+    fmt_push_str(fmt_push_expr(fmt_push_str(f1, "("), expr, prec_lambda(), ind, false), ")")
+  } else { fmt_push_expr(f1, expr, prec_or(), ind, false) }
+}
+
+/// Formats a synthesized interpolated string literal using triple-quoted printable ASCII escapes.
+local fmt_expand_string_interp(f: Fmt, parts: [StringPart], ind: int) -> Fmt {
+  f1 = loop idx {
+    initial .cur = fmt_push_str(f, "\"\"\"");
+    while idx < parts.len;
+    cur' = match parts[idx] else #outOfBounds -> #none {
+      #none -> cur,
+      #literal(sym) -> {
+        followed = match parts[idx + 1] else #outOfBounds -> #none { #hole(_) -> true, _ -> false };
+        fmt_push_str(cur, interp_literal_escaped(fmt_sym(cur, sym), followed))
+      },
+      #hole(hole) -> fmt_push_str(
+        fmt_push_expr(fmt_push_str(cur, "\${"), hole, prec_lambda(), ind, false),
+        "}",
+      ),
+    };
+  }.cur;
+  fmt_push_str(f1, "\"\"\"")
+}
+
+/// Dispatches expression [id] to its variant expander.
+local fmt_expand_expr_body(f: Fmt, id: ExprId, expr: Expr, ind: int) -> Fmt = match expr {
+  #int(s) -> fmt_push_sym(f, s),
+  #rat(s) -> fmt_push_sym(f, s),
+  #float(s) -> fmt_push_sym(f, s),
+  #string(s) -> fmt_push_sym(f, s),
+  #name(s) -> fmt_push_sym(f, s),
+  #stringInterp(si) -> if fmt_sym(f, si.raw) != "" then fmt_push_sym(f, si.raw) else fmt_expand_string_interp(
+    f,
+    si.parts,
+    ind,
+  ),
+  #bool(b) -> fmt_push_str(f, if b then "true" else "false"),
+  #this -> fmt_push_str(f, "this"),
+  #atom(s) -> fmt_push_sym(fmt_push_str(f, "#"), s),
+  #unary(_) -> fmt_expand_operator(f, expr, ind),
+  #binary(_) -> fmt_expand_operator(f, expr, ind),
+  #is(_) -> fmt_expand_operator(f, expr, ind),
+  #range(_) -> fmt_expand_operator(f, expr, ind),
+  #infixCall(_) -> fmt_expand_operator(f, expr, ind),
+  #call(_) -> fmt_expand_postfix(f, id, expr, ind),
+  #methodCall(_) -> fmt_expand_postfix(f, id, expr, ind),
+  #mutMethodCall(_) -> fmt_expand_postfix(f, id, expr, ind),
+  #field(_) -> fmt_expand_postfix(f, id, expr, ind),
+  #safeField(_) -> fmt_expand_postfix(f, id, expr, ind),
+  #readFacet(_) -> fmt_expand_postfix(f, id, expr, ind),
+  #index(_) -> fmt_expand_postfix(f, id, expr, ind),
+  #tuple(items) -> fmt_expand_tuple(f, items, ind),
+  #array(items) -> fmt_expand_array(f, items, ind),
+  #record(fields) -> fmt_expand_record(f, fields, ind),
+  #display(d) -> fmt_expand_display(f, d, ind),
+  #block(blk) -> fmt_expand_block(f, blk.stmts, blk.tail, ind),
+  #lambda(lam) -> fmt_expand_lambda(f, id, lam.params, lam.body, ind),
+  #if(ife) -> fmt_expand_if_with_style(f, id, ife.cond, ife.then_branch, ife.else_branch, ind),
+  #else(el) -> fmt_expand_else(f, el.expr, el.arms, ind),
+  #match(m) -> fmt_expand_match(f, m.scrutinee, m.arms, ind),
+  #with(w) -> fmt_expand_with(f, w.base, w.updates, ind),
+  #withFacet(wf) -> fmt_expand_with_facet(f, id, wf.base, wf.facet, wf.args, ind),
+  #without(wo) -> fmt_expand_without(f, id, wo.base, wo.facet, wo.args, ind),
+  #for(fe) -> fmt_expand_for(f, fe.gens, fe.guard, fe.body, ind),
+  #loop(lp) -> fmt_expand_loop(f, lp.step_var, lp.body, ind),
+  #parBool(pb) -> fmt_expand_par_bool(f, pb.op, pb.operands, ind),
+  #annotated(an) -> fmt_expand_annotated_expr(f, id, an.annots, an.expr, ind),
+  #opFunc(op) -> fmt_push_str(f, "(" ++ bin_op_as_str(op) ++ ")"),
+  #error -> fmt_push_str(f, "/* error */"),
+};
+
+/// Expands one expression task on [f] with minimal parentheses.
+///
+/// Mirrors `Fmt::expand_expr`.
+fmt_expand_expr(f: Fmt, id: ExprId, min_prec: int, ind: int, in_head: bool) -> Fmt = match arena_expr(
+  f.arena,
+  id,
+) {
+  #none -> f,
+  expr -> {
+    prec = expr_prec_of(f.arena, id);
+    needs_parens = prec < min_prec || in_head && head_unsafe_of(f.arena, id);
+    f1 = if needs_parens then fmt_push_str(f, "(") else f;
+    f2 = fmt_expand_expr_body(f1, id, expr, ind);
+    if needs_parens then fmt_push_str(f2, ")") else f2
+  },
+};

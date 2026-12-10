@@ -1,0 +1,233 @@
+//! Markdown-aware block segmentation for canonical comment reflow
+//! (`zed/selfhost/syntax/format/comment_reflow_parse.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/comment_reflow_parse.rs
+
+import syntax.format.comment_reflow_pred.{
+  blockquote_depth,
+  is_atx_heading,
+  is_corpus_layer_directive,
+  is_fence_close,
+  is_indented_code_line,
+  is_table_row,
+  is_thematic_or_banner_break,
+  parse_fence_open,
+  parse_list_marker,
+};
+
+import syntax.format.text_util.{str_ends_with, str_starts_with, trim_start_ws};
+
+/// Payload of `#listItem` in [CommentSegment].
+///
+/// ## Fields
+/// - [start]: Start line index (inclusive).
+/// - [end]: End line index (exclusive).
+/// - [lead]: Leading space count before the marker.
+/// - [marker_len]: Byte length of the list marker including trailing space.
+struct CommentSegmentListItem { start: int, end: int, lead: int, marker_len: int }
+
+/// Payload of `#blockquote` in [CommentSegment].
+///
+/// ## Fields
+/// - [start]: Start line index (inclusive).
+/// - [end]: End line index (exclusive).
+/// - [depth]: Nesting depth of `>` blockquote markers (`>= 1`).
+struct CommentSegmentBlockquote { start: int, end: int, depth: int }
+
+/// Logical Markdown segment within a contiguous same-prefix line-comment block.
+///
+/// Mirrors `CommentSegment`.
+///
+/// ## Variants
+/// - `#verbatim`: Emitted verbatim without reflow.
+/// - `#prose`: Plain prose paragraph that unwraps and rewraps cleanly.
+/// - `#listItem`: Ordered or unordered Markdown list item with hanging indent.
+/// - `#blockquote`: Contiguous blockquote lines at identical quote nesting depth.
+type CommentSegment = #verbatim((int, int))
+  | #prose((int, int))
+  | #listItem(CommentSegmentListItem)
+  | #blockquote(CommentSegmentBlockquote);
+
+/// Returns `true` iff [line] starts a Markdown block that terminates an active prose or list paragraph.
+///
+/// Mirrors `is_hard_block_start`.
+local is_hard_block_start(prefix: Utf8String, line: Utf8String, allow_quote: bool) -> bool {
+  has_fence = match parse_fence_open(line) { #none -> false, _ -> true };
+  has_list = match parse_list_marker(line) { #none -> false, _ -> true };
+  line.trim() == ""
+    || has_fence
+    || str_starts_with(trim_start_ws(line), "$$")
+    || is_atx_heading(line)
+    || is_thematic_or_banner_break(line)
+    || prefix == "//" && is_corpus_layer_directive(line)
+    || is_table_row(line)
+    || allow_quote && blockquote_depth(line) > 0
+    || has_list
+}
+
+/// Scans past a fenced code block starting at [start].
+///
+/// Mirrors `scan_fence_end`.
+local scan_fence_end(bodies: [Utf8String], start: int, fch: int, flen: int) -> int {
+  loop {
+    initial .j = start + 1;
+    initial done = false;
+    while j < bodies.len && !done;
+    hit = is_fence_close(bodies[j] else #outOfBounds -> "", fch, flen);
+    j' = j + 1;
+    done' = hit;
+  }.j
+}
+
+/// Scans a display-math `$$...$$` block starting at [start], or returns `#none`.
+///
+/// Mirrors `scan_display_math`.
+local scan_display_math(bodies: [Utf8String], start: int) -> int | #none {
+  trimmed = (bodies[start] else #outOfBounds -> "").trim();
+  if !str_starts_with(trimmed, "$$") { #none } else if trimmed.byte_len >= 4 && str_ends_with(trimmed, "$$") {
+    start + 1
+  } else {
+    loop {
+      initial .j = start + 1;
+      initial done = false;
+      while j < bodies.len && !done;
+      hit = str_ends_with((bodies[j] else #outOfBounds -> "").trim(), "$$");
+      j' = j + 1;
+      done' = hit;
+    }.j
+  }
+}
+
+/// Scans a 4-space/tab indented code block starting at [start].
+///
+/// Mirrors `scan_indented_code_end`.
+local scan_indented_code_end(bodies: [Utf8String], start: int) -> int {
+  n = bodies.len;
+  loop {
+    initial .j = start + 1;
+    initial done = false;
+    while j < n && !done;
+    line = bodies[j] else #outOfBounds -> "";
+    if is_indented_code_line(line) {
+      j' = j + 1;
+    } else if line.trim() == "" {
+      k = loop {
+        initial .p = j + 1;
+        while p < n && (bodies[p] else #outOfBounds -> "").trim() == "";
+        p' = p + 1;
+      }.p;
+      if k < n && is_indented_code_line(bodies[k] else #outOfBounds -> "") {
+        j' = k + 1;
+      } else {
+        done' = true;
+      };
+    } else {
+      done' = true;
+    };
+  }.j
+}
+
+/// Checks for non-prose block starts (heading, break, directive, table, blockquote, list item) at [i].
+///
+/// Mirrors `scan_non_prose_or_block`.
+local scan_non_prose_or_block(prefix: Utf8String, bodies: [Utf8String], i: int, allow_quote: bool) -> (
+  CommentSegment,
+  int,
+)
+  | #none {
+  n = bodies.len;
+  line = bodies[i] else #outOfBounds -> "";
+  if is_atx_heading(line)
+    || is_thematic_or_banner_break(line)
+    || prefix == "//" && is_corpus_layer_directive(line) {
+    (#verbatim((i, i + 1)), i + 1)
+  } else if is_table_row(line) {
+    j = loop {
+      initial .p = i + 1;
+      while p < n && is_table_row(bodies[p] else #outOfBounds -> "");
+      p' = p + 1;
+    }.p;
+    (#verbatim((i, j)), j)
+  } else {
+    depth = if allow_quote then blockquote_depth(line) else 0;
+    if depth > 0 {
+      j = loop {
+        initial .p = i + 1;
+        while p < n && blockquote_depth(bodies[p] else #outOfBounds -> "") == depth;
+        p' = p + 1;
+      }.p;
+      (#blockquote(CommentSegmentBlockquote(start: i, end: j, depth:)), j)
+    } else {
+      match parse_list_marker(line) {
+        #none -> #none,
+        lm -> {
+          (lead, marker_len) = lm;
+          j = loop {
+            initial .p = i + 1;
+            while p < n && !is_hard_block_start(prefix, bodies[p] else #outOfBounds -> "", allow_quote);
+            p' = p + 1;
+          }.p;
+          (#listItem(CommentSegmentListItem(start: i, end: j, lead:, marker_len:)), j)
+        },
+      }
+    }
+  }
+}
+
+/// Segments a contiguous run of comment bodies sharing [prefix] into Markdown-aware blocks in `O(n)`.
+///
+/// Mirrors `segment_comment_bodies`.
+///
+/// ## Params
+/// - [prefix]: Canonical comment prefix (`"//"`, `"///"`, or `"//!"`).
+/// - [bodies]: Stripped comment body lines.
+/// - [allow_quote]: Whether to segment nested blockquotes.
+///
+/// ## Returns
+/// Ordered list of [CommentSegment] spans partitioning `0..bodies.len`.
+segment_comment_bodies(prefix: Utf8String, bodies: [Utf8String], allow_quote: bool) -> [CommentSegment] {
+  n = bodies.len;
+  loop {
+    initial i = 0;
+    initial prev_blank = true;
+    initial .segs: [CommentSegment] = [];
+    while i < n;
+    line = bodies[i] else #outOfBounds -> "";
+    if line.trim() == "" {
+      segs' = segs.push(#verbatim((i, i + 1)));
+      prev_blank' = true;
+      i' = i + 1;
+    } else {
+      step = match parse_fence_open(line) {
+        #none -> match scan_display_math(bodies, i) {
+          #none -> if prev_blank && is_indented_code_line(line) {
+            e = scan_indented_code_end(bodies, i);
+            (#verbatim((i, e)), e)
+          } else {
+            match scan_non_prose_or_block(prefix, bodies, i, allow_quote) {
+              #none -> {
+                j = loop {
+                  initial .p = i + 1;
+                  while p < n && !is_hard_block_start(prefix, bodies[p] else #outOfBounds -> "", allow_quote);
+                  p' = p + 1;
+                }.p;
+                (#prose((i, j)), j)
+              },
+              hit -> hit,
+            }
+          },
+          end -> (#verbatim((i, end)), end),
+        },
+        fo -> {
+          (fch, flen) = fo;
+          end = scan_fence_end(bodies, i, fch, flen);
+          (#verbatim((i, end)), end)
+        },
+      };
+      (seg, next_i) = step;
+      segs' = segs.push(seg);
+      prev_blank' = false;
+      i' = next_i;
+    };
+  }.segs
+}

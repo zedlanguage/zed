@@ -1,0 +1,500 @@
+//! Pure-Zed corpus manifest loader and fixture verifier for `zed/corpus/` (`zed/selfhost/syntax/corpus.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/corpus.rs
+//!
+//! Operates over an explicit immutable [CorpusFs] directory/file snapshot so every operation runs cleanly
+//! across `zed-kernel`, Cranelift JIT, and stripped AOT ELF with identical semantics to Rust's filesystem
+//! loader.
+
+import intern.interner.{StringInterner, interner_new};
+
+import span.types.{file_id_new, span_int_to_dec};
+
+import syntax.diag.{diag_stable_order};
+
+import syntax.error.{SyntaxError, syntax_error_display};
+
+import syntax.format.text_util.{str_cmp, str_ends_with, str_strip_prefix, str_strip_suffix};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.lexer.scanner.{bytes_text, is_ascii_digit};
+
+import syntax.parser.{ParseOutput, parse_module};
+
+/// Expected number of primary reference programs in `zed/corpus/` (`31`).
+expected_corpus_count() -> int = 31;
+
+/// Multi-unit package layout payload (`dir`, `manifest`, `main`, sorted companion `units`).
+struct ProgramLayoutPackage { dir: Utf8String, manifest: Utf8String, main: Utf8String, units: [Utf8String] }
+
+/// Physical file layout of a corpus program (`#singleFile` or `#package`).
+type ProgramLayout = #singleFile(Utf8String) | #package(ProgramLayoutPackage);
+
+/// Returns the entry `.zed` file path (`NN-slug.zed` or `NN-slug/main.zed`).
+program_layout_main_file(layout: ProgramLayout) -> Utf8String = match layout {
+  #singleFile(p) -> p,
+  #package(pkg) -> pkg.main,
+};
+
+/// Returns all `.zed` source files belonging to [layout] in deterministic order.
+program_layout_all_source_files(layout: ProgramLayout) -> [Utf8String] = match layout {
+  #singleFile(p) -> [p],
+  #package(pkg) -> [pkg.main] ++ pkg.units,
+};
+
+/// Returns `true` if [layout] is a multi-unit package.
+program_layout_is_package(layout: ProgramLayout) -> bool = match layout {
+  #singleFile(_) -> false,
+  #package(_) -> true,
+};
+
+/// Verified metadata for a single reference program in `zed/corpus/`.
+struct CorpusEntry {
+  number: int,
+  slug: Utf8String,
+  layer: int,
+  summary: Utf8String,
+  layout: ProgramLayout,
+  input_path: Utf8String,
+  expected_output_path: Utf8String,
+}
+
+/// Verified index of all programs in `zed/corpus/`.
+struct CorpusManifest { entries: [CorpusEntry], by_layer: Map(int, [int]), by_slug: Map(Utf8String, int) }
+
+/// Outcome of smoke-lexing every `.zed` file in the corpus.
+struct CorpusLexSummary { file_count: int, token_count: int }
+
+/// Payload of `#io` in [CorpusError].
+struct CorpusErrorIo { path: Utf8String, detail: Utf8String }
+
+/// Payload of `#missingFile` in [CorpusError].
+struct CorpusErrorMissingFile { number: int, slug: Utf8String, path: Utf8String }
+
+/// Payload of `#incompleteCorpus` in [CorpusError].
+struct CorpusErrorIncompleteCorpus { expected: int, found: int }
+
+/// Payload of `#lexFailed` in [CorpusError].
+struct CorpusErrorLexFailed { path: Utf8String, error: SyntaxError }
+
+/// Errors reported while loading or verifying `zed/corpus/`.
+type CorpusError = #io(CorpusErrorIo)
+  | #missingFile(CorpusErrorMissingFile)
+  | #invalidLayerHeader(Utf8String)
+  | #duplicateNumber(int)
+  | #incompleteCorpus(CorpusErrorIncompleteCorpus)
+  | #lexFailed(CorpusErrorLexFailed);
+
+/// Pure immutable directory and file snapshot consumed by [load_corpus].
+struct CorpusFs {
+  dirs: Map(Utf8String, [Utf8String]),
+  files: Map(Utf8String, Utf8String | #ioErr(Utf8String)),
+  dir_errors: Map(Utf8String, Utf8String),
+}
+
+/// Creates an empty [CorpusFs] snapshot.
+corpus_fs_new() -> CorpusFs = CorpusFs(dirs: Map(), files: Map(), dir_errors: Map());
+
+/// Records directory [d] and its direct child paths [cs] in [fs].
+corpus_fs_add_dir(fs: CorpusFs, d: Utf8String, cs: [Utf8String]) -> CorpusFs = fs with {
+  dirs = fs.dirs.set(d, cs),
+};
+
+/// Records readable UTF-8 file [p] with [t] in [fs].
+corpus_fs_add_file(fs: CorpusFs, p: Utf8String, t: Utf8String) -> CorpusFs = fs with {
+  files = fs.files.set(p, t),
+};
+
+/// Records an unreadable file error [e] for [p] in [fs].
+corpus_fs_add_file_err(fs: CorpusFs, p: Utf8String, e: Utf8String) -> CorpusFs = fs with {
+  files = fs.files.set(p, #ioErr(e)),
+};
+
+/// Records a directory read error [e] for [d] in [fs].
+corpus_fs_add_dir_err(fs: CorpusFs, d: Utf8String, e: Utf8String) -> CorpusFs = fs with {
+  dir_errors = fs.dir_errors.set(d, e),
+};
+
+/// Formats a two-digit zero-padded program number (`01`..`31`).
+local fmt2(n: int) -> Utf8String = if n >= 0 && n < 10 then "0" ++ span_int_to_dec(n) else span_int_to_dec(n);
+
+/// Formats a [CorpusError] matching Rust's `Display` implementation.
+corpus_error_display(err: CorpusError) -> Utf8String = match err {
+  #io(e) -> "failed to read corpus path `" ++ e.path ++ "`: " ++ e.detail,
+  #missingFile(e) -> "missing required corpus file `"
+    ++ e.path
+    ++ "` for program "
+    ++ fmt2(e.number)
+    ++ "-"
+    ++ e.slug,
+  #invalidLayerHeader(p) -> "invalid or missing `// layer L<k>` header in `" ++ p ++ "`",
+  #duplicateNumber(n) -> "duplicate corpus program number " ++ fmt2(n),
+  #incompleteCorpus(e) -> "expected "
+    ++ span_int_to_dec(e.expected)
+    ++ " corpus programs (01..=31), found "
+    ++ span_int_to_dec(e.found),
+  #lexFailed(e) -> "lex error in `" ++ e.path ++ "`: " ++ syntax_error_display(e.error),
+};
+
+/// Joins a directory path and single child segment with `/`.
+local path_join(d: Utf8String, n: Utf8String) -> Utf8String = if d == "" || str_ends_with(d, "/") then d
+  ++ n else d ++ "/" ++ n;
+
+/// Returns the final path component after the last `/`.
+local path_file_name(path: Utf8String) -> Utf8String {
+  bs = path.bytes();
+  slash = loop {
+    initial i = bs.len - 1;
+    initial .at = -1;
+    while i >= 0 && at < 0;
+    at' = if (bs[i] else #outOfBounds -> 0) == 47 then i else -1;
+    i' = i - 1;
+  }.at;
+  if slash < 0 then path else bytes_text(bs, slash + 1, bs.len)
+}
+
+/// Parses an ASCII unsigned byte (`0..=255`) from decimal digits.
+local parse_u8(s: Utf8String) -> int | #none {
+  bs = s.bytes();
+  if bs.len == 0 { #none } else {
+    r = loop i {
+      initial .val = 0;
+      initial .ok = true;
+      while i < bs.len && ok;
+      b = bs[i] else #outOfBounds -> 0;
+      nv = val * 10 + (b - 48);
+      ok' = is_ascii_digit(b) && nv <= 255;
+      val' = if is_ascii_digit(b) && nv <= 255 then nv else val;
+    };
+    if r.ok then r.val else #none
+  }
+}
+
+/// Parses `NN-slug` where `NN` is two ASCII digits in `01..=31` and `slug` is non-empty.
+parse_numbered_stem(stem: Utf8String) -> (int, Utf8String) | #none {
+  bs = stem.bytes();
+  if bs.len < 4 { #none } else {
+    b0 = bs[0] else #outOfBounds -> 0;
+    b1 = bs[1] else #outOfBounds -> 0;
+    b2 = bs[2] else #outOfBounds -> 0;
+    num = (b0 - 48) * 10 + (b1 - 48);
+    if is_ascii_digit(b0) && is_ascii_digit(b1) && b2 == 45 && num >= 1 && num <= expected_corpus_count() {
+      (num, bytes_text(bs, 3, bs.len))
+    } else { #none }
+  }
+}
+
+/// Parses line 1 (`// layer L<k>`) and optional line 2 summary comment from [text].
+parse_header(text: Utf8String, path: Utf8String) -> #ok((int, Utf8String)) | #err(CorpusError) {
+  lines = text.split("\n");
+  bad = #err(#invalidLayerHeader(path));
+  match str_strip_prefix((lines[0] else #outOfBounds -> "").trim(), "// layer L") {
+    #none -> bad,
+    ls -> match parse_u8(ls.trim()) {
+      #none -> bad,
+      layer -> {
+        s2 = (lines[1] else #outOfBounds -> "").trim();
+        #ok((layer, match str_strip_prefix(s2, "//") { #none -> "", r -> r.trim() }))
+      },
+    },
+  }
+}
+
+/// Map from 1-based corpus number to discovered `(slug, layout)`.
+local type DiscoveredMap = Map(int, (Utf8String, ProgramLayout));
+
+/// Reads and sorts directory child paths from [fs].
+local read_dir_paths(fs: CorpusFs, dir: Utf8String) -> #ok([Utf8String])
+  | #err(CorpusError) = match fs.dir_errors.get(dir) {
+  #notFound -> match fs.dirs.get(dir) {
+    #notFound -> #err(#io(CorpusErrorIo(path: dir, detail: "directory not found"))),
+    raw -> {
+      order = diag_stable_order(
+        raw.len,
+        (a: int, b: int) -> str_cmp(raw[a] else #outOfBounds -> "", raw[b] else #outOfBounds -> ""),
+      );
+      #ok(
+        loop k {
+          initial .out: [Utf8String] = [];
+          while k < order.len;
+          out' = out.push(raw[order[k] else #outOfBounds -> 0] else #outOfBounds -> "");
+        }.out,
+      )
+    },
+  },
+  detail -> #err(#io(CorpusErrorIo(path: dir, detail:))),
+};
+
+/// Reads UTF-8 text of [path] from [fs].
+local read_utf8(fs: CorpusFs, path: Utf8String) -> #ok(Utf8String) | #err(CorpusError) = match fs.files.get(
+  path,
+) {
+  #notFound -> #err(#io(CorpusErrorIo(path:, detail: "file not found"))),
+  #ioErr(detail) -> #err(#io(CorpusErrorIo(path:, detail:))),
+  text -> #ok(text),
+};
+
+/// Verifies [path] exists as a readable UTF-8 file in [fs].
+local verify_fixture(fs: CorpusFs, number: int, slug: Utf8String, path: Utf8String) -> #ok
+  | #err(CorpusError) = match fs.files.get(path) {
+  #notFound -> #err(#missingFile(CorpusErrorMissingFile(number:, slug:, path:))),
+  #ioErr(detail) -> #err(#io(CorpusErrorIo(path:, detail:))),
+  _ -> #ok,
+};
+
+/// Validates a multi-unit package directory and collects its sorted companion `.zed` units.
+local verify_package_dir(fs: CorpusFs, number: int, slug: Utf8String, dir: Utf8String) -> #ok(ProgramLayout)
+  | #err(CorpusError) {
+  manifest = path_join(dir, "zed.manifest");
+  main = path_join(dir, "main.zed");
+  match verify_fixture(fs, number, slug, manifest) {
+    #err(e) -> #err(e),
+    #ok -> if !fs.files.contains(main) {
+      #err(#missingFile(CorpusErrorMissingFile(number:, slug:, path: main)))
+    } else {
+      match read_dir_paths(fs, dir) {
+        #err(e) -> #err(e),
+        #ok(paths) -> {
+          units = loop i {
+            initial .acc: [Utf8String] = [];
+            while i < paths.len;
+            p = paths[i] else #outOfBounds -> "";
+            f = path_file_name(p);
+            acc' = if fs.files.contains(p) && str_ends_with(f, ".zed") && f != "main.zed" then acc.push(
+              p,
+            ) else acc;
+          }.acc;
+          #ok(#package(ProgramLayoutPackage(dir:, manifest:, main:, units:)))
+        },
+      }
+    },
+  }
+}
+
+/// Inserts `(num, slug, layout)` into [found], failing on duplicate numbers.
+local put_found(found: DiscoveredMap, num: int, slug: Utf8String, layout: ProgramLayout) -> #ok(DiscoveredMap)
+  | #err(CorpusError) = if found.contains(num) then #err(#duplicateNumber(num)) else #ok(
+  found.set(num, (slug, layout)),
+);
+
+/// Processes one directory entry [path] during [discover_corpus_entries].
+local discover_one(fs: CorpusFs, found: DiscoveredMap, path: Utf8String) -> #ok(DiscoveredMap)
+  | #err(CorpusError) {
+  fnm = path_file_name(path);
+  if fs.dirs.contains(path) || fs.dir_errors.contains(path) {
+    match parse_numbered_stem(fnm) {
+      #none -> #ok(found),
+      (num, slug) -> match verify_package_dir(fs, num, slug, path) {
+        #err(e) -> #err(e),
+        #ok(layout) -> put_found(found, num, slug, layout),
+      },
+    }
+  } else {
+    match str_strip_suffix(fnm, ".zed") {
+      #none -> #ok(found),
+      stem -> match parse_numbered_stem(stem) {
+        #none -> #ok(found),
+        (num, slug) -> put_found(found, num, slug, #singleFile(path)),
+      },
+    }
+  }
+}
+
+/// Discovers all numbered single-file and package entries under [corpus_dir].
+local discover_corpus_entries(fs: CorpusFs, corpus_dir: Utf8String) -> #ok(DiscoveredMap)
+  | #err(CorpusError) = match read_dir_paths(fs, corpus_dir) {
+  #err(e) -> #err(e),
+  #ok(raw) -> {
+    st = loop i {
+      initial .found: DiscoveredMap = Map();
+      initial .err: CorpusError | #none = #none;
+      initial failed = false;
+      while i < raw.len && !failed;
+      step = discover_one(fs, found, raw[i] else #outOfBounds -> "");
+      found' = match step { #ok(f2) -> f2, #err(_) -> found };
+      err' = match step { #ok(_) -> err, #err(e) -> e };
+      failed' = match step { #ok(_) -> failed, #err(_) -> true };
+    };
+    match st.err { #none -> #ok(st.found), e -> #err(e) }
+  },
+};
+
+/// Verifies companion source files and constructs one [CorpusEntry].
+local build_one_entry(
+  fs: CorpusFs,
+  dir: Utf8String,
+  number: int,
+  slug: Utf8String,
+  layout: ProgramLayout,
+) -> #ok(CorpusEntry) | #err(CorpusError) {
+  pfx = fmt2(number) ++ "-" ++ slug;
+  input_path = path_join(dir, pfx ++ ".in");
+  expected_output_path = path_join(dir, pfx ++ ".out");
+  main_f = program_layout_main_file(layout);
+  match verify_fixture(fs, number, slug, input_path) {
+    #err(e) -> #err(e),
+    #ok -> match verify_fixture(fs, number, slug, expected_output_path) {
+      #err(e) -> #err(e),
+      #ok -> match read_utf8(fs, main_f) {
+        #err(e) -> #err(e),
+        #ok(txt) -> match parse_header(txt, main_f) {
+          #err(e) -> #err(e),
+          #ok((layer, summary)) -> {
+            srcs = program_layout_all_source_files(layout);
+            bad = loop {
+              initial k = 1;
+              initial .e: CorpusError | #none = #none;
+              while k < srcs.len && match e { #none -> true, _ -> false };
+              e' = match read_utf8(fs, srcs[k] else #outOfBounds -> "") { #err(err) -> err, #ok(_) -> e };
+              k' = k + 1;
+            }.e;
+            match bad {
+              #none -> #ok(
+                CorpusEntry(number:, slug:, layer:, summary:, layout:, input_path:, expected_output_path:),
+              ),
+              e -> #err(e),
+            }
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Loads and verifies all 31 reference programs under [corpus_dir] in [fs].
+///
+/// Mirrors `zed_syntax::corpus::load_corpus`.
+load_corpus(fs: CorpusFs, corpus_dir: Utf8String) -> CorpusManifest
+  | CorpusError = match discover_corpus_entries(fs, corpus_dir) {
+  #err(e) -> e,
+  #ok(disc) -> {
+    exp = expected_corpus_count();
+    if disc.len != exp {
+      #incompleteCorpus(CorpusErrorIncompleteCorpus(expected: exp, found: disc.len))
+    } else {
+      st = loop {
+        initial num = 1;
+        initial .entries: [CorpusEntry] = [];
+        initial .by_layer: Map(int, [int]) = Map();
+        initial .by_slug: Map(Utf8String, int) = Map();
+        initial .err: CorpusError | #none = #none;
+        initial failed = false;
+        while num <= exp && !failed;
+        match disc.get(num) {
+          #notFound -> {
+            num' = num + 1;
+          },
+          (slug, layout) -> match build_one_entry(fs, corpus_dir, num, slug, layout) {
+            #err(e) -> {
+              err' = e;
+              failed' = true;
+            },
+            #ok(entry) -> {
+              idx = entries.len;
+              prev_l: [int] = by_layer.get(entry.layer) else #notFound -> [];
+              by_layer' = by_layer.set(entry.layer, prev_l.push(idx));
+              by_slug' = by_slug.set(entry.slug, idx);
+              entries' = entries.push(entry);
+              num' = num + 1;
+            },
+          },
+        };
+      };
+      match st.err {
+        #none -> CorpusManifest(entries: st.entries, by_layer: st.by_layer, by_slug: st.by_slug),
+        e -> e,
+      }
+    }
+  },
+};
+
+/// Looks up a corpus entry by its 1-based program number (`1..=31`).
+corpus_by_number(m: CorpusManifest, number: int) -> CorpusEntry | #none {
+  loop i {
+    initial .found: CorpusEntry | #none = #none;
+    initial done = false;
+    while i < m.entries.len && !done;
+    item = m.entries[i] else #outOfBounds -> #none;
+    found' = match item { #none -> found, e -> if e.number == number then e else found };
+    done' = match item { #none -> true, e -> e.number == number };
+  }.found
+}
+
+/// Looks up a corpus entry by its kebab-case slug.
+corpus_get_slug(m: CorpusManifest, slug: Utf8String) -> CorpusEntry | #none = match m.by_slug.get(slug) {
+  #notFound -> #none,
+  idx -> m.entries[idx] else #outOfBounds -> #none,
+};
+
+/// Returns all corpus entries declared at [layer].
+corpus_entries_at_layer(m: CorpusManifest, layer: int) -> [CorpusEntry] = match m.by_layer.get(layer) {
+  #notFound -> [],
+  indices -> loop k {
+    initial .out: [CorpusEntry] = [];
+    while k < indices.len;
+    out' = match m.entries[indices[k] else #outOfBounds -> -1] else #outOfBounds -> #none {
+      #none -> out,
+      e -> out.push(e),
+    };
+  }.out,
+};
+
+/// Lexes every `.zed` source file across all entries in [m].
+///
+/// Mirrors `CorpusManifest::smoke_lex_all`.
+corpus_smoke_lex_all(m: CorpusManifest, fs: CorpusFs) -> CorpusLexSummary | CorpusError {
+  paths = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < m.entries.len;
+    acc' = match m.entries[i] else #outOfBounds -> #none {
+      #none -> acc,
+      e -> acc ++ program_layout_all_source_files(e.layout),
+    };
+  }.acc;
+  st = loop k {
+    initial .fc = 0;
+    initial .tc = 0;
+    initial it = interner_new();
+    initial .err: CorpusError | #none = #none;
+    while k < paths.len && match err { #none -> true, _ -> false };
+    path = paths[k] else #outOfBounds -> "";
+    match read_utf8(fs, path) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(src) -> {
+        lex_res = lex_recovering(file_id_new(fc), src, it);
+        (it2, lexed) = lex_res;
+        it' = it2;
+        if lexed.errors.len > 0 {
+          err' = match lexed.errors[0] else #outOfBounds -> #none {
+            #none -> err,
+            fe -> #lexFailed(CorpusErrorLexFailed(path:, error: fe)),
+          };
+        } else {
+          fc' = fc + 1;
+          tc' = tc + max(lexed.tokens.len - 1, 0);
+        };
+      },
+    };
+  };
+  match st.err { #none -> CorpusLexSummary(file_count: st.fc, token_count: st.tc), e -> e }
+}
+
+/// Parses the main `.zed` file of program [number] with error recovery.
+///
+/// Mirrors `CorpusManifest::smoke_parse_entry`.
+corpus_smoke_parse_entry(m: CorpusManifest, fs: CorpusFs, number: int, it: StringInterner) -> (
+  StringInterner,
+  ParseOutput | CorpusError,
+) = match corpus_by_number(m, number) {
+  #none -> (
+    it,
+    #incompleteCorpus(CorpusErrorIncompleteCorpus(expected: expected_corpus_count(), found: m.entries.len)),
+  ),
+  entry -> match read_utf8(fs, program_layout_main_file(entry.layout)) {
+    #err(e) -> (it, e),
+    #ok(src) -> parse_module(file_id_new(number), src, it),
+  },
+};

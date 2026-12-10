@@ -1,0 +1,312 @@
+//! Linear-time SCC nullability LFP and nullable-repetition checks for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify.rs
+//!
+//! Computes rule and expression nullability via bottom-up SCC propagation and rejects unbounded repetitions
+//! or separated lists whose inner expressions can match empty input infinitely.
+
+import ds.id.{fill_bools, set_bool};
+
+import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrRule, is_verify_ok};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_item_facets, spec_sym_str};
+
+import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, push_expr_slice, rule_index_lookup};
+
+/// Computes rule and expression nullability via bottom-up SCC propagation and rejects nullable repetitions.
+///
+/// Mirrors `compute_nullability`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+///
+/// ## Returns
+/// `(rule_null, expr_null)` or a [GrammarVerifyError].
+compute_nullability(spec: UserGrammarSpec, ix: RuleIndex, graph: RuleGraph) -> ([bool], [bool])
+  | GrammarVerifyError {
+  r = loop ci {
+    initial .rn = fill_bools(spec.rules.len, false);
+    initial .en = fill_bools(spec.exprs.len, false);
+    while ci < graph.sccs.len;
+    scc = graph.sccs[ci] else #outOfBounds -> [];
+    is_cyc = graph.scc_cyclic[ci] else #outOfBounds -> false;
+    t = if !is_cyc { step_null_acyclic(spec, ix, graph, scc, rn, en) } else {
+      step_null_cyclic(spec, ix, graph, scc, rn, en)
+    };
+    (rn1, en1) = t;
+    rn' = rn1;
+    en' = en1;
+  };
+  match check_nullable_repetitions(spec, r.en) { #ok -> (r.rn, r.en), e -> e }
+}
+
+/// Propagates nullability once across an acyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [scc]: Rules in the SCC.
+/// - [rn]: Rule nullability flags.
+/// - [en]: Expression nullability flags.
+///
+/// ## Returns
+/// Updated `(rn, en)`.
+local step_null_acyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  scc: [int],
+  rn: [bool],
+  en: [bool],
+) -> ([bool], [bool]) {
+  r = loop k {
+    initial .r_out = rn;
+    initial .e_out = en;
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    t = eval_rule_null(spec, ix, graph.rule_exprs[ri] else #outOfBounds -> [], ri, r_out, e_out);
+    (r1, e1, _) = t;
+    r_out' = r1;
+    e_out' = e1;
+  };
+  (r.r_out, r.e_out)
+}
+
+/// Runs the reverse-dependency worklist for nullability inside a cyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [scc]: Rules in the cyclic SCC.
+/// - [rn]: Rule nullability flags.
+/// - [en]: Expression nullability flags.
+///
+/// ## Returns
+/// Updated `(rn, en)`.
+local step_null_cyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  scc: [int],
+  rn: [bool],
+  en: [bool],
+) -> ([bool], [bool]) {
+  init_q = loop k {
+    initial .q: [int] = [];
+    initial .inq = fill_bools(spec.rules.len, false);
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    q' = q.push(ri);
+    inq' = set_bool(inq, ri, true);
+  };
+  r = loop {
+    initial .r_out = rn;
+    initial .e_out = en;
+    initial q = init_q.q;
+    initial head = 0;
+    initial inq = init_q.inq;
+    while head < q.len;
+    ri = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    inq1 = set_bool(inq, ri, false);
+    t = eval_rule_null(spec, ix, graph.rule_exprs[ri] else #outOfBounds -> [], ri, r_out, e_out);
+    (r1, e1, changed) = t;
+    r_out' = r1;
+    e_out' = e1;
+    if changed {
+      callers: [int] = graph.rev_in_scc[ri] else #outOfBounds -> [];
+      enq = loop k {
+        initial .qq = q;
+        initial .iq = inq1;
+        while k < callers.len;
+        c = callers[k] else #outOfBounds -> 0;
+        if !(iq[c] else #outOfBounds -> false) {
+          iq' = set_bool(iq, c, true);
+          qq' = qq.push(c);
+        };
+      };
+      q' = enq.qq;
+      inq' = enq.iq;
+    } else {
+      inq' = inq1;
+    };
+  };
+  (r.r_out, r.e_out)
+}
+
+/// Evaluates nullability bottom-up for every expression of rule [ri].
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [exprs]: Post-order expression handles of rule [ri].
+/// - [ri]: Rule index.
+/// - [rn]: Rule nullability flags.
+/// - [en]: Expression nullability flags.
+///
+/// ## Returns
+/// `(updated_rn, updated_en, changed)`.
+local eval_rule_null(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  exprs: [GExprId],
+  ri: int,
+  rn: [bool],
+  en: [bool],
+) -> ([bool], [bool], bool) {
+  en1 = loop k {
+    initial .e = en;
+    while k < exprs.len;
+    ei = exprs[k] else #outOfBounds -> 0;
+    if !(e[ei] else #outOfBounds -> false) && eval_expr_nullable(spec, ix, ei, rn, e) {
+      e' = set_bool(e, ei, true);
+    };
+  }.e;
+  body = match spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+  nxt = en1[body] else #outOfBounds -> false;
+  changed = !(rn[ri] else #outOfBounds -> false) && nxt;
+  (set_bool(rn, ri, nxt), en1, changed)
+}
+
+/// Evaluates nullability of expression [ei].
+///
+/// Mirrors `eval_expr_nullable`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [ei]: Expression index.
+/// - [rn]: Rule nullability table.
+/// - [en]: Expression nullability table.
+///
+/// ## Returns
+/// `true` iff [ei] can match empty input.
+local eval_expr_nullable(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  ei: int,
+  rn: [bool],
+  en: [bool],
+) -> bool = match spec.exprs[ei] else #outOfBounds -> #scalar(#int) {
+  #literal(s) -> s.byte_len == 0,
+  #bytesLit(bs) -> bs.len == 0,
+  #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+    #none -> false,
+    ri -> rn[ri] else #outOfBounds -> false,
+  },
+  #choice(sl) -> {
+    kids = spec_child_slice(spec, sl.start, sl.len);
+    loop i {
+      initial .hit = false;
+      while !hit && i < kids.len;
+      hit' = en[kids[i] else #outOfBounds -> 0] else #outOfBounds -> false;
+    }.hit
+  },
+  #seq(sl) -> {
+    kids = spec_child_slice(spec, sl.start, sl.len);
+    loop i {
+      initial .all = true;
+      while all && i < kids.len;
+      all' = en[kids[i] else #outOfBounds -> 0] else #outOfBounds -> false;
+    }.all
+  },
+  #item(it) -> if it.repeat == #zeroOrMore || it.repeat == #optional { true } else {
+    fs = spec_item_facets(spec, it.facets_start, it.facets_len);
+    has_len = loop i {
+      initial .h = false;
+      while !h && i < fs.len;
+      h' = match fs[i] else #outOfBounds -> #at(0) { #length(_) -> true, _ -> false };
+    }.h;
+    has_len || (en[it.primary] else #outOfBounds -> false)
+  },
+  _ -> false,
+};
+
+/// Rejects repetitions and separated lists whose inner expressions can match empty infinitely.
+///
+/// Mirrors `check_nullable_repetitions`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [expr_null]: Per-expression nullability flags.
+///
+/// ## Returns
+/// `#ok` or `#nullableRepetition` / `#nullableSeparatedList`.
+local check_nullable_repetitions(spec: UserGrammarSpec, expr_null: [bool]) -> #ok
+  | GrammarVerifyError = loop ri {
+  initial .res: #ok | GrammarVerifyError = #ok;
+  while is_verify_ok(res) && ri < spec.rules.len;
+  res' = match spec.rules[ri] else #outOfBounds -> #none {
+    #none -> res,
+    rule -> check_rule_nullable_reps(spec, expr_null, spec_sym_str(spec, rule.name), rule.body),
+  };
+}.res;
+
+/// Walks one rule body checking nullable repetition rules.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [expr_null]: Per-expression nullability flags.
+/// - [rname]: Enclosing rule name.
+/// - [body]: Root expression handle.
+///
+/// ## Returns
+/// `#ok` or a [GrammarVerifyError].
+local check_rule_nullable_reps(
+  spec: UserGrammarSpec,
+  expr_null: [bool],
+  rname: Utf8String,
+  body: GExprId,
+) -> #ok | GrammarVerifyError = loop {
+  initial stk: [GExprId] = [body];
+  initial .res: #ok | GrammarVerifyError = #ok;
+  while is_verify_ok(res) && stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, id) -> match spec.exprs[id] else #outOfBounds -> #literal("") {
+      #choice(sl) -> {
+        stk' = push_expr_slice(rest, spec_child_slice(spec, sl.start, sl.len));
+      },
+      #seq(sl) -> {
+        stk' = push_expr_slice(rest, spec_child_slice(spec, sl.start, sl.len));
+      },
+      #item(it) -> {
+        fs = spec_item_facets(spec, it.facets_start, it.facets_len);
+        bounded = loop i {
+          initial .b = false;
+          while !b && i < fs.len;
+          b' = match fs[i] else #outOfBounds -> #at(0) {
+            #length(_) -> true,
+            #terminated(_) -> true,
+            _ -> false,
+          };
+        }.b;
+        pnull = expr_null[it.primary] else #outOfBounds -> false;
+        if !bounded {
+          match it.sep {
+            #none -> if it.repeat != #one && pnull {
+              res' = #nullableRepetition(VerifyErrRule(rule: rname));
+            },
+            sep_id -> {
+              snull = expr_null[sep_id] else #outOfBounds -> false;
+              if pnull && (snull || it.repeat == #zeroOrMore) {
+                res' = #nullableSeparatedList(VerifyErrRule(rule: rname));
+              };
+            },
+          };
+        };
+        s1 = rest.push(it.primary);
+        stk' = match it.sep { #none -> s1, s -> s1.push(s) };
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.res;

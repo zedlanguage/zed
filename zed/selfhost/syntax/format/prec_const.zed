@@ -1,0 +1,206 @@
+//! Expression and type precedence constants and operator precedence bounds
+//! (`zed/selfhost/syntax/format/prec_const.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/mod.rs
+
+import syntax.ast.expr_ops.{BinOp, ParBoolOp};
+
+/// Precedence level of lambda expressions (`x -> e`).
+///
+/// ## Returns
+/// `0`.
+prec_lambda() -> int = 0;
+
+/// Precedence level of `else` failure-handling expressions.
+///
+/// ## Returns
+/// `1`.
+prec_else() -> int = 1;
+
+/// Precedence level of logical OR (`||`, `|||`, annotations, `if..then..else`).
+///
+/// ## Returns
+/// `2`.
+prec_or() -> int = 2;
+
+/// Precedence level of logical AND (`&&`, `&&&`).
+///
+/// ## Returns
+/// `4`.
+prec_and() -> int = 4;
+
+/// Precedence level of equality operators (`==`, `!=`).
+///
+/// ## Returns
+/// `6`.
+prec_eq() -> int = 6;
+
+/// Precedence level of relational operators (`<`, `<=`, `>`, `>=`, `in`, `not in`, `is`).
+///
+/// ## Returns
+/// `8`.
+prec_rel() -> int = 8;
+
+/// Precedence level of reduction (`><`) and `with` / `without` operators.
+///
+/// ## Returns
+/// `10`.
+prec_reduce() -> int = 10;
+
+/// Precedence level of range expressions (`..<`, `..=`, `..`).
+///
+/// ## Returns
+/// `12`.
+prec_range() -> int = 12;
+
+/// Precedence level of dedicated infix calls (`~op~`).
+///
+/// ## Returns
+/// `14`.
+prec_infix() -> int = 14;
+
+/// Precedence level of additive operators (`+`, `-`, `++`).
+///
+/// ## Returns
+/// `16`.
+prec_add() -> int = 16;
+
+/// Precedence level of multiplicative operators (`*`, `/`, `div`, `mod`).
+///
+/// ## Returns
+/// `18`.
+prec_mul() -> int = 18;
+
+/// Precedence level of prefix unary operators (`-`, `!`).
+///
+/// ## Returns
+/// `20`.
+prec_prefix() -> int = 20;
+
+/// Precedence level of exponentiation (`^`).
+///
+/// ## Returns
+/// `22`.
+prec_pow() -> int = 22;
+
+/// Precedence level of postfix expressions (calls, field access, indexing).
+///
+/// ## Returns
+/// `24`.
+prec_postfix() -> int = 24;
+
+/// Precedence level of atomic expressions (literals, names, parenthesized/braced forms).
+///
+/// ## Returns
+/// `26`.
+prec_atom() -> int = 26;
+
+/// Type precedence level of bounds, facets, and `where` trailers.
+///
+/// ## Returns
+/// `0`.
+tprec_bounds() -> int = 0;
+
+/// Type precedence level of arrow types (`A -> B`).
+///
+/// ## Returns
+/// `1`.
+tprec_arrow() -> int = 1;
+
+/// Type precedence level of unions and differences (`A | B`, `A \ B`).
+///
+/// ## Returns
+/// `2`.
+tprec_union() -> int = 2;
+
+/// Type precedence level of intersections (`A & B`).
+///
+/// ## Returns
+/// `3`.
+tprec_and() -> int = 3;
+
+/// Type precedence level of negation (`!T`).
+///
+/// ## Returns
+/// `4`.
+tprec_not() -> int = 4;
+
+/// Type precedence level of postfix range/refinement types (`T[...]`).
+///
+/// ## Returns
+/// `5`.
+tprec_postfix() -> int = 5;
+
+/// Type precedence level of atomic types.
+///
+/// ## Returns
+/// `6`.
+tprec_atom() -> int = 6;
+
+/// Returns the precedence of parallel boolean operator [op].
+///
+/// Mirrors `par_bool_prec`.
+///
+/// ## Params
+/// - [op]: Parallel boolean operator.
+///
+/// ## Returns
+/// `prec_or()` or `prec_and()`.
+par_bool_prec(op: ParBoolOp) -> int = match op { #or -> prec_or(), #and -> prec_and() };
+
+/// Returns the precedence of binary operator [op].
+///
+/// Mirrors `bin_prec`.
+///
+/// ## Params
+/// - [op]: Binary operator.
+///
+/// ## Returns
+/// Integer precedence level.
+bin_prec(op: BinOp) -> int = match op {
+  #or -> prec_or(),
+  #and -> prec_and(),
+  #eq -> prec_eq(),
+  #ne -> prec_eq(),
+  #lt -> prec_rel(),
+  #le -> prec_rel(),
+  #gt -> prec_rel(),
+  #ge -> prec_rel(),
+  #in -> prec_rel(),
+  #notIn -> prec_rel(),
+  #reduce -> prec_reduce(),
+  #add -> prec_add(),
+  #sub -> prec_add(),
+  #concat -> prec_add(),
+  #mul -> prec_mul(),
+  #div -> prec_mul(),
+  #intDiv -> prec_mul(),
+  #mod -> prec_mul(),
+  #pow -> prec_pow(),
+};
+
+/// Returns `(left_min_prec, right_min_prec)` for binary operator [op].
+///
+/// Mirrors `bin_prec_bounds`.
+///
+/// ## Params
+/// - [op]: Binary operator.
+///
+/// ## Returns
+/// Left and right child minimum precedence levels.
+bin_prec_bounds(op: BinOp) -> (int, int) {
+  p = bin_prec(op);
+  match op {
+    #pow -> (prec_postfix(), prec_prefix()),
+    #reduce -> (prec_reduce(), prec_postfix()),
+    #eq -> (p + 1, p + 1),
+    #ne -> (p + 1, p + 1),
+    #lt -> (p + 1, p + 1),
+    #le -> (p + 1, p + 1),
+    #gt -> (p + 1, p + 1),
+    #ge -> (p + 1, p + 1),
+    #in -> (p + 1, p + 1),
+    #notIn -> (p + 1, p + 1),
+    _ -> (p, p + 1),
+  }
+}

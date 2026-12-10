@@ -1,0 +1,416 @@
+//! Entries that the Rust differential test calls through the JIT
+//! (`zed/selfhost/syntax/tests/format_probe.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/mod.rs
+//!
+//! Each entry runs one public operation of the pure-Zed formatter or corpus port on a fresh interner and
+//! returns the formatted string or typed result directly for differential comparison against Rust
+//! `zed-syntax`.
+
+import intern.interner.{interner_new};
+
+import span.types.{FileId, file_id_new};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.corpus.{
+  CorpusError,
+  CorpusFs,
+  ProgramLayout,
+  ProgramLayoutPackage,
+  corpus_by_number,
+  corpus_entries_at_layer,
+  corpus_error_display,
+  corpus_fs_add_dir,
+  corpus_fs_add_dir_err,
+  corpus_fs_add_file,
+  corpus_fs_add_file_err,
+  corpus_fs_new,
+  corpus_get_slug,
+  corpus_smoke_lex_all,
+  corpus_smoke_parse_entry,
+  expected_corpus_count,
+  load_corpus,
+  parse_header,
+  parse_numbered_stem,
+  program_layout_all_source_files,
+  program_layout_is_package,
+  program_layout_main_file,
+};
+
+import syntax.format.{
+  format_expr,
+  format_expr_with_mode,
+  format_module,
+  format_module_with_mode,
+  format_pat,
+  format_stmt,
+  format_stmt_with_mode,
+  format_type,
+};
+
+import syntax.format.canon.{
+  CanonicalFormatOutput,
+  format_module_canonical,
+  format_module_canonical_with_mode,
+  format_source_canonical,
+  format_source_canonical_with_mode,
+  format_source_canonical_with_options,
+  verify_formatted_ast_equality,
+};
+
+import syntax.format.canon_error.{CanonicalFormatError, canonical_format_error_display};
+
+import syntax.format.comment_reflow.{reflow_comment_block};
+
+import syntax.format.comment_reflow_cursor.{CommentReflowEdit, reflow_comment_at_cursor};
+
+import syntax.format.doc.{
+  canon_indent_width,
+  canon_line_width,
+  doc_arena_new,
+  doc_blank_line,
+  doc_comment_reflow,
+  doc_concat,
+  doc_empty,
+  doc_group,
+  doc_hard_line,
+  doc_if_break,
+  doc_line,
+  doc_nest,
+  doc_soft_line,
+  doc_text,
+};
+
+import syntax.format.doc_render.{doc_render};
+
+import syntax.format.options.{
+  FormatOptions,
+  format_options_dot_assign,
+  format_options_for_mode,
+  format_options_legacy,
+};
+
+import syntax.format.prec.{infix_operand_needs_parens};
+
+import syntax.format.trivia.{
+  comment_anchors,
+  comment_anchors_from_trivia,
+  source_trivia_extract,
+  trivia_has_blank_line_between,
+  trivia_same_line,
+};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.parser.{parse_expr_with_mode, parse_module_with_mode, parse_pat, parse_type};
+
+/// File id used across formatter probes (`FileId(0)`).
+local probe_file() -> FileId = file_id_new(0);
+
+/// Maps a boolean mode flag (`true` = `DotAssign`, `false` = `Legacy`) to [SyntaxMode].
+local probe_mode(dot: bool) -> SyntaxMode = if dot then #dotAssign else #legacy;
+
+/// Formats a [CanonicalFormatOutput] or [CanonicalFormatError] into `(ok, text, changed)`.
+local unpack_canon_res(res: CanonicalFormatOutput | CanonicalFormatError) -> (
+  bool,
+  Utf8String,
+  bool,
+) = match res {
+  #parseFailed(e) -> (false, canonical_format_error_display(#parseFailed(e)), false),
+  #reparseFailed(e) -> (false, canonical_format_error_display(#reparseFailed(e)), false),
+  #astMismatch(e) -> (false, canonical_format_error_display(#astMismatch(e)), false),
+  #commentRelocated(e) -> (false, canonical_format_error_display(#commentRelocated(e)), false),
+  out -> (true, out.formatted, out.changed),
+};
+
+/// Parses [src] under legacy polarity and formats the module with [format_module].
+probe_format_module(src: Utf8String) -> Utf8String {
+  (it, parsed) = parse_module_with_mode(probe_file(), src, interner_new(), #legacy);
+  format_module(parsed.arena, it, parsed.top_decls)
+}
+
+/// Parses [src] under [dot] polarity and formats the module with [format_module_with_mode].
+probe_format_module_with_mode(src: Utf8String, dot: bool) -> Utf8String {
+  mode = probe_mode(dot);
+  (it, parsed) = parse_module_with_mode(probe_file(), src, interner_new(), mode);
+  format_module_with_mode(parsed.arena, it, parsed.top_decls, mode)
+}
+
+/// Parses [src] as a legacy expression and formats it with [format_expr].
+probe_format_expr(src: Utf8String) -> Utf8String {
+  (it, arena, eid, _) = parse_expr_with_mode(probe_file(), src, interner_new(), #legacy);
+  format_expr(arena, it, eid)
+}
+
+/// Parses [src] as an expression under [dot] polarity and formats it with [format_expr_with_mode].
+probe_format_expr_with_mode(src: Utf8String, dot: bool) -> Utf8String {
+  mode = probe_mode(dot);
+  (it, arena, eid, _) = parse_expr_with_mode(probe_file(), src, interner_new(), mode);
+  format_expr_with_mode(arena, it, eid, mode)
+}
+
+/// Parses [src] as a type expression and formats it with [format_type].
+probe_format_type(src: Utf8String) -> Utf8String {
+  (it, arena, tid, _) = parse_type(probe_file(), src, interner_new());
+  format_type(arena, it, tid)
+}
+
+/// Parses [src] as a pattern and formats it with [format_pat].
+probe_format_pat(src: Utf8String) -> Utf8String {
+  (it, arena, pid, _) = parse_pat(probe_file(), src, interner_new());
+  format_pat(arena, it, pid)
+}
+
+/// Parses a block expression `{ <stmt>; 0 }` and formats its first statement under legacy or [dot] polarity.
+probe_format_stmt(src: Utf8String, use_mode: bool, dot: bool) -> Utf8String {
+  mode = probe_mode(dot);
+  (it, arena, eid, _) = parse_expr_with_mode(probe_file(), src, interner_new(), mode);
+  match arena_expr(arena, eid) {
+    #block(blk) -> match blk.stmts[0] else #outOfBounds -> #none {
+      #none -> "",
+      sid -> if use_mode then format_stmt_with_mode(arena, it, sid, mode) else format_stmt(arena, it, sid),
+    },
+    _ -> "",
+  }
+}
+
+/// Checks [infix_operand_needs_parens] on an expression parsed from [src].
+probe_infix_operand_needs_parens(src: Utf8String, is_lhs: bool) -> bool {
+  (_, arena, eid, _) = parse_expr_with_mode(probe_file(), src, interner_new(), #dotAssign);
+  infix_operand_needs_parens(arena, eid, is_lhs)
+}
+
+/// Parses [src] under [dot] polarity and runs [format_module_canonical] or
+/// [format_module_canonical_with_mode].
+probe_format_module_canonical(src: Utf8String, dot: bool, explicit_mode: bool) -> Utf8String {
+  mode = probe_mode(dot);
+  (it, parsed) = parse_module_with_mode(probe_file(), src, interner_new(), mode);
+  if explicit_mode then format_module_canonical_with_mode(
+    parsed.arena,
+    it,
+    parsed.top_decls,
+    mode,
+  ) else format_module_canonical(parsed.arena, it, parsed.top_decls)
+}
+
+/// Canonically formats [src] under legacy polarity via [format_source_canonical].
+probe_format_source_canonical(src: Utf8String) -> (bool, Utf8String, bool) = unpack_canon_res(
+  format_source_canonical(probe_file(), src),
+);
+
+/// Canonically formats [src] under [dot] polarity via [format_source_canonical_with_mode].
+probe_format_source_canonical_with_mode(src: Utf8String, dot: bool) -> (
+  bool,
+  Utf8String,
+  bool,
+) = unpack_canon_res(format_source_canonical_with_mode(probe_file(), src, probe_mode(dot)));
+
+/// Canonically formats [src] under custom `(dot, line_width)` via [format_source_canonical_with_options].
+probe_format_source_canonical_with_options(src: Utf8String, dot: bool, line_width: int) -> (
+  bool,
+  Utf8String,
+  bool,
+) = unpack_canon_res(
+  format_source_canonical_with_options(probe_file(), src, FormatOptions(mode: probe_mode(dot), line_width:)),
+);
+
+/// Runs [verify_formatted_ast_equality] and returns `"OK"` or the formatted error display string.
+probe_verify_formatted_ast_equality(
+  original: Utf8String,
+  formatted: Utf8String,
+) -> Utf8String = match verify_formatted_ast_equality(probe_file(), original, formatted) {
+  #ok -> "OK",
+  err -> canonical_format_error_display(err),
+};
+
+/// Reflows comment [bodies] with [prefix], [indent], and [max_width].
+probe_reflow_comment_block(
+  prefix: Utf8String,
+  bodies: [Utf8String],
+  indent: int,
+  max_width: int,
+) -> [Utf8String] = reflow_comment_block(prefix, bodies, indent, max_width);
+
+/// Performs cursor-preserving reflow at `(cursor_line, cursor_col)` in [src].
+probe_reflow_comment_at_cursor(
+  src: Utf8String,
+  cursor_line: int,
+  cursor_col: int,
+  max_width: int,
+) -> CommentReflowEdit | #none = reflow_comment_at_cursor(src, cursor_line, cursor_col, max_width);
+
+/// Exercises the low-level Wadler–Lindig `DocArena` builders and [doc_render].
+probe_doc_render_sample(width: int) -> Utf8String {
+  d0 = doc_arena_new();
+  (d1, t_open) = doc_text(d0, "call(");
+  (d2, t_a) = doc_text(d1, "alpha,");
+  (d3, t_b) = doc_text(d2, "beta");
+  (d4, t_comma) = doc_text(d3, ",");
+  (d5, t_close) = doc_text(d4, ")");
+  (d6, trail) = doc_if_break(d5, t_comma, doc_empty(d5));
+  (d7, inner) = doc_concat(d6, [doc_soft_line(d6), t_a, doc_line(d6), t_b, trail]);
+  (d8, nested) = doc_nest(d7, canon_indent_width(), inner);
+  (d9, body) = doc_concat(d8, [t_open, nested, doc_soft_line(d8), t_close]);
+  (d10, grp) = doc_group(d9, body);
+  (d11, cmt) = doc_comment_reflow(d10, "//", "hello world");
+  (d12, root) = doc_concat(d11, [cmt, doc_blank_line(d11), grp, doc_hard_line(d11)]);
+  w = if width <= 0 then canon_line_width() else width;
+  doc_render(d12, root, w)
+}
+
+/// Exercises [FormatOptions] constructors.
+probe_options_summary() -> (int, int, int) {
+  a = format_options_legacy();
+  b = format_options_dot_assign();
+  c = format_options_for_mode(#dotAssign);
+  (a.line_width, b.line_width, c.line_width)
+}
+
+/// Exercises trivia extraction, blank-line/same-line queries, and comment anchors on [src].
+probe_trivia_summary(src: Utf8String, a: int, b: int) -> (int, bool, bool, [(int, Utf8String)]) {
+  (_, lexed) = lex_recovering(probe_file(), src, interner_new());
+  trivia = source_trivia_extract(src, lexed.tokens);
+  anchors1 = comment_anchors(src, lexed.tokens);
+  anchors2 = comment_anchors_from_trivia(trivia, lexed.tokens);
+  bl = trivia_has_blank_line_between(trivia, a, b);
+  sl = trivia_same_line(trivia, a, b);
+  (anchors1.len + anchors2.len, bl, sl, anchors1)
+}
+
+/// Constructs a [CorpusFs] from flat parallel string arrays.
+local build_corpus_fs(
+  dir_keys: [Utf8String],
+  dir_vals: [Utf8String],
+  file_keys: [Utf8String],
+  file_vals: [Utf8String],
+  ferr_keys: [Utf8String],
+  ferr_vals: [Utf8String],
+  derr_keys: [Utf8String],
+  derr_vals: [Utf8String],
+) -> CorpusFs {
+  f1 = loop i {
+    initial .fs = corpus_fs_new();
+    while i < dir_keys.len;
+    d = dir_keys[i] else #outOfBounds -> "";
+    raw = dir_vals[i] else #outOfBounds -> "";
+    cs: [Utf8String] = if raw == "" then [] else raw.split("\n");
+    fs' = corpus_fs_add_dir(fs, d, cs);
+  }.fs;
+  f2 = loop i {
+    initial .fs = f1;
+    while i < file_keys.len;
+    fs' = corpus_fs_add_file(fs, file_keys[i] else #outOfBounds -> "", file_vals[i] else #outOfBounds -> "");
+  }.fs;
+  f3 = loop i {
+    initial .fs = f2;
+    while i < ferr_keys.len;
+    fs' = corpus_fs_add_file_err(
+      fs,
+      ferr_keys[i] else #outOfBounds -> "",
+      ferr_vals[i] else #outOfBounds -> "",
+    );
+  }.fs;
+  loop i {
+    initial .fs = f3;
+    while i < derr_keys.len;
+    fs' = corpus_fs_add_dir_err(
+      fs,
+      derr_keys[i] else #outOfBounds -> "",
+      derr_vals[i] else #outOfBounds -> "",
+    );
+  }.fs
+}
+
+/// Formats a [CorpusError] payload explicitly to assist union narrowing.
+local err_str(err: CorpusError) -> Utf8String = corpus_error_display(err);
+
+/// Runs [load_corpus] on a snapshot and returns either a summary tuple or error display string.
+probe_corpus_load_and_verify(
+  corpus_dir: Utf8String,
+  dir_keys: [Utf8String],
+  dir_vals: [Utf8String],
+  file_keys: [Utf8String],
+  file_vals: [Utf8String],
+  ferr_keys: [Utf8String],
+  ferr_vals: [Utf8String],
+  derr_keys: [Utf8String],
+  derr_vals: [Utf8String],
+  lookup_num: int,
+  lookup_slug: Utf8String,
+  lookup_layer: int,
+) -> (int, int, int, int, Utf8String, Utf8String, int, int) | Utf8String {
+  fs = build_corpus_fs(dir_keys, dir_vals, file_keys, file_vals, ferr_keys, ferr_vals, derr_keys, derr_vals);
+  match load_corpus(fs, corpus_dir) {
+    #io(e) -> err_str(#io(e)),
+    #missingFile(e) -> err_str(#missingFile(e)),
+    #invalidLayerHeader(e) -> err_str(#invalidLayerHeader(e)),
+    #duplicateNumber(e) -> err_str(#duplicateNumber(e)),
+    #incompleteCorpus(e) -> err_str(#incompleteCorpus(e)),
+    #lexFailed(e) -> err_str(#lexFailed(e)),
+    m -> {
+      by_n = match corpus_by_number(m, lookup_num) { #none -> "", e -> e.slug };
+      by_s = match corpus_get_slug(m, lookup_slug) { #none -> "", e -> program_layout_main_file(e.layout) };
+      at_l = corpus_entries_at_layer(m, lookup_layer).len;
+      pkg_cnt = loop i {
+        initial .cnt = 0;
+        while i < m.entries.len;
+        cnt' = match m.entries[i] else #outOfBounds -> #none {
+          #none -> cnt,
+          e -> if program_layout_is_package(e.layout) then cnt + 1 else cnt,
+        };
+      }.cnt;
+      match corpus_smoke_lex_all(m, fs) {
+        #io(e) -> err_str(#io(e)),
+        #missingFile(e) -> err_str(#missingFile(e)),
+        #invalidLayerHeader(e) -> err_str(#invalidLayerHeader(e)),
+        #duplicateNumber(e) -> err_str(#duplicateNumber(e)),
+        #incompleteCorpus(e) -> err_str(#incompleteCorpus(e)),
+        #lexFailed(e) -> err_str(#lexFailed(e)),
+        sum -> {
+          (_, parsed_res) = corpus_smoke_parse_entry(m, fs, lookup_num, interner_new());
+          parse_errs = match parsed_res {
+            #io(_) -> -1,
+            #missingFile(_) -> -1,
+            #invalidLayerHeader(_) -> -1,
+            #duplicateNumber(_) -> -1,
+            #incompleteCorpus(_) -> -1,
+            #lexFailed(_) -> -1,
+            po -> po.errors.len,
+          };
+          (
+            expected_corpus_count(),
+            m.entries.len,
+            sum.file_count,
+            sum.token_count,
+            by_n,
+            by_s,
+            at_l + pkg_cnt * 1000,
+            parse_errs,
+          )
+        },
+      }
+    },
+  }
+}
+
+/// Exercises standalone [parse_numbered_stem], [parse_header], and [program_layout_all_source_files].
+probe_corpus_helpers(stem: Utf8String, hdr_text: Utf8String, path: Utf8String) -> (int, Utf8String, int) {
+  n = match parse_numbered_stem(stem) {
+    #none -> -1,
+    p -> {
+      (num, _) = p;
+      num
+    },
+  };
+  (layer, summary) = match parse_header(hdr_text, path) {
+    #err(e) -> (-1, corpus_error_display(e)),
+    #ok(p) -> p,
+  };
+  pkg: ProgramLayout = #package(
+    ProgramLayoutPackage(dir: "d", manifest: "d/zed.manifest", main: "d/main.zed", units: ["d/a.zed"]),
+  );
+  (n + layer * 100, summary, program_layout_all_source_files(pkg).len)
+}

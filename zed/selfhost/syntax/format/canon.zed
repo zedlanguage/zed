@@ -1,0 +1,318 @@
+//! Opinionated non-configurable 110-column canonical Zed formatter with lossless comment trivia preservation
+//! and fail-closed structural AST equality verification (`zed/selfhost/syntax/format/canon.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon.rs
+
+import intern.interner.{StringInterner, interner_new};
+
+import span.types.{FileId};
+
+import syntax.ast.{AstArena, arena_expr_span};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.dot_assign_arena.{arena_syntax_mode};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast_eq.{check_modules_structurally_equal, check_modules_structurally_equal_with_mode};
+
+import syntax.diag.{diag_stable_order};
+
+import syntax.format.canon_core.{
+  BuildTask,
+  CanonFmt,
+  canon_close_frame,
+  canon_emit_doc,
+  canon_finish_root,
+  canon_flush_pending,
+  canon_new,
+  canon_sym,
+};
+
+import syntax.format.canon_decl.{canon_expand_decl, canon_expand_module, canon_expand_stmt};
+
+import syntax.format.canon_error.{
+  CanonicalFormatError,
+  CanonicalFormatErrorAstMismatch,
+  CanonicalFormatErrorCommentRelocated,
+  CanonicalFormatErrorReparseFailed,
+};
+
+import syntax.format.canon_expr.{canon_expand_expr};
+
+import syntax.format.canon_pat.{canon_expand_pat};
+
+import syntax.format.canon_anchors.{first_anchor_mismatch};
+
+import syntax.format.canon_trivia.{
+  canon_drain_before_expr,
+  canon_exec_drain_between,
+  canon_exec_drain_dangling,
+  canon_exec_drain_if_else,
+  canon_exec_drain_leading,
+  canon_exec_drain_remaining,
+  canon_exec_drain_trailing,
+};
+
+import syntax.format.canon_ty_pat.{canon_expand_ty};
+
+import syntax.format.doc.{doc_empty, doc_hard_line, doc_if_break, doc_line, doc_soft_line, doc_text};
+
+import syntax.format.doc_render.{doc_render};
+
+import syntax.format.options.{FormatOptions, format_options_for_mode, format_options_legacy};
+
+import syntax.format.trivia.{
+  SourceTrivia,
+  comment_anchors,
+  comment_anchors_excluding,
+  source_trivia_empty,
+  source_trivia_extract,
+};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.parser.{parse_module, parse_module_with_mode};
+
+/// Verified output of canonical source formatting.
+///
+/// Mirrors `zed_syntax::CanonicalFormatOutput`.
+///
+/// ## Fields
+/// - [formatted]: Canonically formatted Zed source text (LF endings, single trailing `\n` if non-empty).
+/// - [changed]: `true` iff `formatted != original_source`.
+struct CanonicalFormatOutput { formatted: Utf8String, changed: bool }
+
+/// Executes one popped [BuildTask] on [c].
+///
+/// Mirrors `CanonFmt::step_task`.
+local canon_step_task(c: CanonFmt, task: BuildTask) -> CanonFmt = match task {
+  #text(s) -> {
+    (d1, doc) = doc_text(c.docs, s);
+    canon_emit_doc(c with { docs = d1 }, doc)
+  },
+  #sym(s) -> {
+    (d1, doc) = doc_text(c.docs, canon_sym(c, s));
+    canon_emit_doc(c with { docs = d1 }, doc)
+  },
+  #line -> canon_emit_doc(c, doc_line(c.docs)),
+  #softLine -> canon_emit_doc(c, doc_soft_line(c.docs)),
+  #hardLine -> canon_emit_doc(c, doc_hard_line(c.docs)),
+  #trailingComma -> {
+    (d1, comma) = doc_text(c.docs, ",");
+    empty = doc_empty(d1);
+    (d2, doc) = doc_if_break(d1, comma, empty);
+    canon_emit_doc(c with { docs = d2 }, doc)
+  },
+  #beginFrame -> c with { frames = c.frames.push([]) },
+  #endGroup -> canon_close_frame(c, true, 0),
+  #endNest(ind) -> canon_close_frame(c, false, ind),
+  #drainLeading(dl) -> canon_exec_drain_leading(
+    c,
+    dl.before_pos,
+    dl.blank_before_first,
+    dl.prev_end,
+    dl.inline_ok,
+  ),
+  #drainTrailing(dt) -> canon_exec_drain_trailing(c, dt.item_end, dt.next_bound, dt.force_break),
+  #drainDangling(dd) -> canon_exec_drain_dangling(c, dd.before_pos, dd.prev_end),
+  #drainIfElse(die) -> canon_exec_drain_if_else(c, die.then_end, die.else_start),
+  #drainBetween(db) -> canon_exec_drain_between(c, db.prev_end, db.before_pos),
+  #drainRemaining -> canon_exec_drain_remaining(c),
+  #decl(id) -> canon_expand_decl(c, id),
+  #stmt(id) -> canon_expand_stmt(c, id),
+  #expr(e) -> {
+    c1 = match arena_expr_span(c.arena, e.id) { #none -> c, sp -> canon_drain_before_expr(c, sp.start.raw) };
+    canon_expand_expr(c1, e.id, e.min_prec, e.in_head, e.force_multiline_block)
+  },
+  #ty(t) -> canon_expand_ty(c, t.id, t.min_prec),
+  #pat(pid) -> canon_expand_pat(c, pid),
+};
+
+/// Runs the iterative 2-stack AST-to-Doc builder until all tasks complete.
+///
+/// Mirrors `CanonFmt::run`.
+local canon_run(c_init: CanonFmt) -> CanonFmt {
+  c0 = canon_flush_pending(c_init);
+  loop {
+    initial .c = c0;
+    initial done = false;
+    while !done;
+    popped = c.tasks.pop();
+    match popped {
+      #empty -> {
+        done' = true;
+      },
+      (rest, task) -> {
+        c' = canon_flush_pending(canon_step_task(c with { tasks = rest }, task));
+      },
+    };
+  }.c
+}
+
+/// Builds and renders a canonical document for [decls], returning `(formatted, punned_val_starts)`.
+///
+/// Mirrors `build_and_render_with_options`.
+local build_and_render_with_options(
+  arena: AstArena,
+  interner: StringInterner,
+  decls: [DeclId],
+  trivia: SourceTrivia,
+  options: FormatOptions,
+) -> (Utf8String, [int]) {
+  b0 = canon_expand_module(canon_new(arena, interner, trivia, options.mode), decls);
+  b1 = canon_run(b0);
+  (docs, root) = canon_finish_root(b1);
+  (doc_render(docs, root, options.line_width), b1.punned_val_starts)
+}
+
+/// Sorts an integer array in ascending order using `diag_stable_order`.
+local sort_ints_asc(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
+  order = diag_stable_order(
+    xs.len,
+    (a: int, b: int) -> {
+      va = xs[a] else #outOfBounds -> 0;
+      vb = xs[b] else #outOfBounds -> 0;
+      if va < vb then -1 else if va > vb then 1 else 0
+    },
+  );
+  loop k {
+    initial .out: [int] = [];
+    while k < order.len;
+    out' = out.push(xs[order[k] else #outOfBounds -> 0] else #outOfBounds -> 0);
+  }.out
+};
+
+/// Formats a parsed module directly from `(arena, interner, decls)` using `arena`'s syntax mode.
+///
+/// Mirrors `zed_syntax::format_module_canonical`.
+format_module_canonical(arena: AstArena, interner: StringInterner, decls: [DeclId]) -> Utf8String {
+  (rendered, _) = build_and_render_with_options(
+    arena,
+    interner,
+    decls,
+    source_trivia_empty(),
+    format_options_for_mode(arena_syntax_mode(arena)),
+  );
+  rendered
+}
+
+/// Formats a parsed module canonically under explicit syntax [mode].
+///
+/// Mirrors `zed_syntax::format_module_canonical_with_mode`.
+format_module_canonical_with_mode(
+  arena: AstArena,
+  interner: StringInterner,
+  decls: [DeclId],
+  mode: SyntaxMode,
+) -> Utf8String {
+  (rendered, _) = build_and_render_with_options(
+    arena,
+    interner,
+    decls,
+    source_trivia_empty(),
+    format_options_for_mode(mode),
+  );
+  rendered
+}
+
+/// Formats [source] under legacy polarity at 110 columns with fail-closed AST and comment verification.
+///
+/// Mirrors `zed_syntax::format_source_canonical`.
+format_source_canonical(file: FileId, source: Utf8String) -> CanonicalFormatOutput
+  | CanonicalFormatError = format_source_canonical_with_options(file, source, format_options_legacy());
+
+/// Formats [source] under explicit syntax [mode] at 110 columns with fail-closed AST and comment
+/// verification.
+///
+/// Mirrors `zed_syntax::format_source_canonical_with_mode`.
+format_source_canonical_with_mode(file: FileId, source: Utf8String, mode: SyntaxMode) -> CanonicalFormatOutput
+  | CanonicalFormatError = format_source_canonical_with_options(file, source, format_options_for_mode(mode));
+
+/// Canonically formats [source] under explicit [options], proving fail-closed structural AST equality and
+/// comment anchor preservation.
+///
+/// Mirrors `zed_syntax::format_source_canonical_with_options`.
+format_source_canonical_with_options(
+  file: FileId,
+  source: Utf8String,
+  options: FormatOptions,
+) -> CanonicalFormatOutput | CanonicalFormatError {
+  (it1, lexed) = lex_recovering(file, source, interner_new());
+  if lexed.errors.len > 0 { #parseFailed(lexed.errors) } else {
+    trivia = source_trivia_extract(source, lexed.tokens);
+    (it2, parsed) = parse_module_with_mode(file, source, it1, options.mode);
+    if parsed.errors.len > 0 { #parseFailed(parsed.errors) } else {
+      (formatted, punned_raw) = build_and_render_with_options(
+        parsed.arena,
+        it2,
+        parsed.top_decls,
+        trivia,
+        options,
+      );
+      punned_starts = sort_ints_asc(punned_raw);
+      (it3, reparsed) = parse_module_with_mode(file, formatted, interner_new(), options.mode);
+      if reparsed.errors.len > 0 {
+        #reparseFailed(CanonicalFormatErrorReparseFailed(formatted:, errors: reparsed.errors))
+      } else {
+        match check_modules_structurally_equal_with_mode(
+          parsed.arena,
+          it2,
+          parsed.top_decls,
+          reparsed.arena,
+          it3,
+          reparsed.top_decls,
+          options.mode,
+        ) {
+          #err(mismatch) -> #astMismatch(CanonicalFormatErrorAstMismatch(formatted:, mismatch:)),
+          #ok -> {
+            (_, relexed) = lex_recovering(file, formatted, it3);
+            orig_anchors = comment_anchors_excluding(trivia, lexed.tokens, punned_starts);
+            new_anchors = comment_anchors(formatted, relexed.tokens);
+            match first_anchor_mismatch(orig_anchors, new_anchors) {
+              #none -> CanonicalFormatOutput(formatted:, changed: formatted != source),
+              index -> #commentRelocated(CanonicalFormatErrorCommentRelocated(formatted:, index:)),
+            }
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Independently verifies that [original] and [formatted] both parse cleanly and produce structurally
+/// identical ASTs and matching comment anchors in fresh `(AstArena, StringInterner)` instances.
+///
+/// Mirrors `zed_syntax::verify_formatted_ast_equality`.
+verify_formatted_ast_equality(file: FileId, original: Utf8String, formatted: Utf8String) -> #ok
+  | CanonicalFormatError {
+  (it1, orig) = parse_module(file, original, interner_new());
+  if orig.errors.len > 0 { #parseFailed(orig.errors) } else {
+    (it2, reparsed) = parse_module(file, formatted, interner_new());
+    if reparsed.errors.len > 0 {
+      #reparseFailed(CanonicalFormatErrorReparseFailed(formatted:, errors: reparsed.errors))
+    } else {
+      match check_modules_structurally_equal(
+        orig.arena,
+        it1,
+        orig.top_decls,
+        reparsed.arena,
+        it2,
+        reparsed.top_decls,
+      ) {
+        #err(mismatch) -> #astMismatch(CanonicalFormatErrorAstMismatch(formatted:, mismatch:)),
+        #ok -> {
+          (_, orig_lexed) = lex_recovering(file, original, it1);
+          (_, new_lexed) = lex_recovering(file, formatted, it2);
+          orig_anchors = comment_anchors(original, orig_lexed.tokens);
+          new_anchors = comment_anchors(formatted, new_lexed.tokens);
+          match first_anchor_mismatch(orig_anchors, new_anchors) {
+            #none -> #ok,
+            index -> #commentRelocated(CanonicalFormatErrorCommentRelocated(formatted:, index:)),
+          }
+        },
+      }
+    }
+  }
+}

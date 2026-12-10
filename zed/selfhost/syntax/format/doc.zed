@@ -1,0 +1,206 @@
+//! Flat-arena Wadler–Lindig 110-column document IR and bottom-up arena builders
+//! (`zed/selfhost/syntax/format/doc.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/doc.rs
+
+import ds.id.{u32_max};
+
+import syntax.format.text_util.{str_contains_byte};
+
+/// Opinionated non-configurable target line width in Unicode scalar columns (`110`).
+///
+/// Mirrors `CANON_LINE_WIDTH`.
+canon_line_width() -> int = 110;
+
+/// Opinionated non-configurable block/continuation indentation width (`2`).
+///
+/// Mirrors `CANON_INDENT_WIDTH`.
+canon_indent_width() -> int = 2;
+
+/// Sentinel flat width marking a document that contains an unconditional line break (`u32::MAX`).
+doc_broken() -> int = u32_max();
+
+/// Compact integer handle into [DocArena].
+///
+/// Mirrors `zed_syntax::DocId`.
+type DocId = int;
+
+/// Payload of `#commentReflow` in [DocNode].
+///
+/// ## Fields
+/// - [prefix]: Canonical comment prefix (`"//"`, `"///"`, or `"//!"`).
+/// - [raw_bodies]: Stripped comment bodies joined by `'\n'`.
+struct DocCommentReflow { prefix: Utf8String, raw_bodies: Utf8String }
+
+/// Flat Wadler–Lindig document node stored inside [DocArena].
+///
+/// Mirrors `format::doc::DocNode`.
+///
+/// ## Variants
+/// - `#empty`: Zero-width empty document.
+/// - `#text`: Text leaf (either static or dynamic).
+/// - `#line`: Space when flat, newline + indent when broken.
+/// - `#softLine`: Empty when flat, newline + indent when broken.
+/// - `#hardLine`: Unconditional newline + indent.
+/// - `#blankLine`: At least one blank line (two newlines).
+/// - `#ifBreak`: `(broken, flat)` conditional document.
+/// - `#nest`: `(indent, inner)` indented document.
+/// - `#group`: Wadler–Lindig flattening group.
+/// - `#concat`: `(start, len)` slice into `DocArena.children`.
+/// - `#commentReflow`: Indentation-aware reflowable line-comment block.
+type DocNode = #empty
+  | #text(Utf8String)
+  | #line
+  | #softLine
+  | #hardLine
+  | #blankLine
+  | #ifBreak((DocId, DocId))
+  | #nest((int, DocId))
+  | #group(DocId)
+  | #concat((int, int))
+  | #commentReflow(DocCommentReflow);
+
+/// Flat arena storing Wadler–Lindig document nodes and precomputed flat widths.
+///
+/// Mirrors `zed_syntax::DocArena`.
+///
+/// ## Fields
+/// - [nodes]: Allocated document nodes.
+/// - [flat_lens]: Precomputed flat width per node (`doc_broken()` when multiline).
+/// - [children]: Contiguous child-id table referenced by `#concat` nodes.
+/// - [empty_id]: Singleton `#empty` handle.
+/// - [line_id]: Singleton `#line` handle.
+/// - [soft_line_id]: Singleton `#softLine` handle.
+/// - [hard_line_id]: Singleton `#hardLine` handle.
+/// - [blank_line_id]: Singleton `#blankLine` handle.
+struct DocArena {
+  nodes: [DocNode],
+  flat_lens: [int],
+  children: [DocId],
+  empty_id: DocId,
+  line_id: DocId,
+  soft_line_id: DocId,
+  hard_line_id: DocId,
+  blank_line_id: DocId,
+}
+
+/// Computes the flat scalar column width of [s], or `doc_broken()` when [s] contains `\n`.
+///
+/// Mirrors `text_flat_width`.
+local text_flat_width(s: Utf8String) -> int = if str_contains_byte(s, 10) { doc_broken() } else {
+  min(s.len, doc_broken() - 1)
+};
+
+/// Creates a new [DocArena] pre-populated with canonical singleton primitives.
+///
+/// Mirrors `DocArena::new`.
+doc_arena_new() -> DocArena = DocArena(
+  nodes: [#empty, #line, #softLine, #hardLine, #blankLine],
+  flat_lens: [0, 1, 0, doc_broken(), doc_broken()],
+  children: [],
+  empty_id: 0,
+  line_id: 1,
+  soft_line_id: 2,
+  hard_line_id: 3,
+  blank_line_id: 4,
+);
+
+/// Appends [node] with precomputed [flat_len] to [a] and returns `(updated_arena, id)`.
+local doc_push_node(a: DocArena, node: DocNode, flat_len: int) -> (DocArena, DocId) {
+  id = min(a.nodes.len, u32_max());
+  (a with { nodes = a.nodes.push(node), flat_lens = a.flat_lens.push(flat_len) }, id)
+}
+
+/// Returns the precomputed flat width of [id] in [a].
+///
+/// Mirrors `DocArena::flat_len`.
+doc_flat_len(a: DocArena, id: DocId) -> int = a.flat_lens[id] else #outOfBounds -> 0;
+
+/// Returns the singleton empty document handle.
+///
+/// Mirrors `DocArena::empty`.
+doc_empty(a: DocArena) -> DocId = a.empty_id;
+
+/// Returns the singleton `#line` handle (space when flat, newline + indent when broken).
+///
+/// Mirrors `DocArena::line`.
+doc_line(a: DocArena) -> DocId = a.line_id;
+
+/// Returns the singleton `#softLine` handle (empty when flat, newline + indent when broken).
+///
+/// Mirrors `DocArena::soft_line`.
+doc_soft_line(a: DocArena) -> DocId = a.soft_line_id;
+
+/// Returns the singleton `#hardLine` handle.
+///
+/// Mirrors `DocArena::hard_line`.
+doc_hard_line(a: DocArena) -> DocId = a.hard_line_id;
+
+/// Returns the singleton `#blankLine` handle.
+///
+/// Mirrors `DocArena::blank_line`.
+doc_blank_line(a: DocArena) -> DocId = a.blank_line_id;
+
+/// Allocates a text leaf (returning `empty_id` for `""`).
+///
+/// Mirrors `DocArena::static_text` and `DocArena::text`.
+doc_text(a: DocArena, s: Utf8String) -> (DocArena, DocId) = if s == "" { (a, a.empty_id) } else {
+  doc_push_node(a, #text(s), text_flat_width(s))
+};
+
+/// Allocates an indentation-aware reflowable line-comment block.
+///
+/// Mirrors `DocArena::comment_reflow`.
+doc_comment_reflow(a: DocArena, prefix: Utf8String, raw_bodies: Utf8String) -> (
+  DocArena,
+  DocId,
+) = doc_push_node(a, #commentReflow(DocCommentReflow(prefix:, raw_bodies:)), doc_broken());
+
+/// Allocates a conditional `#ifBreak` node emitting [broken] in break mode and [flat] in flat mode.
+///
+/// Mirrors `DocArena::if_break`.
+doc_if_break(a: DocArena, broken: DocId, flat: DocId) -> (DocArena, DocId) = doc_push_node(
+  a,
+  #ifBreak((broken, flat)),
+  doc_flat_len(a, flat),
+);
+
+/// Increases indentation by [indent] spaces for line breaks inside [doc].
+///
+/// Mirrors `DocArena::nest`.
+doc_nest(a: DocArena, indent: int, doc: DocId) -> (DocArena, DocId) = if doc == a.empty_id
+  || indent == 0 then (a, doc) else doc_push_node(a, #nest((min(indent, 65535), doc)), doc_flat_len(a, doc));
+
+/// Wraps [doc] in a Wadler–Lindig flattening group.
+///
+/// Mirrors `DocArena::group`.
+doc_group(a: DocArena, doc: DocId) -> (DocArena, DocId) = if doc == a.empty_id then (
+  a,
+  a.empty_id,
+) else doc_push_node(a, #group(doc), doc_flat_len(a, doc));
+
+/// Concatenates non-empty child documents in [items] in order.
+///
+/// Mirrors `DocArena::concat`.
+doc_concat(a: DocArena, items: [DocId]) -> (DocArena, DocId) {
+  start = min(a.children.len, u32_max());
+  broken = doc_broken();
+  st = loop i {
+    initial .kids = a.children;
+    initial .total = 0;
+    initial .cnt = 0;
+    initial .last_id = a.empty_id;
+    while i < items.len;
+    child = items[i] else #outOfBounds -> a.empty_id;
+    if child != a.empty_id {
+      kids' = kids.push(child);
+      cnt' = cnt + 1;
+      last_id' = child;
+      cw = doc_flat_len(a, child);
+      total' = if total == broken || cw == broken then broken else min(total + cw, broken - 1);
+    };
+  };
+  if st.cnt == 0 { (a, a.empty_id) } else if st.cnt == 1 { (a, st.last_id) } else {
+    doc_push_node(a with { children = st.kids }, #concat((start, st.cnt)), st.total)
+  }
+}

@@ -1,0 +1,363 @@
+//! Shared iterative Doc builders for parameters, call arguments, type arguments, annotations, indexed
+//! definitions, `for` comprehensions, and interpolated strings
+//! (`zed/selfhost/syntax/format/canon_items.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon_items.rs
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.expr_ops.{CallArg, Param, SortDir, StringPart, call_arg_is_rest, sort_dir_as_str};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.spec_meta_arena.{arena_is_erased_param};
+
+import syntax.ast.ty_pat.{TypeArg};
+
+import syntax.format.canon_core.{
+  CanonFmt,
+  canon_begin_frame,
+  canon_end_group,
+  canon_end_nest,
+  canon_push_drain_dangling,
+  canon_push_drain_leading,
+  canon_push_drain_trailing,
+  canon_push_expr,
+  canon_push_line,
+  canon_push_pat,
+  canon_push_soft_line,
+  canon_push_sym,
+  canon_push_text,
+  canon_push_trailing_comma,
+  canon_push_ty,
+  canon_sym,
+};
+
+import syntax.format.canon_trivia.{canon_has_comments_in};
+
+import syntax.format.options.{
+  ParamPatSource,
+  SortDirSource,
+  can_pun_call_arg,
+  lookup_param_pat,
+  lookup_sort_dir,
+};
+
+import syntax.format.prec_lead.{annot_operand_needs_parens};
+
+import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
+
+import syntax.format.text_util.{interp_literal_escaped};
+
+/// Formats parenthesized type arguments `(A, name: B)` with Wadler–Lindig wrapping.
+///
+/// Mirrors `CanonFmt::push_type_args`.
+canon_push_type_args(c: CanonFmt, args: [TypeArg]) -> CanonFmt {
+  c0 = canon_push_text(canon_begin_frame(c), "(");
+  c1 = if args.len == 0 { c0 } else {
+    ca = loop i {
+      initial .cur = canon_push_soft_line(canon_begin_frame(c0));
+      while i < args.len;
+      cb = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+      match args[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = cb;
+        },
+        arg -> {
+          cc = match arg.name { #none -> cb, nm -> canon_push_text(canon_push_sym(cb, nm), ": ") };
+          cur' = canon_push_ty(cc, arg.ty, tprec_bounds());
+        },
+      };
+    }.cur;
+    canon_push_soft_line(canon_end_nest(canon_push_trailing_comma(ca)))
+  };
+  canon_end_group(canon_push_text(c1, ")"))
+}
+
+/// Formats a parameter list `(p1, p2: T = def)` with optional destructuring pattern source [pat_src].
+local canon_push_params_with(c: CanonFmt, params: [Param], pat_src: ParamPatSource) -> CanonFmt {
+  c0 = canon_push_text(canon_begin_frame(c), "(");
+  c1 = if params.len == 0 { c0 } else {
+    ca = loop i {
+      initial .cur = canon_push_soft_line(canon_begin_frame(c0));
+      while i < params.len;
+      cb = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+      match params[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = cb;
+        },
+        p -> {
+          cc = if arena_is_erased_param(cb.arena, p) then canon_push_text(cb, "@erased ") else cb;
+          cd = match lookup_param_pat(cc.arena, pat_src, i) {
+            #none -> canon_push_sym(cc, p.name),
+            pat -> canon_push_pat(cc, pat),
+          };
+          ce = match p.ty { #none -> cd, ty -> canon_push_ty(canon_push_text(cd, ": "), ty, tprec_bounds()) };
+          cur' = match p.default {
+            #none -> ce,
+            def -> canon_push_expr(canon_push_text(ce, " = "), def, prec_lambda(), false),
+          };
+        },
+      };
+    }.cur;
+    canon_push_soft_line(canon_end_nest(canon_push_trailing_comma(ca)))
+  };
+  canon_end_group(canon_push_text(c1, ")"))
+}
+
+/// Formats callable declaration parameters.
+///
+/// Mirrors `CanonFmt::push_decl_params`.
+canon_push_decl_params(c: CanonFmt, id: DeclId, params: [Param]) -> CanonFmt = canon_push_params_with(
+  c,
+  params,
+  #decl(id),
+);
+
+/// Formats lambda expression parameters.
+///
+/// Mirrors `CanonFmt::push_expr_params`.
+canon_push_expr_params(c: CanonFmt, id: ExprId, params: [Param]) -> CanonFmt = canon_push_params_with(
+  c,
+  params,
+  #expr(id),
+);
+
+/// Formats a declaration annotation `@name[(args)]`.
+///
+/// Mirrors `CanonFmt::push_annot`.
+canon_push_annot(c: CanonFmt, decl_id: DeclId, annot_idx: int, a: Annot) -> CanonFmt {
+  c1 = canon_push_sym(canon_push_text(c, "@"), a.name);
+  if a.has_parens || a.args.len > 0 {
+    canon_push_call_args_with(c1, a.args, a.span.end.raw, #declAnnot((decl_id, annot_idx)))
+  } else { c1 }
+}
+
+/// Formats call arguments for expression [id].
+///
+/// Mirrors `CanonFmt::push_expr_call_args`.
+canon_push_expr_call_args(c: CanonFmt, id: ExprId, args: [CallArg]) -> CanonFmt {
+  end = match arena_expr_span(c.arena, id) { #none -> u32_max(), sp -> sp.end.raw };
+  canon_push_call_args_with(c, args, end, #call(id))
+}
+
+/// Formats one call argument body, updating `punned_val_starts` when punning removes a value token.
+local canon_push_one_call_arg(
+  c: CanonFmt,
+  arg: CallArg,
+  sort_dir: SortDir | #none,
+) -> CanonFmt = match sort_dir {
+  #none -> match arg.label {
+    #none -> match arg.value {
+      #none -> if call_arg_is_rest(arg) then canon_push_text(c, "...") else c,
+      val -> canon_push_expr(c, val, prec_lambda(), false),
+    },
+    label -> {
+      c1 = canon_push_text(canon_push_sym(c, label), ":");
+      match arg.value {
+        #none -> c1,
+        val -> {
+          pun = c1.mode == #dotAssign
+            && !canon_has_comments_in(c1, arg.span.start.raw, arg.span.end.raw)
+            && can_pun_call_arg(c1.arena, c1.interner, label, val);
+          if pun {
+            match arena_expr_span(c1.arena, val) {
+              #none -> c1,
+              sp -> c1 with { punned_val_starts = c1.punned_val_starts.push(sp.start.raw) },
+            }
+          } else { canon_push_expr(canon_push_text(c1, " "), val, prec_lambda(), false) }
+        },
+      }
+    },
+  },
+  dir -> {
+    c1 = canon_push_text(c, sort_dir_as_str(dir));
+    match arg.value {
+      #none -> c1,
+      val -> canon_push_expr(canon_push_text(c1, " "), val, prec_lambda(), false),
+    }
+  },
+};
+
+/// Formats parenthesized call arguments with leading/trailing/dangling comment draining and sort directions.
+///
+/// Mirrors `CanonFmt::push_call_args_with`.
+canon_push_call_args_with(c: CanonFmt, args: [CallArg], close_end: int, dir_src: SortDirSource) -> CanonFmt {
+  c0 = canon_push_text(canon_begin_frame(c), "(");
+  c1 = if args.len == 0 { c0 } else {
+    st = loop i {
+      initial .cur = canon_push_soft_line(canon_begin_frame(c0));
+      initial .prev_end: int | #none = #none;
+      while i < args.len;
+      next_bound = match args[i + 1] else #outOfBounds -> #none { #none -> close_end, a -> a.span.start.raw };
+      ca = if i > 0 then canon_push_line(cur) else cur;
+      match args[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = ca;
+        },
+        arg -> {
+          cb = canon_push_drain_leading(ca, arg.span.start.raw, false, prev_end, true);
+          sort_dir = lookup_sort_dir(cb.arena, dir_src, i);
+          cc = canon_push_one_call_arg(cb, arg, sort_dir);
+          has_dir = match sort_dir { #none -> false, _ -> true };
+          cd = if i + 1 < args.len { canon_push_text(cc, ",") } else if has_dir || !call_arg_is_rest(arg) {
+            canon_push_trailing_comma(cc)
+          } else { cc };
+          cur' = canon_push_drain_trailing(cd, arg.span.end.raw, next_bound, false);
+          prev_end' = arg.span.end.raw;
+        },
+      };
+    };
+    canon_push_soft_line(canon_end_nest(canon_push_drain_dangling(st.cur, close_end, st.prev_end)))
+  };
+  canon_end_group(canon_push_text(c1, ")"))
+}
+
+/// Formats bracketed index keys `[k1][k2]...`.
+///
+/// Mirrors `CanonFmt::push_index_keys_pub`.
+canon_push_index_keys(c: CanonFmt, keys: [IndexKey]) -> CanonFmt {
+  loop i {
+    initial .cur = c;
+    while i < keys.len;
+    cur' = match keys[i] else #outOfBounds -> #none {
+      #none -> cur,
+      key -> {
+        c1 = canon_push_text(cur, "[");
+        c2 = match key {
+          #bound(b) -> canon_push_expr(
+            canon_push_text(canon_push_sym(c1, b.name), " in "),
+            b.iter,
+            prec_lambda(),
+            false,
+          ),
+          #expr(e) -> canon_push_expr(c1, e.expr, prec_lambda(), false),
+        };
+        canon_push_text(c2, "]")
+      },
+    };
+  }.cur
+}
+
+/// Formats an indexed family definition `[local] name[keys...] = value [with boundaries...];`.
+///
+/// Mirrors `CanonFmt::push_indexed_def`.
+canon_push_indexed_def(
+  c: CanonFmt,
+  is_local: bool,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+) -> CanonFmt {
+  c0 = canon_begin_frame(c);
+  c1 = if is_local then canon_push_text(c0, "local ") else c0;
+  c2 = canon_push_index_keys(canon_push_sym(c1, name), keys);
+  c3 = canon_push_expr(canon_push_text(c2, " = "), value, prec_lambda(), false);
+  c4 = if boundaries.len == 0 { c3 } else {
+    ca = loop i {
+      initial .cur = canon_push_text(canon_push_line(canon_begin_frame(c3)), "with ");
+      while i < boundaries.len;
+      cb = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+      match boundaries[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = cb;
+        },
+        item -> {
+          cc = canon_push_index_keys(canon_push_sym(cb, item.name), item.keys);
+          cur' = canon_push_expr(canon_push_text(cc, " = "), item.value, prec_lambda(), false);
+        },
+      };
+    }.cur;
+    canon_end_nest(ca)
+  };
+  canon_end_group(canon_push_text(c4, ";"))
+}
+
+/// Formats a `for` comprehension.
+///
+/// Mirrors `CanonFmt::expand_for`.
+canon_expand_for(c: CanonFmt, gens: [ForGen], guard: ExprId | #none, body: ExprId) -> CanonFmt {
+  c1 = loop i {
+    initial .cur = canon_push_text(c, "for ");
+    while i < gens.len;
+    ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+    match gens[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = ca;
+      },
+      g -> {
+        cb = loop bi {
+          initial .b = ca;
+          while bi < g.binders.len;
+          b1 = if bi > 0 then canon_push_text(b, " -> ") else b;
+          b' = match g.binders[bi] else #outOfBounds -> #wild {
+            #name(sym) -> canon_push_sym(b1, sym),
+            #wild -> canon_push_text(b1, "_"),
+          };
+        }.b;
+        cur' = canon_push_expr(canon_push_text(cb, " in "), g.iter, prec_else(), true);
+      },
+    };
+  }.cur;
+  c2 = match guard {
+    #none -> c1,
+    gd -> canon_push_expr(canon_push_text(c1, " where "), gd, prec_else(), true),
+  };
+  canon_push_expr(canon_push_text(c2, " "), body, prec_lambda(), false)
+}
+
+/// Formats an annotated expression `@a @b(x) expr`.
+///
+/// Mirrors `CanonFmt::expand_annotated_expr`.
+canon_expand_annotated_expr(c: CanonFmt, id: ExprId, annots: [Annot], expr: ExprId) -> CanonFmt {
+  c1 = loop ai {
+    initial .cur = c;
+    while ai < annots.len;
+    cur' = match annots[ai] else #outOfBounds -> #none {
+      #none -> cur,
+      a -> {
+        ca = canon_push_sym(canon_push_text(cur, "@"), a.name);
+        cb = if a.has_parens || a.args.len > 0 {
+          canon_push_call_args_with(ca, a.args, a.span.end.raw, #exprAnnot((id, ai)))
+        } else { ca };
+        canon_push_text(cb, " ")
+      },
+    };
+  }.cur;
+  if annot_operand_needs_parens(c1.arena, annots, expr) {
+    canon_push_text(canon_push_expr(canon_push_text(c1, "("), expr, prec_lambda(), false), ")")
+  } else { canon_push_expr(c1, expr, prec_or(), false) }
+}
+
+/// Formats a synthesized interpolated string literal using triple-quoted printable ASCII escapes.
+///
+/// Mirrors `CanonFmt::expand_string_interp`.
+canon_expand_string_interp(c: CanonFmt, parts: [StringPart]) -> CanonFmt {
+  c1 = loop idx {
+    initial .cur = canon_push_text(c, "\"\"\"");
+    while idx < parts.len;
+    cur' = match parts[idx] else #outOfBounds -> #none {
+      #none -> cur,
+      #literal(sym) -> {
+        followed = match parts[idx + 1] else #outOfBounds -> #none { #hole(_) -> true, _ -> false };
+        canon_push_text(cur, interp_literal_escaped(canon_sym(cur, sym), followed))
+      },
+      #hole(hole) -> canon_push_text(
+        canon_push_expr(canon_push_text(cur, "\${"), hole, prec_lambda(), false),
+        "}",
+      ),
+    };
+  }.cur;
+  canon_push_text(c1, "\"\"\"")
+}

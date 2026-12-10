@@ -1,0 +1,266 @@
+//! Idempotent greedy `O(n)` line packing and cursor-position mapping for Markdown-aware comment reflow
+//! (`zed/selfhost/syntax/format/comment_reflow_wrap.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/comment_reflow_wrap.rs
+
+import syntax.format.text_util.{is_unicode_ws, join_balanced, str_starts_with};
+
+import syntax.lexer.scanner.{is_ascii_digit, utf8_char_at};
+
+/// Minimum available prose column width on deeply indented comments (`20`).
+///
+/// Mirrors `MIN_PROSE_AVAIL`.
+min_prose_avail() -> int = 20;
+
+/// Returns `true` iff placing [tok] at column 0 of a wrapped continuation line could re-parse as a Markdown
+/// block marker.
+///
+/// Mirrors `starts_markdown_block_trigger`.
+local starts_markdown_block_trigger(tok: Utf8String) -> bool {
+  if tok == "+"
+    || tok == ">"
+    || tok == "layer"
+    || str_starts_with(tok, "|")
+    || str_starts_with(tok, "```")
+    || str_starts_with(tok, "~~~")
+    || str_starts_with(tok, "$$") { true } else {
+    bs = tok.bytes();
+    n = bs.len;
+    if n == 0 { false } else {
+      all_hash = n <= 6
+        && loop i {
+          initial .ok = true;
+          while i < n && ok;
+          ok' = (bs[i] else #outOfBounds -> 0) == 35;
+        }.ok;
+      b0 = bs[0] else #outOfBounds -> 0;
+      all_rule = (b0 == 45 || b0 == 42 || b0 == 95 || b0 == 61)
+        && loop i {
+          initial .ok = true;
+          while i < n && ok;
+          ok' = (bs[i] else #outOfBounds -> 0) == b0;
+        }.ok;
+      if all_hash || all_rule { true } else {
+        digits = loop {
+          initial .d = 0;
+          while d < n && is_ascii_digit(bs[d] else #outOfBounds -> 0);
+          d' = d + 1;
+        }.d;
+        last_b = bs[digits] else #outOfBounds -> 0;
+        digits >= 1 && digits <= 4 && n == digits + 1 && (last_b == 46 || last_b == 41)
+      }
+    }
+  }
+}
+
+/// Joins [words] with single ASCII spaces.
+local join_words(words: [Utf8String]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < words.len;
+    w = words[i] else #outOfBounds -> "";
+    acc' = if i > 0 then acc.push(" ").push(w) else acc.push(w);
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Greedily packs [tokens] onto lines up to [first_avail] (line 0) and [cont_avail] (lines `1..`), avoiding
+/// placing bare Markdown block-trigger tokens at the start of continuation lines.
+///
+/// Mirrors `wrap_tokens_greedy`.
+wrap_tokens_greedy(tokens: [Utf8String], first_avail: int, cont_avail: int) -> [Utf8String] {
+  if tokens.len == 0 { [] } else {
+    st = loop i {
+      initial .lines: [Utf8String] = [];
+      initial .cur: [Utf8String] = [];
+      initial cur_w = 0;
+      while i < tokens.len;
+      tok = tokens[i] else #outOfBounds -> "";
+      tw = tok.len;
+      avail = if lines.len == 0 then first_avail else cont_avail;
+      if cur.len == 0 {
+        cur' = [tok];
+        cur_w' = tw;
+      } else if cur_w + 1 + tw <= avail {
+        cur' = cur.push(tok);
+        cur_w' = cur_w + 1 + tw;
+      } else if starts_markdown_block_trigger(tok) {
+        last_w = cur[cur.len - 1] else #outOfBounds -> "";
+        if cur.len >= 2 && !starts_markdown_block_trigger(last_w) {
+          popped = cur.pop();
+          match popped {
+            #empty -> {
+              cur' = [tok];
+              cur_w' = tw;
+            },
+            (rest, carried) -> {
+              lines' = lines.push(join_words(rest));
+              cur' = [carried, tok];
+              cur_w' = carried.len + 1 + tw;
+            },
+          };
+        } else {
+          cur' = cur.push(tok);
+          cur_w' = cur_w + 1 + tw;
+        };
+      } else {
+        lines' = lines.push(join_words(cur));
+        cur' = [tok];
+        cur_w' = tw;
+      };
+    };
+    if st.cur.len > 0 then st.lines.push(join_words(st.cur)) else st.lines
+  }
+}
+
+/// Cursor metadata extracted from an editable paragraph prior to reflow.
+///
+/// Mirrors `ParagraphCursor`.
+///
+/// ## Fields
+/// - [non_ws_before]: Number of non-whitespace scalars strictly before the cursor.
+/// - [after_space]: `true` iff the cursor sits immediately after horizontal whitespace on its line.
+/// - [has_non_ws_after]: `true` iff at least one non-whitespace scalar follows the cursor.
+struct ParagraphCursor { non_ws_before: int, after_space: bool, has_non_ws_after: bool }
+
+/// Counts non-whitespace Unicode scalars in [line].
+local count_non_ws_chars(line: Utf8String) -> int {
+  bs = line.bytes();
+  n = bs.len;
+  loop {
+    initial pos = 0;
+    initial .cnt = 0;
+    while pos < n;
+    ch_len = utf8_char_at(bs, pos);
+    (cp, clen) = ch_len;
+    step = if clen > 0 then clen else 1;
+    cnt' = if clen > 0 && !is_unicode_ws(cp) then cnt + 1 else cnt;
+    pos' = pos + step;
+  }.cnt
+}
+
+/// Extracts [ParagraphCursor] from [content_lines] at `(rel_line, rel_col)`.
+///
+/// Mirrors `extract_paragraph_cursor`.
+extract_paragraph_cursor(content_lines: [Utf8String], rel_line: int, rel_col: int) -> ParagraphCursor {
+  st = loop idx {
+    initial .non_ws_before = 0;
+    initial .after_space = false;
+    initial .has_non_ws_after = false;
+    while idx < content_lines.len;
+    line = content_lines[idx] else #outOfBounds -> "";
+    if idx < rel_line {
+      non_ws_before' = non_ws_before + count_non_ws_chars(line);
+    } else if idx == rel_line {
+      bs = line.bytes();
+      n = bs.len;
+      row = loop {
+        initial pos = 0;
+        initial .col = 0;
+        initial .nwb = non_ws_before;
+        initial .pws = false;
+        initial .seen_line = false;
+        initial .after = has_non_ws_after;
+        while pos < n;
+        ch_len = utf8_char_at(bs, pos);
+        (cp, clen) = ch_len;
+        step = if clen > 0 then clen else 1;
+        ws = clen > 0 && is_unicode_ws(cp);
+        if col < rel_col {
+          if ws {
+            pws' = true;
+          } else {
+            nwb' = nwb + 1;
+            seen_line' = true;
+            pws' = false;
+          };
+        } else if !ws {
+          after' = true;
+        };
+        col' = col + 1;
+        pos' = pos + step;
+      };
+      eff_pws = if rel_col > row.col then row.seen_line || row.nwb > 0 else row.pws;
+      non_ws_before' = row.nwb;
+      after_space' = eff_pws && row.nwb > 0;
+      has_non_ws_after' = row.after;
+    } else if count_non_ws_chars(line) > 0 {
+      has_non_ws_after' = true;
+    };
+  };
+  ParagraphCursor(
+    non_ws_before: st.non_ws_before,
+    after_space: st.after_space,
+    has_non_ws_after: st.has_non_ws_after,
+  )
+}
+
+/// Maps [cursor] onto reflowed lines `(content_start_col, full_line)`, returning `(rel_new_line, new_col)`.
+///
+/// Mirrors `map_cursor_to_reflowed`.
+map_cursor_to_reflowed(emitted: [(int, Utf8String)], cursor: ParagraphCursor) -> (int, int) {
+  if emitted.len == 0 { (0, 0) } else {
+    first_pair = emitted[0] else #outOfBounds -> (0, "");
+    (first_start, _) = first_pair;
+    if cursor.non_ws_before == 0 { (0, first_start) } else {
+      want_next = cursor.after_space && cursor.has_non_ws_after;
+      st = loop li {
+        initial seen = 0;
+        initial .after_target: (int, int) | #none = #none;
+        initial .early: (int, int) | #none = #none;
+        initial done = false;
+        while li < emitted.len && !done;
+        pair = emitted[li] else #outOfBounds -> (0, "");
+        (content_start, line) = pair;
+        bs = line.bytes();
+        n = bs.len;
+        row = loop {
+          initial pos = 0;
+          initial col = 0;
+          initial .s = seen;
+          initial .at = after_target;
+          initial .ret: (int, int) | #none = #none;
+          initial stop = false;
+          while pos < n && !stop;
+          ch_len = utf8_char_at(bs, pos);
+          (cp, clen) = ch_len;
+          step = if clen > 0 then clen else 1;
+          if col >= content_start && clen > 0 && !is_unicode_ws(cp) {
+            if want_next && s == cursor.non_ws_before {
+              ret' = (li, col);
+              stop' = true;
+            } else {
+              ns = s + 1;
+              s' = ns;
+              if ns == cursor.non_ws_before {
+                at' = (li, col + 1);
+                if !want_next {
+                  ret' = (li, col + 1);
+                  stop' = true;
+                };
+              };
+            };
+          };
+          col' = col + 1;
+          pos' = pos + step;
+        };
+        seen' = row.s;
+        after_target' = row.at;
+        early' = match row.ret { #none -> early, hit -> hit };
+        done' = match row.ret { #none -> done, _ -> true };
+      };
+      match st.early {
+        #none -> match st.after_target {
+          #none -> {
+            last_idx = emitted.len - 1;
+            lp = emitted[last_idx] else #outOfBounds -> (0, "");
+            (_, last_line) = lp;
+            (last_idx, last_line.len)
+          },
+          hit -> hit,
+        },
+        hit -> hit,
+      }
+    }
+  }
+}

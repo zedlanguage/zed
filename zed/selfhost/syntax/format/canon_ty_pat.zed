@@ -1,0 +1,440 @@
+//! Iterative type-expression Doc builders for [CanonFmt] (`zed/selfhost/syntax/format/canon_ty_pat.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon_ty_pat.rs
+
+import ds.id.{u32_max};
+
+import syntax.ast.{arena_ty, arena_type_span};
+
+import syntax.ast.expr_ops.{RangeKind, range_kind_as_str};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+import syntax.ast.side.{
+  arena_array_type_dims,
+  arena_arrow_domain_upper,
+  arena_is_any_payload_atom,
+  arena_is_any_tuple_type,
+  arena_type_bounds,
+  arena_type_facets,
+  arena_type_matching_grammar,
+};
+
+import syntax.ast.ty_pat.{ArrowParam, ShapeDim, TypeBound, TypeFacet, TypeField};
+
+import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
+
+import syntax.ast.ty_pat_refine.{
+  BracketRefineItem,
+  float_class_as_str,
+  refine_cmp_op_as_str,
+  refine_measure_as_str,
+};
+
+import syntax.format.canon_core.{
+  CanonFmt,
+  canon_begin_frame,
+  canon_end_group,
+  canon_end_nest,
+  canon_push_expr,
+  canon_push_line,
+  canon_push_path,
+  canon_push_signed_lit,
+  canon_push_soft_line,
+  canon_push_sym,
+  canon_push_text,
+  canon_push_trailing_comma,
+  canon_push_ty,
+};
+
+import syntax.format.canon_items.{canon_push_call_args_with, canon_push_type_args};
+
+import syntax.format.prec_const.{
+  prec_add,
+  prec_or,
+  tprec_and,
+  tprec_arrow,
+  tprec_bounds,
+  tprec_not,
+  tprec_postfix,
+  tprec_union,
+};
+
+import syntax.format.ty_helpers.{interval_union_base, is_point_range, ty_prec_of};
+
+/// Pushes `(binder: ` prefixes for parenthesized `where` refinements.
+local canon_expand_ty_where_prefixes(c: CanonFmt, id: TypeId) -> CanonFmt = match arena_type_where_refines(
+  c.arena,
+  id,
+) {
+  #none -> c,
+  wrs -> loop {
+    initial i = wrs.len - 1;
+    initial .cur = c;
+    while i >= 0;
+    cur' = match wrs[i] else #outOfBounds -> #none {
+      #none -> cur,
+      wr -> match wr.binder {
+        #none -> cur,
+        b -> canon_push_text(canon_push_sym(canon_push_text(cur, "("), b), ": "),
+      },
+    };
+    i' = i - 1;
+  }.cur,
+};
+
+/// Formats one numeric range item inside `T[...]`.
+local canon_push_range_item(
+  c: CanonFmt,
+  low: ExprId | #none,
+  kind: RangeKind,
+  high: ExprId | #none,
+) -> CanonFmt {
+  if is_point_range(low, kind, high) {
+    match low { #none -> c, pt -> canon_push_expr(c, pt, prec_add(), false) }
+  } else {
+    c1 = match low { #none -> canon_push_text(c, "_"), lo -> canon_push_expr(c, lo, prec_add(), false) };
+    c2 = canon_push_text(c1, range_kind_as_str(kind));
+    if kind == #open { c2 } else {
+      match high { #none -> canon_push_text(c2, "_"), hi -> canon_push_expr(c2, hi, prec_add(), false) }
+    }
+  }
+}
+
+/// Formats one bracket refinement item.
+local canon_push_bracket_refine_item(c: CanonFmt, item: BracketRefineItem) -> CanonFmt = match item {
+  #cmp(cm) -> {
+    c1 = match cm.binder { #none -> c, b -> canon_push_text(canon_push_sym(c, b), " ") };
+    canon_push_expr(canon_push_text(c1, refine_cmp_op_as_str(cm.op) ++ " "), cm.rhs, prec_add(), false)
+  },
+  #floatClass(fc) -> canon_push_text(c, float_class_as_str(fc.class)),
+  #measure(m) -> {
+    c1 = canon_push_text(c, refine_measure_as_str(m.measure) ++ " ");
+    match m.constraint {
+      #range(rg) -> canon_push_range_item(c1, rg.low, rg.kind, rg.high),
+      #cmp(cm) -> canon_push_expr(
+        canon_push_text(c1, refine_cmp_op_as_str(cm.op) ++ " "),
+        cm.rhs,
+        prec_add(),
+        false,
+      ),
+    }
+  },
+  #range(rg) -> canon_push_range_item(c, rg.low, rg.kind, rg.high),
+  #unknownWord(uw) -> canon_push_sym(c, uw.name),
+};
+
+/// Formats bracket refinement groups `[r1, r2]`.
+local canon_expand_ty_bracket_refines(c: CanonFmt, groups: [[BracketRefineItem]]) -> CanonFmt {
+  loop gi {
+    initial .cur = c;
+    while gi < groups.len;
+    group: [BracketRefineItem] = groups[gi] else #outOfBounds -> [];
+    ca = loop i {
+      initial .g = canon_push_text(cur, "[");
+      while i < group.len;
+      g1 = if i > 0 then canon_push_text(g, ", ") else g;
+      match group[i] else #outOfBounds -> #none {
+        #none -> {
+          g' = g1;
+        },
+        item -> {
+          g' = canon_push_bracket_refine_item(g1, item);
+        },
+      };
+    }.g;
+    cur' = canon_push_text(ca, "]");
+  }.cur
+}
+
+/// Formats `with facet(args...)` clauses on a type.
+local canon_expand_ty_facets(c: CanonFmt, facets: [TypeFacet], ty_end: int) -> CanonFmt {
+  loop i {
+    initial .cur = c;
+    while i < facets.len;
+    cur' = match facets[i] else #outOfBounds -> #none {
+      #none -> cur,
+      fc -> {
+        ca = canon_push_sym(canon_push_text(cur, " with "), fc.facet);
+        canon_push_call_args_with(ca, fc.args, ty_end, #none)
+      },
+    };
+  }.cur
+}
+
+/// Formats `for A in U, ...` type bounds.
+local canon_expand_ty_bounds(c: CanonFmt, bounds: [TypeBound]) -> CanonFmt {
+  loop i {
+    initial .cur = canon_push_text(c, " for ");
+    while i < bounds.len;
+    ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+    match bounds[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = ca;
+      },
+      b -> {
+        cur' = canon_push_ty(canon_push_text(canon_push_sym(ca, b.name), " in "), b.bound, tprec_union());
+      },
+    };
+  }.cur
+}
+
+/// Pushes bracket refinements, matching grammars, facets, `where` clauses, and bounds suffixes.
+local canon_expand_ty_suffixes(c: CanonFmt, id: TypeId) -> CanonFmt {
+  c1 = match arena_type_bracket_refines(c.arena, id) {
+    #none -> c,
+    groups -> canon_expand_ty_bracket_refines(c, groups),
+  };
+  c2 = match arena_type_matching_grammar(c1.arena, id) {
+    #none -> c1,
+    gb -> canon_push_text(canon_push_sym(canon_push_text(c1, " matching grammar { "), gb), " }"),
+  };
+  c3 = match arena_type_facets(c2.arena, id) {
+    #none -> c2,
+    facets -> {
+      end = match arena_type_span(c2.arena, id) { #none -> u32_max(), sp -> sp.end.raw };
+      canon_expand_ty_facets(c2, facets, end)
+    },
+  };
+  c4 = match arena_type_where_refines(c3.arena, id) {
+    #none -> c3,
+    wrs -> loop i {
+      initial .cur = c3;
+      while i < wrs.len;
+      cur' = match wrs[i] else #outOfBounds -> #none {
+        #none -> cur,
+        wr -> {
+          ca = canon_push_expr(canon_push_text(cur, " where "), wr.pred, prec_or(), false);
+          match wr.binder { #none -> ca, _ -> canon_push_text(ca, ")") }
+        },
+      };
+    }.cur,
+  };
+  match arena_type_bounds(c4.arena, id) { #none -> c4, bounds -> canon_expand_ty_bounds(c4, bounds) }
+}
+
+/// Formats `[T]` or fixed-shape `[T; d1, d2]`.
+local canon_expand_ty_array(c: CanonFmt, id: TypeId, inner: TypeId) -> CanonFmt {
+  c1 = canon_push_ty(canon_push_text(c, "["), inner, tprec_bounds());
+  c2 = match arena_array_type_dims(c1.arena, id) {
+    #none -> c1,
+    dims -> loop i {
+      initial .cur = canon_push_text(c1, "; ");
+      while i < dims.len;
+      ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+      match dims[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = ca;
+        },
+        d -> {
+          cb = match d.name { #none -> ca, nm -> canon_push_text(canon_push_sym(ca, nm), ": ") };
+          cur' = match d.extent {
+            #none -> canon_push_text(cb, "_"),
+            e -> canon_push_expr(cb, e, prec_add(), false),
+          };
+        },
+      };
+    }.cur,
+  };
+  canon_push_text(c2, "]")
+}
+
+/// Formats a compact multi-interval refinement `base[r1, r2, ...]`.
+local canon_expand_ty_interval_list(c: CanonFmt, base: TypeId, items: [TypeId]) -> CanonFmt {
+  c1 = loop i {
+    initial .cur = canon_push_text(canon_push_ty(c, base, tprec_postfix()), "[");
+    while i < items.len;
+    ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+    it = items[i] else #outOfBounds -> -1;
+    cur' = match arena_ty(ca.arena, it) {
+      #range(rg) -> canon_push_range_item(ca, rg.low, rg.kind, rg.high),
+      _ -> ca,
+    };
+  }.cur;
+  canon_push_text(c1, "]")
+}
+
+/// Formats a tuple type `(A, B)`, `(A,)`, `()`, or `(..)`.
+local canon_expand_ty_tuple(
+  c: CanonFmt,
+  id: TypeId,
+  items: [TypeId],
+) -> CanonFmt = if arena_is_any_tuple_type(c.arena, id) { canon_push_text(c, "(..)") } else {
+  c0 = canon_push_text(canon_begin_frame(c), "(");
+  c1 = if items.len == 0 { c0 } else {
+    ca = loop i {
+      initial .cur = canon_push_soft_line(canon_begin_frame(c0));
+      while i < items.len;
+      cb = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+      cur' = canon_push_ty(cb, items[i] else #outOfBounds -> -1, tprec_bounds());
+    }.cur;
+    cb = if items.len == 1 then canon_push_text(ca, ",") else canon_push_trailing_comma(ca);
+    canon_push_soft_line(canon_end_nest(cb))
+  };
+  canon_end_group(canon_push_text(c1, ")"))
+};
+
+/// Formats a record type `{ x: T, y: U }` or `{..}`.
+local canon_expand_ty_record(c: CanonFmt, fields: [TypeField]) -> CanonFmt = if fields.len == 0 {
+  canon_push_text(c, "{..}")
+} else {
+  c0 = canon_push_line(canon_begin_frame(canon_push_text(canon_begin_frame(c), "{")));
+  c1 = loop i {
+    initial .cur = c0;
+    while i < fields.len;
+    ca = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+    match fields[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = ca;
+      },
+      fld -> {
+        cur' = canon_push_ty(canon_push_text(canon_push_sym(ca, fld.name), ": "), fld.ty, tprec_bounds());
+      },
+    };
+  }.cur;
+  canon_end_group(canon_push_text(canon_push_line(canon_end_nest(canon_push_trailing_comma(c1))), "}"))
+};
+
+/// Formats an intersection (`& `) or union (`| `) type chain with leading-operator wrapping.
+local canon_expand_ty_join(
+  c: CanonFmt,
+  items: [TypeId],
+  lead_op: Utf8String,
+  prec: int,
+) -> CanonFmt = if items.len == 0 { c } else {
+  c1 = canon_push_ty(canon_begin_frame(c), items[0] else #outOfBounds -> -1, prec);
+  c2 = if items.len <= 1 { c1 } else {
+    ca = loop {
+      initial i = 1;
+      initial .cur = canon_begin_frame(c1);
+      while i < items.len;
+      cur' = canon_push_ty(
+        canon_push_text(canon_push_line(cur), lead_op),
+        items[i] else #outOfBounds -> -1,
+        prec,
+      );
+      i' = i + 1;
+    }.cur;
+    canon_end_nest(ca)
+  };
+  canon_end_group(c2)
+};
+
+/// Formats a regular (non-ranged) arrow type.
+local canon_expand_ty_arrow_regular(
+  c: CanonFmt,
+  params: [ArrowParam],
+  single_p: ArrowParam | #none,
+  partial: bool,
+  ret: TypeId,
+) -> CanonFmt {
+  bare_single = match single_p {
+    #none -> false,
+    p -> {
+      no_name = match p.name { #none -> true, _ -> false };
+      no_wr = match arena_type_where_refines(c.arena, p.ty) { #none -> true, _ -> false };
+      not_tup = match arena_ty(c.arena, p.ty) { #tuple(_) -> false, _ -> true };
+      no_name && no_wr && not_tup
+    },
+  };
+  c1 = if bare_single { match single_p { #none -> c, p -> canon_push_ty(c, p.ty, tprec_not()) } } else {
+    ca = canon_push_text(canon_begin_frame(c), "(");
+    cb = if params.len == 0 { ca } else {
+      cc = loop i {
+        initial .cur = canon_push_soft_line(canon_begin_frame(ca));
+        while i < params.len;
+        cd = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+        match params[i] else #outOfBounds -> #none {
+          #none -> {
+            cur' = cd;
+          },
+          p -> {
+            ce = match p.name { #none -> cd, nm -> canon_push_text(canon_push_sym(cd, nm), ": ") };
+            cur' = canon_push_ty(ce, p.ty, tprec_bounds());
+          },
+        };
+      }.cur;
+      canon_push_soft_line(canon_end_nest(canon_push_trailing_comma(cc)))
+    };
+    canon_end_group(canon_push_text(cb, ")"))
+  };
+  canon_push_ty(canon_push_text(c1, if partial then " ->? " else " -> "), ret, tprec_arrow())
+}
+
+/// Formats an arrow type `A -> B`, `A ->? B`, or ranged arrow `L .. U -> R`.
+local canon_expand_ty_arrow(
+  c: CanonFmt,
+  id: TypeId,
+  params: [ArrowParam],
+  partial: bool,
+  ret: TypeId,
+) -> CanonFmt {
+  single_p: ArrowParam | #none = if params.len == 1 then (params[0] else #outOfBounds -> #none) else #none;
+  match arena_arrow_domain_upper(c.arena, id) {
+    #none -> canon_expand_ty_arrow_regular(c, params, single_p, partial, ret),
+    up -> match single_p {
+      #none -> canon_expand_ty_arrow_regular(c, params, single_p, partial, ret),
+      sp -> {
+        c1 = canon_push_ty(canon_push_text(canon_push_ty(c, sp.ty, tprec_not()), " .. "), up, tprec_not());
+        canon_push_ty(canon_push_text(c1, " -> "), ret, tprec_arrow())
+      },
+    },
+  }
+}
+
+/// Expands one type expression task on [c].
+///
+/// Mirrors `CanonFmt::expand_ty`.
+canon_expand_ty(c: CanonFmt, id: TypeId, min_prec: int) -> CanonFmt = match arena_ty(c.arena, id) {
+  #none -> c,
+  ty -> {
+    parens = ty_prec_of(c.arena, id) < min_prec;
+    c0 = if parens then canon_push_text(c, "(") else c;
+    c1 = canon_expand_ty_where_prefixes(c0, id);
+    c2 = match ty {
+      #name(path) -> canon_push_path(c1, path),
+      #apply(ap) -> canon_push_type_args(canon_push_path(c1, ap.path), ap.args),
+      #atom(sym) -> canon_push_sym(canon_push_text(c1, "#"), sym),
+      #atomApply(aa) -> {
+        ca = canon_push_sym(canon_push_text(c1, "#"), aa.name);
+        if arena_is_any_payload_atom(ca.arena, id) then canon_push_text(ca, "(..)") else canon_push_type_args(
+          ca,
+          aa.args,
+        )
+      },
+      #anyAtom -> canon_push_text(c1, "#_"),
+      #infer -> canon_push_text(c1, "_"),
+      #litInt(li) -> canon_push_signed_lit(c1, li.neg, li.text),
+      #litRat(lr) -> canon_push_signed_lit(c1, lr.neg, lr.text),
+      #litFloat(lf) -> canon_push_signed_lit(c1, lf.neg, lf.text),
+      #litBool(b) -> canon_push_text(c1, if b then "true" else "false"),
+      #litString(s) -> canon_push_sym(c1, s),
+      #range(rg) -> canon_push_text(
+        canon_push_range_item(
+          canon_push_text(canon_push_ty(c1, rg.base, tprec_postfix()), "["),
+          rg.low,
+          rg.kind,
+          rg.high,
+        ),
+        "]",
+      ),
+      #array(inner) -> canon_expand_ty_array(c1, id, inner),
+      #tuple(items) -> canon_expand_ty_tuple(c1, id, items),
+      #record(fields) -> canon_expand_ty_record(c1, fields),
+      #not(inner) -> canon_push_ty(canon_push_text(c1, "!"), inner, tprec_not()),
+      #and(items) -> canon_expand_ty_join(c1, items, "& ", tprec_not()),
+      #or(items) -> match interval_union_base(c1.arena, items) {
+        #none -> canon_expand_ty_join(c1, items, "| ", tprec_and()),
+        base -> canon_expand_ty_interval_list(c1, base, items),
+      },
+      #diff(df) -> {
+        bp = match arena_ty(c1.arena, df.base) { #diff(_) -> tprec_union(), _ -> tprec_not() };
+        canon_push_ty(canon_push_text(canon_push_ty(c1, df.base, bp), " \\ "), df.without_ty, tprec_not())
+      },
+      #arrow(ar) -> canon_expand_ty_arrow(c1, id, ar.params, ar.partial, ar.ret),
+      #error -> canon_push_text(c1, "/* error */"),
+    };
+    c3 = canon_expand_ty_suffixes(c2, id);
+    if parens then canon_push_text(c3, ")") else c3
+  },
+};

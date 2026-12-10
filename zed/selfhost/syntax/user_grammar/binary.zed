@@ -1,0 +1,484 @@
+//! Strictly iterative `O(N)` binary wire parser (`compiled_ug_parse_bytes`) (`design/06-01 §1.7.1–§1.7.3`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/binary.rs
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.binary_bits.{
+  BitReader,
+  bit_reader_byte_pos,
+  bit_reader_match_lit,
+  bit_reader_new,
+  bit_reader_read_scalar,
+  bit_reader_read_terminated,
+  bit_reader_remaining_bits,
+};
+
+import syntax.user_grammar.binary_scalar.{bsearch_tag_keys};
+
+import syntax.user_grammar.compile_types.{
+  BinItemCountedRepeat,
+  BinItemScalar,
+  BinItemTaggedUnion,
+  BinaryItemId,
+  CompiledClauseSlice,
+  CompiledUserGrammar,
+  UserRuleId,
+  ug_rule_id,
+  ug_rule_name,
+  ug_sym_str,
+};
+
+import syntax.user_grammar.engine_doc.{
+  DocBuilder,
+  doc_alloc_bytes,
+  doc_alloc_list,
+  doc_alloc_node,
+  doc_alloc_struct,
+  doc_builder_new,
+};
+
+import syntax.user_grammar.error.{
+  ExecErrInputTooLarge,
+  ExecErrModeMismatch,
+  ExecErrUnknownRule,
+  GrammarExecError,
+  GrammarSyntaxError,
+};
+
+import syntax.user_grammar.ir.{scalar_type_as_str};
+
+import syntax.user_grammar.value.{ParsedDocument, ParsedField, ParsedNodeUnion, ParsedValueId, scalar_as_i64};
+
+/// Payload for `#finishStruct` decode task.
+local struct DecFinishStruct { rule: UserRuleId, field_base: int, int_base: int }
+
+/// Payload for `#finishList` decode task.
+local struct DecFinishList { field: SymId, item_base: int, push_as_field: bool }
+
+/// Payload for `#finishTagged` decode task.
+local struct DecFinishTagged { field: SymId, alt_index: int, push_as_field: bool }
+
+/// Payload for `#repeatElem` decode task.
+local struct DecRepeatElem { elem: BinaryItemId, remaining: int }
+
+/// Explicit continuation task on `DecodeState.tasks`.
+///
+/// Mirrors `DecTask`.
+local type DecTask = #rule(UserRuleId)
+  | #item(BinaryItemId)
+  | #pushFieldFromTop(SymId)
+  | #finishStruct(DecFinishStruct)
+  | #finishList(DecFinishList)
+  | #finishTagged(DecFinishTagged)
+  | #repeatElem(DecRepeatElem);
+
+/// Iterative binary decoder VM state with logical lengths for `O(1)` stack/slice reuse.
+///
+/// Mirrors `DecodeState`.
+local struct DecodeState {
+  gram: CompiledUserGrammar,
+  reader: BitReader,
+  doc: DocBuilder,
+  tasks: [DecTask],
+  tasks_len: int,
+  values: [ParsedValueId],
+  values_len: int,
+  struct_fields: [ParsedField],
+  fields_len: int,
+  int_scope: [(SymId, int)],
+  int_len: int,
+  scope_bases: [int],
+  bases_len: int,
+}
+
+/// Validates binary mode, root rule existence, and input length (`< u32::MAX`).
+///
+/// Mirrors `CompiledUserGrammar::check_binary_entry`.
+///
+/// ## Params
+/// - [gram]: Compiled user grammar.
+/// - [root_rule]: Requested root rule name.
+/// - [len]: Input byte length.
+///
+/// ## Returns
+/// `#ok(root_rule_id)` or `#err(GrammarExecError)`.
+check_binary_entry(gram: CompiledUserGrammar, root_rule: Utf8String, len: int) -> #ok(UserRuleId)
+  | #err(GrammarExecError) = if gram.mode != #binary {
+  #err(#modeMismatch(ExecErrModeMismatch(grammar_mode: gram.mode, requested_mode: #binary)))
+} else {
+  match ug_rule_id(gram, root_rule) {
+    #none -> #err(#unknownRule(ExecErrUnknownRule(name: root_rule))),
+    root_id -> if len >= u32_max() { #err(#inputTooLarge(ExecErrInputTooLarge(len:))) } else { #ok(root_id) },
+  }
+};
+
+/// Constructs a structured `#syntax` error for binary parsing/validation failures.
+///
+/// Mirrors `binary_syntax_error`.
+///
+/// ## Params
+/// - [byte_pos]: Failure byte offset.
+/// - [expected]: Expected binary construct label.
+/// - [open]: Enclosing rule/field name.
+///
+/// ## Returns
+/// `#syntax(GrammarSyntaxError)`.
+binary_syntax_error(byte_pos: int, expected: Utf8String, open: Utf8String) -> GrammarExecError = #syntax(
+  GrammarSyntaxError(pos: byte_pos, byte_pos:, expected: [expected], open: [open]),
+);
+
+/// Looks up the most recent binding for [target] in `buf[base..len]`.
+///
+/// Mirrors `lookup_stack_int`.
+///
+/// ## Params
+/// - [buf]: Integer scope stack buffer.
+/// - [base]: Current struct scope base index.
+/// - [len]: Active logical length of [buf].
+/// - [target]: Target control field symbol.
+///
+/// ## Returns
+/// Bound integer value or `#none`.
+lookup_stack_int(buf: [(SymId, int)], base: int, len: int, target: SymId) -> int | #none = loop {
+  initial i = len - 1;
+  initial .found: int | #none = #none;
+  while found == #none && i >= base;
+  pair = buf[i] else #outOfBounds -> (SymId(raw: -1), 0);
+  (s, v) = pair;
+  if s.raw == target.raw {
+    found' = v;
+  };
+  i' = i - 1;
+}.found;
+
+/// Parses raw byte array [input] (`0..=255`) against [root_rule] in strict binary mode.
+///
+/// Mirrors `CompiledUserGrammar::parse_bytes`.
+///
+/// ## Params
+/// - [gram]: Compiled user grammar.
+/// - [root_rule]: Root binary rule name.
+/// - [input]: Raw wire bytes (`0..=255`).
+///
+/// ## Returns
+/// `#ok(ParsedDocument)` or `#err(GrammarExecError)`.
+compiled_ug_parse_bytes(gram: CompiledUserGrammar, root_rule: Utf8String, input: [int]) -> #ok(ParsedDocument)
+  | #err(GrammarExecError) = match check_binary_entry(gram, root_rule, input.len) {
+  #err(e) -> #err(e),
+  #ok(root_id) -> {
+    st0 = DecodeState(
+      gram:,
+      reader: bit_reader_new(input),
+      doc: doc_builder_new(""),
+      tasks: [#rule(root_id)],
+      tasks_len: 1,
+      values: [],
+      values_len: 0,
+      struct_fields: [],
+      fields_len: 0,
+      int_scope: [],
+      int_len: 0,
+      scope_bases: [],
+      bases_len: 0,
+    );
+    match run_decode(st0, root_id) {
+      #err(e) -> #err(e),
+      #ok((st1, root)) -> if bit_reader_remaining_bits(st1.reader) != 0 {
+        #err(
+          binary_syntax_error(bit_reader_byte_pos(st1.reader), "end of input", ug_rule_name(gram, root_id)),
+        )
+      } else {
+        rname = match gram.rules[root_id] else #outOfBounds -> #none { #none -> SymId(raw: 0), r -> r.name };
+        #ok(
+          ParsedDocument(
+            interner: gram.interner,
+            root_rule: rname,
+            root:,
+            nodes: st1.doc.nodes,
+            fields: st1.doc.fields,
+            items: st1.doc.items,
+            text_pool: st1.doc.text_pool,
+            byte_pool: st1.doc.byte_pool,
+          ),
+        )
+      },
+    }
+  },
+};
+
+/// Runs the iterative decode trampoline until all tasks finish or an error occurs.
+///
+/// Mirrors `DecodeState::run`.
+local run_decode(st0: DecodeState, root_id: UserRuleId) -> #ok((DecodeState, ParsedValueId))
+  | #err(GrammarExecError) {
+  r = loop {
+    initial .st: DecodeState = st0;
+    initial .err: GrammarExecError | #none = #none;
+    while st.tasks_len > 0 && match err { #none -> true, _ -> false };
+    idx = st.tasks_len - 1;
+    task = st.tasks[idx] else #outOfBounds -> #rule(root_id);
+    st1 = st with { tasks_len = idx };
+    step = dec_step(st1, task);
+    match step {
+      #ok(st2) -> {
+        st' = st2;
+      },
+      #err(e) -> {
+        err' = e;
+      },
+    };
+  };
+  match r.err {
+    #none -> if r.st.values_len <= 0 {
+      rname = match r.st.gram.rules[root_id] else #outOfBounds -> #none {
+        #none -> SymId(raw: 0),
+        rr -> rr.name,
+      };
+      #err(
+        binary_syntax_error(bit_reader_byte_pos(r.st.reader), "binary value", ug_sym_str(r.st.gram, rname)),
+      )
+    } else {
+      top = r.st.values[r.st.values_len - 1] else #outOfBounds -> 0;
+      #ok((r.st with { values_len = r.st.values_len - 1 }, top))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Pushes [t] onto `st.tasks` in `O(1)`.
+local dec_push_task(st: DecodeState, t: DecTask) -> DecodeState {
+  n = st.tasks_len;
+  ts = if n < st.tasks.len { st.tasks.set(n, t) else #outOfBounds -> [] } else { st.tasks.push(t) };
+  st with { tasks = ts, tasks_len = n + 1 }
+}
+
+/// Pushes [v] onto `st.values` in `O(1)`.
+local dec_push_val(st: DecodeState, v: ParsedValueId) -> DecodeState {
+  n = st.values_len;
+  vs = if n < st.values.len { st.values.set(n, v) else #outOfBounds -> [] } else { st.values.push(v) };
+  st with { values = vs, values_len = n + 1 }
+}
+
+/// Pops top value from `st.values` (defaulting to `0`).
+local dec_pop_val(st: DecodeState) -> (DecodeState, ParsedValueId) = if st.values_len <= 0 { (st, 0) } else {
+  idx = st.values_len - 1;
+  (st with { values_len = idx }, st.values[idx] else #outOfBounds -> 0)
+};
+
+/// Pushes field binding onto `st.struct_fields` or value onto `st.values`.
+local dec_emit(
+  st: DecodeState,
+  field: SymId,
+  value: ParsedValueId,
+  push_as_field: bool,
+) -> DecodeState = if push_as_field {
+  n = st.fields_len;
+  pf = ParsedField(name: field, value:);
+  fs = if n < st.struct_fields.len { st.struct_fields.set(n, pf) else #outOfBounds -> [] } else {
+    st.struct_fields.push(pf)
+  };
+  st with { struct_fields = fs, fields_len = n + 1 }
+} else { dec_push_val(st, value) };
+
+/// Dispatches one [DecTask] step.
+///
+/// Mirrors `DecodeState::step`.
+local dec_step(st: DecodeState, task: DecTask) -> #ok(DecodeState) | #err(GrammarExecError) = match task {
+  #rule(rid) -> dec_enter_rule(st, rid),
+  #pushFieldFromTop(field) -> {
+    (st1, val) = dec_pop_val(st);
+    #ok(dec_emit(st1, field, val, true))
+  },
+  #finishStruct(fs) -> {
+    sym = match st.gram.rules[fs.rule] else #outOfBounds -> #none { #none -> SymId(raw: 0), r -> r.name };
+    slice = st.struct_fields.slice(fs.field_base, st.fields_len);
+    (doc2, sid) = doc_alloc_struct(st.doc, sym, 0, slice);
+    st1 = st with {
+      doc = doc2,
+      fields_len = fs.field_base,
+      int_len = fs.int_base,
+      bases_len = max(0, st.bases_len - 1),
+    };
+    #ok(dec_push_val(st1, sid))
+  },
+  #finishList(fl) -> {
+    slice = st.values.slice(fl.item_base, st.values_len);
+    (doc2, lid) = doc_alloc_list(st.doc, slice);
+    #ok(dec_emit(st with { doc = doc2, values_len = fl.item_base }, fl.field, lid, fl.push_as_field))
+  },
+  #finishTagged(ft) -> {
+    (st1, inner) = dec_pop_val(st);
+    (doc2, uid) = doc_alloc_node(
+      st1.doc,
+      #union(ParsedNodeUnion(rule: ft.field, alt_index: ft.alt_index, inner:)),
+    );
+    #ok(dec_emit(st1 with { doc = doc2 }, ft.field, uid, ft.push_as_field))
+  },
+  #repeatElem(re) -> {
+    st1 = if re.remaining > 1 {
+      dec_push_task(st, #repeatElem(DecRepeatElem(elem: re.elem, remaining: re.remaining - 1)))
+    } else { st };
+    dec_item(st1, re.elem, false)
+  },
+  #item(item_id) -> dec_item(st, item_id, true),
+};
+
+/// Schedules all binary items of struct rule [rid].
+///
+/// Mirrors `DecodeState::enter_rule`.
+local dec_enter_rule(st: DecodeState, rid: UserRuleId) -> #ok(DecodeState)
+  | #err(GrammarExecError) = match st.gram.binary_plans[rid] else #outOfBounds -> #none {
+  #structPlan(items) -> {
+    nb = st.bases_len;
+    sb = if nb < st.scope_bases.len { st.scope_bases.set(nb, st.int_len) else #outOfBounds -> [] } else {
+      st.scope_bases.push(st.int_len)
+    };
+    st1 = dec_push_task(
+      st with { scope_bases = sb, bases_len = nb + 1 },
+      #finishStruct(DecFinishStruct(rule: rid, field_base: st.fields_len, int_base: st.int_len)),
+    );
+    st2 = loop {
+      initial i = items.len - 1;
+      initial .cur: DecodeState = st1;
+      while i >= 0;
+      cur' = dec_push_task(cur, #item(items[i] else #outOfBounds -> 0));
+      i' = i - 1;
+    }.cur;
+    #ok(st2)
+  },
+  _ -> #err(
+    binary_syntax_error(bit_reader_byte_pos(st.reader), "binary struct rule", ug_rule_name(st.gram, rid)),
+  ),
+};
+
+/// Decodes one [BinaryItemId] (handling `AtOffset` wrapper and dispatching by plan variant).
+///
+/// Mirrors `DecodeState::decode_item`.
+local dec_item(st: DecodeState, item_id: BinaryItemId, push_as_field: bool) -> #ok(DecodeState)
+  | #err(GrammarExecError) {
+  plan = st.gram.binary_items[item_id]
+    else #outOfBounds -> #binBytesLit(CompiledClauseSlice(start: 0, len: 0));
+  match plan {
+    #binAtOffset(ao) -> if st.reader.bit_pos != ao.byte_offset * 8 {
+      #err(binary_syntax_error(bit_reader_byte_pos(st.reader), "fixed offset", "binary"))
+    } else { dec_core_item(st, ao.inner, push_as_field) },
+    _ -> dec_core_item(st, item_id, push_as_field),
+  }
+}
+
+/// Dispatches decoding for unwrapped binary item [item_id].
+local dec_core_item(st: DecodeState, item_id: BinaryItemId, push_as_field: bool) -> #ok(DecodeState)
+  | #err(GrammarExecError) = match st.gram.binary_items[item_id]
+  else #outOfBounds -> #binBytesLit(CompiledClauseSlice(start: 0, len: 0)) {
+  #binBytesLit(sl) -> match bit_reader_match_lit(st.reader, st.gram.lit_bytes, sl.start, sl.len) {
+    #err(epos) -> #err(binary_syntax_error(epos, "bytes literal", "binary")),
+    #ok(r2) -> #ok(st with { reader = r2 }),
+  },
+  #binScalar(sc) -> dec_scalar(st, sc, push_as_field),
+  #binRuleRef(rr) -> {
+    st1 = if push_as_field then dec_push_task(st, #pushFieldFromTop(rr.field)) else st;
+    #ok(dec_push_task(st1, #rule(rr.rule)))
+  },
+  #binCountedRepeat(cr) -> dec_counted_repeat(st, cr, push_as_field),
+  #binTaggedUnion(tu) -> dec_tagged_union(st, tu, push_as_field),
+  #binTerminatedBytes(tb) -> match bit_reader_read_terminated(st.reader, tb.sentinel) {
+    #none -> #err(
+      binary_syntax_error(bit_reader_byte_pos(st.reader), "sentinel byte", ug_sym_str(st.gram, tb.field)),
+    ),
+    (r2, slice) -> {
+      (doc2, vid) = doc_alloc_bytes(st.doc, slice);
+      #ok(dec_emit(st with { reader = r2, doc = doc2 }, tb.field, vid, push_as_field))
+    },
+  },
+  #binAtOffset(_) -> #ok(st),
+};
+
+/// Decodes a binary scalar and records it in `int_scope` when referenced by downstream constraints.
+///
+/// Mirrors `DecodeState::decode_scalar`.
+local dec_scalar(st: DecodeState, sc: BinItemScalar, push_as_field: bool) -> #ok(DecodeState)
+  | #err(GrammarExecError) = match bit_reader_read_scalar(
+  st.reader,
+  sc.scalar,
+  sc.bits,
+  sc.endian,
+  sc.bitorder,
+) {
+  #none -> #err(
+    binary_syntax_error(
+      bit_reader_byte_pos(st.reader),
+      scalar_type_as_str(sc.scalar),
+      ug_sym_str(st.gram, sc.field),
+    ),
+  ),
+  (r2, sv) -> {
+    st1 = if sc.record_in_scope {
+      match scalar_as_i64(sv) {
+        #none -> st with { reader = r2 },
+        iv -> {
+          ni = st.int_len;
+          is2 = if ni < st.int_scope.len {
+            st.int_scope.set(ni, (sc.field, iv)) else #outOfBounds -> []
+          } else { st.int_scope.push((sc.field, iv)) };
+          st with { reader = r2, int_scope = is2, int_len = ni + 1 }
+        },
+      }
+    } else { st with { reader = r2 } };
+    (doc2, vid) = doc_alloc_node(st1.doc, #scalar(sv));
+    #ok(dec_emit(st1 with { doc = doc2 }, sc.field, vid, push_as_field))
+  },
+};
+
+/// Builds a field-scoped syntax error at the current byte position.
+local dec_field_err(st: DecodeState, exp: Utf8String, field: SymId) -> #ok(DecodeState)
+  | #err(GrammarExecError) = #err(
+  binary_syntax_error(bit_reader_byte_pos(st.reader), exp, ug_sym_str(st.gram, field)),
+);
+
+/// Decodes a `length(f)` counted repeat after verifying remaining bit budget.
+///
+/// Mirrors `DecodeState::decode_counted_repeat`.
+local dec_counted_repeat(st: DecodeState, cr: BinItemCountedRepeat, push_as_field: bool) -> #ok(DecodeState)
+  | #err(GrammarExecError) {
+  base = if st.bases_len > 0 { st.scope_bases[st.bases_len - 1] else #outOfBounds -> 0 } else { 0 };
+  match lookup_stack_int(st.int_scope, base, st.int_len, cr.count_field) {
+    #none -> dec_field_err(st, "count field", cr.field),
+    count -> if count < 0 { dec_field_err(st, "non-negative count", cr.field) } else if count
+      * cr.elem_bit_width
+      > bit_reader_remaining_bits(st.reader) {
+      dec_field_err(st, "fixed-width counted elements", cr.field)
+    } else {
+      st1 = dec_push_task(
+        st,
+        #finishList(DecFinishList(field: cr.field, item_base: st.values_len, push_as_field:)),
+      );
+      if count > 0 {
+        #ok(dec_push_task(st1, #repeatElem(DecRepeatElem(elem: cr.elem, remaining: count))))
+      } else { #ok(st1) }
+    },
+  }
+}
+
+/// Decodes a `tagged(f, ...)` union using `O(log k)` tag binary search.
+///
+/// Mirrors `DecodeState::decode_tagged_union`.
+local dec_tagged_union(st: DecodeState, tu: BinItemTaggedUnion, push_as_field: bool) -> #ok(DecodeState)
+  | #err(GrammarExecError) {
+  base = if st.bases_len > 0 { st.scope_bases[st.bases_len - 1] else #outOfBounds -> 0 } else { 0 };
+  match lookup_stack_int(st.int_scope, base, st.int_len, tu.tag_field) {
+    #none -> dec_field_err(st, "tag field", tu.field),
+    tag -> {
+      alt_index = bsearch_tag_keys(tu.tag_keys, tu.tag_alts, tag);
+      if alt_index < 0 { dec_field_err(st, "known union tag", tu.field) } else if alt_index >= tu.alts.len {
+        dec_field_err(st, "union branch", tu.field)
+      } else {
+        alt_id = tu.alts[alt_index] else #outOfBounds -> 0;
+        st1 = dec_push_task(st, #finishTagged(DecFinishTagged(field: tu.field, alt_index:, push_as_field:)));
+        #ok(dec_push_task(st1, #repeatElem(DecRepeatElem(elem: alt_id, remaining: 1))))
+      }
+    },
+  }
+}

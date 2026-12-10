@@ -1,0 +1,487 @@
+//! Differential probe entries for the pure-Zed user-grammar port (`zed/selfhost/syntax/user_grammar`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar.rs
+//!
+//! Invoked directly from `crates/zed-driver/tests/r8_selfhost_port_syntax_user_grammar.rs` to verify 1-to-1
+//! Rust-vs-Zed parity and 100% static reachability across all user-grammar modules.
+
+import ds.id.{int_to_str};
+
+import syntax.tests.user_grammar_probe_fmt.{
+  join_csv,
+  ug_bool_str,
+  ug_bytes_hex,
+  ug_compile_spec_ok,
+  ug_fmt_exec_err,
+  ug_fmt_syntax_err,
+  ug_fmt_verify_err,
+  ug_rule_kind_str,
+  ug_split_compiled,
+  ug_split_spec,
+};
+
+import syntax.user_grammar.{
+  compile_corpus_json_grammar,
+  compile_corpus_rpc_grammar,
+  compile_from_source,
+  corpus_json_grammar_spec,
+  corpus_rpc_grammar_spec,
+  run_corpus_json_lines,
+};
+
+import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
+
+import syntax.user_grammar.binary_encode.{compiled_ug_serialize_bytes};
+
+import syntax.user_grammar.binary_validate.{compiled_ug_lookup_tagged_alt, compiled_ug_validate_bytes};
+
+import syntax.user_grammar.charset.{
+  charset_ascii_count,
+  charset_contains_byte,
+  charset_empty,
+  charset_eq,
+  charset_insert_byte,
+  charset_intersects,
+  charset_is_empty,
+  charset_words,
+};
+
+import syntax.user_grammar.compile_types.{ug_mode, ug_rule_count, ug_rule_id, ug_rule_name};
+
+import syntax.user_grammar.engine_doc.{join_str_parts};
+
+import syntax.user_grammar.engine_recover.{
+  compiled_ug_parse_text,
+  compiled_ug_parse_text_recovering,
+  compiled_ug_parse_text_with_stats,
+};
+
+import syntax.user_grammar.float_fmt.{fmt_canon_f64_bits};
+
+import syntax.user_grammar.float_ieee.{
+  canon_f32_nan_bits,
+  canon_f64_nan_bits,
+  canonicalize_f32_bits,
+  canonicalize_f64_bits,
+  f32_bits_to_f64_bits,
+  f64_bits_to_f32_bits,
+};
+
+import syntax.user_grammar.ir.{grammar_mode_as_str, spec_sym_str};
+
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+import syntax.user_grammar.print.{compiled_ug_serialize_text};
+
+import syntax.user_grammar.print_state.{format_scalar_canonical};
+
+import syntax.user_grammar.value.{
+  ParsedDocument,
+  doc_list_items,
+  doc_node_count,
+  doc_struct_fields,
+  doc_token_text,
+};
+
+import syntax.user_grammar.value_eq.{documents_equal};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
+
+/// Parses [src] into a `UserGrammarSpec` and returns a deterministic summary or error string.
+///
+/// ## Params
+/// - [src]: Grammar source text.
+///
+/// ## Returns
+/// `"OK:..."` or `"ERR:..."`.
+probe_ug_parse_spec(src: Utf8String) -> Utf8String = match ug_split_spec(parse_user_grammar_spec(src)) {
+  #err(pe) -> "ERR:" ++ pe,
+  #ok(spec) -> {
+    rs = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < spec.rules.len;
+      part = match spec.rules[i] else #outOfBounds -> #none {
+        #none -> "",
+        r -> spec_sym_str(spec, r.name) ++ "/" ++ ug_rule_kind_str(r.kind),
+      };
+      acc' = acc.push(part);
+    }.acc;
+    "OK:"
+      ++ int_to_str(spec.rules.len)
+      ++ ":"
+      ++ int_to_str(spec.exprs.len)
+      ++ ":"
+      ++ int_to_str(spec.facets.len)
+      ++ ":"
+      ++ join_csv(rs)
+  },
+};
+
+/// Parses and verifies [src], returning per-rule `CharSet256` words, nullability, LR flags, fixed bit widths,
+/// SCC count, and constraint count, or the exact verification error.
+///
+/// ## Params
+/// - [src]: Grammar source text.
+///
+/// ## Returns
+/// `"OK:..."`, `"ERR:..."`, or `"PARSE_ERR:..."`.
+probe_ug_verify(src: Utf8String) -> Utf8String = match ug_split_spec(parse_user_grammar_spec(src)) {
+  #err(pe) -> "PARSE_ERR:" ++ pe,
+  #ok(spec) -> match verify_user_grammar(spec) {
+    GrammarVerifyReport(
+      mode:,
+      rules:,
+      expr_nullable: _,
+      expr_first: _,
+      expr_continue: _,
+      lr_scc_of_rule: _,
+      left_recursive_sccs:,
+      constraints:,
+    ) -> {
+      rs = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < rules.len;
+        part = match rules[i] else #outOfBounds -> #none {
+          #none -> "",
+          ri -> {
+            ws = charset_words(ri.first_set);
+            bw = match ri.fixed_bit_width { #none -> "-", w -> int_to_str(w) };
+            ri.name
+              ++ "/"
+              ++ ug_rule_kind_str(ri.kind)
+              ++ "/"
+              ++ ug_bool_str(ri.nullable)
+              ++ "/"
+              ++ ug_bool_str(ri.left_recursive)
+              ++ "/"
+              ++ bw
+              ++ "/"
+              ++ int_to_str(ws[0] else #outOfBounds -> 0)
+              ++ ":"
+              ++ int_to_str(ws[1] else #outOfBounds -> 0)
+              ++ ":"
+              ++ int_to_str(ws[2] else #outOfBounds -> 0)
+              ++ ":"
+              ++ int_to_str(ws[3] else #outOfBounds -> 0)
+              ++ "/"
+              ++ ug_bool_str(ri.first_set.non_ascii)
+          },
+        };
+        acc' = acc.push(part);
+      }.acc;
+      "OK:"
+        ++ grammar_mode_as_str(mode)
+        ++ ":sccs="
+        ++ int_to_str(left_recursive_sccs.len)
+        ++ ":cons="
+        ++ int_to_str(constraints.len)
+        ++ ":"
+        ++ join_csv(rs)
+    },
+    ve -> "ERR:" ++ ug_fmt_verify_err(ve),
+  },
+};
+
+/// Parses, verifies, and compiles [src], dumping compiled rule metadata.
+///
+/// ## Params
+/// - [src]: Grammar source text.
+///
+/// ## Returns
+/// `"OK:..."` or `"ERR:..."`.
+probe_ug_compile_info(src: Utf8String) -> Utf8String = match ug_compile_spec_ok(src) {
+  #err(msg) -> "ERR:" ++ msg,
+  #ok(g) -> {
+    n = ug_rule_count(g);
+    rs = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < n;
+      rname = ug_rule_name(g, i);
+      id_ok = match ug_rule_id(g, rname) { #none -> false, rid -> rid == i };
+      part = match g.rules[i] else #outOfBounds -> #none {
+        #none -> "",
+        r -> {
+          bw = match r.fixed_bit_width { #none -> "-", w -> int_to_str(w) };
+          rname
+            ++ "/"
+            ++ ug_bool_str(id_ok)
+            ++ "/"
+            ++ ug_bool_str(r.nullable)
+            ++ "/"
+            ++ ug_bool_str(r.is_left_recursive)
+            ++ "/"
+            ++ bw
+            ++ "/"
+            ++ ug_bool_str(r.is_pure_unconstrained_bits)
+        },
+      };
+      acc' = acc.push(part);
+    }.acc;
+    "OK:"
+      ++ grammar_mode_as_str(ug_mode(g))
+      ++ ":n="
+      ++ int_to_str(n)
+      ++ ":cons="
+      ++ int_to_str(g.constraints.len)
+      ++ ":"
+      ++ join_csv(rs)
+  },
+};
+
+/// Compiles text grammar [src], parses [input] at [root] with stats, serializes, re-parses, and checks
+/// `documents_equal`.
+///
+/// ## Params
+/// - [src]: Grammar source text.
+/// - [root]: Root rule name.
+/// - [input]: Input text to parse.
+///
+/// ## Returns
+/// `"OK|..."` or `"ERR|..."`.
+probe_ug_text_roundtrip(
+  src: Utf8String,
+  root: Utf8String,
+  input: Utf8String,
+) -> Utf8String = match ug_compile_spec_ok(src) {
+  #err(msg) -> "COMPILE_ERR|" ++ msg,
+  #ok(g) -> match compiled_ug_parse_text_with_stats(g, root, input) {
+    #err(e) -> "ERR|" ++ ug_fmt_exec_err(e),
+    #ok((doc, st)) -> {
+      _ = inspect_doc_accessors(doc);
+      match compiled_ug_serialize_text(g, doc) {
+        #err(e) -> "PRINT_ERR|" ++ ug_fmt_exec_err(e),
+        #ok(printed) -> match compiled_ug_parse_text(g, root, printed) {
+          #err(e) -> "REPARSE_ERR|" ++ ug_fmt_exec_err(e),
+          #ok(doc2) -> "OK|"
+            ++ printed
+            ++ "|nodes="
+            ++ int_to_str(doc_node_count(doc))
+            ++ "|eq="
+            ++ ug_bool_str(documents_equal(doc, doc2))
+            ++ "|hits="
+            ++ int_to_str(st.cache_hits)
+            ++ "|cyc="
+            ++ int_to_str(st.cycles_closed)
+            ++ "|lr="
+            ++ int_to_str(st.lr_expansions),
+        },
+      }
+    },
+  },
+};
+
+/// Exercises `doc_struct_fields`, `doc_list_items`, and `doc_token_text` on [doc].
+local inspect_doc_accessors(doc: ParsedDocument) -> int {
+  sf = doc_struct_fields(doc, doc.root).len;
+  li = doc_list_items(doc, doc.root).len;
+  tt = match doc_token_text(doc, doc.root) { #none -> 0, s -> s.bytes().len };
+  sf + li + tt
+}
+
+/// Compiles text grammar [src] and runs `compiled_ug_parse_text_recovering` on [input].
+///
+/// ## Params
+/// - [src]: Grammar source text.
+/// - [root]: Root rule name.
+/// - [input]: Multi-record stream text.
+/// - [delim]: Sync delimiter byte.
+///
+/// ## Returns
+/// `"OK|..."` or `"ERR|..."`.
+probe_ug_text_recover(
+  src: Utf8String,
+  root: Utf8String,
+  input: Utf8String,
+  delim: int,
+) -> Utf8String = match ug_compile_spec_ok(src) {
+  #err(msg) -> "COMPILE_ERR|" ++ msg,
+  #ok(g) -> match compiled_ug_parse_text_recovering(g, root, input, delim) {
+    #err(e) -> "ERR|" ++ ug_fmt_exec_err(e),
+    #ok(batch) -> {
+      parts = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < batch.records.len;
+        seg = match batch.records[i] else #outOfBounds -> #none {
+          #none -> "",
+          rec -> {
+            head = int_to_str(rec.index) ++ "@" ++ int_to_str(rec.stream_byte_offset) ++ "=";
+            body = match rec.outcome {
+              #ok(doc) -> match compiled_ug_serialize_text(g, doc) {
+                #ok(s) -> "OK:" ++ s,
+                #err(e) -> "PERR:" ++ ug_fmt_exec_err(e),
+              },
+              #err(se) -> "ERR:" ++ ug_fmt_syntax_err(se),
+            };
+            head ++ body
+          },
+        };
+        acc' = if i == 0 then acc.push(seg) else acc.push("|" ++ seg);
+      }.acc;
+      "OK|"
+        ++ int_to_str(batch.ok_count)
+        ++ "|"
+        ++ int_to_str(batch.error_count)
+        ++ "|"
+        ++ join_str_parts(parts)
+    },
+  },
+};
+
+/// Exercises the Corpus `#7` JSON and Corpus `#30` RPC built-in helpers.
+///
+/// ## Params
+/// - [json_lines]: Newline-delimited Corpus `#7` JSON input.
+/// - [rpc_req]: Corpus `#30` `Request` line.
+/// - [rpc_resp]: Corpus `#30` `Response` line.
+///
+/// ## Returns
+/// Combined deterministic summary string.
+probe_ug_corpus_suite(json_lines: Utf8String, rpc_req: Utf8String, rpc_resp: Utf8String) -> Utf8String {
+  j_cnt = match ug_split_spec(corpus_json_grammar_spec()) { #ok(s) -> s.rules.len, #err(_) -> -1 };
+  r_cnt = match ug_split_spec(corpus_rpc_grammar_spec()) { #ok(s) -> s.rules.len, #err(_) -> -1 };
+  bad_ok = match compile_from_source("not a grammar", "Bad") {
+    #invalidFacet(f) -> f.rule == "Bad",
+    _ -> false,
+  };
+  j_out = match ug_split_compiled(compile_corpus_json_grammar()) {
+    #ok(g) -> match run_corpus_json_lines(g, json_lines) { #ok(s) -> s, #err(e) -> ug_fmt_exec_err(e) },
+    #err(e) -> "JSON_COMPILE_ERR:" ++ e,
+  };
+  rpc_out = match ug_split_compiled(compile_corpus_rpc_grammar()) {
+    #ok(g) -> {
+      s1 = match compiled_ug_parse_text(g, "Request", rpc_req) {
+        #ok(d) -> match compiled_ug_serialize_text(g, d) { #ok(t) -> t, #err(e) -> ug_fmt_exec_err(e) },
+        #err(e) -> ug_fmt_exec_err(e),
+      };
+      s2 = match compiled_ug_parse_text(g, "Response", rpc_resp) {
+        #ok(d) -> match compiled_ug_serialize_text(g, d) { #ok(t) -> t, #err(e) -> ug_fmt_exec_err(e) },
+        #err(e) -> ug_fmt_exec_err(e),
+      };
+      s1 ++ ";" ++ s2
+    },
+    #err(e) -> "RPC_COMPILE_ERR:" ++ e,
+  };
+  int_to_str(j_cnt)
+    ++ ":"
+    ++ int_to_str(r_cnt)
+    ++ ":"
+    ++ ug_bool_str(bad_ok)
+    ++ "|"
+    ++ rpc_out
+    ++ "|"
+    ++ j_out
+}
+
+/// Compiles binary grammar [src], validates, parses, re-serializes, and re-parses [wire].
+///
+/// ## Params
+/// - [src]: Binary grammar source text.
+/// - [root]: Root binary struct rule name.
+/// - [wire]: Wire bytes (`0..=255`).
+///
+/// ## Returns
+/// `"OK|..."` or `"ERR|..."`.
+probe_ug_binary_roundtrip(
+  src: Utf8String,
+  root: Utf8String,
+  wire: [int],
+) -> Utf8String = match ug_compile_spec_ok(src) {
+  #err(msg) -> "COMPILE_ERR|" ++ msg,
+  #ok(g) -> {
+    vres = compiled_ug_validate_bytes(g, root, wire);
+    pres = compiled_ug_parse_bytes(g, root, wire);
+    match vres {
+      #err(ve) -> {
+        ps = match pres { #ok(_) -> "OK", #err(pe) -> ug_fmt_exec_err(pe) };
+        "ERR|val=" ++ ug_fmt_exec_err(ve) ++ "|parse=" ++ ps
+      },
+      #ok(vlen) -> match pres {
+        #err(pe) -> "MISMATCH|val=" ++ int_to_str(vlen) ++ "|parse=" ++ ug_fmt_exec_err(pe),
+        #ok(doc) -> match compiled_ug_serialize_bytes(g, doc) {
+          #err(se) -> "SER_ERR|" ++ ug_fmt_exec_err(se),
+          #ok(wire2) -> match compiled_ug_parse_bytes(g, root, wire2) {
+            #err(re) -> "REPARSE_ERR|" ++ ug_fmt_exec_err(re),
+            #ok(doc2) -> "OK|val="
+              ++ int_to_str(vlen)
+              ++ "|hex="
+              ++ ug_bytes_hex(wire2)
+              ++ "|nodes="
+              ++ int_to_str(doc_node_count(doc))
+              ++ "|eq="
+              ++ ug_bool_str(documents_equal(doc, doc2)),
+          },
+        },
+      },
+    }
+  },
+};
+
+/// Compiles binary grammar [src] and calls `compiled_ug_lookup_tagged_alt`.
+///
+/// ## Params
+/// - [src]: Binary grammar source text.
+/// - [rule]: Rule name.
+/// - [field]: Tagged union field name.
+/// - [tag]: Integer tag value.
+///
+/// ## Returns
+/// Matching alternative index, or `-1` when absent/invalid.
+probe_ug_binary_lookup_tag(
+  src: Utf8String,
+  rule: Utf8String,
+  field: Utf8String,
+  tag: int,
+) -> int = match ug_compile_spec_ok(src) {
+  #err(_) -> -2,
+  #ok(g) -> match compiled_ug_lookup_tagged_alt(g, rule, field, tag) { #none -> -1, idx -> idx },
+};
+
+/// Exercises canonical scalar/float formatting and `CharSet256` query helpers.
+///
+/// ## Params
+/// - [f64_bits]: IEEE-754 `f64` bit patterns.
+/// - [f32_bits]: IEEE-754 `f32` bit patterns.
+///
+/// ## Returns
+/// Pipe-delimited canonical outputs matching Rust.
+probe_ug_scalars_and_helpers(f64_bits: [int], f32_bits: [int]) -> Utf8String {
+  s64 = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < f64_bits.len;
+    b = f64_bits[i] else #outOfBounds -> 0;
+    c = canonicalize_f64_bits(b);
+    n32 = f64_bits_to_f32_bits(c);
+    acc' = acc.push(
+      format_scalar_canonical(#f64Bits(c)) ++ "=" ++ fmt_canon_f64_bits(c) ++ "/" ++ int_to_str(n32),
+    );
+  }.acc;
+  s32 = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < f32_bits.len;
+    b = f32_bits[i] else #outOfBounds -> 0;
+    c = canonicalize_f32_bits(b);
+    w64 = f32_bits_to_f64_bits(c);
+    acc' = acc.push(format_scalar_canonical(#f32Bits(c)) ++ "/" ++ int_to_str(w64));
+  }.acc;
+  a = charset_insert_byte(charset_empty(), 65);
+  b = charset_insert_byte(charset_empty(), 65);
+  cs_ok = !charset_is_empty(a)
+    && charset_ascii_count(a) == 1
+    && charset_eq(a, b)
+    && charset_contains_byte(a, 65)
+    && charset_intersects(a, b);
+  base = format_scalar_canonical(#int(-42))
+    ++ ","
+    ++ format_scalar_canonical(#uInt(99))
+    ++ ","
+    ++ format_scalar_canonical(#bool(true))
+    ++ ","
+    ++ format_scalar_canonical(#bool(false))
+    ++ ","
+    ++ int_to_str(canon_f64_nan_bits())
+    ++ ","
+    ++ int_to_str(canon_f32_nan_bits())
+    ++ ","
+    ++ ug_bool_str(cs_ok);
+  base ++ "|" ++ join_csv(s64) ++ "|" ++ join_csv(s32)
+}

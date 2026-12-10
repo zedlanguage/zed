@@ -1,0 +1,389 @@
+//! Leaf text matchers (`CharClass`, text `Scalar`), UTF-8 literal decoding, and byte-to-codepoint offset
+//! conversion for the iterative text parser engine.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/engine_leaf.rs
+
+import ds.id.{int_to_str};
+
+import syntax.peg.types.{peg_decode_at, peg_utf8_width};
+
+import syntax.user_grammar.compile_types.{CompiledUserGrammar};
+
+import syntax.user_grammar.engine_doc.{join_str_parts};
+
+import syntax.user_grammar.error.{format_debug_str};
+
+import syntax.user_grammar.float_ieee.{
+  canon_f64_nan_bits,
+  canonicalize_f64_bits,
+  f64_bits_to_f32_bits,
+  parse_dec_f64_bits,
+};
+
+import syntax.user_grammar.ir.{CharClass, ScalarType, char_class_matches};
+
+import syntax.user_grammar.value.{ScalarValue};
+
+/// Skips ASCII phrase-level whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
+///
+/// Mirrors `skip_ascii_ws`.
+///
+/// ## Params
+/// - [bs]: Input bytes.
+/// - [pos0]: Starting byte offset.
+///
+/// ## Returns
+/// First byte offset at or after [pos0] that is not ASCII whitespace.
+skip_ascii_ws(bs: Bytes, pos0: int) -> int = loop {
+  initial .pos = pos0;
+  while pos < bs.len;
+  b = bs[pos] else #outOfBounds -> 0;
+  if b == 32 || b == 9 || b == 13 || b == 10 {
+    pos' = pos + 1;
+  } else {
+    break;
+  };
+}.pos;
+
+/// Returns `true` when `bs[pos..]` starts with ASCII bytes [word].
+///
+/// ## Params
+/// - [bs]: Input bytes.
+/// - [pos]: Start offset.
+/// - [word]: ASCII keyword to match.
+///
+/// ## Returns
+/// `true` iff [word] matches at [pos].
+local bytes_starts_ascii(bs: Bytes, pos: int, word: Utf8String) -> bool {
+  wb = word.bytes();
+  if pos < 0 || pos + wb.len > bs.len { false } else {
+    loop i {
+      initial .ok = true;
+      while ok && i < wb.len;
+      ok' = (bs[pos + i] else #outOfBounds -> -1) == (wb[i] else #outOfBounds -> -2);
+    }.ok
+  }
+}
+
+/// Matches a text [ScalarType] at byte offset [pos] inside [bs].
+///
+/// Mirrors `match_text_scalar`.
+///
+/// ## Params
+/// - [bs]: Input UTF-8 bytes.
+/// - [pos]: Start byte offset.
+/// - [sc]: Expected scalar type.
+///
+/// ## Returns
+/// `(end_pos, scalar_value)` or `#none`.
+match_text_scalar(bs: Bytes, pos: int, sc: ScalarType) -> (int, ScalarValue) | #none = if pos < 0
+  || pos > bs.len { #none } else {
+  match sc {
+    #bool -> if bytes_starts_ascii(bs, pos, "true") { (pos + 4, #bool(true)) } else if bytes_starts_ascii(
+      bs,
+      pos,
+      "false",
+    ) { (pos + 5, #bool(false)) } else { #none },
+    #f64 -> match scan_float_f64_bits(bs, pos) {
+      #none -> #none,
+      (end, bits) -> (end, #f64Bits(canonicalize_f64_bits(bits))),
+    },
+    #f32 -> match scan_float_f64_bits(bs, pos) {
+      #none -> #none,
+      (end, bits) -> (end, #f32Bits(f64_bits_to_f32_bits(bits))),
+    },
+    _ -> match scan_signed_i64(bs, pos) { #none -> #none, (end, v) -> (end, #int(v)) },
+  }
+};
+
+/// Scans an optionally signed decimal `i64` integer at [pos] in [bs].
+///
+/// ## Params
+/// - [bs]: Input bytes.
+/// - [pos]: Start byte offset.
+///
+/// ## Returns
+/// `(end_pos, value)` in `i64::MIN..=i64::MAX`, or `#none`.
+local scan_signed_i64(bs: Bytes, pos: int) -> (int, int) | #none {
+  neg = pos < bs.len && (bs[pos] else #outOfBounds -> 0) == 45;
+  d0 = if neg then pos + 1 else pos;
+  limit = if neg then 0x8000_0000_0000_0000 else 0x7FFF_FFFF_FFFF_FFFF;
+  r = loop {
+    initial .i = d0;
+    initial .mag = 0;
+    initial .ok = true;
+    while ok && i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    if b >= 48 && b <= 57 {
+      nxt = mag * 10 + (b - 48);
+      if nxt > limit {
+        ok' = false;
+      } else {
+        mag' = nxt;
+        i' = i + 1;
+      };
+    } else {
+      break;
+    };
+  };
+  if !r.ok || r.i == d0 { #none } else { (r.i, if neg then 0 - r.mag else r.mag) }
+}
+
+/// Scans a text `f64` literal (`-inf`, `inf`, `-nan`, `nan`, or decimal float) at [pos] in [bs].
+///
+/// Mirrors `scan_float_f64`.
+///
+/// ## Params
+/// - [bs]: Input bytes.
+/// - [pos]: Start byte offset.
+///
+/// ## Returns
+/// `(end_pos, f64_bits)` or `#none`.
+local scan_float_f64_bits(bs: Bytes, pos: int) -> (int, int) | #none {
+  if bytes_starts_ascii(bs, pos, "-inf") { (pos + 4, 0xFFF0_0000_0000_0000) } else if bytes_starts_ascii(
+    bs,
+    pos,
+    "inf",
+  ) { (pos + 3, 0x7FF0_0000_0000_0000) } else if bytes_starts_ascii(bs, pos, "-nan") {
+    (pos + 4, canon_f64_nan_bits())
+  } else if bytes_starts_ascii(bs, pos, "nan") { (pos + 3, canon_f64_nan_bits()) } else {
+    d0 = if pos < bs.len && (bs[pos] else #outOfBounds -> 0) == 45 then pos + 1 else pos;
+    i1 = scan_digits(bs, d0);
+    if i1 == d0 { #none } else {
+      i2 = if i1 + 1 < bs.len
+        && (bs[i1] else #outOfBounds -> 0) == 46
+        && is_ascii_digit(bs[i1 + 1] else #outOfBounds -> 0) { scan_digits(bs, i1 + 1) } else { i1 };
+      i3 = scan_opt_exp(bs, i2);
+      match parse_dec_f64_bits(bs, pos, i3) { #none -> #none, bits -> (i3, bits) }
+    }
+  }
+}
+
+/// Tests whether byte [b] is ASCII `'0'..'9'`.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` iff `48 <= b <= 57`.
+local is_ascii_digit(b: int) -> bool = b >= 48 && b <= 57;
+
+/// Advances past zero or more ASCII digits starting at [p0].
+///
+/// ## Params
+/// - [bs]: Input bytes.
+/// - [p0]: Start offset.
+///
+/// ## Returns
+/// Offset after trailing digits.
+local scan_digits(bs: Bytes, p0: int) -> int = loop {
+  initial .i = p0;
+  while i < bs.len && is_ascii_digit(bs[i] else #outOfBounds -> 0);
+  i' = i + 1;
+}.i;
+
+/// Advances past an optional `[eE][+-]?[0-9]+` exponent suffix starting at [p0].
+///
+/// ## Params
+/// - [bs]: Input bytes.
+/// - [p0]: Start offset.
+///
+/// ## Returns
+/// End offset after valid exponent, or [p0] when absent/incomplete.
+local scan_opt_exp(bs: Bytes, p0: int) -> int {
+  b = bs[p0] else #outOfBounds -> 0;
+  if b != 101 && b != 69 { p0 } else {
+    j0 = p0 + 1;
+    sb = bs[j0] else #outOfBounds -> 0;
+    e0 = if sb == 43 || sb == 45 then j0 + 1 else j0;
+    e1 = scan_digits(bs, e0);
+    if e1 > e0 then e1 else p0
+  }
+}
+
+/// Matches a built-in [CharClass] at byte offset [pos] inside [bs].
+///
+/// Mirrors `match_char_class`.
+///
+/// ## Params
+/// - [bs]: Input UTF-8 bytes.
+/// - [pos]: Byte offset.
+/// - [cc]: Character class.
+///
+/// ## Returns
+/// New byte offset after the matched code point, or `#none`.
+match_char_class(bs: Bytes, pos: int, cc: CharClass) -> int | #none = if pos < 0 || pos >= bs.len {
+  #none
+} else {
+  b = bs[pos] else #outOfBounds -> 0;
+  cp = peg_decode_at(bs, pos);
+  if char_class_matches(cc, cp) then pos + max(1, peg_utf8_width(b)) else #none
+};
+
+/// Converts a byte offset in [bs] to its Unicode code-point offset.
+///
+/// Mirrors `byte_to_codepoint_offset`.
+///
+/// ## Params
+/// - [bs]: Input UTF-8 bytes.
+/// - [byte_pos]: Byte offset.
+///
+/// ## Returns
+/// Number of UTF-8 code points preceding [byte_pos].
+byte_to_codepoint_offset(bs: Bytes, byte_pos: int) -> int {
+  lim = min(max(0, byte_pos), bs.len);
+  loop i {
+    initial .cnt = 0;
+    while i < lim;
+    b = bs[i] else #outOfBounds -> 0;
+    if bitAnd(b, 0xC0) != 0x80 {
+      cnt' = cnt + 1;
+    };
+  }.cnt
+}
+
+/// Formats a literal byte slice from `gram.lit_bytes` for `#syntaxError(expected:)` output.
+///
+/// Mirrors `format_literal_expected`.
+///
+/// ## Params
+/// - [gram]: Compiled grammar.
+/// - [start]: Start offset in `gram.lit_bytes`.
+/// - [len]: Byte length.
+///
+/// ## Returns
+/// Debug-quoted string literal or `"bytes(len=...)"`.
+format_literal_expected(gram: CompiledUserGrammar, start: int, len: int) -> Utf8String {
+  match decode_lit_bytes_utf8(gram.lit_bytes, start, len) {
+    #none -> "bytes(len=" ++ int_to_str(len) ++ ")",
+    s -> format_debug_str(s),
+  }
+}
+
+/// Decodes `lit_bytes[start..start + len]` as UTF-8, returning `#none` if invalid UTF-8.
+///
+/// ## Params
+/// - [lit_bytes]: Integer byte pool (`0..=255`).
+/// - [start]: Start offset.
+/// - [len]: Byte length.
+///
+/// ## Returns
+/// Decoded `Utf8String`, or `#none`.
+decode_lit_bytes_utf8(lit_bytes: [int], start: int, len: int) -> Utf8String | #none {
+  end = start + len;
+  if start < 0 || len < 0 || end > lit_bytes.len { #none } else if len == 0 { "" } else if len == 1 {
+    b0 = lit_bytes[start] else #outOfBounds -> -1;
+    if b0 >= 0 && b0 < 128 then from_codepoint(b0) else #none
+  } else if len <= 16 { decode_short_utf8(lit_bytes, start, end) } else {
+    decode_long_utf8(lit_bytes, start, end)
+  }
+}
+
+/// Decodes a short literal (`<= 16` bytes) directly into one string without chunk arrays.
+///
+/// ## Params
+/// - [lit_bytes]: Byte pool.
+/// - [start]: Inclusive start offset.
+/// - [end]: Exclusive end offset.
+///
+/// ## Returns
+/// Decoded `Utf8String`, or `#none`.
+local decode_short_utf8(lit_bytes: [int], start: int, end: int) -> Utf8String | #none {
+  r = loop {
+    initial pos = start;
+    initial .out = "";
+    initial .ok = true;
+    while ok && pos < end;
+    b0 = lit_bytes[pos] else #outOfBounds -> -1;
+    if b0 >= 0 && b0 < 128 {
+      out' = out ++ from_codepoint(b0);
+      pos' = pos + 1;
+    } else {
+      step = decode_utf8_multibyte(lit_bytes, pos, end, b0);
+      match step {
+        #none -> {
+          ok' = false;
+        },
+        (cp, w) -> if cp >= 0 && cp <= 55295 || cp >= 57344 && cp <= 1114111 {
+          out' = out ++ from_codepoint(cp);
+          pos' = pos + w;
+        } else {
+          ok' = false;
+        },
+      };
+    };
+  };
+  if r.ok then r.out else #none
+}
+
+/// Decodes an arbitrarily long literal into balanced chunks and joins them in `O(n log n)`.
+///
+/// ## Params
+/// - [lit_bytes]: Byte pool.
+/// - [start]: Inclusive start offset.
+/// - [end]: Exclusive end offset.
+///
+/// ## Returns
+/// Decoded `Utf8String`, or `#none`.
+local decode_long_utf8(lit_bytes: [int], start: int, end: int) -> Utf8String | #none {
+  r = loop {
+    initial pos = start;
+    initial .parts: [Utf8String] = [];
+    initial .ok = true;
+    while ok && pos < end;
+    b0 = lit_bytes[pos] else #outOfBounds -> -1;
+    if b0 >= 0 && b0 < 128 {
+      parts' = parts.push(from_codepoint(b0));
+      pos' = pos + 1;
+    } else {
+      step = decode_utf8_multibyte(lit_bytes, pos, end, b0);
+      match step {
+        #none -> {
+          ok' = false;
+        },
+        (cp, w) -> if cp >= 0 && cp <= 55295 || cp >= 57344 && cp <= 1114111 {
+          parts' = parts.push(from_codepoint(cp));
+          pos' = pos + w;
+        } else {
+          ok' = false;
+        },
+      };
+    };
+  };
+  if r.ok then join_str_parts(r.parts) else #none
+}
+
+/// Decodes one 2-, 3-, or 4-byte UTF-8 sequence at [pos] inside `bs[..end]`.
+///
+/// ## Params
+/// - [bs]: Integer byte pool.
+/// - [pos]: Start index.
+/// - [end]: Exclusive slice end.
+/// - [b0]: Leading byte (`>= 128`).
+///
+/// ## Returns
+/// `(codepoint, byte_width)` or `#none` when invalid.
+local decode_utf8_multibyte(bs: [int], pos: int, end: int, b0: int) -> (int, int) | #none {
+  if b0 >= 0xC2 && b0 <= 0xDF && pos + 2 <= end {
+    b1 = bs[pos + 1] else #outOfBounds -> 0;
+    if bitAnd(b1, 0xC0) == 0x80 { (bitOr(shl(bitAnd(b0, 0x1F), 6), bitAnd(b1, 0x3F)), 2) } else { #none }
+  } else if b0 >= 0xE0 && b0 <= 0xEF && pos + 3 <= end {
+    b1 = bs[pos + 1] else #outOfBounds -> 0;
+    b2 = bs[pos + 2] else #outOfBounds -> 0;
+    if bitAnd(b1, 0xC0) == 0x80 && bitAnd(b2, 0xC0) == 0x80 {
+      cp = bitOr(bitOr(shl(bitAnd(b0, 0x0F), 12), shl(bitAnd(b1, 0x3F), 6)), bitAnd(b2, 0x3F));
+      if cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF) then (cp, 3) else #none
+    } else { #none }
+  } else if b0 >= 0xF0 && b0 <= 0xF4 && pos + 4 <= end {
+    b1 = bs[pos + 1] else #outOfBounds -> 0;
+    b2 = bs[pos + 2] else #outOfBounds -> 0;
+    b3 = bs[pos + 3] else #outOfBounds -> 0;
+    if bitAnd(b1, 0xC0) == 0x80 && bitAnd(b2, 0xC0) == 0x80 && bitAnd(b3, 0xC0) == 0x80 {
+      cp = bitOr(
+        bitOr(shl(bitAnd(b0, 0x07), 18), shl(bitAnd(b1, 0x3F), 12)),
+        bitOr(shl(bitAnd(b2, 0x3F), 6), bitAnd(b3, 0x3F)),
+      );
+      if cp >= 0x10000 && cp <= 0x10FFFF then (cp, 4) else #none
+    } else { #none }
+  } else { #none }
+}

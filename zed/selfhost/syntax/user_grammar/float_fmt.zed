@@ -1,0 +1,202 @@
+//! Dragon4 shortest canonical `f64` formatting for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/print.rs
+//!
+//! Uses exact arbitrary-precision `int` arithmetic to produce shortest round-trip decimal digits and formats
+//! them using Zed's canonical fixed-vs-scientific thresholds (`-6..21`), matching Rust `fmt_canon_f64`
+//! bit-for-bit across subnormals, `-0.0`, `0.0`, `inf`, `-inf`, and `nan`.
+
+import ds.id.{int_to_str};
+
+import syntax.user_grammar.float_ieee.{canonicalize_f64_bits, int_bit_len, pow10};
+
+/// Scaled Dragon4 rational state prior to digit extraction.
+///
+/// ## Fields
+/// - [r]: Scaled numerator.
+/// - [s]: Scaled denominator.
+/// - [mp]: Scaled upper half-ULP margin.
+/// - [mm]: Scaled lower half-ULP margin.
+/// - [k]: Decimal scale exponent (`exp10 + 1`).
+local struct DragonScaled { r: int, s: int, mp: int, mm: int, k: int }
+
+/// Computes Dragon4 shortest decimal digits and scientific exponent for finite positive `f64` [bits].
+///
+/// ## Params
+/// - [bits]: Non-zero finite positive 64-bit IEEE-754 `f64` bit pattern.
+///
+/// ## Returns
+/// `(digits_str, exp10)` such that `digits_str` has no trailing zeros.
+local dragon4_f64(bits: int) -> (Utf8String, int) {
+  biased = bitAnd(shr(bits, 52), 0x7FF);
+  frac = bitAnd(bits, 0x000F_FFFF_FFFF_FFFF);
+  m = if biased == 0 then frac else bitOr(0x0010_0000_0000_0000, frac);
+  e2 = if biased == 0 then -1074 else biased - 1075;
+  even = bitAnd(m, 1) == 0;
+  unequal = biased > 1 && frac == 0;
+  (r0, s0, mp0, mm0) = if e2 >= 0 {
+    e2p1 = e2 + 1;
+    e2p2 = e2 + 2;
+    if unequal && e2p2 >= 0 && e2p1 >= 0 { (shl(m, e2p2), 4, shl(1, e2p1), shl(1, e2)) } else if e2p1 >= 0 {
+      (shl(m, e2p1), 2, shl(1, e2), shl(1, e2))
+    } else { (m, 1, 1, 1) }
+  } else {
+    d1 = 1 - e2;
+    d2 = 2 - e2;
+    if unequal && d2 >= 0 { (shl(m, 2), shl(1, d2), 2, 1) } else if d1 >= 0 {
+      (shl(m, 1), shl(1, d1), 1, 1)
+    } else { (m, 1, 1, 1) }
+  };
+  k_est = (e2 + int_bit_len(m) - 1) * 30103 div 100000;
+  (r1, s1, mp1, mm1) = if k_est > 0 { (r0, s0 * pow10(k_est), mp0, mm0) } else if k_est < 0 {
+    p = pow10(0 - k_est);
+    (r0 * p, s0, mp0 * p, mm0 * p)
+  } else { (r0, s0, mp0, mm0) };
+  scaled = dragon4_scale(r1, s1, mp1, mm1, k_est, even);
+  digits = dragon4_digits(scaled.r, scaled.s, scaled.mp, scaled.mm, even);
+  (digits, scaled.k - 1)
+}
+
+/// Adjusts [k0] by single factors of 10 until the scaled value lands in `[0.1, 1)`.
+///
+/// ## Params
+/// - [r0]: Numerator.
+/// - [s0]: Denominator.
+/// - [mp0]: Upper half-ULP margin.
+/// - [mm0]: Lower half-ULP margin.
+/// - [k0]: Initial estimated scale exponent.
+/// - [even]: Whether the significand is even (closed interval endpoints).
+///
+/// ## Returns
+/// Normalized [DragonScaled].
+local dragon4_scale(r0: int, s0: int, mp0: int, mm0: int, k0: int, even: bool) -> DragonScaled {
+  up = loop {
+    initial .s = s0;
+    initial .k = k0;
+    while if even then r0 + mp0 >= s else r0 + mp0 > s;
+    s' = s * 10;
+    k' = k + 1;
+  };
+  down = loop {
+    initial .r = r0;
+    initial .mp = mp0;
+    initial .mm = mm0;
+    initial .k = up.k;
+    while if even then (r + mp) * 10 < up.s else (r + mp) * 10 <= up.s;
+    r' = r * 10;
+    mp' = mp * 10;
+    mm' = mm * 10;
+    k' = k - 1;
+  };
+  DragonScaled(r: down.r, s: up.s, mp: down.mp, mm: down.mm, k: down.k)
+}
+
+/// Generates the shortest decimal digit string from normalized Dragon4 state.
+///
+/// ## Params
+/// - [r0]: Scaled numerator.
+/// - [s]: Scaled denominator.
+/// - [mp0]: Scaled upper margin.
+/// - [mm0]: Scaled lower margin.
+/// - [even]: Closed-endpoint flag.
+///
+/// ## Returns
+/// Decimal digit string without leading or trailing zeros.
+local dragon4_digits(r0: int, s: int, mp0: int, mm0: int, even: bool) -> Utf8String = loop {
+  initial r = r0;
+  initial mp = mp0;
+  initial mm = mm0;
+  initial .out = "";
+  initial done = false;
+  while !done;
+  r10 = r * 10;
+  q = r10 div s else #divByZero -> 0;
+  rem = r10 mod s else #divByZero -> 0;
+  mp10 = mp * 10;
+  mm10 = mm * 10;
+  tc1 = if even then rem <= mm10 else rem < mm10;
+  tc2 = if even then rem + mp10 >= s else rem + mp10 > s;
+  if !tc1 && !tc2 {
+    out' = out ++ digit_char(q);
+    r' = rem;
+    mp' = mp10;
+    mm' = mm10;
+  } else {
+    last = if tc1 && !tc2 { q } else if !tc1 && tc2 { q + 1 } else if shl(rem, 1) < s { q } else if shl(
+      rem,
+      1,
+    )
+      > s { q + 1 } else if bitAnd(q, 1) == 0 { q } else { q + 1 };
+    out' = out ++ digit_char(last);
+    done' = true;
+  };
+}.out;
+
+/// Maps decimal digit [d] (`0..=9`) to its ASCII string.
+///
+/// ## Params
+/// - [d]: Digit value.
+///
+/// ## Returns
+/// Single ASCII digit string.
+local digit_char(d: int) -> Utf8String = if d >= 0 && d <= 9 then "0123456789".slice(d, d + 1) else "0";
+
+/// Repeats ASCII `"0"` [n] times.
+///
+/// ## Params
+/// - [n]: Count of zeros.
+///
+/// ## Returns
+/// String of [n] `'0'` characters.
+local repeat_zeros(n: int) -> Utf8String = loop i {
+  initial .out = "";
+  while i < n;
+  out' = out ++ "0";
+}.out;
+
+/// Formats an IEEE-754 `f64` bit pattern canonically per Zed rules.
+///
+/// Mirrors `zed_syntax::user_grammar::fmt_canon_f64`.
+///
+/// ## Params
+/// - [bits]: Raw 64-bit IEEE-754 `f64` bit pattern.
+///
+/// ## Returns
+/// Canonical decimal string matching Rust `fmt_canon_f64`.
+fmt_canon_f64_bits(bits: int) -> Utf8String {
+  u = canonicalize_f64_bits(bits);
+  neg = bitAnd(shr(u, 63), 1) == 1;
+  exp = bitAnd(shr(u, 52), 0x7FF);
+  frac = bitAnd(u, 0x000F_FFFF_FFFF_FFFF);
+  if exp == 0x7FF { if frac != 0 then "nan" else if neg then "-inf" else "inf" } else if exp == 0
+    && frac == 0 { if neg then "-0.0" else "0.0" } else {
+    sign = if neg then "-" else "";
+    (ds, e10) = dragon4_f64(bitAnd(u, 0x7FFF_FFFF_FFFF_FFFF));
+    format_dragon_canon(sign, ds, e10)
+  }
+}
+
+/// Applies Zed's fixed-vs-scientific formatting thresholds (`-6..21`) to Dragon4 output.
+///
+/// ## Params
+/// - [sign]: `""` or `"-"`.
+/// - [ds]: Shortest decimal digit string.
+/// - [e10]: Base-10 scientific exponent.
+///
+/// ## Returns
+/// Canonical Zed float string.
+local format_dragon_canon(sign: Utf8String, ds: Utf8String, e10: int) -> Utf8String {
+  dlen = ds.byte_len;
+  if e10 >= -6 && e10 < 21 {
+    if e10 >= 0 {
+      int_len = e10 + 1;
+      kept = min(int_len, dlen);
+      int_part = ds.slice(0, kept) ++ repeat_zeros(int_len - kept);
+      frac_part = if dlen > int_len then ds.slice(int_len, dlen) else "0";
+      sign ++ int_part ++ "." ++ frac_part
+    } else { sign ++ "0." ++ repeat_zeros(0 - e10 - 1) ++ ds }
+  } else {
+    rest = if dlen > 1 then ds.slice(1, dlen) else "0";
+    sign ++ ds.slice(0, 1) ++ "." ++ rest ++ "e" ++ int_to_str(e10)
+  }
+}

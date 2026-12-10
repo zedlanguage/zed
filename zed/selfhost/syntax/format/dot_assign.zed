@@ -1,0 +1,326 @@
+//! Default-local / dot-exposed formatting helpers for [Fmt] (`zed/selfhost/syntax/format/dot_assign.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/dot_assign.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.{arena_decl};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign.{
+  DotBindMeta,
+  RecDestructField,
+  dot_bind_meta_any_exposed,
+  dot_bind_meta_plain,
+  dot_bind_meta_target_exposed,
+};
+
+import syntax.ast.dot_assign_arena.{
+  arena_decl_ack_target,
+  arena_decl_dot_meta,
+  arena_if_style,
+  arena_stmt_ack_target,
+  arena_stmt_dot_meta,
+  arena_stmt_target_exposed,
+};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+
+import syntax.format.fmt_core.{
+  Fmt,
+  fmt_in_block_decl,
+  fmt_push_expr,
+  fmt_push_push_inner,
+  fmt_push_str,
+  fmt_push_sym,
+  fmt_push_ty,
+};
+
+import syntax.format.gen.{fmt_push_index_keys, fmt_push_indexed_def};
+
+import syntax.format.options.{decl_prints_local};
+
+import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
+
+/// Formats an `if` expression according to its recorded [syntax.ast.dot_assign.IfStyle].
+///
+/// Mirrors `Fmt::expand_if_with_style`.
+fmt_expand_if_with_style(
+  f: Fmt,
+  id: ExprId,
+  cond: ExprId,
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+  ind: int,
+) -> Fmt = if arena_if_style(f.arena, id) == #thenElse {
+  f1 = fmt_push_expr(fmt_push_str(f, "if "), cond, prec_else(), ind, true);
+  f2 = fmt_push_expr(fmt_push_str(f1, " then "), then_branch, prec_or(), ind, false);
+  match else_branch {
+    #none -> f2,
+    eb -> fmt_push_expr(fmt_push_str(f2, " else "), eb, prec_or(), ind, false),
+  }
+} else {
+  f1 = fmt_push_expr(fmt_push_str(f, "if "), cond, prec_else(), ind, true);
+  f2 = fmt_push_expr(fmt_push_str(f1, " "), then_branch, prec_lambda(), ind, false);
+  match else_branch {
+    #none -> f2,
+    eb -> fmt_push_expr(fmt_push_str(f2, " else "), eb, prec_lambda(), ind, false),
+  }
+};
+
+/// Pushes comma-separated plain bind targets without dot exposure.
+local fmt_push_targets_plain(f: Fmt, targets: [BindTarget]) -> Fmt {
+  loop i {
+    initial .cur = f;
+    while i < targets.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    cur' = match targets[i] else #outOfBounds -> #wild {
+      #name(sym) -> fmt_push_sym(c1, sym),
+      #wild -> fmt_push_str(c1, "_"),
+    };
+  }.cur
+}
+
+/// Pushes a record destructuring LHS `{ a, .b, c: .x, d: _ }` or `.{ ... }`.
+local fmt_push_rec_destruct_lhs(f: Fmt, whole_exposed: bool, fields: [RecDestructField]) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, if whole_exposed then ".{ " else "{ ");
+    while i < fields.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match fields[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      rf -> {
+        cur' = if rf.renamed {
+          c2 = fmt_push_str(fmt_push_sym(c1, rf.field), ": ");
+          match rf.target {
+            #name(sym) -> {
+              c3 = if !whole_exposed && rf.exposed then fmt_push_str(c2, ".") else c2;
+              fmt_push_sym(c3, sym)
+            },
+            #wild -> fmt_push_str(c2, "_"),
+          }
+        } else {
+          c2 = if !whole_exposed && rf.exposed then fmt_push_str(c1, ".") else c1;
+          fmt_push_sym(c2, rf.field)
+        };
+      },
+    };
+  }.cur;
+  fmt_push_str(f1, " }")
+}
+
+/// Pushes a dot-assign-aware binding LHS according to [meta].
+local fmt_push_dot_bind_lhs(f: Fmt, targets: [BindTarget], meta: DotBindMeta) -> Fmt = match meta.destruct {
+  #plain -> loop i {
+    initial .cur = f;
+    while i < targets.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    cur' = match targets[i] else #outOfBounds -> #wild {
+      #name(sym) -> {
+        c2 = if dot_bind_meta_target_exposed(meta, i) then fmt_push_str(c1, ".") else c1;
+        fmt_push_sym(c2, sym)
+      },
+      #wild -> fmt_push_str(c1, "_"),
+    };
+  }.cur,
+  #tuple(tp) -> {
+    f1 = loop i {
+      initial .cur = fmt_push_str(f, if tp.whole_exposed then ".(" else "(");
+      while i < targets.len;
+      c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+      cur' = match targets[i] else #outOfBounds -> #wild {
+        #name(sym) -> {
+          c2 = if !tp.whole_exposed && dot_bind_meta_target_exposed(meta, i) then fmt_push_str(
+            c1,
+            ".",
+          ) else c1;
+          fmt_push_sym(c2, sym)
+        },
+        #wild -> fmt_push_str(c1, "_"),
+      };
+    }.cur;
+    fmt_push_str(f1, ")")
+  },
+  #record(rec) -> fmt_push_rec_destruct_lhs(f, rec.whole_exposed, rec.fields),
+};
+
+/// Builds a uniform boolean flag array of length [n] filled with [val].
+local fill_bools(n: int, val: bool) -> [bool] {
+  loop i {
+    initial .acc: [bool] = [];
+    while i < n;
+    acc' = acc.push(val);
+  }.acc
+}
+
+/// Formats a binding statement under the active syntax mode.
+///
+/// Mirrors `Fmt::push_stmt_bind_aware`.
+fmt_push_stmt_bind_aware(
+  f: Fmt,
+  id: StmtId,
+  is_local: bool,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+  ind: int,
+) -> Fmt {
+  f1 = match arena_stmt_dot_meta(f.arena, id) {
+    #none -> if f.mode == #dotAssign {
+      fmt_push_dot_bind_lhs(f, targets, dot_bind_meta_plain(fill_bools(targets.len, !is_local)))
+    } else {
+      fa = if is_local then fmt_push_str(f, "local ") else f;
+      fmt_push_targets_plain(fa, targets)
+    },
+    meta -> fmt_push_dot_bind_lhs(f, targets, meta),
+  };
+  f2 = match ty { #none -> f1, t -> fmt_push_ty(fmt_push_str(f1, ": "), t, tprec_bounds()) };
+  fmt_push_str(fmt_push_expr(fmt_push_str(f2, " = "), value, prec_lambda(), ind, false), ";")
+}
+
+/// Formats a binding declaration under the active syntax mode.
+///
+/// Mirrors `Fmt::push_decl_bind_aware`.
+fmt_push_decl_bind_aware(
+  f: Fmt,
+  id: DeclId,
+  is_local: bool,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+  ind: int,
+) -> Fmt {
+  meta = arena_decl_dot_meta(f.arena, id);
+  any_exp = match meta { #none -> false, m -> dot_bind_meta_any_exposed(m) };
+  f0 = if decl_prints_local(f.mode, fmt_in_block_decl(f, id), is_local, any_exp) {
+    fmt_push_str(f, "local ")
+  } else { f };
+  f1 = match meta {
+    #none -> fmt_push_targets_plain(f0, targets),
+    m -> fmt_push_dot_bind_lhs(f0, targets, m),
+  };
+  f2 = match ty { #none -> f1, t -> fmt_push_ty(fmt_push_str(f1, ": "), t, tprec_bounds()) };
+  fmt_push_str(fmt_push_expr(fmt_push_str(f2, " = "), value, prec_lambda(), ind, false), ";")
+}
+
+/// Returns `true` iff target [idx] is dot-exposed in [meta].
+local meta_target_exposed(meta: DotBindMeta | #none, idx: int) -> bool = match meta {
+  #none -> false,
+  m -> dot_bind_meta_target_exposed(m, idx),
+};
+
+/// Formats an `initial` loop boundary statement with dot-exposure metadata.
+///
+/// Mirrors `Fmt::push_stmt_initial_aware`.
+fmt_push_stmt_initial_aware(
+  f: Fmt,
+  id: StmtId,
+  target: InitTarget,
+  value: ExprId,
+  carry_forward: bool,
+  ind: int,
+) -> Fmt {
+  meta = arena_stmt_dot_meta(f.arena, id);
+  f1 = fmt_push_str(f, "initial ");
+  f2 = match target {
+    #typed(t) -> {
+      fa = if meta_target_exposed(meta, 0) then fmt_push_str(f1, ".") else f1;
+      fmt_push_ty(fmt_push_str(fmt_push_sym(fa, t.name), ": "), t.ty, tprec_bounds())
+    },
+    #names(names) -> loop i {
+      initial .cur = f1;
+      while i < names.len;
+      c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+      c2 = if meta_target_exposed(meta, i) then fmt_push_str(c1, ".") else c1;
+      match names[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = c2;
+        },
+        nm -> {
+          cur' = fmt_push_sym(c2, nm);
+        },
+      };
+    }.cur,
+    #frameBoundary(fb) -> {
+      fa = fmt_push_sym(fmt_push_str(fmt_push_sym(f1, fb.loop_name), "::"), fb.facet);
+      fmt_push_sym(fmt_push_str(fmt_push_index_keys(fa, fb.keys, ind), "."), fb.field)
+    },
+    #indexed(ix) -> {
+      fa = if meta_target_exposed(meta, 0) then fmt_push_str(f1, ".") else f1;
+      fmt_push_index_keys(fmt_push_sym(fa, ix.name), ix.keys, ind)
+    },
+  };
+  f3 = fmt_push_expr(fmt_push_str(f2, " = "), value, prec_lambda(), ind, false);
+  f4 = if carry_forward then fmt_push_str(f3, " with carryForward") else f3;
+  fmt_push_str(f4, ";")
+}
+
+/// Formats a push statement, prepending any ack-binder prefix.
+///
+/// Mirrors `Fmt::push_stmt_push_aware`.
+fmt_push_stmt_push_aware(f: Fmt, id: StmtId, target: PushTarget, value: ExprId, ind: int) -> Fmt {
+  f1 = match arena_stmt_ack_target(f.arena, id) {
+    #none -> f,
+    (ack, exposed) -> {
+      fa = if exposed then fmt_push_str(f, ".") else f;
+      fmt_push_str(fmt_push_sym(fa, ack), " = ")
+    },
+  };
+  fmt_push_push_inner(f1, target, value, ind)
+}
+
+/// Formats a push declaration, prepending any ack-binder prefix.
+///
+/// Mirrors `Fmt::push_decl_push_aware`.
+fmt_push_decl_push_aware(f: Fmt, id: DeclId, target: PushTarget, value: ExprId, ind: int) -> Fmt {
+  f1 = match arena_decl_ack_target(f.arena, id) {
+    #none -> f,
+    (ack, exposed) -> {
+      fa = if exposed then fmt_push_str(f, ".") else f;
+      fmt_push_str(fmt_push_sym(fa, ack), " = ")
+    },
+  };
+  fmt_push_push_inner(f1, target, value, ind)
+}
+
+/// Formats an indexed definition statement with optional leading `.` exposure.
+///
+/// Mirrors `Fmt::push_stmt_indexed_aware`.
+fmt_push_stmt_indexed_aware(
+  f: Fmt,
+  id: StmtId,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  ind: int,
+) -> Fmt {
+  f1 = if arena_stmt_target_exposed(f.arena, id, 0) then fmt_push_str(f, ".") else f;
+  fmt_push_indexed_def(f1, false, name, keys, value, boundaries, ind)
+}
+
+/// Formats an indexed definition declaration under the active syntax mode.
+///
+/// Mirrors `Fmt::push_decl_indexed_aware`.
+fmt_push_decl_indexed_aware(f: Fmt, id: DeclId, ind: int) -> Fmt = match arena_decl(f.arena, id) {
+  #indexedDef(ix) -> {
+    exposed = match arena_decl_dot_meta(f.arena, id) {
+      #none -> false,
+      m -> dot_bind_meta_target_exposed(m, 0),
+    };
+    if exposed {
+      fmt_push_indexed_def(fmt_push_str(f, "."), false, ix.name, ix.keys, ix.value, ix.boundaries, ind)
+    } else {
+      is_loc = decl_prints_local(f.mode, fmt_in_block_decl(f, id), ix.is_local, false);
+      fmt_push_indexed_def(f, is_loc, ix.name, ix.keys, ix.value, ix.boundaries, ind)
+    }
+  },
+  _ -> f,
+};

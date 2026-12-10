@@ -1,0 +1,109 @@
+//! Compact 4-way `< 1 MB` checksum entry for the pure-Zed corpus loader, lookups, and error display
+//! (`zed/selfhost/syntax/tests/four_way_corpus.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/corpus.rs
+//!
+//! Builds an in-memory [CorpusFs] snapshot of 31 reference programs, runs [load_corpus], lookups, header/stem
+//! parsing, and error formatting without pulling in the full lexer so the stripped AOT ELF stays well under 1
+//! MB while matching live Rust `zed_syntax::corpus`.
+
+import span.types.{span_int_to_dec};
+
+import syntax.corpus.{
+  CorpusErrorIncompleteCorpus,
+  CorpusFs,
+  corpus_by_number,
+  corpus_entries_at_layer,
+  corpus_error_display,
+  corpus_fs_add_dir,
+  corpus_fs_add_file,
+  corpus_fs_new,
+  corpus_get_slug,
+  expected_corpus_count,
+  load_corpus,
+  parse_header,
+  parse_numbered_stem,
+  program_layout_main_file,
+};
+
+/// Folds integer [v] into [acc] modulo `1_000_000_007`.
+local fold_i(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Folds UTF-8 bytes of [s] into [acc] modulo `1_000_000_007`.
+local fold_str(acc: int, s: Utf8String) -> int {
+  bs = s.bytes();
+  loop i {
+    initial .a = fold_i(acc, bs.len);
+    while i < bs.len;
+    a' = fold_i(a, bs[i] else #outOfBounds -> 0);
+  }.a
+}
+
+/// Zero-pads [n] to two ASCII digits (`01`..`31`).
+local pad2(n: int) -> Utf8String = if n < 10 then "0" ++ span_int_to_dec(n) else span_int_to_dec(n);
+
+/// Builds a synthetic 31-program [CorpusFs] snapshot under `"corpus"`.
+local build_synthetic_corpus() -> CorpusFs {
+  st = loop {
+    initial n = 1;
+    initial .fs = corpus_fs_new();
+    initial .children: [Utf8String] = [];
+    while n <= expected_corpus_count();
+    tag = pad2(n) ++ "-prog" ++ span_int_to_dec(n);
+    zpath = "corpus/" ++ tag ++ ".zed";
+    ipath = "corpus/" ++ tag ++ ".in";
+    opath = "corpus/" ++ tag ++ ".out";
+    src = "// layer L"
+      ++ span_int_to_dec(n - n / 5 * 5)
+      ++ "\n// prog "
+      ++ tag
+      ++ "\nmain() -> int = "
+      ++ span_int_to_dec(n)
+      ++ ";\n";
+    f1 = corpus_fs_add_file(corpus_fs_add_file(corpus_fs_add_file(fs, zpath, src), ipath, ""), opath, "");
+    fs' = f1;
+    children' = children.push(zpath).push(ipath).push(opath);
+    n' = n + 1;
+  };
+  corpus_fs_add_dir(st.fs, "corpus", st.children)
+}
+
+/// Runs corpus loading, lookups, header/stem helpers, and error display, returning a checksum matching Rust.
+four_way_corpus_checksum() -> int {
+  fs = build_synthetic_corpus();
+  h0 = match parse_numbered_stem("07-demo") {
+    #none -> 0,
+    p -> {
+      (num, slug) = p;
+      fold_str(fold_i(0, num), slug)
+    },
+  };
+  h1 = match parse_header("// layer L2\n// hello world\nmain() = 1;", "a.zed") {
+    #err(e) -> fold_str(h0, corpus_error_display(e)),
+    #ok(p) -> {
+      (lay, sum) = p;
+      fold_str(fold_i(h0, lay), sum)
+    },
+  };
+  h2 = fold_str(
+    h1,
+    corpus_error_display(#incompleteCorpus(CorpusErrorIncompleteCorpus(expected: 31, found: 3))),
+  );
+  match load_corpus(fs, "corpus") {
+    #io(e) -> fold_str(h2, corpus_error_display(#io(e))),
+    #missingFile(e) -> fold_str(h2, corpus_error_display(#missingFile(e))),
+    #invalidLayerHeader(e) -> fold_str(h2, corpus_error_display(#invalidLayerHeader(e))),
+    #duplicateNumber(e) -> fold_str(h2, corpus_error_display(#duplicateNumber(e))),
+    #incompleteCorpus(e) -> fold_str(h2, corpus_error_display(#incompleteCorpus(e))),
+    #lexFailed(e) -> fold_str(h2, corpus_error_display(#lexFailed(e))),
+    m -> {
+      slug7 = match corpus_by_number(m, 7) { #none -> "", e -> e.slug };
+      main7 = match corpus_get_slug(m, "prog7") { #none -> "", e -> program_layout_main_file(e.layout) };
+      l2 = corpus_entries_at_layer(m, 2).len;
+      fold_i(fold_str(fold_str(fold_i(h2, m.entries.len), slug7), main7), l2)
+    },
+  }
+}

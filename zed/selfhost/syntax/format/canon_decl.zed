@@ -1,0 +1,468 @@
+//! Iterative declaration and statement Doc builders for [CanonFmt]
+//! (`zed/selfhost/syntax/format/canon_decl.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon_decl.rs
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{Decl, ImportKind, StructField, TestCase, TypeParamDecl};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import syntax.ast.side.{arena_import_pin_annot, arena_struct_grammar};
+
+import syntax.ast.spec_meta.{StructLaw};
+
+import syntax.ast.spec_meta_arena.{arena_decl_proofs, arena_struct_laws};
+
+import syntax.format.canon_core.{
+  CanonFmt,
+  canon_begin_frame,
+  canon_end_group,
+  canon_end_nest,
+  canon_in_block_decl,
+  canon_mark_block_decl,
+  canon_push_block_body,
+  canon_push_decl,
+  canon_push_drain_dangling,
+  canon_push_drain_leading,
+  canon_push_drain_remaining,
+  canon_push_drain_trailing,
+  canon_push_expr,
+  canon_push_hard_line,
+  canon_push_line,
+  canon_push_path,
+  canon_push_soft_line,
+  canon_push_sym,
+  canon_push_text,
+  canon_push_trailing_comma,
+  canon_push_ty,
+  canon_push_type_param_decls,
+};
+
+import syntax.format.canon_decl_spec.{
+  canon_expand_emit,
+  canon_expand_spec_decl,
+  canon_push_decl_proof_trailers,
+  canon_push_struct_law,
+};
+
+import syntax.format.canon_dot_assign.{
+  canon_push_decl_bind_aware,
+  canon_push_decl_indexed_aware,
+  canon_push_decl_push_aware,
+  canon_push_stmt_bind_aware,
+  canon_push_stmt_indexed_aware,
+  canon_push_stmt_initial_aware,
+  canon_push_stmt_push_aware,
+};
+
+import syntax.format.canon_items.{canon_push_annot, canon_push_decl_params, canon_push_type_args};
+
+import syntax.format.prec.{starts_with_block_of};
+
+import syntax.format.prec_lead.{annot_decl_expr_needs_parens};
+
+import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
+
+/// Entry inside a struct body: either a field or an interleaved law.
+type StructEntry = #field(StructField) | #law(StructLaw);
+
+/// Span-tagged struct body entry record for interleaved field/law iteration.
+struct StructEntryItem { span: Span, kind: StructEntry }
+
+/// Returns the source span of a [StructField].
+local struct_field_span(field: StructField) -> Span = match field {
+  #typed(tf) -> tf.span,
+  #import(imp) -> imp.span,
+};
+
+/// Schedules all top-level declarations and trailing comments onto `c.pending`.
+///
+/// Mirrors `CanonFmt::expand_module`.
+canon_expand_module(c: CanonFmt, decls: [DeclId]) -> CanonFmt {
+  c1 = loop idx {
+    initial .cur = c;
+    while idx < decls.len;
+    decl = decls[idx] else #outOfBounds -> -1;
+    sp_pair = match arena_decl_span(cur.arena, decl) {
+      #none -> (u32_max(), u32_max()),
+      sp -> (sp.start.raw, sp.end.raw),
+    };
+    (start, end) = sp_pair;
+    next_start = if idx + 1 < decls.len {
+      match arena_decl_span(cur.arena, decls[idx + 1] else #outOfBounds -> -1) {
+        #none -> u32_max(),
+        sp -> sp.start.raw,
+      }
+    } else { u32_max() };
+    ca = canon_push_drain_leading(cur, start, idx > 0, #none, false);
+    cb = canon_push_decl(ca, decl);
+    cur' = canon_push_drain_trailing(cb, end, next_start, true);
+  }.cur;
+  canon_push_drain_remaining(c1)
+}
+
+/// Formats an `import` declaration.
+local canon_expand_import(
+  c: CanonFmt,
+  id: DeclId,
+  path: [SymId],
+  kind: ImportKind,
+  pin: SymId | #none,
+) -> CanonFmt {
+  c1 = canon_push_path(canon_push_text(c, "import "), path);
+  c2 = match kind {
+    #unit(u) -> match u.alias { #none -> c1, a -> canon_push_sym(canon_push_text(c1, " as "), a) },
+    #selective(sel) -> {
+      ca = canon_push_text(canon_begin_frame(c1), ".{");
+      cb = if sel.names.len == 0 { ca } else {
+        cc = loop i {
+          initial .cur = canon_push_soft_line(canon_begin_frame(ca));
+          while i < sel.names.len;
+          cd = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+          match sel.names[i] else #outOfBounds -> #none {
+            #none -> {
+              cur' = cd;
+            },
+            n -> {
+              cur' = canon_push_sym(cd, n);
+            },
+          };
+        }.cur;
+        canon_push_soft_line(canon_end_nest(canon_push_trailing_comma(cc)))
+      };
+      canon_end_group(canon_push_text(cb, "}"))
+    },
+  };
+  c3 = match pin {
+    #none -> c2,
+    p -> {
+      ca = canon_push_text(c2, " @");
+      cb = match arena_import_pin_annot(ca.arena, id) {
+        #none -> canon_push_text(ca, "hash"),
+        an -> canon_push_sym(ca, an),
+      };
+      canon_push_text(canon_push_sym(canon_push_text(cb, "("), p), ")")
+    },
+  };
+  canon_push_text(c3, ";")
+}
+
+/// Formats one struct field entry.
+local canon_push_struct_field(c: CanonFmt, field: StructField) -> CanonFmt = match field {
+  #typed(tf) -> {
+    c1 = if tf.is_local then canon_push_text(c, "local ") else c;
+    c2 = canon_push_ty(canon_push_text(canon_push_sym(c1, tf.name), ": "), tf.ty, tprec_bounds());
+    match tf.default {
+      #none -> c2,
+      def -> canon_push_expr(canon_push_text(c2, " = "), def, prec_lambda(), false),
+    }
+  },
+  #import(imp) -> {
+    c1 = canon_push_path(canon_push_text(c, "import "), imp.path);
+    if imp.args.len > 0 then canon_push_type_args(c1, imp.args) else c1
+  },
+};
+
+/// Interleaves struct fields and struct laws in source order.
+local collect_struct_entries(fields: [StructField], laws: [StructLaw]) -> [StructEntryItem] {
+  st = loop i {
+    initial .items: [StructEntryItem] = [];
+    initial .law_idx = 0;
+    while i < fields.len;
+    pre = loop {
+      initial .acc = items;
+      initial .li = law_idx;
+      initial done = false;
+      while li < laws.len && !done;
+      match laws[li] else #outOfBounds -> #none {
+        #none -> {
+          done' = true;
+        },
+        lw -> if lw.insert_before == i {
+          acc' = acc.push(StructEntryItem(span: lw.span, kind: #law(lw)));
+          li' = li + 1;
+        } else {
+          done' = true;
+        },
+      };
+    };
+    match fields[i] else #outOfBounds -> #none {
+      #none -> {
+        items' = pre.acc;
+        law_idx' = pre.li;
+      },
+      fld -> {
+        items' = pre.acc.push(StructEntryItem(span: struct_field_span(fld), kind: #field(fld)));
+        law_idx' = pre.li;
+      },
+    };
+  };
+  loop {
+    initial li = st.law_idx;
+    initial .acc = st.items;
+    while li < laws.len;
+    acc' = match laws[li] else #outOfBounds -> #none {
+      #none -> acc,
+      lw -> acc.push(StructEntryItem(span: lw.span, kind: #law(lw))),
+    };
+    li' = li + 1;
+  }.acc
+}
+
+/// Formats a `struct` declaration with comment-preserving field and law layout.
+local canon_expand_struct(
+  c: CanonFmt,
+  id: DeclId,
+  is_local: bool,
+  name: SymId,
+  type_params: [TypeParamDecl],
+  fields: [StructField],
+  struct_end: int,
+) -> CanonFmt {
+  c0 = canon_begin_frame(c);
+  c1 = if is_local then canon_push_text(c0, "local ") else c0;
+  c2 = canon_push_type_param_decls(canon_push_sym(canon_push_text(c1, "struct "), name), type_params);
+  match arena_struct_grammar(c2.arena, id) {
+    #none -> {
+      items = collect_struct_entries(fields, arena_struct_laws(c2.arena, id));
+      if items.len == 0 { canon_end_group(canon_push_text(c2, " {}")) } else {
+        st = loop i {
+          initial .cur = canon_push_line(canon_begin_frame(canon_push_text(c2, " {")));
+          initial .prev_end: int | #none = #none;
+          while i < items.len;
+          next_bound = match items[i + 1] else #outOfBounds -> #none {
+            #none -> struct_end,
+            np -> np.span.start.raw,
+          };
+          ca = if i > 0 then canon_push_line(cur) else cur;
+          match items[i] else #outOfBounds -> #none {
+            #none -> {
+              cur' = ca;
+            },
+            item -> {
+              e_span = item.span;
+              cb = canon_push_drain_leading(ca, e_span.start.raw, false, prev_end, true);
+              cc = match item.kind {
+                #field(fld) -> canon_push_struct_field(cb, fld),
+                #law(lw) -> canon_push_struct_law(cb, lw),
+              };
+              cd = if i + 1 < items.len then canon_push_text(cc, ",") else canon_push_trailing_comma(cc);
+              cur' = canon_push_drain_trailing(cd, e_span.end.raw, next_bound, false);
+              prev_end' = e_span.end.raw;
+            },
+          };
+        };
+        c3 = canon_push_line(canon_end_nest(canon_push_drain_dangling(st.cur, struct_end, st.prev_end)));
+        canon_end_group(canon_push_text(c3, "}"))
+      }
+    },
+    gb -> canon_end_group(canon_push_text(canon_push_sym(canon_push_text(c2, " grammar { "), gb), " }")),
+  }
+}
+
+/// Formats an annotated declaration `@a\ndecl`.
+local canon_expand_annotated_decl(c: CanonFmt, id: DeclId, annots: [Annot], inner: DeclId) -> CanonFmt {
+  c0 = if canon_in_block_decl(c, id) then canon_mark_block_decl(c, inner) else c;
+  c1 = loop idx {
+    initial .cur = c0;
+    while idx < annots.len;
+    cur' = match annots[idx] else #outOfBounds -> #none {
+      #none -> cur,
+      a -> {
+        ca = canon_push_drain_leading(cur, a.span.start.raw, false, #none, false);
+        canon_push_hard_line(canon_push_annot(ca, id, idx, a))
+      },
+    };
+  }.cur;
+  c2 = match arena_decl_span(c1.arena, inner) {
+    #none -> c1,
+    sp -> canon_push_drain_leading(c1, sp.start.raw, false, #none, false),
+  };
+  match annot_decl_expr_needs_parens(c2.arena, annots, inner) {
+    #none -> canon_push_decl(c2, inner),
+    expr -> canon_push_text(canon_push_expr(canon_push_text(c2, "("), expr, prec_lambda(), false), ");"),
+  }
+}
+
+/// Formats a callable body, optional `test { ... }` table, and proof trailers.
+local canon_push_fn_body(
+  c: CanonFmt,
+  id: DeclId,
+  body: ExprId,
+  tests: [TestCase],
+  decl_end: int,
+) -> CanonFmt {
+  has_proofs = arena_decl_proofs(c.arena, id).len > 0;
+  is_blk = match arena_expr(c.arena, body) { #block(_) -> true, _ -> false };
+  c1 = if is_blk { canon_push_block_body(canon_push_text(c, " "), body) } else {
+    ca = canon_push_expr(canon_push_text(c, " = "), body, prec_lambda(), false);
+    if tests.len == 0 && !has_proofs then canon_push_text(ca, ";") else ca
+  };
+  c2 = if tests.len == 0 { c1 } else {
+    st = loop i {
+      initial .cur = canon_push_line(canon_begin_frame(canon_push_text(canon_begin_frame(c1), " test {")));
+      initial .prev_end: int | #none = #none;
+      while i < tests.len;
+      next_bound = match tests[i + 1] else #outOfBounds -> #none {
+        #none -> decl_end,
+        tc -> tc.span.start.raw,
+      };
+      ca = if i > 0 then canon_push_line(cur) else cur;
+      match tests[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = ca;
+        },
+        tc -> {
+          cb = canon_push_expr(
+            canon_push_drain_leading(ca, tc.span.start.raw, false, prev_end, true),
+            tc.input,
+            prec_or(),
+            false,
+          );
+          cc = canon_push_expr(canon_push_text(cb, " -> "), tc.expected, prec_else(), false);
+          cd = if i + 1 < tests.len then canon_push_text(cc, ",") else canon_push_trailing_comma(cc);
+          cur' = canon_push_drain_trailing(cd, tc.span.end.raw, next_bound, false);
+          prev_end' = tc.span.end.raw;
+        },
+      };
+    };
+    ca = canon_push_line(canon_end_nest(canon_push_drain_dangling(st.cur, decl_end, st.prev_end)));
+    canon_end_group(canon_push_text(ca, "}"))
+  };
+  canon_push_decl_proof_trailers(c2, id)
+}
+
+/// Formats a `#function` or `#method` declaration.
+local canon_expand_callable(c: CanonFmt, id: DeclId, decl: Decl) -> CanonFmt {
+  decl_end = match arena_decl_span(c.arena, id) { #none -> u32_max(), sp -> sp.end.raw };
+  match decl {
+    #function(fn_d) -> {
+      c1 = if fn_d.is_local then canon_push_text(c, "local ") else c;
+      c2 = canon_push_decl_params(canon_push_sym(c1, fn_d.name), id, fn_d.params);
+      c3 = match fn_d.ret_ty {
+        #none -> c2,
+        ret -> canon_push_ty(canon_push_text(c2, " -> "), ret, tprec_bounds()),
+      };
+      canon_push_fn_body(c3, id, fn_d.body, fn_d.tests, decl_end)
+    },
+    #method(md) -> {
+      c1 = if md.is_local then canon_push_text(c, "local ") else c;
+      c2 = canon_push_sym(canon_push_text(canon_push_sym(c1, md.receiver), "."), md.name);
+      c3 = if md.params.len > 0 then canon_push_decl_params(c2, id, md.params) else c2;
+      c4 = match md.ret_ty {
+        #none -> c3,
+        ret -> canon_push_ty(canon_push_text(c3, " -> "), ret, tprec_bounds()),
+      };
+      canon_push_fn_body(c4, id, md.body, md.tests, decl_end)
+    },
+    _ -> c,
+  }
+}
+
+/// Formats an expression statement, wrapping brace-starting expressions in parentheses.
+local canon_push_expr_stmt(c: CanonFmt, id: ExprId) -> CanonFmt {
+  wrap = starts_with_block_of(c.arena, id);
+  c1 = if wrap then canon_push_text(c, "(") else c;
+  c2 = canon_push_expr(c1, id, prec_lambda(), false);
+  c3 = if wrap then canon_push_text(c2, ")") else c2;
+  canon_push_text(c3, ";")
+}
+
+/// Expands one declaration task on [c].
+///
+/// Mirrors `CanonFmt::expand_decl`.
+canon_expand_decl(c: CanonFmt, id: DeclId) -> CanonFmt = match arena_decl(c.arena, id) {
+  #none -> c,
+  decl -> {
+    end_pos = match arena_decl_span(c.arena, id) { #none -> u32_max(), sp -> sp.end.raw };
+    match decl {
+      #import(imp) -> canon_expand_import(c, id, imp.path, imp.kind, imp.pin),
+      #struct(st) -> canon_expand_struct(c, id, st.is_local, st.name, st.type_params, st.fields, end_pos),
+      #typeAlias(ta) -> {
+        c1 = if ta.is_local then canon_push_text(c, "local ") else c;
+        c2 = canon_push_type_param_decls(
+          canon_push_sym(canon_push_text(c1, "type "), ta.name),
+          ta.type_params,
+        );
+        canon_push_text(canon_push_ty(canon_push_text(c2, " = "), ta.ty, tprec_bounds()), ";")
+      },
+      #interface(_) -> canon_expand_spec_decl(c, id, decl, end_pos),
+      #law(_) -> canon_expand_spec_decl(c, id, decl, end_pos),
+      #proof(_) -> canon_expand_spec_decl(c, id, decl, end_pos),
+      #function(_) -> canon_expand_callable(c, id, decl),
+      #method(_) -> canon_expand_callable(c, id, decl),
+      #bind(b) -> canon_push_decl_bind_aware(c, id, b.is_local, b.targets, b.ty, b.value),
+      #indexedDef(ix) -> canon_push_decl_indexed_aware(
+        c,
+        id,
+        ix.is_local,
+        ix.name,
+        ix.keys,
+        ix.value,
+        ix.boundaries,
+      ),
+      #push(p) -> canon_push_decl_push_aware(c, id, p.target, p.value),
+      #annotated(an) -> canon_expand_annotated_decl(c, id, an.annots, an.decl),
+      #unitAnnot(a) -> canon_push_text(canon_push_annot(c, id, 0, a), ";"),
+      #signature(sg) -> {
+        c1 = if sg.is_local then canon_push_text(c, "local ") else c;
+        canon_push_text(
+          canon_push_ty(canon_push_text(canon_push_sym(c1, sg.name), ": "), sg.ty, tprec_bounds()),
+          ";",
+        )
+      },
+      #expr(e) -> canon_push_expr_stmt(c, e),
+      #error -> canon_push_text(c, "/* error */"),
+    }
+  },
+};
+
+/// Expands one statement task on [c].
+///
+/// Mirrors `CanonFmt::expand_stmt`.
+canon_expand_stmt(c: CanonFmt, id: StmtId) -> CanonFmt = match arena_stmt(c.arena, id) {
+  #none -> c,
+  stmt -> match stmt {
+    #bind(b) -> canon_push_stmt_bind_aware(c, id, b.is_local, b.targets, b.ty, b.value),
+    #initial(ini) -> canon_push_stmt_initial_aware(c, id, ini.target, ini.value, ini.carry_forward),
+    #while(cond) -> canon_push_text(
+      canon_push_expr(canon_push_text(c, "while "), cond, prec_lambda(), false),
+      ";",
+    ),
+    #until(cond) -> canon_push_text(
+      canon_push_expr(canon_push_text(c, "until "), cond, prec_lambda(), false),
+      ";",
+    ),
+    #break -> canon_push_text(c, "break;"),
+    #indexedDef(ix) -> canon_push_stmt_indexed_aware(c, id, ix.name, ix.keys, ix.value, ix.boundaries),
+    #return(vals) -> {
+      c1 = loop i {
+        initial .cur = canon_push_text(c, "return");
+        while i < vals.len;
+        sep = if i == 0 then " " else ", ";
+        cur' = canon_push_expr(
+          canon_push_text(cur, sep),
+          vals[i] else #outOfBounds -> -1,
+          prec_lambda(),
+          false,
+        );
+      }.cur;
+      canon_push_text(c1, ";")
+    },
+    #push(p) -> canon_push_stmt_push_aware(c, id, p.target, p.value),
+    #emit(em) -> canon_expand_emit(c, em.target, em.value),
+    #expr(e) -> canon_push_expr_stmt(c, e),
+    #decl(d) -> canon_push_decl(canon_mark_block_decl(c, d), d),
+    #error -> canon_push_text(c, "/* error */;"),
+  },
+};

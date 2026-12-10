@@ -1,0 +1,75 @@
+//! Compact 4-way `< 1 MB` checksum entry for formatter precedence, head-safety, leading-token, and
+//! infix-parenthesization analysis over a live `AstArena`
+//! (`zed/selfhost/syntax/tests/four_way_format_ast.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/prec.rs
+//!
+//! Constructs real AST expressions directly without pulling in the parser so its stripped standalone AOT ELF
+//! stays well under 1 MB while verifying formatter analysis parity against live Rust `zed_syntax::format`.
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{byte_pos_new, file_id_new, span_new};
+
+import syntax.ast.{arena_alloc_expr, arena_new};
+
+import syntax.ast.dot_assign_arena.{arena_set_if_style, arena_set_syntax_mode};
+
+import syntax.ast.expr.{ExprBinary, ExprIf, ExprUnary};
+
+import syntax.format.prec.{
+  ends_with_open_if_of,
+  expr_prec_of,
+  head_unsafe_of,
+  infix_operand_needs_parens,
+  starts_with_block_of,
+};
+
+import syntax.format.prec_lead.{leading_token_of};
+
+/// Folds integer [v] into [acc] modulo `1_000_000_007`.
+local fold_i(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Builds `if x > 0 then x + 1 else -x` in a fresh `AstArena` and folds precedence, infix-paren, head-safety,
+/// block-start, open-if, and leading-token decisions into one checksum matching Rust.
+four_way_format_ast_checksum() -> int {
+  sp = span_new(file_id_new(0), byte_pos_new(0), byte_pos_new(1));
+  (it1, sym_x) = interner_intern(interner_new(), "x");
+  (it2, sym_0) = interner_intern(it1, "0");
+  (_, sym_1) = interner_intern(it2, "1");
+  a0 = arena_set_syntax_mode(arena_new(), #dotAssign);
+  (a1, ex_x1) = arena_alloc_expr(a0, #name(sym_x), sp);
+  (a2, ex_0) = arena_alloc_expr(a1, #int(sym_0), sp);
+  (a3, ex_gt) = arena_alloc_expr(a2, #binary(ExprBinary(op: #gt, lhs: ex_x1, rhs: ex_0)), sp);
+  (a4, ex_x2) = arena_alloc_expr(a3, #name(sym_x), sp);
+  (a5, ex_1) = arena_alloc_expr(a4, #int(sym_1), sp);
+  (a6, ex_add) = arena_alloc_expr(a5, #binary(ExprBinary(op: #add, lhs: ex_x2, rhs: ex_1)), sp);
+  (a7, ex_x3) = arena_alloc_expr(a6, #name(sym_x), sp);
+  (a8, ex_neg) = arena_alloc_expr(a7, #unary(ExprUnary(op: #neg, operand: ex_x3)), sp);
+  (a9, ex_if) = arena_alloc_expr(a8, #if(ExprIf(cond: ex_gt, then_branch: ex_add, else_branch: ex_neg)), sp);
+  a10 = arena_set_if_style(a9, ex_if, #thenElse);
+  h0 = fold_i(
+    fold_i(fold_i(0, expr_prec_of(a10, ex_add)), expr_prec_of(a10, ex_gt)),
+    expr_prec_of(a10, ex_if),
+  );
+  h1 = fold_i(
+    fold_i(
+      fold_i(h0, if infix_operand_needs_parens(a10, ex_add, true) then 1 else 0),
+      if infix_operand_needs_parens(a10, ex_add, false) then 1 else 0,
+    ),
+    if infix_operand_needs_parens(a10, ex_gt, true) then 1 else 0,
+  );
+  h2 = fold_i(
+    fold_i(
+      fold_i(h1, if head_unsafe_of(a10, ex_if) then 1 else 0),
+      if starts_with_block_of(a10, ex_if) then 1 else 0,
+    ),
+    if ends_with_open_if_of(a10, ex_if) then 1 else 0,
+  );
+  l_neg = match leading_token_of(a10, ex_neg, 0) { #minus -> 1, #lParen -> 2, #other -> 3 };
+  l_add = match leading_token_of(a10, ex_add, 100) { #minus -> 1, #lParen -> 2, #other -> 3 };
+  fold_i(fold_i(h2, l_neg), l_add)
+}

@@ -1,0 +1,337 @@
+//! Default-local / dot-exposed and `if..then..else` Doc builders for [CanonFmt]
+//! (`zed/selfhost/syntax/format/canon_dot_assign.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon_dot_assign.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign.{
+  DotBindMeta,
+  RecDestructField,
+  dot_bind_meta_any_exposed,
+  dot_bind_meta_plain,
+  dot_bind_meta_target_exposed,
+};
+
+import syntax.ast.dot_assign_arena.{
+  arena_decl_ack_target,
+  arena_decl_dot_meta,
+  arena_if_style,
+  arena_stmt_ack_target,
+  arena_stmt_dot_meta,
+  arena_stmt_target_exposed,
+};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+
+import syntax.format.canon_core.{
+  CanonFmt,
+  canon_expr_end,
+  canon_expr_start,
+  canon_in_block_decl,
+  canon_push_drain_if_else,
+  canon_push_expr,
+  canon_push_push_inner,
+  canon_push_sym,
+  canon_push_text,
+  canon_push_ty,
+};
+
+import syntax.format.canon_items.{canon_push_index_keys, canon_push_indexed_def};
+
+import syntax.format.options.{decl_prints_local};
+
+import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
+
+/// Formats an `if` expression according to its recorded [syntax.ast.dot_assign.IfStyle], draining comments
+/// between `then_branch` and `else`.
+///
+/// Mirrors `CanonFmt::expand_if_with_style`.
+canon_expand_if_with_style(
+  c: CanonFmt,
+  id: ExprId,
+  cond: ExprId,
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+) -> CanonFmt = if arena_if_style(c.arena, id) == #thenElse {
+  c1 = canon_push_expr(canon_push_text(c, "if "), cond, prec_else(), true);
+  c2 = canon_push_expr(canon_push_text(c1, " then "), then_branch, prec_or(), false);
+  match else_branch {
+    #none -> c2,
+    eb -> {
+      c3 = canon_push_drain_if_else(c2, canon_expr_end(c2, then_branch), canon_expr_start(c2, eb));
+      canon_push_expr(canon_push_text(c3, "else "), eb, prec_or(), false)
+    },
+  }
+} else {
+  c1 = canon_push_expr(canon_push_text(c, "if "), cond, prec_else(), true);
+  c2 = canon_push_expr(canon_push_text(c1, " "), then_branch, prec_lambda(), false);
+  match else_branch {
+    #none -> c2,
+    eb -> {
+      c3 = canon_push_drain_if_else(c2, canon_expr_end(c2, then_branch), canon_expr_start(c2, eb));
+      canon_push_expr(canon_push_text(c3, "else "), eb, prec_lambda(), false)
+    },
+  }
+};
+
+/// Pushes comma-separated plain bind targets without dot exposure.
+local canon_push_targets_plain(c: CanonFmt, targets: [BindTarget]) -> CanonFmt {
+  loop i {
+    initial .cur = c;
+    while i < targets.len;
+    ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+    cur' = match targets[i] else #outOfBounds -> #wild {
+      #name(sym) -> canon_push_sym(ca, sym),
+      #wild -> canon_push_text(ca, "_"),
+    };
+  }.cur
+}
+
+/// Pushes a record destructuring LHS `{ a, .b, c: .x, d: _ }` or `.{ ... }`.
+local canon_push_rec_destruct(c: CanonFmt, whole_exposed: bool, fields: [RecDestructField]) -> CanonFmt {
+  c1 = loop i {
+    initial .cur = canon_push_text(c, if whole_exposed then ".{ " else "{ ");
+    while i < fields.len;
+    ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+    match fields[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = ca;
+      },
+      rf -> {
+        cur' = if rf.renamed {
+          cb = canon_push_text(canon_push_sym(ca, rf.field), ": ");
+          match rf.target {
+            #name(sym) -> {
+              cc = if !whole_exposed && rf.exposed then canon_push_text(cb, ".") else cb;
+              canon_push_sym(cc, sym)
+            },
+            #wild -> canon_push_text(cb, "_"),
+          }
+        } else {
+          cb = if !whole_exposed && rf.exposed then canon_push_text(ca, ".") else ca;
+          canon_push_sym(cb, rf.field)
+        };
+      },
+    };
+  }.cur;
+  canon_push_text(c1, " }")
+}
+
+/// Pushes a dot-assign-aware binding LHS according to [meta].
+local canon_push_dot_bind_lhs(
+  c: CanonFmt,
+  targets: [BindTarget],
+  meta: DotBindMeta,
+) -> CanonFmt = match meta.destruct {
+  #plain -> loop i {
+    initial .cur = c;
+    while i < targets.len;
+    ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+    cur' = match targets[i] else #outOfBounds -> #wild {
+      #name(sym) -> {
+        cb = if dot_bind_meta_target_exposed(meta, i) then canon_push_text(ca, ".") else ca;
+        canon_push_sym(cb, sym)
+      },
+      #wild -> canon_push_text(ca, "_"),
+    };
+  }.cur,
+  #tuple(tp) -> {
+    c1 = loop i {
+      initial .cur = canon_push_text(c, if tp.whole_exposed then ".(" else "(");
+      while i < targets.len;
+      ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+      cur' = match targets[i] else #outOfBounds -> #wild {
+        #name(sym) -> {
+          cb = if !tp.whole_exposed && dot_bind_meta_target_exposed(meta, i) then canon_push_text(
+            ca,
+            ".",
+          ) else ca;
+          canon_push_sym(cb, sym)
+        },
+        #wild -> canon_push_text(ca, "_"),
+      };
+    }.cur;
+    canon_push_text(c1, ")")
+  },
+  #record(rec) -> canon_push_rec_destruct(c, rec.whole_exposed, rec.fields),
+};
+
+/// Builds a uniform boolean flag array of length [n] filled with [val].
+local fill_bools(n: int, val: bool) -> [bool] {
+  loop i {
+    initial .acc: [bool] = [];
+    while i < n;
+    acc' = acc.push(val);
+  }.acc
+}
+
+/// Formats a binding statement under the active syntax mode.
+///
+/// Mirrors `CanonFmt::push_stmt_bind_aware`.
+canon_push_stmt_bind_aware(
+  c: CanonFmt,
+  id: StmtId,
+  is_local: bool,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+) -> CanonFmt {
+  c1 = match arena_stmt_dot_meta(c.arena, id) {
+    #none -> if c.mode == #dotAssign {
+      canon_push_dot_bind_lhs(c, targets, dot_bind_meta_plain(fill_bools(targets.len, !is_local)))
+    } else {
+      ca = if is_local then canon_push_text(c, "local ") else c;
+      canon_push_targets_plain(ca, targets)
+    },
+    meta -> canon_push_dot_bind_lhs(c, targets, meta),
+  };
+  c2 = match ty { #none -> c1, t -> canon_push_ty(canon_push_text(c1, ": "), t, tprec_bounds()) };
+  canon_push_text(canon_push_expr(canon_push_text(c2, " = "), value, prec_lambda(), false), ";")
+}
+
+/// Formats a binding declaration under the active syntax mode.
+///
+/// Mirrors `CanonFmt::push_decl_bind_aware`.
+canon_push_decl_bind_aware(
+  c: CanonFmt,
+  id: DeclId,
+  is_local: bool,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+) -> CanonFmt {
+  meta = arena_decl_dot_meta(c.arena, id);
+  any_exp = match meta { #none -> false, m -> dot_bind_meta_any_exposed(m) };
+  c0 = if decl_prints_local(c.mode, canon_in_block_decl(c, id), is_local, any_exp) {
+    canon_push_text(c, "local ")
+  } else { c };
+  c1 = match meta {
+    #none -> canon_push_targets_plain(c0, targets),
+    m -> canon_push_dot_bind_lhs(c0, targets, m),
+  };
+  c2 = match ty { #none -> c1, t -> canon_push_ty(canon_push_text(c1, ": "), t, tprec_bounds()) };
+  canon_push_text(canon_push_expr(canon_push_text(c2, " = "), value, prec_lambda(), false), ";")
+}
+
+/// Returns `true` iff target [idx] is dot-exposed in [meta].
+local meta_target_exposed(meta: DotBindMeta | #none, idx: int) -> bool = match meta {
+  #none -> false,
+  m -> dot_bind_meta_target_exposed(m, idx),
+};
+
+/// Formats an `initial` loop boundary statement with dot-exposure metadata.
+///
+/// Mirrors `CanonFmt::push_stmt_initial_aware`.
+canon_push_stmt_initial_aware(
+  c: CanonFmt,
+  id: StmtId,
+  target: InitTarget,
+  value: ExprId,
+  carry_forward: bool,
+) -> CanonFmt {
+  meta = arena_stmt_dot_meta(c.arena, id);
+  c1 = canon_push_text(c, "initial ");
+  c2 = match target {
+    #typed(t) -> {
+      ca = if meta_target_exposed(meta, 0) then canon_push_text(c1, ".") else c1;
+      canon_push_ty(canon_push_text(canon_push_sym(ca, t.name), ": "), t.ty, tprec_bounds())
+    },
+    #names(names) -> loop i {
+      initial .cur = c1;
+      while i < names.len;
+      ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+      cb = if meta_target_exposed(meta, i) then canon_push_text(ca, ".") else ca;
+      match names[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = cb;
+        },
+        nm -> {
+          cur' = canon_push_sym(cb, nm);
+        },
+      };
+    }.cur,
+    #frameBoundary(fb) -> {
+      ca = canon_push_sym(canon_push_text(canon_push_sym(c1, fb.loop_name), "::"), fb.facet);
+      canon_push_sym(canon_push_text(canon_push_index_keys(ca, fb.keys), "."), fb.field)
+    },
+    #indexed(ix) -> {
+      ca = if meta_target_exposed(meta, 0) then canon_push_text(c1, ".") else c1;
+      canon_push_index_keys(canon_push_sym(ca, ix.name), ix.keys)
+    },
+  };
+  c3 = canon_push_expr(canon_push_text(c2, " = "), value, prec_lambda(), false);
+  c4 = if carry_forward then canon_push_text(c3, " with carryForward") else c3;
+  canon_push_text(c4, ";")
+}
+
+/// Formats a push statement, prepending any ack-binder prefix.
+///
+/// Mirrors `CanonFmt::push_stmt_push_aware`.
+canon_push_stmt_push_aware(c: CanonFmt, id: StmtId, target: PushTarget, value: ExprId) -> CanonFmt {
+  c1 = match arena_stmt_ack_target(c.arena, id) {
+    #none -> c,
+    (ack, exposed) -> {
+      ca = if exposed then canon_push_text(c, ".") else c;
+      canon_push_text(canon_push_sym(ca, ack), " = ")
+    },
+  };
+  canon_push_push_inner(c1, target, value)
+}
+
+/// Formats a push declaration, prepending any ack-binder prefix.
+///
+/// Mirrors `CanonFmt::push_decl_push_aware`.
+canon_push_decl_push_aware(c: CanonFmt, id: DeclId, target: PushTarget, value: ExprId) -> CanonFmt {
+  c1 = match arena_decl_ack_target(c.arena, id) {
+    #none -> c,
+    (ack, exposed) -> {
+      ca = if exposed then canon_push_text(c, ".") else c;
+      canon_push_text(canon_push_sym(ca, ack), " = ")
+    },
+  };
+  canon_push_push_inner(c1, target, value)
+}
+
+/// Formats an indexed definition statement with optional leading `.` exposure.
+///
+/// Mirrors `CanonFmt::push_stmt_indexed_aware`.
+canon_push_stmt_indexed_aware(
+  c: CanonFmt,
+  id: StmtId,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+) -> CanonFmt {
+  c1 = if arena_stmt_target_exposed(c.arena, id, 0) then canon_push_text(c, ".") else c;
+  canon_push_indexed_def(c1, false, name, keys, value, boundaries)
+}
+
+/// Formats an indexed definition declaration under the active syntax mode.
+///
+/// Mirrors `CanonFmt::push_decl_indexed_aware`.
+canon_push_decl_indexed_aware(
+  c: CanonFmt,
+  id: DeclId,
+  is_local: bool,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+) -> CanonFmt {
+  exposed = match arena_decl_dot_meta(c.arena, id) {
+    #none -> false,
+    m -> dot_bind_meta_target_exposed(m, 0),
+  };
+  if exposed { canon_push_indexed_def(canon_push_text(c, "."), false, name, keys, value, boundaries) } else {
+    loc = decl_prints_local(c.mode, canon_in_block_decl(c, id), is_local, false);
+    canon_push_indexed_def(c, loc, name, keys, value, boundaries)
+  }
+}

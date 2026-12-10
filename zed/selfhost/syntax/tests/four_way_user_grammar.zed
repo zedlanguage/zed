@@ -1,0 +1,183 @@
+//! Compact 4-way differential checksum entries for user-defined text and binary grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar.rs
+//!
+//! Used by `four_way_differential_and_stripped_aot_elf_under_1mb` to prove 4-way parity
+//! (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`, `0` compiler symbols,
+//! `live_objects() == 0`) against live Rust `zed_syntax::user_grammar`.
+
+import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
+
+import syntax.user_grammar.binary_encode.{compiled_ug_serialize_bytes};
+
+import syntax.user_grammar.binary_validate.{compiled_ug_lookup_tagged_alt, compiled_ug_validate_bytes};
+
+import syntax.user_grammar.compile.{compiled_user_grammar_compile};
+
+import syntax.user_grammar.compile_types.{CompiledUserGrammar};
+
+import syntax.user_grammar.engine_recover.{
+  compiled_ug_parse_text,
+  compiled_ug_parse_text_recovering,
+  compiled_ug_parse_text_with_stats,
+};
+
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+import syntax.user_grammar.print.{compiled_ug_serialize_text};
+
+import syntax.user_grammar.value.{doc_node_count};
+
+import syntax.user_grammar.value_eq.{documents_equal};
+
+/// Folds integer [v] into running checksum [acc] modulo `1_000_000_007`.
+///
+/// ## Params
+/// - [acc]: Running checksum.
+/// - [v]: Value to fold.
+///
+/// ## Returns
+/// Updated checksum.
+local fold(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Folds raw bytes of UTF-8 string [s] into checksum [acc].
+local fold_str(acc: int, s: Utf8String) -> int {
+  bs = s.bytes();
+  loop i {
+    initial .a = fold(acc, bs.len);
+    while i < bs.len;
+    a' = fold(a, bs[i] else #outOfBounds -> 0);
+  }.a
+}
+
+/// Parses, verifies, compiles, executes text round-trip + recovery, and folds a deterministic integer
+/// checksum matching Rust `zed_syntax::user_grammar`.
+///
+/// ## Params
+/// - [src]: Text grammar source.
+/// - [root]: Root rule name.
+/// - [input]: Valid input for strict round-trip.
+/// - [stream]: Multi-line stream for recovery check.
+///
+/// ## Returns
+/// Deterministic checksum integer.
+four_way_ug_text_checksum(
+  src: Utf8String,
+  root: Utf8String,
+  input: Utf8String,
+  stream: Utf8String,
+) -> int = match compile_ug(src) {
+  #none -> 1,
+  g -> match compiled_ug_parse_text_with_stats(g, root, input) {
+    #err(_) -> 2,
+    #ok((doc, st)) -> match compiled_ug_serialize_text(g, doc) {
+      #err(_) -> 3,
+      #ok(printed) -> match compiled_ug_parse_text(g, root, printed) {
+        #err(_) -> 4,
+        #ok(doc2) -> {
+          a0 = fold(fold(7, g.rules.len), doc_node_count(doc));
+          a1 = fold(fold(a0, if documents_equal(doc, doc2) then 1 else 0), st.cache_hits);
+          a2 = fold(fold(fold_str(a1, printed), st.cycles_closed), st.lr_expansions);
+          match compiled_ug_parse_text_recovering(g, root, stream, 10) {
+            #err(_) -> 5,
+            #ok(b) -> fold(fold(fold(a2, b.records.len), b.ok_count), b.error_count),
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Parses, verifies, compiles, validates, decodes, re-encodes, and runs `lookup_tagged_alt` on a binary
+/// grammar, folding a deterministic integer checksum matching Rust.
+///
+/// ## Params
+/// - [src]: Binary grammar source.
+/// - [root]: Root rule name.
+/// - [wire]: Input wire bytes (`0..=255`).
+/// - [tag_field]: Tagged union field name.
+/// - [tag_val]: Tag integer value to look up.
+///
+/// ## Returns
+/// Deterministic checksum integer.
+four_way_ug_binary_checksum(
+  src: Utf8String,
+  root: Utf8String,
+  wire: [int],
+  tag_field: Utf8String,
+  tag_val: int,
+) -> int = match compile_ug(src) {
+  #none -> 11,
+  g -> match compiled_ug_validate_bytes(g, root, wire) {
+    #err(_) -> 12,
+    #ok(vlen) -> match compiled_ug_parse_bytes(g, root, wire) {
+      #err(_) -> 13,
+      #ok(doc) -> match compiled_ug_serialize_bytes(g, doc) {
+        #err(_) -> 14,
+        #ok(wire2) -> match compiled_ug_parse_bytes(g, root, wire2) {
+          #err(_) -> 15,
+          #ok(doc2) -> {
+            a0 = fold(fold(17, vlen), doc_node_count(doc));
+            a1 = fold(a0, if documents_equal(doc, doc2) then 1 else 0);
+            alt = match compiled_ug_lookup_tagged_alt(g, root, tag_field, tag_val) {
+              #none -> 999,
+              idx -> idx,
+            };
+            a2 = fold(a1, alt);
+            loop i {
+              initial .a = fold(a2, wire2.len);
+              while i < wire2.len;
+              a' = fold(a, wire2[i] else #outOfBounds -> 0);
+            }.a
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Parses and compiles [src], returning `#none` on any error.
+local compile_ug(src: Utf8String) -> CompiledUserGrammar | #none = match parse_user_grammar_spec(src) {
+  #lex(_) -> #none,
+  #unexpectedToken(_) -> #none,
+  #invalidString(_) -> #none,
+  #invalidFacet(_) -> #none,
+  #emptySpec -> #none,
+  spec -> match compiled_user_grammar_compile(spec) {
+    CompiledUserGrammar(
+      mode:,
+      interner:,
+      sym_to_rule:,
+      rules:,
+      clauses:,
+      clause_first:,
+      clause_nullable:,
+      clause_continue:,
+      children:,
+      lit_bytes:,
+      binary_items:,
+      binary_plans:,
+      constraints:,
+      use_memo:,
+    ) -> CompiledUserGrammar(
+      mode:,
+      interner:,
+      sym_to_rule:,
+      rules:,
+      clauses:,
+      clause_first:,
+      clause_nullable:,
+      clause_continue:,
+      children:,
+      lit_bytes:,
+      binary_items:,
+      binary_plans:,
+      constraints:,
+      use_memo:,
+    ),
+    _ -> #none,
+  },
+};

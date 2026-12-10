@@ -1,0 +1,252 @@
+//! Flat arena document builder, capture events, diagnostic failure collector, and balanced string
+//! concatenation for the user-grammar engines.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/engine_leaf.rs
+//!
+//! Shared by both the iterative text parser and the iterative binary decoder so `DocBuilder` allocates nodes,
+//! fields, lists, token spans, and byte slices in `O(1)` amortized time.
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.compile_types.{UserRuleId};
+
+import syntax.user_grammar.value.{
+  ParsedField,
+  ParsedNode,
+  ParsedNodeBytes,
+  ParsedNodeList,
+  ParsedNodeStruct,
+  ParsedNodeToken,
+  ParsedValueId,
+};
+
+/// Value event pushed onto the engine's temporary capture stack.
+///
+/// Mirrors `CaptureEvent`.
+///
+/// ## Variants
+/// - `#val`: Captured child value handle.
+/// - `#field`: Captured `(field_sym, value_id)` pair.
+/// - `#branch`: Winning choice alternative index.
+type CaptureEvent = #val(ParsedValueId) | #field((SymId, ParsedValueId)) | #branch(int);
+
+/// Optional failure-capture context used ONLY on the diagnostic pass after a parse fails.
+///
+/// Mirrors `DiagCollector`.
+///
+/// ## Fields
+/// - [target_pos]: Farthest byte offset being diagnosed.
+/// - [expected]: Collected expected construct labels at [target_pos].
+/// - [open]: Open rule stack snapshot at first failure at [target_pos].
+/// - [open_captured]: Whether [open] has been recorded.
+struct DiagCollector { target_pos: int, expected: [Utf8String], open: [UserRuleId], open_captured: bool }
+
+/// Constructs an empty [DiagCollector] focused at [target_pos].
+///
+/// Mirrors `DiagCollector::new`.
+///
+/// ## Params
+/// - [target_pos]: Byte offset to capture diagnostics for.
+///
+/// ## Returns
+/// Fresh [DiagCollector].
+diag_collector_new(target_pos: int) -> DiagCollector = DiagCollector(
+  target_pos:,
+  expected: [],
+  open: [],
+  open_captured: false,
+);
+
+/// Records one expected label and open rule snapshot when `pos == d.target_pos`.
+///
+/// Mirrors `DiagCollector::record`.
+///
+/// ## Params
+/// - [d]: Collector state.
+/// - [pos]: Failure byte offset.
+/// - [label]: Expected construct label.
+/// - [open_rules]: Active open rule array.
+/// - [open_len]: Active logical length of [open_rules].
+///
+/// ## Returns
+/// Updated [DiagCollector].
+diag_collector_record(
+  d: DiagCollector,
+  pos: int,
+  label: Utf8String,
+  open_rules: [UserRuleId],
+  open_len: int,
+) -> DiagCollector = if pos != d.target_pos { d } else {
+  exp2 = d.expected.push(label);
+  if !d.open_captured {
+    d with { expected = exp2, open = open_rules.slice(0, open_len), open_captured = true }
+  } else { d with { expected = exp2 } }
+};
+
+/// Flat arena accumulator for constructing a `ParsedDocument`.
+///
+/// Mirrors `DocBuilder`. For text parsing, token nodes slice directly into the original input `text_pool` in
+/// `O(1)` with zero intermediate string copies.
+///
+/// ## Fields
+/// - [nodes]: Flat arena of parsed nodes.
+/// - [fields]: Flat pool of struct field bindings.
+/// - [items]: Flat pool of list element handles.
+/// - [text_pool]: Backing UTF-8 text pool.
+/// - [byte_pool]: Backing raw byte pool for binary grammars.
+struct DocBuilder {
+  nodes: [ParsedNode],
+  fields: [ParsedField],
+  items: [ParsedValueId],
+  text_pool: Utf8String,
+  byte_pool: [int],
+}
+
+/// Constructs a fresh [DocBuilder] backed by [text_pool].
+///
+/// Mirrors `DocBuilder::with_input_hint`.
+///
+/// ## Params
+/// - [text_pool]: Backing UTF-8 string (original input for text mode, `""` for binary mode).
+///
+/// ## Returns
+/// Empty [DocBuilder].
+doc_builder_new(text_pool: Utf8String) -> DocBuilder = DocBuilder(
+  nodes: [],
+  fields: [],
+  items: [],
+  text_pool:,
+  byte_pool: [],
+);
+
+/// Appends [node] to `b.nodes` and returns `(updated_builder, node_id)`.
+///
+/// Mirrors `DocBuilder::alloc_node`.
+///
+/// ## Params
+/// - [b]: Document builder.
+/// - [node]: Node payload.
+///
+/// ## Returns
+/// `(updated_builder, value_id)`.
+doc_alloc_node(b: DocBuilder, node: ParsedNode) -> (DocBuilder, ParsedValueId) {
+  id = min(b.nodes.len, u32_max());
+  (b with { nodes = b.nodes.push(node) }, id)
+}
+
+/// Allocates a `#token` node referencing `b.text_pool[start_pos..end_pos]` in `O(1)`.
+///
+/// Mirrors `DocBuilder::alloc_token`.
+///
+/// ## Params
+/// - [b]: Document builder.
+/// - [rule]: Token rule symbol.
+/// - [start_pos]: Inclusive start byte offset in `b.text_pool`.
+/// - [end_pos]: Exclusive end byte offset in `b.text_pool`.
+///
+/// ## Returns
+/// `(updated_builder, value_id)`.
+doc_alloc_token_span(b: DocBuilder, rule: SymId, start_pos: int, end_pos: int) -> (
+  DocBuilder,
+  ParsedValueId,
+) {
+  tstart = min(max(0, start_pos), u32_max());
+  tlen = min(max(0, end_pos - start_pos), u32_max());
+  doc_alloc_node(b, #token(ParsedNodeToken(rule:, text_start: tstart, text_len: tlen)))
+}
+
+/// Allocates a `#list` node copying [values] into `b.items`.
+///
+/// Mirrors `DocBuilder::alloc_list`.
+///
+/// ## Params
+/// - [b]: Document builder.
+/// - [values]: Element handles.
+///
+/// ## Returns
+/// `(updated_builder, value_id)`.
+doc_alloc_list(b: DocBuilder, values: [ParsedValueId]) -> (DocBuilder, ParsedValueId) {
+  items_start = min(b.items.len, u32_max());
+  items_len = min(values.len, u32_max());
+  its = loop i {
+    initial .acc = b.items;
+    while i < values.len;
+    acc' = acc.push(values[i] else #outOfBounds -> 0);
+  }.acc;
+  doc_alloc_node(b with { items = its }, #list(ParsedNodeList(items_start:, items_len:)))
+}
+
+/// Allocates a `#struct` node copying [fields] into `b.fields`.
+///
+/// Mirrors `DocBuilder::alloc_struct`.
+///
+/// ## Params
+/// - [b]: Document builder.
+/// - [rule]: Struct rule symbol.
+/// - [alt_index]: Winning alternative index.
+/// - [fields]: Captured fields.
+///
+/// ## Returns
+/// `(updated_builder, value_id)`.
+doc_alloc_struct(b: DocBuilder, rule: SymId, alt_index: int, fields: [ParsedField]) -> (
+  DocBuilder,
+  ParsedValueId,
+) {
+  fields_start = min(b.fields.len, u32_max());
+  fields_len = min(fields.len, u32_max());
+  fs = loop i {
+    initial .acc = b.fields;
+    while i < fields.len;
+    acc' = acc.push(fields[i] else #outOfBounds -> ParsedField(name: rule, value: 0));
+  }.acc;
+  doc_alloc_node(
+    b with { fields = fs },
+    #struct(ParsedNodeStruct(rule:, alt_index:, fields_start:, fields_len:)),
+  )
+}
+
+/// Allocates a `#bytes` node copying [slice] into `b.byte_pool`.
+///
+/// Mirrors `DocBuilder::alloc_bytes`.
+///
+/// ## Params
+/// - [b]: Document builder.
+/// - [slice]: Raw byte values (`0..=255`).
+///
+/// ## Returns
+/// `(updated_builder, value_id)`.
+doc_alloc_bytes(b: DocBuilder, slice: [int]) -> (DocBuilder, ParsedValueId) {
+  bytes_start = min(b.byte_pool.len, u32_max());
+  bytes_len = min(slice.len, u32_max());
+  bp = loop i {
+    initial .acc = b.byte_pool;
+    while i < slice.len;
+    acc' = acc.push(slice[i] else #outOfBounds -> 0);
+  }.acc;
+  doc_alloc_node(b with { byte_pool = bp }, #bytes(ParsedNodeBytes(bytes_start:, bytes_len:)))
+}
+
+/// Joins string chunks using pairwise balanced reduction (`O(n log k)`).
+///
+/// ## Params
+/// - [parts]: String chunks.
+///
+/// ## Returns
+/// Concatenation of [parts].
+join_str_parts(parts: [Utf8String]) -> Utf8String {
+  r = loop {
+    initial .level = parts;
+    while level.len > 1;
+    paired = loop k {
+      initial .out: [Utf8String] = [];
+      while 2 * k < level.len;
+      left = level[2 * k] else #outOfBounds -> "";
+      right = level[2 * k + 1] else #outOfBounds -> "";
+      out' = out.push(left ++ right);
+    }.out;
+    level' = paired;
+  };
+  r.level[0] else #outOfBounds -> ""
+}

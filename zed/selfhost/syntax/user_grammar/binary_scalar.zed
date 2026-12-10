@@ -1,0 +1,186 @@
+//! Binary scalar encoding/decoding (signed two's-complement, unsigned range checks, canonicalized IEEE-754
+//! floats) and `O(log k)` zero-allocation tagged-union binary search.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/binary_bits.rs
+
+import syntax.user_grammar.float_ieee.{canonicalize_f32_bits, canonicalize_f64_bits};
+
+import syntax.user_grammar.ir.{ScalarType};
+
+import syntax.user_grammar.value.{ScalarValue};
+
+/// Decodes unsigned [bits]-bit integer [raw] into typed [ScalarValue].
+///
+/// Mirrors `decode_scalar_value`.
+///
+/// ## Params
+/// - [scalar]: Target scalar type.
+/// - [bits]: Bit width (`1..=64`).
+/// - [raw]: Unsigned bit pattern.
+///
+/// ## Returns
+/// Decoded [ScalarValue].
+decode_scalar_value(scalar: ScalarType, bits: int, raw: int) -> ScalarValue = match scalar {
+  #bool -> #bool(raw != 0),
+  #u8 -> #uInt(raw),
+  #u16 -> #uInt(raw),
+  #u32 -> #uInt(raw),
+  #u64 -> #uInt(raw),
+  #f32 -> #f32Bits(canonicalize_f32_bits(raw)),
+  #f64 -> #f64Bits(canonicalize_f64_bits(raw)),
+  _ -> {
+    bm1 = bits - 1;
+    if bm1 >= 0 && bits >= 1 && bitAnd(raw, shl(1, bm1)) != 0 { #int(raw - shl(1, bits)) } else { #int(raw) }
+  },
+};
+
+/// Validates and encodes [sv] to an unsigned [bits]-bit integer pattern.
+///
+/// Mirrors `encode_scalar_value`.
+///
+/// ## Params
+/// - [sv]: Scalar value.
+/// - [scalar]: Target scalar type.
+/// - [bits]: Bit width (`1..=64`).
+///
+/// ## Returns
+/// Unsigned bit pattern, or `#none` on type/range mismatch.
+encode_scalar_value(sv: ScalarValue, scalar: ScalarType, bits: int) -> int | #none = if bits <= 0
+  || bits > 64 { #none } else {
+  match scalar {
+    #bool -> match sv { #bool(b) -> if b then 1 else 0, _ -> #none },
+    #u8 -> encode_unsigned_sv(sv, bits),
+    #u16 -> encode_unsigned_sv(sv, bits),
+    #u32 -> encode_unsigned_sv(sv, bits),
+    #u64 -> encode_unsigned_sv(sv, bits),
+    #f32 -> match sv { #f32Bits(b) -> canonicalize_f32_bits(b), _ -> #none },
+    #f64 -> match sv { #f64Bits(b) -> canonicalize_f64_bits(b), _ -> #none },
+    _ -> encode_signed_sv(sv, bits),
+  }
+};
+
+/// Encodes an integer [ScalarValue] into unsigned [bits] bits (`0..=2^bits - 1`).
+///
+/// ## Params
+/// - [sv]: Scalar value.
+/// - [bits]: Bit width (`1..=64`).
+///
+/// ## Returns
+/// Unsigned bit pattern or `#none`.
+local encode_unsigned_sv(sv: ScalarValue, bits: int) -> int | #none = match sv {
+  #uInt(v) -> encode_unsigned_bits(v, bits),
+  #int(v) -> if v >= 0 then encode_unsigned_bits(v, bits) else #none,
+  _ -> #none,
+};
+
+/// Range-checks unsigned [v] against [bits] bits.
+///
+/// Mirrors `encode_unsigned_bits`.
+///
+/// ## Params
+/// - [v]: Non-negative integer value.
+/// - [bits]: Bit width (`1..=64`).
+///
+/// ## Returns
+/// [v] when in range, else `#none`.
+local encode_unsigned_bits(v: int, bits: int) -> int | #none = if v < 0 || bits < 1 || bits > 64 {
+  #none
+} else if v <= shl(1, bits) - 1 { v } else { #none };
+
+/// Encodes an integer [ScalarValue] into two's-complement signed [bits] bits.
+///
+/// ## Params
+/// - [sv]: Scalar value.
+/// - [bits]: Bit width (`1..=64`).
+///
+/// ## Returns
+/// Unsigned [bits]-bit two's-complement pattern or `#none`.
+local encode_signed_sv(sv: ScalarValue, bits: int) -> int | #none = match sv {
+  #int(v) -> encode_signed_bits(v, bits),
+  #uInt(v) -> if v >= 0 && v <= 0x7FFF_FFFF_FFFF_FFFF then encode_signed_bits(v, bits) else #none,
+  _ -> #none,
+};
+
+/// Range-checks signed [v] against `[-2^(bits-1), 2^(bits-1) - 1]` and masks to [bits] bits.
+///
+/// Mirrors `encode_signed_bits`.
+///
+/// ## Params
+/// - [v]: Signed integer value.
+/// - [bits]: Bit width (`1..=64`).
+///
+/// ## Returns
+/// Two's-complement unsigned bit pattern or `#none`.
+local encode_signed_bits(v: int, bits: int) -> int | #none {
+  if bits < 1 || bits > 64 { #none } else {
+    bm1 = bits - 1;
+    half = if bm1 >= 0 then shl(1, bm1) else 1;
+    if v < 0 - half || v > half - 1 { #none } else if v < 0 { v + shl(1, bits) } else { v }
+  }
+}
+
+/// One zero-allocation binary search step packing `(lo, hi)` into a single inline `int`.
+local tag_bs_step1(tag_keys: [int], st: int, tag: int) -> int = if st < 0 { st } else {
+  lo = shr(st, 20);
+  hi = bitAnd(st, 1048575);
+  if lo >= hi { -1 } else {
+    mid = lo + shr(hi - lo, 1);
+    k = tag_keys[mid] else #outOfBounds -> 0;
+    if k == tag { -2 - mid } else if k < tag {
+      if mid + 1 < hi { shl(mid + 1, 20) + hi } else { -1 }
+    } else if lo < mid { shl(lo, 20) + mid } else { -1 }
+  }
+};
+
+/// Four unrolled zero-allocation binary search steps.
+local tag_bs_step4(tag_keys: [int], st: int, tag: int) -> int {
+  s1 = tag_bs_step1(tag_keys, st, tag);
+  if s1 < 0 { s1 } else {
+    s2 = tag_bs_step1(tag_keys, s1, tag);
+    if s2 < 0 { s2 } else {
+      s3 = tag_bs_step1(tag_keys, s2, tag);
+      if s3 < 0 { s3 } else { tag_bs_step1(tag_keys, s3, tag) }
+    }
+  }
+}
+
+/// Unbounded `O(log k)` fallback binary search for `tag_keys.len >= 65536`.
+local bsearch_tag_keys_loop(tag_keys: [int], tag_alts: [int], tag: int) -> int = loop {
+  initial lo = 0;
+  initial hi = tag_keys.len;
+  initial .found = -1;
+  while lo < hi && found < 0;
+  mid = lo + shr(hi - lo, 1);
+  k = tag_keys[mid] else #outOfBounds -> 0;
+  if k == tag {
+    found' = tag_alts[mid] else #outOfBounds -> -1;
+  } else if k < tag {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.found;
+
+/// Zero-allocation `O(log k)` binary search over sorted parallel `tag_keys` / `tag_alts` arrays (`0 B` heap
+/// allocation for `tag_keys.len < 65536`, with unbounded iterative fallback).
+///
+/// ## Params
+/// - [tag_keys]: Strictly ascending tag integer keys.
+/// - [tag_alts]: Parallel alternative branch indices.
+/// - [tag]: Target tag value.
+///
+/// ## Returns
+/// Matching `alt_index` (`>= 0`), or `-1` when absent.
+bsearch_tag_keys(tag_keys: [int], tag_alts: [int], tag: int) -> int {
+  n = tag_keys.len;
+  if n == 0 { -1 } else if n < 65536 {
+    s0 = tag_bs_step4(tag_keys, n, tag);
+    s1 = if s0 < 0 { s0 } else { tag_bs_step4(tag_keys, s0, tag) };
+    s2 = if s1 < 0 { s1 } else { tag_bs_step4(tag_keys, s1, tag) };
+    s3 = if s2 < 0 { s2 } else { tag_bs_step4(tag_keys, s2, tag) };
+    if s3 <= -2 {
+      idx = -2 - s3;
+      tag_alts[idx] else #outOfBounds -> -1
+    } else { -1 }
+  } else { bsearch_tag_keys_loop(tag_keys, tag_alts, tag) }
+}

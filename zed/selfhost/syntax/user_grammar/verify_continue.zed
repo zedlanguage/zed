@@ -1,0 +1,311 @@
+//! Linear-time SCC greedy continuation-set computation for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_sets.rs
+//!
+//! Computes greedy continuation character sets for every rule and expression in `O(V + E)` via bottom-up SCC
+//! propagation, seeded with LR extension sets on left-recursive tokens.
+
+import ds.id.{fill_bools, set_bool};
+
+import syntax.user_grammar.charset.{
+  CharSet256,
+  charset_empty,
+  charset_from_text_scalar_continue,
+  charset_union,
+  charset_union_changed,
+};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
+
+import syntax.user_grammar.verify_first.{fill_charsets, set_charset};
+
+import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, rule_index_lookup};
+
+/// Computes greedy continuation character sets for every rule and expression in `O(V + E)`.
+///
+/// Mirrors `compute_continuation_sets`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [lr_scc]: Per-rule LR SCC index.
+/// - [lr_ext]: Per-LR-SCC extension sets.
+///
+/// ## Returns
+/// `(rule_continue, expr_continue)`.
+compute_continuation_sets(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  lr_scc: [int | #none],
+  lr_ext: [CharSet256],
+) -> ([CharSet256], [CharSet256]) {
+  init_rc = loop ri {
+    initial .acc: [CharSet256] = [];
+    while ri < spec.rules.len;
+    seed = match spec.rules[ri] else #outOfBounds -> #none {
+      #none -> charset_empty(),
+      r -> if r.kind == #token {
+        match lr_scc[ri] else #outOfBounds -> #none {
+          #none -> charset_empty(),
+          s -> lr_ext[s] else #outOfBounds -> charset_empty(),
+        }
+      } else { charset_empty() },
+    };
+    acc' = acc.push(seed);
+  }.acc;
+  r = loop ci {
+    initial .rc = init_rc;
+    initial .ec = fill_charsets(spec.exprs.len);
+    while ci < graph.sccs.len;
+    scc = graph.sccs[ci] else #outOfBounds -> [];
+    is_cyc = graph.scc_cyclic[ci] else #outOfBounds -> false;
+    t = if !is_cyc { step_cont_acyclic(spec, ix, graph, expr_null, expr_first, scc, rc, ec) } else {
+      step_cont_cyclic(spec, ix, graph, expr_null, expr_first, scc, rc, ec)
+    };
+    (rc1, ec1) = t;
+    rc' = rc1;
+    ec' = ec1;
+  };
+  (r.rc, r.ec)
+}
+
+/// Propagates continuation sets once across an acyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [scc]: Rules in the SCC.
+/// - [rc]: Rule continuation sets.
+/// - [ec]: Expression continuation sets.
+///
+/// ## Returns
+/// Updated `(rc, ec)`.
+local step_cont_acyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  scc: [int],
+  rc: [CharSet256],
+  ec: [CharSet256],
+) -> ([CharSet256], [CharSet256]) {
+  r = loop k {
+    initial .r_out = rc;
+    initial .e_out = ec;
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    t = eval_rule_cont(
+      spec,
+      ix,
+      graph.rule_exprs[ri] else #outOfBounds -> [],
+      expr_null,
+      expr_first,
+      ri,
+      r_out,
+      e_out,
+    );
+    (r1, e1, _) = t;
+    r_out' = r1;
+    e_out' = e1;
+  };
+  (r.r_out, r.e_out)
+}
+
+/// Runs the reverse-dependency worklist for continuation sets inside a cyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [scc]: Rules in the cyclic SCC.
+/// - [rc]: Rule continuation sets.
+/// - [ec]: Expression continuation sets.
+///
+/// ## Returns
+/// Updated `(rc, ec)`.
+local step_cont_cyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  scc: [int],
+  rc: [CharSet256],
+  ec: [CharSet256],
+) -> ([CharSet256], [CharSet256]) {
+  init_q = loop k {
+    initial .q: [int] = [];
+    initial .inq = fill_bools(spec.rules.len, false);
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    q' = q.push(ri);
+    inq' = set_bool(inq, ri, true);
+  };
+  r = loop {
+    initial .r_out = rc;
+    initial .e_out = ec;
+    initial q = init_q.q;
+    initial head = 0;
+    initial inq = init_q.inq;
+    while head < q.len;
+    ri = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    inq1 = set_bool(inq, ri, false);
+    t = eval_rule_cont(
+      spec,
+      ix,
+      graph.rule_exprs[ri] else #outOfBounds -> [],
+      expr_null,
+      expr_first,
+      ri,
+      r_out,
+      e_out,
+    );
+    (r1, e1, changed) = t;
+    r_out' = r1;
+    e_out' = e1;
+    if changed {
+      callers: [int] = graph.rev_in_scc[ri] else #outOfBounds -> [];
+      enq = loop k {
+        initial .qq = q;
+        initial .iq = inq1;
+        while k < callers.len;
+        c = callers[k] else #outOfBounds -> 0;
+        if !(iq[c] else #outOfBounds -> false) {
+          iq' = set_bool(iq, c, true);
+          qq' = qq.push(c);
+        };
+      };
+      q' = enq.qq;
+      inq' = enq.iq;
+    } else {
+      inq' = inq1;
+    };
+  };
+  (r.r_out, r.e_out)
+}
+
+/// Evaluates continuation sets bottom-up for every expression of rule [ri].
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [exprs]: Post-order expression list of rule [ri].
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [ri]: Rule index.
+/// - [rc]: Rule continuation sets.
+/// - [ec]: Expression continuation sets.
+///
+/// ## Returns
+/// `(updated_rc, updated_ec, changed)`.
+local eval_rule_cont(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  exprs: [GExprId],
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  ri: int,
+  rc: [CharSet256],
+  ec: [CharSet256],
+) -> ([CharSet256], [CharSet256], bool) {
+  ec1 = loop k {
+    initial .e = ec;
+    while k < exprs.len;
+    ei = exprs[k] else #outOfBounds -> 0;
+    cur = e[ei] else #outOfBounds -> charset_empty();
+    nxt = step_expr_continue(spec, ix, ei, expr_null, expr_first, rc, e, cur);
+    e' = set_charset(e, ei, nxt);
+  }.e;
+  body = match spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+  (merged, changed) = charset_union_changed(
+    rc[ri] else #outOfBounds -> charset_empty(),
+    ec1[body] else #outOfBounds -> charset_empty(),
+  );
+  (set_charset(rc, ri, merged), ec1, changed)
+}
+
+/// Single continuation transfer step for expression [ei].
+///
+/// Mirrors `step_expr_continue`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [ei]: Expression index.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [rc]: Rule continuation sets.
+/// - [ec]: Expression continuation sets.
+/// - [cur]: Existing set for [ei].
+///
+/// ## Returns
+/// Updated [CharSet256].
+local step_expr_continue(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  ei: int,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  rc: [CharSet256],
+  ec: [CharSet256],
+  cur: CharSet256,
+) -> CharSet256 = match spec.exprs[ei] else #outOfBounds -> #literal("") {
+  #scalar(sc) -> charset_union(cur, charset_from_text_scalar_continue(sc)),
+  #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+    #none -> cur,
+    ri -> charset_union(cur, rc[ri] else #outOfBounds -> charset_empty()),
+  },
+  #choice(sl) -> {
+    is_null = expr_null[ei] else #outOfBounds -> false;
+    kids = spec_child_slice(spec, sl.start, sl.len);
+    loop i {
+      initial .acc = cur;
+      while i < kids.len;
+      c = kids[i] else #outOfBounds -> 0;
+      a1 = charset_union(acc, ec[c] else #outOfBounds -> charset_empty());
+      acc' = if is_null then charset_union(a1, expr_first[c] else #outOfBounds -> charset_empty()) else a1;
+    }.acc
+  },
+  #seq(sl) -> {
+    kids = spec_child_slice(spec, sl.start, sl.len);
+    loop {
+      initial i = kids.len - 1;
+      initial .acc = cur;
+      initial stop = false;
+      while !stop && i >= 0;
+      c = kids[i] else #outOfBounds -> 0;
+      acc' = charset_union(acc, ec[c] else #outOfBounds -> charset_empty());
+      if !(expr_null[c] else #outOfBounds -> false) {
+        stop' = true;
+      };
+      i' = i - 1;
+    }.acc
+  },
+  #item(it) -> {
+    c1 = charset_union(cur, ec[it.primary] else #outOfBounds -> charset_empty());
+    pf = expr_first[it.primary] else #outOfBounds -> charset_empty();
+    match it.sep {
+      #none -> if it.repeat == #one then c1 else charset_union(c1, pf),
+      sep_id -> {
+        c2 = charset_union(c1, expr_first[sep_id] else #outOfBounds -> charset_empty());
+        if it.repeat == #zeroOrMore || (expr_null[sep_id] else #outOfBounds -> false) {
+          charset_union(c2, pf)
+        } else { c2 }
+      },
+    }
+  },
+  _ -> cur,
+};

@@ -1,0 +1,392 @@
+//! Token cursor, integer lexeme, and binary-marker inspection helpers for the user-grammar spec parser.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/parse_facets.rs
+//!
+//! Defines [SpecParser] and its cursor movement, error construction, signed integer lexeme parsing, and
+//! iterative binary-marker scanning helpers.
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.token.{Token, TokenKind, tok_describe};
+
+import syntax.user_grammar.error.{GrammarParseError, GrammarParseInvalidFacet, GrammarParseUnexpectedToken};
+
+import syntax.user_grammar.ir.{
+  GExpr,
+  GExprId,
+  GrammarFacet,
+  UserGrammarRule,
+  grammar_facet_is_binary,
+  scalar_type_is_binary_only,
+};
+
+/// Mutable state of the iterative grammar specification parser.
+///
+/// Mirrors `SpecParser` in `parse_spec.rs`.
+///
+/// ## Fields
+/// - [source_bytes]: UTF-8 bytes of the grammar source text.
+/// - [tokens]: Lexed token stream ending in `#eof`.
+/// - [pos]: Current index into [tokens].
+/// - [interner]: Symbol interner owning all identifiers.
+/// - [rules]: Parsed rule declarations in source order.
+/// - [exprs]: Flat arena of grammar expression nodes.
+/// - [children]: Flat pool of child expression handles.
+/// - [facets]: Flat pool of attached item facets.
+struct SpecParser {
+  source_bytes: Bytes,
+  tokens: [Token],
+  pos: int,
+  interner: StringInterner,
+  rules: [UserGrammarRule],
+  exprs: [GExpr],
+  children: [GExprId],
+  facets: [GrammarFacet],
+}
+
+/// Returns the current token at `p.pos`, or synthetic `#eof`.
+///
+/// Mirrors `SpecParser::cur`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+///
+/// ## Returns
+/// Current [Token].
+sp_cur(p: SpecParser) -> Token = p.tokens[p.pos]
+  else #outOfBounds -> Token(kind: #eof, span: span_synthetic());
+
+/// Returns the token kind at `p.pos`.
+///
+/// Mirrors `SpecParser::peek`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+///
+/// ## Returns
+/// Current [TokenKind].
+sp_peek(p: SpecParser) -> TokenKind = sp_cur(p).kind;
+
+/// Returns the token kind at `p.pos + delta`, or `#eof`.
+///
+/// Mirrors `SpecParser::peek_at`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+/// - [delta]: Non-negative lookahead offset.
+///
+/// ## Returns
+/// Lookahead [TokenKind].
+sp_peek_at(p: SpecParser, delta: int) -> TokenKind = (p.tokens[p.pos + delta]
+  else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
+
+/// Consumes the current token and advances `p.pos` when before the final token.
+///
+/// Mirrors `SpecParser::bump`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+///
+/// ## Returns
+/// `(updated_parser, consumed_token)`.
+sp_bump(p: SpecParser) -> (SpecParser, Token) {
+  tok = sp_cur(p);
+  next_pos = if p.pos + 1 < p.tokens.len then p.pos + 1 else p.pos;
+  (p with { pos = next_pos }, tok)
+}
+
+/// Formats [tok] for an unexpected-token diagnostic.
+///
+/// Mirrors `SpecParser::describe_token`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+/// - [tok]: Token to describe.
+///
+/// ## Returns
+/// Human-readable token description.
+local sp_describe_token(p: SpecParser, tok: Token) -> Utf8String = match tok.kind {
+  #ident(s) -> "identifier `" ++ interner_resolve_or_empty(p.interner, s) ++ "`",
+  #atom(s) -> "atom `#" ++ interner_resolve_or_empty(p.interner, s) ++ "`",
+  other -> tok_describe(other),
+};
+
+/// Constructs an `#unexpectedToken` error at the current token.
+///
+/// Mirrors `SpecParser::unexpected`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+/// - [expected]: Expected construct description.
+///
+/// ## Returns
+/// `#unexpectedToken` error.
+sp_unexpected(p: SpecParser, expected: Utf8String) -> GrammarParseError {
+  tok = sp_cur(p);
+  #unexpectedToken(
+    GrammarParseUnexpectedToken(offset: tok.span.start.raw, expected:, found: sp_describe_token(p, tok)),
+  )
+}
+
+/// Tests whether two non-payload [TokenKind] values match.
+///
+/// ## Params
+/// - [a]: First token kind.
+/// - [b]: Second token kind.
+///
+/// ## Returns
+/// `true` iff both match the same keyword or punctuation/literal tag.
+sp_tok_eq(a: TokenKind, b: TokenKind) -> bool = match a {
+  #kw(ka) -> match b { #kw(kb) -> ka == kb, _ -> false },
+  #lParen -> match b { #lParen -> true, _ -> false },
+  #rParen -> match b { #rParen -> true, _ -> false },
+  #lBrace -> match b { #lBrace -> true, _ -> false },
+  #rBrace -> match b { #rBrace -> true, _ -> false },
+  #comma -> match b { #comma -> true, _ -> false },
+  #colon -> match b { #colon -> true, _ -> false },
+  #semi -> match b { #semi -> true, _ -> false },
+  #eq -> match b { #eq -> true, _ -> false },
+  #pipe -> match b { #pipe -> true, _ -> false },
+  #minus -> match b { #minus -> true, _ -> false },
+  #eof -> match b { #eof -> true, _ -> false },
+  #intLit -> match b { #intLit -> true, _ -> false },
+  _ -> false,
+};
+
+/// Expects the current token to equal [kind] and consumes it.
+///
+/// Mirrors `SpecParser::expect_kind`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+/// - [kind]: Required token kind.
+/// - [expected]: Expected construct description on mismatch.
+///
+/// ## Returns
+/// `(updated_parser, token)` or a [GrammarParseError].
+sp_expect_kind(p: SpecParser, kind: TokenKind, expected: Utf8String) -> (SpecParser, Token)
+  | GrammarParseError = if sp_tok_eq(sp_peek(p), kind) then sp_bump(p) else sp_unexpected(p, expected);
+
+/// Expects an identifier token and returns its interned symbol and span.
+///
+/// Mirrors `SpecParser::expect_ident`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+/// - [expected]: Expected construct description on mismatch.
+///
+/// ## Returns
+/// `(updated_parser, sym, span)` or a [GrammarParseError].
+sp_expect_ident(p: SpecParser, expected: Utf8String) -> (SpecParser, SymId, Span) | GrammarParseError {
+  tok = sp_cur(p);
+  match tok.kind {
+    #ident(sym) -> {
+      (p1, _) = sp_bump(p);
+      (p1, sym, tok.span)
+    },
+    _ -> sp_unexpected(p, expected),
+  }
+}
+
+/// Tests whether interned symbol [sym] spells [word].
+///
+/// Mirrors `SpecParser::is_ident_word`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+/// - [sym]: Interned symbol.
+/// - [word]: Target ASCII spelling.
+///
+/// ## Returns
+/// `true` iff [sym] resolves to [word].
+sp_is_ident_word(p: SpecParser, sym: SymId, word: Utf8String) -> bool = interner_resolve_or_empty(
+  p.interner,
+  sym,
+)
+  == word;
+
+/// Allocates [expr] in the flat expression arena and returns its handle.
+///
+/// Mirrors `SpecParser::push_expr`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+/// - [expr]: Expression node to push.
+///
+/// ## Returns
+/// `(updated_parser, expr_id)`.
+sp_push_expr(p: SpecParser, expr: GExpr) -> (SpecParser, GExprId) {
+  id = min(p.exprs.len, u32_max());
+  (p with { exprs = p.exprs.push(expr) }, id)
+}
+
+/// Parses an optionally negated integer literal (`decimal`, `0x...`, or `0b...`) within `i64` bounds.
+///
+/// Mirrors `SpecParser::parse_signed_int`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+///
+/// ## Returns
+/// `(updated_parser, value)` or a [GrammarParseError].
+sp_parse_signed_int(p: SpecParser) -> (SpecParser, int) | GrammarParseError {
+  (p1, neg) = if sp_tok_eq(sp_peek(p), #minus) {
+    (pn, _) = sp_bump(p);
+    (pn, true)
+  } else { (p, false) };
+  match sp_expect_kind(p1, #intLit, "integer literal") {
+    (p2, tok) -> match parse_i64_lexeme(p2.source_bytes, tok.span.start.raw, tok.span.end.raw) {
+      #none -> #invalidFacet(
+        GrammarParseInvalidFacet(
+          facet: "int",
+          offset: tok.span.start.raw,
+          reason: "integer literal overflows i64",
+        ),
+      ),
+      val -> (p2, if neg then 0 - val else val),
+    },
+    e -> e,
+  }
+}
+
+/// Parses a non-negative integer lexeme with optional `_` separators and `0x`/`0b` prefix.
+///
+/// ## Params
+/// - [bs]: Source bytes.
+/// - [start]: Start byte offset.
+/// - [end]: Exclusive end byte offset.
+///
+/// ## Returns
+/// Parsed value in `0..=0x7FFF_FFFF_FFFF_FFFF`, or `#none` on overflow or invalid digits.
+local parse_i64_lexeme(bs: Bytes, start: int, end: int) -> int | #none {
+  b0 = bs[start] else #outOfBounds -> 0;
+  b1 = bs[start + 1] else #outOfBounds -> 0;
+  (radix, p0) = if start + 2 <= end && b0 == 48 && (b1 == 120 || b1 == 88) { (16, start + 2) } else if start
+    + 2
+    <= end
+    && b0 == 48
+    && (b1 == 98 || b1 == 66) { (2, start + 2) } else { (10, start) };
+  i64_max = 0x7FFF_FFFF_FFFF_FFFF;
+  r = loop {
+    initial i = p0;
+    initial .acc = 0;
+    initial .digits = 0;
+    initial .ok = true;
+    while ok && i < end;
+    b = bs[i] else #outOfBounds -> 0;
+    if b != 95 {
+      d = hex_digit_val(b);
+      if d < 0 || d >= radix {
+        ok' = false;
+      } else {
+        nxt = acc * radix + d;
+        if nxt > i64_max {
+          ok' = false;
+        } else {
+          acc' = nxt;
+          digits' = digits + 1;
+        };
+      };
+    };
+    i' = i + 1;
+  };
+  if r.ok && r.digits > 0 then r.acc else #none
+}
+
+/// Converts ASCII hex digit byte [b] to `0..=15`, or `-1` when not a hex digit.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// Digit value `0..=15`, or `-1`.
+local hex_digit_val(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 {
+  b - 87
+} else if b >= 65 && b <= 70 { b - 55 } else { -1 };
+
+/// Returns `true` when the expression subtree rooted at [root] contains any binary marker.
+///
+/// Mirrors `SpecParser::expr_contains_binary_marker`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+/// - [root]: Expression handle to inspect.
+///
+/// ## Returns
+/// `true` iff any binary marker is reachable from [root].
+sp_expr_contains_binary_marker(p: SpecParser, root: GExprId) -> bool = loop {
+  initial stk: [GExprId] = [root];
+  initial .found = false;
+  while !found && stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, id) -> match p.exprs[id] else #outOfBounds -> #literal("") {
+      #choice(sl) -> {
+        stk' = push_slice(rest, p.children, sl.start, sl.len);
+      },
+      #seq(sl) -> {
+        stk' = push_slice(rest, p.children, sl.start, sl.len);
+      },
+      #item(it) -> if slice_has_binary_facet(p.facets, it.facets_start, it.facets_len) {
+        found' = true;
+        stk' = [];
+      } else {
+        s1 = rest.push(it.primary);
+        stk' = match it.sep { #none -> s1, sep_id -> s1.push(sep_id) };
+      },
+      #bytesLit(_) -> {
+        found' = true;
+        stk' = [];
+      },
+      #scalar(sc) -> if scalar_type_is_binary_only(sc) {
+        found' = true;
+        stk' = [];
+      } else {
+        stk' = rest;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.found;
+
+/// Pushes `children[start..start + len]` onto [stk].
+///
+/// ## Params
+/// - [stk]: Destination stack.
+/// - [children]: Flat child handle pool.
+/// - [start]: Start offset.
+/// - [len]: Slice length.
+///
+/// ## Returns
+/// Extended stack.
+local push_slice(stk: [GExprId], children: [GExprId], start: int, len: int) -> [GExprId] = loop i {
+  initial .s = stk;
+  while i < len;
+  s' = s.push(children[start + i] else #outOfBounds -> 0);
+}.s;
+
+/// Returns `true` when any facet in `facets[start..start + len]` is a binary layout facet.
+///
+/// ## Params
+/// - [facets]: Flat facet pool.
+/// - [start]: Start offset.
+/// - [len]: Slice length.
+///
+/// ## Returns
+/// `true` iff any facet satisfies [grammar_facet_is_binary].
+local slice_has_binary_facet(facets: [GrammarFacet], start: int, len: int) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < len;
+  hit' = match facets[start + i] else #outOfBounds -> #none {
+    #none -> false,
+    f -> grammar_facet_is_binary(f),
+  };
+}.hit;

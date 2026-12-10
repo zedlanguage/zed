@@ -1,0 +1,458 @@
+//! Single-pass `O(n)` comment and blank-line trivia extractor scanning strictly within inter-token byte gaps
+//! (`zed/selfhost/syntax/format/trivia.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/trivia.rs
+
+import ds.id.{u32_max};
+
+import span.utf8.{normalize_newlines};
+
+import syntax.format.text_util.{join_balanced, trim_end_hs};
+
+import syntax.lexer.scanner.{bytes_text};
+
+import syntax.token.{Token, TokenKind};
+
+/// Single preserved source comment (`//`, `///`, or nested `/* ... */`).
+///
+/// Mirrors `format::trivia::TriviaComment`.
+///
+/// ## Fields
+/// - [start]: Start byte offset in original source.
+/// - [end]: End byte offset in original source.
+/// - [text]: Verbatim comment text normalized to LF with trailing line-end spaces stripped.
+/// - [is_line]: `true` for `//` or `///` line comments; `false` for `/* ... */` block comments.
+/// - [trailing_same_line]: `true` iff this comment began on the same line as the previous non-trivia token
+///   and was the first comment after that token.
+/// - [prev_tok_end]: End byte offset of the immediately preceding non-trivia token (`0` if none).
+/// - [after_comma]: `true` iff the immediately preceding non-trivia token was `,`.
+/// - [blank_line_before]: `true` iff `>= 2` newlines preceded this comment since the previous token/comment.
+/// - [blank_line_after]: `true` iff `>= 2` newlines followed this comment before the next token/comment.
+struct TriviaComment {
+  start: int,
+  end: int,
+  text: Utf8String,
+  is_line: bool,
+  trailing_same_line: bool,
+  prev_tok_end: int,
+  after_comma: bool,
+  blank_line_before: bool,
+  blank_line_after: bool,
+}
+
+/// Complete extracted trivia table for a source file.
+///
+/// Mirrors `format::trivia::SourceTrivia`.
+///
+/// ## Fields
+/// - [comments]: Preserved comments in source order.
+/// - [newlines]: Sorted byte offsets of line breaks in the original source.
+struct SourceTrivia { comments: [TriviaComment], newlines: [int] }
+
+/// Creates an empty [SourceTrivia] table.
+///
+/// Mirrors `SourceTrivia::default`.
+///
+/// ## Returns
+/// A [SourceTrivia] with zero comments and zero newlines.
+source_trivia_empty() -> SourceTrivia = SourceTrivia(comments: [], newlines: []);
+
+/// Binary-search lower bound: count of elements in sorted [xs] strictly less than [target].
+///
+/// Mirrors `slice::partition_point(|&nl| nl < target)`.
+///
+/// ## Params
+/// - [xs]: Sorted ascending integer array.
+/// - [target]: Threshold value.
+///
+/// ## Returns
+/// First index `i` with `xs[i] >= target`, or `xs.len`.
+local lower_bound_int(xs: [int], target: int) -> int {
+  loop {
+    initial .lo = 0;
+    initial hi = xs.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    val = xs[mid] else #outOfBounds -> target;
+    if val < target {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Returns `true` iff `>= 2` newlines appear in `source[start..end]`.
+///
+/// Mirrors `SourceTrivia::has_blank_line_between`.
+///
+/// ## Params
+/// - [t]: Source trivia table.
+/// - [start]: Start byte offset.
+/// - [end]: End byte offset.
+///
+/// ## Returns
+/// `true` iff at least one blank line separates [start] and [end].
+trivia_has_blank_line_between(t: SourceTrivia, start: int, end: int) -> bool = if start >= end {
+  false
+} else {
+  lo = lower_bound_int(t.newlines, start);
+  hi = lower_bound_int(t.newlines, end);
+  hi - lo >= 2
+};
+
+/// Returns `true` iff [start] and [end] lie on the same source line.
+///
+/// Mirrors `SourceTrivia::same_line`.
+///
+/// ## Params
+/// - [t]: Source trivia table.
+/// - [start]: Start byte offset.
+/// - [end]: End byte offset.
+///
+/// ## Returns
+/// `true` iff zero newlines occur in `[start, end)`.
+trivia_same_line(t: SourceTrivia, start: int, end: int) -> bool = if start >= end { true } else {
+  lo = lower_bound_int(t.newlines, start);
+  hi = lower_bound_int(t.newlines, end);
+  lo == hi
+};
+
+/// Normalizes line endings in [raw] to LF and strips trailing `' '` and `'\t'` from each line.
+///
+/// Mirrors `normalize_comment_text`.
+///
+/// ## Params
+/// - [raw]: Raw comment text slice.
+///
+/// ## Returns
+/// Normalized comment string.
+local normalize_comment_text(raw: Utf8String) -> Utf8String {
+  norm = normalize_newlines(raw);
+  lines = norm.split("\n");
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < lines.len;
+    line = lines[i] else #outOfBounds -> "";
+    clean = trim_end_hs(line);
+    acc' = if i > 0 then acc.push("\n").push(clean) else acc.push(clean);
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Advances [pos] to the end of a `//` line comment within [gap_end].
+///
+/// Mirrors `scan_line_comment_end`.
+///
+/// ## Params
+/// - [bs]: Source UTF-8 bytes.
+/// - [pos]: Start offset after `//`.
+/// - [gap_end]: Exclusive upper bound of the gap.
+///
+/// ## Returns
+/// Byte offset of the line break or [gap_end].
+local scan_line_comment_end(bs: Bytes, pos: int, gap_end: int) -> int {
+  loop {
+    initial .p = pos;
+    while p < gap_end && !((bs[p] else #outOfBounds -> 0) == 10 || (bs[p] else #outOfBounds -> 0) == 13);
+    p' = p + 1;
+  }.p
+}
+
+/// Advances [pos] past a nested `/* ... */` block comment within [gap_end].
+///
+/// Mirrors `scan_block_comment_end`.
+///
+/// ## Params
+/// - [bs]: Source UTF-8 bytes.
+/// - [pos]: Start offset after `/*`.
+/// - [gap_end]: Exclusive upper bound of the gap.
+///
+/// ## Returns
+/// Byte offset immediately after the matching `*/` or [gap_end].
+local scan_block_comment_end(bs: Bytes, pos: int, gap_end: int) -> int {
+  loop {
+    initial .p = pos;
+    initial depth = 1;
+    while p < gap_end && depth > 0;
+    b = bs[p] else #outOfBounds -> 0;
+    nx = if p + 1 < gap_end then (bs[p + 1] else #outOfBounds -> 0) else -1;
+    if b == 47 && nx == 42 {
+      depth' = depth + 1;
+      p' = p + 2;
+    } else if b == 42 && nx == 47 {
+      depth' = depth - 1;
+      p' = p + 2;
+    } else {
+      p' = p + 1;
+    };
+  }.p
+}
+
+/// Returns `true` iff [kind] is `#eof`.
+local is_eof_tok(kind: TokenKind) -> bool = match kind { #eof -> true, _ -> false };
+
+/// Returns `true` iff [kind] is `#comma`.
+local is_comma_tok(kind: TokenKind) -> bool = match kind { #comma -> true, _ -> false };
+
+/// Appends [comment] to [out], updating the previous gap comment's `blank_line_after` when needed.
+///
+/// Mirrors `push_comment`.
+///
+/// ## Params
+/// - [out]: Accumulated comments so far.
+/// - [first_idx]: Index where the current inter-token gap began.
+/// - [comment]: New comment to push.
+///
+/// ## Returns
+/// Updated comment list.
+local push_comment(out: [TriviaComment], first_idx: int, comment: TriviaComment) -> [TriviaComment] {
+  if out.len > first_idx && comment.blank_line_before {
+    last_idx = out.len - 1;
+    updated: [TriviaComment] = match out[last_idx] else #outOfBounds -> #none {
+      #none -> out,
+      prev -> out.set(last_idx, prev with { blank_line_after = true }) else #outOfBounds -> out,
+    };
+    updated.push(comment)
+  } else { out.push(comment) }
+}
+
+/// Scans an inter-token byte gap `[gap_start, gap_end)` for comments and blank-line markers.
+///
+/// Mirrors `scan_gap`.
+///
+/// ## Params
+/// - [bs]: Full source UTF-8 bytes.
+/// - [gap_start]: Start byte offset of gap.
+/// - [gap_end]: Exclusive end byte offset of gap.
+/// - [has_prev_tok]: Whether a non-trivia token preceded this gap.
+/// - [prev_is_comma]: Whether the preceding non-trivia token was `,`.
+/// - [out_init]: Comments accumulated before this gap.
+///
+/// ## Returns
+/// Updated comment list with all comments from this gap appended.
+local scan_gap(
+  bs: Bytes,
+  gap_start: int,
+  gap_end: int,
+  has_prev_tok: bool,
+  prev_is_comma: bool,
+  out_init: [TriviaComment],
+) -> [TriviaComment] {
+  prev_tok_end = min(gap_start, u32_max());
+  first_idx = out_init.len;
+  st = loop {
+    initial pos = gap_start;
+    initial .nl_since = 0;
+    initial first_in_gap = true;
+    initial .out = out_init;
+    while pos < gap_end;
+    b = bs[pos] else #outOfBounds -> 0;
+    nx = bs[pos + 1] else #outOfBounds -> -1;
+    if b == 10 || b == 13 && nx != 10 {
+      nl_since' = nl_since + 1;
+      pos' = pos + 1;
+    } else if b == 32 || b == 9 || b == 13 {
+      pos' = pos + 1;
+    } else if b == 47 && pos + 1 < gap_end && (nx == 47 || nx == 42) {
+      is_line = nx == 47;
+      end_pos = if is_line then scan_line_comment_end(bs, pos + 2, gap_end) else scan_block_comment_end(
+        bs,
+        pos + 2,
+        gap_end,
+      );
+      c = TriviaComment(
+        start: min(pos, u32_max()),
+        end: min(end_pos, u32_max()),
+        text: normalize_comment_text(bytes_text(bs, pos, end_pos)),
+        is_line:,
+        trailing_same_line: has_prev_tok && first_in_gap && nl_since == 0,
+        prev_tok_end:,
+        after_comma: prev_is_comma,
+        blank_line_before: nl_since >= 2,
+        blank_line_after: false,
+      );
+      out' = push_comment(out, first_idx, c);
+      nl_since' = 0;
+      first_in_gap' = false;
+      pos' = end_pos;
+    } else {
+      pos' = pos + 1;
+    };
+  };
+  if st.out.len > first_idx && st.nl_since >= 2 {
+    last_idx = st.out.len - 1;
+    match st.out[last_idx] else #outOfBounds -> #none {
+      #none -> st.out,
+      last -> st.out.set(last_idx, last with { blank_line_after = true }) else #outOfBounds -> st.out,
+    }
+  } else { st.out }
+}
+
+/// Extracts all comments and newline offsets from [source] using sorted [tokens].
+///
+/// Mirrors `SourceTrivia::extract`.
+///
+/// ## Params
+/// - [source]: Original source text.
+/// - [tokens]: Lexed token list terminated by `#eof`.
+///
+/// ## Returns
+/// Populated [SourceTrivia].
+source_trivia_extract(source: Utf8String, tokens: [Token]) -> SourceTrivia {
+  bs = source.bytes();
+  n = bs.len;
+  newlines = loop i {
+    initial .nls: [int] = [];
+    while i < n;
+    b = bs[i] else #outOfBounds -> 0;
+    nx = bs[i + 1] else #outOfBounds -> -1;
+    if b == 10 || b == 13 && nx != 10 {
+      nls' = nls.push(min(i, u32_max()));
+    };
+  }.nls;
+  comments = loop k {
+    initial .out: [TriviaComment] = [];
+    initial prev_end = 0;
+    initial has_prev = false;
+    initial prev_comma = false;
+    initial done = false;
+    while k < tokens.len && !done;
+    match tokens[k] else #outOfBounds -> #none {
+      #none -> {
+        done' = true;
+      },
+      tok -> {
+        gap_end = min(tok.span.start.raw, n);
+        out2 = if prev_end < gap_end then scan_gap(bs, prev_end, gap_end, has_prev, prev_comma, out) else out;
+        out' = out2;
+        if is_eof_tok(tok.kind) {
+          done' = true;
+        } else {
+          prev_end' = min(tok.span.end.raw, n);
+          has_prev' = true;
+          prev_comma' = is_comma_tok(tok.kind);
+        };
+      },
+    };
+  }.out;
+  SourceTrivia(comments:, newlines:)
+}
+
+/// Returns `true` for tokens counted in the canonical comment-anchor stream.
+///
+/// Mirrors `is_anchor_token`.
+///
+/// ## Params
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// `true` for identifiers, keywords, `_`, atoms, annotations, infixes, and literals.
+local is_anchor_token(kind: TokenKind) -> bool = match kind {
+  #ident(_) -> true,
+  #kw(_) -> true,
+  #underscore -> true,
+  #atom(_) -> true,
+  #wildAtom -> true,
+  #annot(_) -> true,
+  #infix(_) -> true,
+  #intLit -> true,
+  #ratLit -> true,
+  #floatLit -> true,
+  #stringLit -> true,
+  _ -> false,
+};
+
+/// Extracts `(anchor_count, normalized_comment_text)` pairs for every comment in [source].
+///
+/// Mirrors `comment_anchors`.
+///
+/// ## Params
+/// - [source]: Source text.
+/// - [tokens]: Lexed token stream.
+///
+/// ## Returns
+/// Anchor pairs in source order.
+comment_anchors(source: Utf8String, tokens: [Token]) -> [(int, Utf8String)] {
+  trivia = source_trivia_extract(source, tokens);
+  comment_anchors_from_trivia(trivia, tokens)
+}
+
+/// Extracts comment anchor pairs from pre-extracted [trivia] and [tokens].
+///
+/// Mirrors `comment_anchors_from_trivia`.
+///
+/// ## Params
+/// - [trivia]: Extracted source trivia.
+/// - [tokens]: Lexed token stream.
+///
+/// ## Returns
+/// Anchor pairs in source order.
+comment_anchors_from_trivia(trivia: SourceTrivia, tokens: [Token]) -> [(
+  int,
+  Utf8String,
+)] = comment_anchors_excluding(trivia, tokens, []);
+
+/// Extracts comment anchor pairs while excluding tokens whose start offset appears in sorted
+/// [excluded_tok_starts].
+///
+/// Mirrors `comment_anchors_excluding`.
+///
+/// ## Params
+/// - [trivia]: Extracted source trivia.
+/// - [tokens]: Lexed token stream.
+/// - [excluded_tok_starts]: Sorted ascending start offsets of excluded tokens (e.g. punned call-arg values).
+///
+/// ## Returns
+/// Anchor pairs in source order.
+comment_anchors_excluding(trivia: SourceTrivia, tokens: [Token], excluded_tok_starts: [int]) -> [(
+  int,
+  Utf8String,
+)] {
+  loop ci {
+    initial .out: [(int, Utf8String)] = [];
+    initial tok_idx = 0;
+    initial excl_idx = 0;
+    initial anchor = 0;
+    while ci < trivia.comments.len;
+    step = match trivia.comments[ci] else #outOfBounds -> #none {
+      #none -> (tok_idx, excl_idx, anchor, out),
+      c -> {
+        adv = loop {
+          initial .ti = tok_idx;
+          initial .ei = excl_idx;
+          initial .anc = anchor;
+          initial stop = false;
+          while ti < tokens.len && !stop;
+          match tokens[ti] else #outOfBounds -> #none {
+            #none -> {
+              stop' = true;
+            },
+            tok -> if is_eof_tok(tok.kind) || tok.span.start.raw >= c.start {
+              stop' = true;
+            } else {
+              start = tok.span.start.raw;
+              ei2 = loop {
+                initial .e = ei;
+                while e < excluded_tok_starts.len
+                  && (excluded_tok_starts[e] else #outOfBounds -> start) < start;
+                e' = e + 1;
+              }.e;
+              excluded = ei2 < excluded_tok_starts.len
+                && (excluded_tok_starts[ei2] else #outOfBounds -> -1) == start;
+              anc' = if !excluded && is_anchor_token(tok.kind) then min(anc + 1, u32_max()) else anc;
+              ei' = ei2;
+              ti' = ti + 1;
+            },
+          };
+        };
+        (adv.ti, adv.ei, adv.anc, out.push((adv.anc, c.text)))
+      },
+    };
+    (ti2, ei2, anc2, out2) = step;
+    tok_idx' = ti2;
+    excl_idx' = ei2;
+    anchor' = anc2;
+    out' = out2;
+  }.out
+}

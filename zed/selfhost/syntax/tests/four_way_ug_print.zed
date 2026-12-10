@@ -1,0 +1,137 @@
+//! Compact 4-way checksum entry for the canonical text printer (`compiled_ug_serialize_text`) and Dragon4
+//! IEEE-754 float formatting (`format_scalar_canonical`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/print.rs
+//!
+//! Imports only printer + float formatting modules so its stripped standalone AOT ELF stays well under 1 MB.
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import syntax.user_grammar.charset.{CharSet256, charset_from_char_class};
+
+import syntax.user_grammar.compile_types.{
+  CompiledClauseCapture,
+  CompiledClauseRepeat,
+  CompiledClauseSeq,
+  CompiledUserGrammar,
+  CompiledUserRule,
+};
+
+import syntax.user_grammar.ir.{RuleKind};
+
+import syntax.user_grammar.print.{compiled_ug_serialize_text};
+
+import syntax.user_grammar.print_state.{format_scalar_canonical};
+
+import syntax.user_grammar.value.{ParsedDocument, ParsedField, ParsedNodeStruct, ParsedNodeToken};
+
+/// Folds integer [v] into running checksum [acc] modulo `1_000_000_007`.
+///
+/// ## Params
+/// - [acc]: Running checksum.
+/// - [v]: Value to fold.
+///
+/// ## Returns
+/// Updated checksum.
+local fold(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Folds raw bytes of [s] into checksum [acc].
+///
+/// ## Params
+/// - [acc]: Running checksum.
+/// - [s]: UTF-8 text.
+///
+/// ## Returns
+/// Updated checksum.
+local fold_str(acc: int, s: Utf8String) -> int {
+  bs = s.bytes();
+  loop i {
+    initial .a = fold(acc, bs.len);
+    while i < bs.len;
+    a' = fold(a, bs[i] else #outOfBounds -> 0);
+  }.a
+}
+
+/// Builds a single text [CompiledUserRule] entry.
+///
+/// ## Params
+/// - [name]: Interned rule name symbol.
+/// - [kind]: Rule kind.
+/// - [body]: Body clause handle.
+/// - [ca]: Alpha character set.
+///
+/// ## Returns
+/// Constructed [CompiledUserRule].
+local mk_rule(name: SymId, kind: RuleKind, body: int, ca: CharSet256) -> CompiledUserRule = CompiledUserRule(
+  name:,
+  kind:,
+  body:,
+  nullable: false,
+  is_left_recursive: false,
+  fixed_bit_width: #none,
+  is_pure_unconstrained_bits: false,
+  first_set: ca,
+  can_continue: ca,
+);
+
+/// Exercises canonical minimal-whitespace printing on `Pair { a: Word b: Word }` and canonical scalar/float
+/// formatting (`pi`, `-0.0`, `1e-7`, `1e21`, `f32`), folding bytes into a checksum.
+///
+/// ## Returns
+/// Deterministic checksum matching live Rust `serialize_text` + `format_scalar_canonical`.
+four_way_ug_print_checksum() -> int {
+  (i1, s_word) = interner_intern(interner_new(), "Word");
+  (i2, s_pair) = interner_intern(i1, "Pair");
+  (i3, s_a) = interner_intern(i2, "a");
+  (i4, s_b) = interner_intern(i3, "b");
+  um = u32_max();
+  ca = charset_from_char_class(#alpha);
+  g = CompiledUserGrammar(
+    mode: #text,
+    interner: i4,
+    sym_to_rule: [0, 1, um, um],
+    rules: [mk_rule(s_word, #token, 1, ca), mk_rule(s_pair, #structPhrase, 5, ca)],
+    clauses: [
+      #charClass(#alpha),
+      #repeat(CompiledClauseRepeat(inner: 0, min: 1, sep: #none, skip_ws: false)),
+      #ruleRef(0),
+      #capture(CompiledClauseCapture(field: s_a, inner: 2)),
+      #capture(CompiledClauseCapture(field: s_b, inner: 2)),
+      #seq(CompiledClauseSeq(start: 0, len: 2, skip_ws: true)),
+    ],
+    clause_first: [ca, ca, ca, ca, ca, ca],
+    clause_nullable: [false, false, false, false, false, false],
+    clause_continue: [ca, ca, ca, ca, ca, ca],
+    children: [3, 4],
+    lit_bytes: [],
+    binary_items: [],
+    binary_plans: [#none, #none],
+    constraints: [],
+    use_memo: false,
+  );
+  doc = ParsedDocument(
+    interner: i4,
+    root_rule: s_pair,
+    root: 2,
+    nodes: [
+      #token(ParsedNodeToken(rule: s_word, text_start: 0, text_len: 5)),
+      #token(ParsedNodeToken(rule: s_word, text_start: 5, text_len: 5)),
+      #struct(ParsedNodeStruct(rule: s_pair, alt_index: 0, fields_start: 0, fields_len: 2)),
+    ],
+    fields: [ParsedField(name: s_a, value: 0), ParsedField(name: s_b, value: 1)],
+    items: [],
+    text_pool: "helloworld",
+    byte_pool: [],
+  );
+  printed = match compiled_ug_serialize_text(g, doc) { #ok(t) -> t, #err(_) -> "" };
+  a0 = fold_str(13, printed);
+  a1 = fold_str(a0, format_scalar_canonical(#f64Bits(4614256656552045848)));
+  a2 = fold_str(a1, format_scalar_canonical(#f64Bits(0x8000_0000_0000_0000)));
+  a3 = fold_str(a2, format_scalar_canonical(#f64Bits(0x3E7A_D7F2_9ABC_AF48)));
+  fold_str(a3, format_scalar_canonical(#f32Bits(0x3FC0_0000)))
+}

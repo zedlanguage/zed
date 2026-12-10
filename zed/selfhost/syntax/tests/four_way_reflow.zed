@@ -1,0 +1,52 @@
+//! Compact 4-way `< 1 MB` checksum entry for Markdown-aware comment block reflow
+//! (`zed/selfhost/syntax/tests/four_way_reflow.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/comment_reflow.rs
+//!
+//! Imports only [reflow_comment_block] so its stripped standalone AOT ELF stays well under 1 MB and every
+//! byte is checked directly against live Rust `zed_syntax::format::reflow_comment_block`.
+
+import syntax.format.comment_reflow.{reflow_comment_block};
+
+/// One comment-block reflow test case folded by [four_way_reflow_checksum].
+struct ReflowCase { prefix: Utf8String, src: Utf8String, indent: int, max_width: int }
+
+/// Folds integer [v] into [acc] modulo `1_000_000_007`.
+local fold_i(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Folds UTF-8 bytes of [s] into [acc] modulo `1_000_000_007`.
+local fold_str(acc: int, s: Utf8String) -> int {
+  bs = s.bytes();
+  loop i {
+    initial .a = fold_i(acc, bs.len);
+    while i < bs.len;
+    a' = fold_i(a, bs[i] else #outOfBounds -> 0);
+  }.a
+}
+
+/// Reflows [block_src] (`///`, indent 2, width 60) and [quote_src] (`//`, indent 4, width 50) and folds all
+/// output bytes into one checksum matching live Rust `zed_syntax::format::reflow_comment_block`.
+four_way_reflow_checksum(block_src: Utf8String, quote_src: Utf8String) -> int {
+  cases = [
+    ReflowCase(prefix: "///", src: block_src, indent: 2, max_width: 60),
+    ReflowCase(prefix: "//", src: quote_src, indent: 4, max_width: 50),
+  ];
+  loop c {
+    initial .acc = 0;
+    while c < cases.len;
+    acc' = match cases[c] else #outOfBounds -> #none {
+      #none -> acc,
+      item -> {
+        lines = reflow_comment_block(item.prefix, item.src.split("\n"), item.indent, item.max_width);
+        loop i {
+          initial .a = fold_i(acc, lines.len);
+          while i < lines.len;
+          a' = fold_str(a, lines[i] else #outOfBounds -> "");
+        }.a
+      },
+    };
+  }.acc
+}

@@ -1,0 +1,281 @@
+//! Linear-time SCC first-set computation for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_sets.rs
+//!
+//! Computes exact `first_set` bitmaps for all expressions and rules in `O(V + E)` via bottom-up SCC
+//! propagation with a reverse-dependency worklist on cyclic components.
+
+import ds.id.{fill_bools, set_bool};
+
+import syntax.peg.types.{peg_decode_at};
+
+import syntax.user_grammar.charset.{
+  CharSet256,
+  charset_empty,
+  charset_from_char_class,
+  charset_from_text_scalar_first,
+  charset_insert_byte,
+  charset_insert_char,
+  charset_union,
+  charset_union_changed,
+};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
+
+import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, rule_index_lookup};
+
+/// Allocates an array of [n] empty [CharSet256] values.
+///
+/// ## Params
+/// - [n]: Length.
+///
+/// ## Returns
+/// Array of [n] empty sets.
+fill_charsets(n: int) -> [CharSet256] = loop i {
+  initial .out: [CharSet256] = [];
+  while i < n;
+  out' = out.push(charset_empty());
+}.out;
+
+/// Updates `xs[idx]` to [val] keeping `RC=1`.
+///
+/// ## Params
+/// - [xs]: Array of character sets.
+/// - [idx]: Index.
+/// - [val]: Replacement set.
+///
+/// ## Returns
+/// Updated array.
+set_charset(xs: [CharSet256], idx: int, val: CharSet256) -> [CharSet256] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Computes exact `first_set` bitmaps for all expressions and rules in `O(V + E)`.
+///
+/// Mirrors `compute_first_sets`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Per-expression nullability table.
+///
+/// ## Returns
+/// `(rule_first, expr_first)`.
+compute_first_sets(spec: UserGrammarSpec, ix: RuleIndex, graph: RuleGraph, expr_null: [bool]) -> (
+  [CharSet256],
+  [CharSet256],
+) {
+  r = loop ci {
+    initial .rf = fill_charsets(spec.rules.len);
+    initial .ef = fill_charsets(spec.exprs.len);
+    while ci < graph.sccs.len;
+    scc = graph.sccs[ci] else #outOfBounds -> [];
+    is_cyc = graph.scc_cyclic[ci] else #outOfBounds -> false;
+    t = if !is_cyc { step_first_acyclic(spec, ix, graph, expr_null, scc, rf, ef) } else {
+      step_first_cyclic(spec, ix, graph, expr_null, scc, rf, ef)
+    };
+    (rf1, ef1) = t;
+    rf' = rf1;
+    ef' = ef1;
+  };
+  (r.rf, r.ef)
+}
+
+/// Propagates first-sets once across an acyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Nullability flags.
+/// - [scc]: Rules in the SCC.
+/// - [rf]: Rule first-sets.
+/// - [ef]: Expression first-sets.
+///
+/// ## Returns
+/// Updated `(rf, ef)`.
+local step_first_acyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  expr_null: [bool],
+  scc: [int],
+  rf: [CharSet256],
+  ef: [CharSet256],
+) -> ([CharSet256], [CharSet256]) {
+  r = loop k {
+    initial .r_out = rf;
+    initial .e_out = ef;
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    t = eval_rule_first(spec, ix, graph.rule_exprs[ri] else #outOfBounds -> [], expr_null, ri, r_out, e_out);
+    (r1, e1, _) = t;
+    r_out' = r1;
+    e_out' = e1;
+  };
+  (r.r_out, r.e_out)
+}
+
+/// Runs the reverse-dependency worklist for first-sets inside a cyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Nullability flags.
+/// - [scc]: Rules in the cyclic SCC.
+/// - [rf]: Rule first-sets.
+/// - [ef]: Expression first-sets.
+///
+/// ## Returns
+/// Updated `(rf, ef)`.
+local step_first_cyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  expr_null: [bool],
+  scc: [int],
+  rf: [CharSet256],
+  ef: [CharSet256],
+) -> ([CharSet256], [CharSet256]) {
+  init_q = loop k {
+    initial .q: [int] = [];
+    initial .inq = fill_bools(spec.rules.len, false);
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    q' = q.push(ri);
+    inq' = set_bool(inq, ri, true);
+  };
+  r = loop {
+    initial .r_out = rf;
+    initial .e_out = ef;
+    initial q = init_q.q;
+    initial head = 0;
+    initial inq = init_q.inq;
+    while head < q.len;
+    ri = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    inq1 = set_bool(inq, ri, false);
+    t = eval_rule_first(spec, ix, graph.rule_exprs[ri] else #outOfBounds -> [], expr_null, ri, r_out, e_out);
+    (r1, e1, changed) = t;
+    r_out' = r1;
+    e_out' = e1;
+    if changed {
+      callers: [int] = graph.rev_in_scc[ri] else #outOfBounds -> [];
+      enq = loop k {
+        initial .qq = q;
+        initial .iq = inq1;
+        while k < callers.len;
+        c = callers[k] else #outOfBounds -> 0;
+        if !(iq[c] else #outOfBounds -> false) {
+          iq' = set_bool(iq, c, true);
+          qq' = qq.push(c);
+        };
+      };
+      q' = enq.qq;
+      inq' = enq.iq;
+    } else {
+      inq' = inq1;
+    };
+  };
+  (r.r_out, r.e_out)
+}
+
+/// Evaluates first-sets bottom-up for every expression of rule [ri].
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [exprs]: Post-order expression handles of rule [ri].
+/// - [expr_null]: Nullability flags.
+/// - [ri]: Rule index.
+/// - [rf]: Rule first-sets.
+/// - [ef]: Expression first-sets.
+///
+/// ## Returns
+/// `(updated_rf, updated_ef, changed)`.
+local eval_rule_first(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  exprs: [GExprId],
+  expr_null: [bool],
+  ri: int,
+  rf: [CharSet256],
+  ef: [CharSet256],
+) -> ([CharSet256], [CharSet256], bool) {
+  ef1 = loop k {
+    initial .e = ef;
+    while k < exprs.len;
+    ei = exprs[k] else #outOfBounds -> 0;
+    cur = e[ei] else #outOfBounds -> charset_empty();
+    nxt = step_expr_first(spec, ix, ei, expr_null, rf, e, cur);
+    e' = set_charset(e, ei, nxt);
+  }.e;
+  body = match spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+  (merged, changed) = charset_union_changed(
+    rf[ri] else #outOfBounds -> charset_empty(),
+    ef1[body] else #outOfBounds -> charset_empty(),
+  );
+  (set_charset(rf, ri, merged), ef1, changed)
+}
+
+/// Single transfer step for `first_set` on expression [ei].
+///
+/// Mirrors `step_expr_first`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [ei]: Expression index.
+/// - [expr_null]: Nullability flags.
+/// - [rf]: Rule first-sets.
+/// - [ef]: Expression first-sets.
+/// - [cur]: Existing set for [ei].
+///
+/// ## Returns
+/// Updated [CharSet256].
+local step_expr_first(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  ei: int,
+  expr_null: [bool],
+  rf: [CharSet256],
+  ef: [CharSet256],
+  cur: CharSet256,
+) -> CharSet256 = match spec.exprs[ei] else #outOfBounds -> #literal("") {
+  #literal(s) -> {
+    bs = s.bytes();
+    if bs.len > 0 then charset_insert_char(cur, peg_decode_at(bs, 0)) else cur
+  },
+  #bytesLit(bs) -> if bs.len > 0 then charset_insert_byte(cur, bs[0] else #outOfBounds -> 0) else cur,
+  #charClass(cc) -> charset_union(cur, charset_from_char_class(cc)),
+  #scalar(sc) -> charset_union(cur, charset_from_text_scalar_first(sc)),
+  #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+    #none -> cur,
+    ri -> charset_union(cur, rf[ri] else #outOfBounds -> charset_empty()),
+  },
+  #choice(sl) -> {
+    kids = spec_child_slice(spec, sl.start, sl.len);
+    loop i {
+      initial .acc = cur;
+      while i < kids.len;
+      c = kids[i] else #outOfBounds -> 0;
+      acc' = charset_union(acc, ef[c] else #outOfBounds -> charset_empty());
+    }.acc
+  },
+  #seq(sl) -> {
+    kids = spec_child_slice(spec, sl.start, sl.len);
+    loop i {
+      initial .acc = cur;
+      initial stop = false;
+      while !stop && i < kids.len;
+      c = kids[i] else #outOfBounds -> 0;
+      acc' = charset_union(acc, ef[c] else #outOfBounds -> charset_empty());
+      if !(expr_null[c] else #outOfBounds -> false) {
+        stop' = true;
+      };
+    }.acc
+  },
+  #item(it) -> charset_union(cur, ef[it.primary] else #outOfBounds -> charset_empty()),
+};

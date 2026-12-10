@@ -1,0 +1,59 @@
+//! Compact 4-way checksum entry for canonical and standard Zed formatting
+//! (`zed/selfhost/syntax/tests/four_way_format.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon.rs
+//!
+//! Formats a representative `DotAssign` module canonically (twice, checking idempotence) and with the
+//! standard formatter, folding all formatted bytes into one deterministic integer checked against live Rust
+//! `zed-syntax`.
+
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.format.{format_module_with_mode};
+
+import syntax.format.canon.{format_source_canonical_with_mode};
+
+import syntax.parser.{parse_module_with_mode};
+
+/// Folds integer [v] into [acc] modulo `1_000_000_007`.
+local fold_i(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Folds UTF-8 bytes of [s] into [acc] modulo `1_000_000_007`.
+local fold_str(acc: int, s: Utf8String) -> int {
+  bs = s.bytes();
+  loop i {
+    initial .a = fold_i(acc, bs.len);
+    while i < bs.len;
+    a' = fold_i(a, bs[i] else #outOfBounds -> 0);
+  }.a
+}
+
+/// Canonically formats [src] twice (asserting idempotence) and formats with [format_module_with_mode],
+/// folding the outputs into a deterministic checksum matching live Rust `zed-syntax`.
+four_way_format_checksum(src: Utf8String) -> int {
+  fid = file_id_new(0);
+  h1 = match format_source_canonical_with_mode(fid, src, #dotAssign) {
+    #parseFailed(_) -> -1,
+    #reparseFailed(_) -> -2,
+    #astMismatch(_) -> -3,
+    #commentRelocated(_) -> -4,
+    out1 -> match format_source_canonical_with_mode(fid, out1.formatted, #dotAssign) {
+      #parseFailed(_) -> -11,
+      #reparseFailed(_) -> -12,
+      #astMismatch(_) -> -13,
+      #commentRelocated(_) -> -14,
+      out2 -> {
+        idem = if out2.formatted == out1.formatted && !out2.changed then 1 else 0;
+        fold_i(fold_i(fold_str(0, out1.formatted), if out1.changed then 1 else 0), idem)
+      },
+    },
+  };
+  (it, parsed) = parse_module_with_mode(fid, src, interner_new(), #dotAssign);
+  std_out = format_module_with_mode(parsed.arena, it, parsed.top_decls, #dotAssign);
+  fold_str(h1, std_out)
+}

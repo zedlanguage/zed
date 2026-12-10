@@ -1,0 +1,385 @@
+//! Iterative `GAlt` expression parser for user-grammar specifications.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/parse_spec.rs
+//!
+//! Uses an explicit [GroupFrame] stack to parse arbitrarily nested parenthesized choices, sequences, field
+//! captures, quantifiers, `sep` clauses, and facets without host recursion.
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId};
+
+import syntax.token.{TokenKind};
+
+import syntax.user_grammar.error.{GrammarParseError, is_no_parse_err};
+
+import syntax.user_grammar.ir.{GExprId, GExprItem, GExprSlice, RepeatKind};
+
+import syntax.user_grammar.parse_cursor.{
+  SpecParser,
+  sp_bump,
+  sp_is_ident_word,
+  sp_peek,
+  sp_peek_at,
+  sp_push_expr,
+  sp_tok_eq,
+  sp_unexpected,
+};
+
+import syntax.user_grammar.parse_facets.{sp_parse_atomic_primary, sp_parse_item_facets};
+
+/// Pending item waiting for its parenthesized `sep (...)` primary to close.
+///
+/// Mirrors `PendingSepItem`.
+///
+/// ## Fields
+/// - [capture]: Optional captured struct field name.
+/// - [primary]: Element primary expression handle.
+/// - [repeat]: Repetition quantifier.
+local struct PendingSepItem { capture: SymId | #none, primary: GExprId, repeat: RepeatKind }
+
+/// Explicit iterative stack frame for parsing parenthesized or braced `GAlt` groups.
+///
+/// Mirrors `GroupFrame`.
+///
+/// ## Fields
+/// - [alts]: Completed sequence alternatives before `|`.
+/// - [seq]: Items accumulated in the current sequence.
+/// - [pending_capture]: Pending `field:` capture preceding a `(` group.
+/// - [pending_sep_item]: Pending item preceding `sep (`.
+local struct GroupFrame {
+  alts: [GExprId],
+  seq: [GExprId],
+  pending_capture: SymId | #none,
+  pending_sep_item: PendingSepItem | #none,
+}
+
+/// Single step outcome of [parse_galt_iterative].
+local type GAltStep = #done((SpecParser, GExprId))
+  | #cont((SpecParser, [GroupFrame]))
+  | #fail(GrammarParseError);
+
+/// Returns an empty [GroupFrame].
+///
+/// ## Returns
+/// Fresh group frame.
+local empty_frame() -> GroupFrame = GroupFrame(
+  alts: [],
+  seq: [],
+  pending_capture: #none,
+  pending_sep_item: #none,
+);
+
+/// Iteratively parses a `GAlt` expression up to [stop_delim] using an explicit frame stack.
+///
+/// Mirrors `SpecParser::parse_galt_iterative`.
+///
+/// ## Params
+/// - [p]: Parser positioned at the start of the `GAlt`.
+/// - [stop_delim]: Closing delimiter for the top-level frame.
+///
+/// ## Returns
+/// `(updated_parser, expr_id)` or a [GrammarParseError].
+parse_galt_iterative(p: SpecParser, stop_delim: TokenKind) -> (SpecParser, GExprId) | GrammarParseError {
+  r = loop {
+    initial .cur = p;
+    initial frames: [GroupFrame] = [empty_frame()];
+    initial .result: GExprId | #none = #none;
+    initial .err: GrammarParseError | #none = #none;
+    while result == #none && is_no_parse_err(err);
+    step = galt_step(cur, frames, stop_delim);
+    match step {
+      #done((p1, id)) -> {
+        cur' = p1;
+        result' = id;
+      },
+      #cont((p1, fs)) -> {
+        cur' = p1;
+        frames' = fs;
+      },
+      #fail(e) -> {
+        err' = e;
+      },
+    };
+  };
+  match r.err {
+    #none -> match r.result { #none -> sp_unexpected(r.cur, "grammar expression"), id -> (r.cur, id) },
+    e -> e,
+  }
+}
+
+/// Executes one iteration of the explicit-stack `GAlt` parser loop.
+///
+/// ## Params
+/// - [p]: Current parser state.
+/// - [frames]: Non-empty group frame stack.
+/// - [stop_delim]: Top-level closing delimiter.
+///
+/// ## Returns
+/// Next [GAltStep].
+local galt_step(p: SpecParser, frames: [GroupFrame], stop_delim: TokenKind) -> GAltStep {
+  is_top = frames.len == 1;
+  cur_stop = if is_top then stop_delim else #rParen;
+  cur_tok = sp_peek(p);
+  if sp_tok_eq(cur_tok, cur_stop) {
+    match finish_group_frame(p, frames) {
+      (p1, fs1, completed) -> if is_top { #done((p1, completed)) } else {
+        (p2, _) = sp_bump(p1);
+        match attach_primary_to_top(p2, fs1, completed) { (p3, fs2) -> #cont((p3, fs2)), e -> #fail(e) }
+      },
+      e -> #fail(e),
+    }
+  } else if sp_tok_eq(cur_tok, #pipe) {
+    (p1, _) = sp_bump(p);
+    match finish_seq_into_alts(p1, frames) { (p2, fs1) -> #cont((p2, fs1)), e -> #fail(e) }
+  } else if sp_tok_eq(cur_tok, #eof) { #fail(sp_unexpected(p, "grammar item or closing delimiter")) } else {
+    galt_parse_item(p, frames, cur_tok)
+  }
+}
+
+/// Parses one item (optional `field:`, group or atomic primary, quantifier, `sep`, facets).
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [frames]: Group frame stack.
+/// - [cur_tok]: Current token kind.
+///
+/// ## Returns
+/// Next [GAltStep].
+local galt_parse_item(p: SpecParser, frames: [GroupFrame], cur_tok: TokenKind) -> GAltStep {
+  (p1, capture): (SpecParser, SymId | #none) = match cur_tok {
+    #ident(field_sym) -> if sp_tok_eq(sp_peek_at(p, 1), #colon) {
+      (pa, _) = sp_bump(p);
+      (pb, _) = sp_bump(pa);
+      (pb, field_sym)
+    } else { (p, #none) },
+    _ -> (p, #none),
+  };
+  if sp_tok_eq(sp_peek(p1), #lParen) {
+    (p2, _) = sp_bump(p1);
+    fs1 = match frames.pop() {
+      #empty -> [empty_frame()],
+      (rest, top) -> rest.push(top with { pending_capture = capture }).push(empty_frame()),
+    };
+    #cont((p2, fs1))
+  } else {
+    match sp_parse_atomic_primary(p1) {
+      (p2, primary) -> match finish_item_after_primary(p2, frames, capture, primary) {
+        (p3, fs1) -> #cont((p3, fs1)),
+        e -> #fail(e),
+      },
+      e -> #fail(e),
+    }
+  }
+}
+
+/// Attaches a completed parenthesized primary to the enclosing frame.
+///
+/// Mirrors `SpecParser::attach_primary_to_top`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [frames]: Enclosing frame stack.
+/// - [primary]: Completed group expression handle.
+///
+/// ## Returns
+/// `(updated_parser, updated_frames)` or a [GrammarParseError].
+local attach_primary_to_top(p: SpecParser, frames: [GroupFrame], primary: GExprId) -> (
+  SpecParser,
+  [GroupFrame],
+)
+  | GrammarParseError = match frames.pop() {
+  #empty -> sp_unexpected(p, "grammar group"),
+  (rest, top) -> match top.pending_sep_item {
+    #none -> {
+      cap = top.pending_capture;
+      fs1 = rest.push(top with { pending_capture = #none });
+      finish_item_after_primary(p, fs1, cap, primary)
+    },
+    psi -> match sp_parse_item_facets(p) {
+      (p1, f_start, f_len) -> {
+        item = GExprItem(
+          capture: psi.capture,
+          primary: psi.primary,
+          repeat: psi.repeat,
+          sep: primary,
+          facets_start: f_start,
+          facets_len: f_len,
+        );
+        (p2, id) = sp_push_expr(p1, #item(item));
+        top2 = top with { pending_sep_item = #none, seq = top.seq.push(id) };
+        (p2, rest.push(top2))
+      },
+      e -> e,
+    },
+  },
+};
+
+/// Parses trailing quantifier, `sep`, and facets after [primary], appending to the top frame.
+///
+/// Mirrors `SpecParser::finish_item_after_primary`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [frames]: Group frame stack.
+/// - [capture]: Optional captured field name.
+/// - [primary]: Primary expression handle.
+///
+/// ## Returns
+/// `(updated_parser, updated_frames)` or a [GrammarParseError].
+local finish_item_after_primary(
+  p: SpecParser,
+  frames: [GroupFrame],
+  capture: SymId | #none,
+  primary: GExprId,
+) -> (SpecParser, [GroupFrame]) | GrammarParseError {
+  (p1, repeat): (SpecParser, RepeatKind) = match sp_peek(p) {
+    #star -> {
+      (pn, _) = sp_bump(p);
+      (pn, #zeroOrMore)
+    },
+    #plus -> {
+      (pn, _) = sp_bump(p);
+      (pn, #oneOrMore)
+    },
+    #question -> {
+      (pn, _) = sp_bump(p);
+      (pn, #optional)
+    },
+    _ -> (p, #one),
+  };
+  has_sep = match sp_peek(p1) { #ident(sym) -> sp_is_ident_word(p1, sym, "sep"), _ -> false };
+  if has_sep {
+    (p2, _) = sp_bump(p1);
+    if sp_tok_eq(sp_peek(p2), #lParen) {
+      (p3, _) = sp_bump(p2);
+      psi = PendingSepItem(capture:, primary:, repeat:);
+      fs1 = match frames.pop() {
+        #empty -> [empty_frame()],
+        (rest, top) -> rest.push(top with { pending_sep_item = psi }).push(empty_frame()),
+      };
+      (p3, fs1)
+    } else {
+      match sp_parse_atomic_primary(p2) {
+        (p3, sep_id) -> emit_item(p3, frames, capture, primary, repeat, sep_id),
+        e -> e,
+      }
+    }
+  } else { emit_item(p1, frames, capture, primary, repeat, #none) }
+}
+
+/// Parses item facets and pushes a completed `GExpr::Item` onto the top frame's sequence.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [frames]: Group frame stack.
+/// - [capture]: Optional captured field name.
+/// - [primary]: Primary expression handle.
+/// - [repeat]: Repetition kind.
+/// - [sep]: Optional separator handle.
+///
+/// ## Returns
+/// `(updated_parser, updated_frames)` or a [GrammarParseError].
+local emit_item(
+  p: SpecParser,
+  frames: [GroupFrame],
+  capture: SymId | #none,
+  primary: GExprId,
+  repeat: RepeatKind,
+  sep: GExprId | #none,
+) -> (SpecParser, [GroupFrame]) | GrammarParseError = match sp_parse_item_facets(p) {
+  (p1, f_start, f_len) -> {
+    item = GExprItem(capture:, primary:, repeat:, sep:, facets_start: f_start, facets_len: f_len);
+    (p2, id) = sp_push_expr(p1, #item(item));
+    fs1 = match frames.pop() {
+      #empty -> frames,
+      (rest, top) -> rest.push(top with { seq = top.seq.push(id) }),
+    };
+    (p2, fs1)
+  },
+  e -> e,
+};
+
+/// Closes the current sequence into `top.alts` upon seeing `|`.
+///
+/// Mirrors `SpecParser::finish_seq_into_alts`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [frames]: Group frame stack.
+///
+/// ## Returns
+/// `(updated_parser, updated_frames)` or a [GrammarParseError].
+local finish_seq_into_alts(p: SpecParser, frames: [GroupFrame]) -> (SpecParser, [GroupFrame])
+  | GrammarParseError = match frames.pop() {
+  #empty -> sp_unexpected(p, "grammar sequence"),
+  (rest, top) -> if top.seq.len == 0 { sp_unexpected(p, "grammar item before `|`") } else {
+    (p1, seq_id) = make_seq(p, top.seq);
+    (p1, rest.push(top with { seq = [], alts = top.alts.push(seq_id) }))
+  },
+};
+
+/// Closes the top [GroupFrame], folding its alternatives into one expression handle.
+///
+/// Mirrors `SpecParser::finish_group_frame`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [frames]: Group frame stack.
+///
+/// ## Returns
+/// `(updated_parser, remaining_frames, expr_id)` or a [GrammarParseError].
+local finish_group_frame(p: SpecParser, frames: [GroupFrame]) -> (SpecParser, [GroupFrame], GExprId)
+  | GrammarParseError = match frames.pop() {
+  #empty -> sp_unexpected(p, "grammar group"),
+  (rest, frame) -> if frame.seq.len == 0 { sp_unexpected(p, "non-empty grammar alternative") } else {
+    (p1, last_seq) = make_seq(p, frame.seq);
+    alts = frame.alts.push(last_seq);
+    if alts.len == 1 { (p1, rest, alts[0] else #outOfBounds -> 0) } else {
+      (p2, cid) = append_choice(p1, alts);
+      (p2, rest, cid)
+    }
+  },
+};
+
+/// Appends [items] as a `GExpr::Seq` (or unwraps a 1-element sequence).
+///
+/// Mirrors `SpecParser::make_seq`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [items]: Non-empty item list.
+///
+/// ## Returns
+/// `(updated_parser, expr_id)`.
+local make_seq(p: SpecParser, items: [GExprId]) -> (SpecParser, GExprId) = if items.len == 1 {
+  (p, items[0] else #outOfBounds -> 0)
+} else {
+  start = min(p.children.len, u32_max());
+  len = min(items.len, u32_max());
+  ch = loop i {
+    initial .acc = p.children;
+    while i < items.len;
+    acc' = acc.push(items[i] else #outOfBounds -> 0);
+  }.acc;
+  sp_push_expr(p with { children = ch }, #seq(GExprSlice(start:, len:)))
+};
+
+/// Appends [alts] as a `GExpr::Choice`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [alts]: Alternative list (`len >= 2`).
+///
+/// ## Returns
+/// `(updated_parser, choice_expr_id)`.
+append_choice(p: SpecParser, alts: [GExprId]) -> (SpecParser, GExprId) {
+  start = min(p.children.len, u32_max());
+  len = min(alts.len, u32_max());
+  ch = loop i {
+    initial .acc = p.children;
+    while i < alts.len;
+    acc' = acc.push(alts[i] else #outOfBounds -> 0);
+  }.acc;
+  sp_push_expr(p with { children = ch }, #choice(GExprSlice(start:, len:)))
+}

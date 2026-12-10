@@ -1,0 +1,231 @@
+//! Canonical [CanonFmt] Doc builders for `without`, `interface`, `law`, `proof`, `emit`, struct laws, and
+//! proof trailers (`zed/selfhost/syntax/format/canon_decl_spec.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/decl_spec.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_item.{Decl, InterfaceMember, TypeParamDecl};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.spec_meta.{StructLaw};
+
+import syntax.ast.spec_meta_arena.{arena_decl_proofs, arena_is_erased_param};
+
+import syntax.format.canon_core.{
+  CanonFmt,
+  canon_begin_frame,
+  canon_end_group,
+  canon_end_nest,
+  canon_push_block_body,
+  canon_push_drain_dangling,
+  canon_push_drain_leading,
+  canon_push_drain_trailing,
+  canon_push_expr,
+  canon_push_line,
+  canon_push_path,
+  canon_push_push_inner,
+  canon_push_sym,
+  canon_push_text,
+  canon_push_trailing_comma,
+  canon_push_ty,
+  canon_push_type_param_decls,
+};
+
+import syntax.format.canon_items.{canon_push_decl_params, canon_push_expr_call_args, canon_push_type_args};
+
+import syntax.format.prec_const.{prec_lambda, prec_reduce, tprec_bounds};
+
+/// Returns the source span of an [InterfaceMember].
+local interface_member_span(m: InterfaceMember) -> Span = match m {
+  #field(f) -> f.span,
+  #import(imp) -> imp.span,
+  #law(lw) -> lw.span,
+};
+
+/// Formats a `without` facet-removal expression.
+///
+/// Mirrors `CanonFmt::expand_without`.
+canon_expand_without(
+  c: CanonFmt,
+  id: ExprId,
+  base: ExprId,
+  facet: SymId,
+  args: [CallArg] | #none,
+) -> CanonFmt {
+  c1 = canon_push_sym(canon_push_text(canon_push_expr(c, base, prec_reduce(), false), " without "), facet);
+  match args { #none -> c1, ca -> canon_push_expr_call_args(c1, id, ca) }
+}
+
+/// Formats an `emit` statement.
+///
+/// Mirrors `CanonFmt::expand_emit`.
+canon_expand_emit(c: CanonFmt, target: PushTarget | #none, value: ExprId) -> CanonFmt {
+  c1 = canon_push_text(c, "emit ");
+  match target {
+    #none -> canon_push_text(canon_push_expr(c1, value, prec_lambda(), false), ";"),
+    t -> canon_push_push_inner(c1, t, value),
+  }
+}
+
+/// Formats inline parameters for interface and struct laws.
+local canon_push_inline_params(c: CanonFmt, params: [Param]) -> CanonFmt {
+  c1 = loop i {
+    initial .cur = canon_push_text(c, "(");
+    while i < params.len;
+    ca = if i > 0 then canon_push_text(cur, ", ") else cur;
+    match params[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = ca;
+      },
+      p -> {
+        cb = if arena_is_erased_param(ca.arena, p) then canon_push_text(ca, "@erased ") else ca;
+        cc = canon_push_sym(cb, p.name);
+        cd = match p.ty { #none -> cc, ty -> canon_push_ty(canon_push_text(cc, ": "), ty, tprec_bounds()) };
+        cur' = match p.default {
+          #none -> cd,
+          def -> canon_push_expr(canon_push_text(cd, " = "), def, prec_lambda(), false),
+        };
+      },
+    };
+  }.cur;
+  canon_push_text(c1, ")")
+}
+
+/// Formats one member inside an `interface` declaration.
+local canon_push_interface_member(c: CanonFmt, member: InterfaceMember) -> CanonFmt = match member {
+  #field(fld) -> canon_push_ty(canon_push_text(canon_push_sym(c, fld.name), ": "), fld.ty, tprec_bounds()),
+  #import(imp) -> {
+    c1 = canon_push_path(canon_push_text(c, "import "), imp.path);
+    if imp.args.len > 0 then canon_push_type_args(c1, imp.args) else c1
+  },
+  #law(lw) -> {
+    c1 = canon_push_inline_params(canon_push_sym(canon_push_text(c, "law "), lw.name), lw.params);
+    canon_push_expr(canon_push_text(c1, " = "), lw.body, prec_lambda(), false)
+  },
+};
+
+/// Formats an `interface` declaration with comment-preserving member layout.
+///
+/// Mirrors `CanonFmt::expand_interface`.
+local canon_expand_interface(
+  c: CanonFmt,
+  is_local: bool,
+  name: SymId,
+  type_params: [TypeParamDecl],
+  members: [InterfaceMember],
+  end_pos: int,
+) -> CanonFmt {
+  c0 = canon_begin_frame(c);
+  c1 = if is_local then canon_push_text(c0, "local ") else c0;
+  c2 = canon_push_type_param_decls(canon_push_sym(canon_push_text(c1, "interface "), name), type_params);
+  if members.len == 0 { canon_end_group(canon_push_text(c2, " {}")) } else {
+    st = loop i {
+      initial .cur = canon_push_line(canon_begin_frame(canon_push_text(c2, " {")));
+      initial .prev_end: int | #none = #none;
+      while i < members.len;
+      next_bound = match members[i + 1] else #outOfBounds -> #none {
+        #none -> end_pos,
+        m -> interface_member_span(m).start.raw,
+      };
+      ca = if i > 0 then canon_push_line(cur) else cur;
+      match members[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = ca;
+        },
+        member -> {
+          m_span = interface_member_span(member);
+          cb = canon_push_drain_leading(ca, m_span.start.raw, false, prev_end, true);
+          cc = canon_push_interface_member(cb, member);
+          cd = if i + 1 < members.len then canon_push_text(cc, ",") else canon_push_trailing_comma(cc);
+          cur' = canon_push_drain_trailing(cd, m_span.end.raw, next_bound, false);
+          prev_end' = m_span.end.raw;
+        },
+      };
+    };
+    c3 = canon_push_line(canon_end_nest(canon_push_drain_dangling(st.cur, end_pos, st.prev_end)));
+    canon_end_group(canon_push_text(c3, "}"))
+  }
+}
+
+/// Formats an inline struct `law` entry.
+///
+/// Mirrors `CanonFmt::push_struct_law`.
+canon_push_struct_law(c: CanonFmt, sl: StructLaw) -> CanonFmt {
+  c1 = canon_push_inline_params(canon_push_sym(canon_push_text(c, "law "), sl.name), sl.params);
+  canon_push_expr(canon_push_text(c1, " = "), sl.body, prec_lambda(), false)
+}
+
+/// Formats a standalone `law` declaration.
+///
+/// Mirrors `CanonFmt::expand_law`.
+local canon_expand_law(
+  c: CanonFmt,
+  id: DeclId,
+  is_local: bool,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  proof_expr: ExprId | #none,
+) -> CanonFmt {
+  c1 = if is_local then canon_push_text(c, "local ") else c;
+  c2 = canon_push_decl_params(canon_push_sym(canon_push_text(c1, "law "), name), id, params);
+  c3 = canon_push_expr(canon_push_text(c2, " = "), body, prec_lambda(), false);
+  match proof_expr {
+    #none -> canon_push_text(c3, ";"),
+    p -> canon_push_block_body(canon_push_text(c3, " proof "), p),
+  }
+}
+
+/// Formats a standalone `proof` declaration.
+///
+/// Mirrors `CanonFmt::expand_proof`.
+local canon_expand_proof(
+  c: CanonFmt,
+  id: DeclId,
+  is_local: bool,
+  name: SymId | #none,
+  params: [Param],
+  body: ExprId,
+) -> CanonFmt {
+  c1 = if is_local then canon_push_text(c, "local ") else c;
+  c2 = canon_push_text(c1, "proof");
+  c3 = match name {
+    #none -> c2,
+    n -> {
+      ca = canon_push_sym(canon_push_text(c2, " "), n);
+      if params.len > 0 then canon_push_decl_params(ca, id, params) else ca
+    },
+  };
+  canon_push_block_body(canon_push_text(c3, " "), body)
+}
+
+/// Formats an `#interface`, `#law`, or `#proof` specification declaration.
+///
+/// Mirrors `CanonFmt::expand_spec_decl`.
+canon_expand_spec_decl(c: CanonFmt, id: DeclId, decl: Decl, end_pos: int) -> CanonFmt = match decl {
+  #interface(itf) -> canon_expand_interface(c, itf.is_local, itf.name, itf.type_params, itf.members, end_pos),
+  #law(lw) -> canon_expand_law(c, id, lw.is_local, lw.name, lw.params, lw.body, lw.proof_expr),
+  #proof(pr) -> canon_expand_proof(c, id, pr.is_local, pr.name, pr.params, pr.body),
+  _ -> c,
+};
+
+/// Formats trailing `proof { ... }` blocks attached to callable declaration [id].
+///
+/// Mirrors `CanonFmt::push_decl_proof_trailers`.
+canon_push_decl_proof_trailers(c: CanonFmt, id: DeclId) -> CanonFmt {
+  proofs = arena_decl_proofs(c.arena, id);
+  loop i {
+    initial .cur = c;
+    while i < proofs.len;
+    p = proofs[i] else #outOfBounds -> -1;
+    cur' = canon_push_block_body(canon_push_text(cur, " proof "), p);
+  }.cur
+}

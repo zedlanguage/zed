@@ -1,0 +1,465 @@
+//! Linear-time SCC cross-rule follow-set computation for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_sets.rs
+//!
+//! Computes per-rule `(follow_ws, follow_nows)` character sets in `O(V + E)` via top-down SCC propagation
+//! with a cyclic worklist.
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_union, charset_union_changed};
+
+import syntax.user_grammar.ir.{GExprId, RepeatKind, UserGrammarSpec, spec_child_slice};
+
+import syntax.user_grammar.verify_first.{fill_charsets, set_charset};
+
+import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, rule_index_lookup};
+
+/// Computes per-rule cross-rule `(follow_ws, follow_nows)` character sets in `O(V + E)`.
+///
+/// Mirrors `compute_follow_sets`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [ws_tok]: Per-rule whitespace-free token flags.
+///
+/// ## Returns
+/// `(follow_ws, follow_nows)` parallel arrays indexed by rule index.
+compute_follow_sets(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  ws_tok: [bool],
+) -> ([CharSet256], [CharSet256]) {
+  n = spec.rules.len;
+  r = loop {
+    initial ci = graph.sccs.len - 1;
+    initial .f_ws = fill_charsets(n);
+    initial .f_nows = fill_charsets(n);
+    while ci >= 0;
+    scc = graph.sccs[ci] else #outOfBounds -> [];
+    is_cyc = graph.scc_cyclic[ci] else #outOfBounds -> false;
+    t = if !is_cyc {
+      step_follow_acyclic(spec, ix, graph, expr_null, expr_first, ws_tok, ci, scc, f_ws, f_nows)
+    } else { step_follow_cyclic(spec, ix, graph, expr_null, expr_first, ws_tok, ci, scc, f_ws, f_nows) };
+    (ws1, nows1) = t;
+    f_ws' = ws1;
+    f_nows' = nows1;
+    ci' = ci - 1;
+  };
+  (r.f_ws, r.f_nows)
+}
+
+/// Propagates follow sets once across an acyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [ws_tok]: Whitespace-free token flags.
+/// - [ci]: Current SCC index.
+/// - [scc]: Rules in the SCC.
+/// - [f_ws]: Current whitespace-separated follow sets.
+/// - [f_nows]: Current adjacent follow sets.
+///
+/// ## Returns
+/// Updated `(f_ws, f_nows)`.
+local step_follow_acyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  ws_tok: [bool],
+  ci: int,
+  scc: [int],
+  f_ws: [CharSet256],
+  f_nows: [CharSet256],
+) -> ([CharSet256], [CharSet256]) {
+  r = loop k {
+    initial .ws = f_ws;
+    initial .nows = f_nows;
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    t = propagate_rule_follow(
+      spec,
+      ix,
+      expr_null,
+      expr_first,
+      ws_tok,
+      graph.scc_of_rule,
+      ci,
+      ri,
+      ws,
+      nows,
+      [],
+      [],
+      false,
+    );
+    (ws1, nows1, _, _) = t;
+    ws' = ws1;
+    nows' = nows1;
+  };
+  (r.ws, r.nows)
+}
+
+/// Runs a worklist to propagate follow sets inside a cyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [ws_tok]: Whitespace-free token flags.
+/// - [ci]: Current SCC index.
+/// - [scc]: Rules in the cyclic SCC.
+/// - [f_ws]: Current whitespace-separated follow sets.
+/// - [f_nows]: Current adjacent follow sets.
+///
+/// ## Returns
+/// Updated `(f_ws, f_nows)`.
+local step_follow_cyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  ws_tok: [bool],
+  ci: int,
+  scc: [int],
+  f_ws: [CharSet256],
+  f_nows: [CharSet256],
+) -> ([CharSet256], [CharSet256]) {
+  init_q = loop k {
+    initial .q: [int] = [];
+    initial .inq = fill_bools(spec.rules.len, false);
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    q' = q.push(ri);
+    inq' = set_bool(inq, ri, true);
+  };
+  r = loop {
+    initial .ws = f_ws;
+    initial .nows = f_nows;
+    initial q = init_q.q;
+    initial head = 0;
+    initial inq = init_q.inq;
+    while head < q.len;
+    ri = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    inq1 = set_bool(inq, ri, false);
+    t = propagate_rule_follow(
+      spec,
+      ix,
+      expr_null,
+      expr_first,
+      ws_tok,
+      graph.scc_of_rule,
+      ci,
+      ri,
+      ws,
+      nows,
+      q,
+      inq1,
+      true,
+    );
+    (ws1, nows1, q1, inq2) = t;
+    ws' = ws1;
+    nows' = nows1;
+    q' = q1;
+    inq' = inq2;
+  };
+  (r.ws, r.nows)
+}
+
+/// Propagates follow sets from rule [ri] into every rule reference inside its body.
+///
+/// Mirrors `propagate_rule_follow`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [ws_tok]: Whitespace-free token flags.
+/// - [scc_of_rule]: Per-rule SCC indices.
+/// - [cur_ci]: Current SCC index.
+/// - [ri]: Rule index.
+/// - [f_ws]: Rule follow-ws array.
+/// - [f_nows]: Rule follow-nows array.
+/// - [q]: Worklist queue.
+/// - [inq]: Worklist membership flags.
+/// - [track_work]: Whether to enqueue updated intra-SCC callees.
+///
+/// ## Returns
+/// `(updated_f_ws, updated_f_nows, updated_q, updated_inq)`.
+local propagate_rule_follow(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  ws_tok: [bool],
+  scc_of_rule: [int],
+  cur_ci: int,
+  ri: int,
+  f_ws: [CharSet256],
+  f_nows: [CharSet256],
+  q: [int],
+  inq: [bool],
+  track_work: bool,
+) -> ([CharSet256], [CharSet256], [int], [bool]) {
+  (body, skip_ws) = match spec.rules[ri] else #outOfBounds -> #none {
+    #none -> (0, false),
+    rule -> (rule.body, rule.kind == #structPhrase),
+  };
+  r = loop {
+    initial stk: [(GExprId, CharSet256, CharSet256)] = [
+      (body, f_ws[ri] else #outOfBounds -> charset_empty(), f_nows[ri] else #outOfBounds -> charset_empty()),
+    ];
+    initial .ws = f_ws;
+    initial .nows = f_nows;
+    initial .qq = q;
+    initial .iq = inq;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, frame) -> {
+        (id, fw, fnw) = frame;
+        match spec.exprs[id] else #outOfBounds -> #literal("") {
+          #ruleRef(sym) -> {
+            stk' = rest;
+            u = follow_merge_ref(ix, sym, ws_tok, scc_of_rule, cur_ci, fw, fnw, ws, nows, qq, iq, track_work);
+            (w1, n1, q1, i1) = u;
+            ws' = w1;
+            nows' = n1;
+            qq' = q1;
+            iq' = i1;
+          },
+          _ -> {
+            stk' = push_follow_expr(spec, id, expr_null, expr_first, skip_ws, fw, fnw, rest);
+          },
+        };
+      },
+    };
+  };
+  (r.ws, r.nows, r.qq, r.iq)
+}
+
+/// Pushes child follow frames for non-rule-ref expressions.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [id]: Current expression handle.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [fw]: Follow-ws set.
+/// - [fnw]: Follow-nows set.
+/// - [rest]: Remaining stack.
+///
+/// ## Returns
+/// Extended follow stack.
+local push_follow_expr(
+  spec: UserGrammarSpec,
+  id: GExprId,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  skip_ws: bool,
+  fw: CharSet256,
+  fnw: CharSet256,
+  rest: [(GExprId, CharSet256, CharSet256)],
+) -> [(GExprId, CharSet256, CharSet256)] = match spec.exprs[id] else #outOfBounds -> #literal("") {
+  #choice(sl) -> push_follow_choice(spec_child_slice(spec, sl.start, sl.len), fw, fnw, rest),
+  #seq(sl) -> push_follow_seq(
+    spec_child_slice(spec, sl.start, sl.len),
+    expr_null,
+    expr_first,
+    skip_ws,
+    fw,
+    fnw,
+    rest,
+  ),
+  #item(it) -> push_follow_item(it.primary, it.repeat, it.sep, expr_null, expr_first, skip_ws, fw, fnw, rest),
+  _ -> rest,
+};
+
+/// Merges incoming follow sets into target rule [sym] and enqueues it on change when inside [cur_ci].
+///
+/// ## Params
+/// - [ix]: Rule index.
+/// - [sym]: Referenced rule symbol.
+/// - [ws_tok]: Whitespace-free token flags.
+/// - [scc_of_rule]: Per-rule SCC indices.
+/// - [cur_ci]: Current SCC index.
+/// - [fw]: Incoming follow-ws set.
+/// - [fnw]: Incoming follow-nows set.
+/// - [ws]: Rule follow-ws array.
+/// - [nows]: Rule follow-nows array.
+/// - [qq]: Worklist queue.
+/// - [iq]: Worklist membership flags.
+/// - [track_work]: Whether to enqueue intra-SCC updates.
+///
+/// ## Returns
+/// Updated `(ws, nows, qq, iq)`.
+local follow_merge_ref(
+  ix: RuleIndex,
+  sym: SymId,
+  ws_tok: [bool],
+  scc_of_rule: [int],
+  cur_ci: int,
+  fw: CharSet256,
+  fnw: CharSet256,
+  ws: [CharSet256],
+  nows: [CharSet256],
+  qq: [int],
+  iq: [bool],
+  track_work: bool,
+) -> ([CharSet256], [CharSet256], [int], [bool]) = match rule_index_lookup(ix, sym) {
+  #none -> (ws, nows, qq, iq),
+  t -> {
+    (n1, g1) = charset_union_changed(nows[t] else #outOfBounds -> charset_empty(), fnw);
+    nows1 = set_charset(nows, t, n1);
+    (w1, g2) = if !(ws_tok[t] else #outOfBounds -> false) {
+      charset_union_changed(ws[t] else #outOfBounds -> charset_empty(), fw)
+    } else { (ws[t] else #outOfBounds -> charset_empty(), false) };
+    ws1 = set_charset(ws, t, w1);
+    if (g1 || g2)
+      && track_work
+      && (scc_of_rule[t] else #outOfBounds -> -1) == cur_ci
+      && !(iq[t] else #outOfBounds -> false) { (ws1, nows1, qq.push(t), set_bool(iq, t, true)) } else {
+      (ws1, nows1, qq, iq)
+    }
+  },
+};
+
+/// Pushes all choice alternatives onto the follow traversal stack with identical follow sets.
+///
+/// ## Params
+/// - [kids]: Choice alternatives.
+/// - [fw]: Follow-ws set.
+/// - [fnw]: Follow-nows set.
+/// - [stk]: Traversal stack.
+///
+/// ## Returns
+/// Extended traversal stack.
+local push_follow_choice(
+  kids: [GExprId],
+  fw: CharSet256,
+  fnw: CharSet256,
+  stk: [(GExprId, CharSet256, CharSet256)],
+) -> [(GExprId, CharSet256, CharSet256)] = loop i {
+  initial .s = stk;
+  while i < kids.len;
+  s' = s.push((kids[i] else #outOfBounds -> 0, fw, fnw));
+}.s;
+
+/// Pushes sequence children right-to-left with updated `(follow_ws, follow_nows)` sets.
+///
+/// Mirrors `push_follow_seq`.
+///
+/// ## Params
+/// - [kids]: Sequence children.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [skip_ws]: Phrase whitespace-skipping flag.
+/// - [fw]: Incoming follow-ws set.
+/// - [fnw]: Incoming follow-nows set.
+/// - [stk]: Traversal stack.
+///
+/// ## Returns
+/// Extended traversal stack.
+local push_follow_seq(
+  kids: [GExprId],
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  skip_ws: bool,
+  fw: CharSet256,
+  fnw: CharSet256,
+  stk: [(GExprId, CharSet256, CharSet256)],
+) -> [(GExprId, CharSet256, CharSet256)] = loop {
+  initial i = kids.len - 1;
+  initial .s = stk;
+  initial cur_ws = fw;
+  initial cur_nows = fnw;
+  while i >= 0;
+  c = kids[i] else #outOfBounds -> 0;
+  s' = s.push((c, cur_ws, cur_nows));
+  cf = expr_first[c] else #outOfBounds -> charset_empty();
+  is_n = expr_null[c] else #outOfBounds -> false;
+  if skip_ws {
+    if is_n {
+      cur_ws' = charset_union(cur_ws, cf);
+    } else {
+      cur_ws' = cf;
+      cur_nows' = charset_empty();
+    };
+  } else if is_n {
+    cur_nows' = charset_union(cur_nows, cf);
+  } else {
+    cur_nows' = cf;
+    cur_ws' = charset_empty();
+  };
+  i' = i - 1;
+}.s;
+
+/// Pushes item primary and optional separator with updated follow sets.
+///
+/// Mirrors `push_follow_item`.
+///
+/// ## Params
+/// - [primary]: Item primary expression handle.
+/// - [repeat]: Repetition quantifier.
+/// - [sep]: Optional separator handle.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: Expression first-sets.
+/// - [skip_ws]: Phrase whitespace-skipping flag.
+/// - [fw]: Incoming follow-ws set.
+/// - [fnw]: Incoming follow-nows set.
+/// - [stk]: Traversal stack.
+///
+/// ## Returns
+/// Extended traversal stack.
+local push_follow_item(
+  primary: GExprId,
+  repeat: RepeatKind,
+  sep: GExprId | #none,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  skip_ws: bool,
+  fw: CharSet256,
+  fnw: CharSet256,
+  stk: [(GExprId, CharSet256, CharSet256)],
+) -> [(GExprId, CharSet256, CharSet256)] {
+  pf = expr_first[primary] else #outOfBounds -> charset_empty();
+  match sep {
+    #none -> {
+      (pw, pnw) = if repeat == #zeroOrMore || repeat == #oneOrMore {
+        if skip_ws then (charset_union(fw, pf), fnw) else (fw, charset_union(fnw, pf))
+      } else { (fw, fnw) };
+      stk.push((primary, pw, pnw))
+    },
+    sep_id -> {
+      sf = expr_first[sep_id] else #outOfBounds -> charset_empty();
+      add = if expr_null[sep_id] else #outOfBounds -> false then charset_union(sf, pf) else sf;
+      (pw, pnw) = if skip_ws then (charset_union(fw, add), fnw) else (fw, charset_union(fnw, add));
+      (sw0, snw0) = if skip_ws then (pf, charset_empty()) else (charset_empty(), pf);
+      (sw, snw) = if expr_null[primary] else #outOfBounds -> false {
+        (charset_union(sw0, pw), charset_union(snw0, pnw))
+      } else { (sw0, snw0) };
+      stk.push((sep_id, sw, snw)).push((primary, pw, pnw))
+    },
+  }
+}

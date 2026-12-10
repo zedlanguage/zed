@@ -1,0 +1,151 @@
+//! Shared type precedence and compact interval-union helpers (`zed/selfhost/syntax/format/ty_helpers.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon_ty_pat.rs
+
+import syntax.ast.{AstArena, arena_ty};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+import syntax.ast.side.{arena_type_bounds, arena_type_facets, arena_type_matching_grammar};
+
+import syntax.ast.ty_pat.{Type};
+
+import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
+
+import syntax.format.prec_const.{
+  tprec_and,
+  tprec_arrow,
+  tprec_atom,
+  tprec_bounds,
+  tprec_not,
+  tprec_postfix,
+  tprec_union,
+};
+
+/// Returns the base type if [id] is a plain, undecorated `#range` type.
+///
+/// Mirrors `plain_range_base`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// Base [TypeId], or `#none` when decorated or not a range.
+local plain_range_base(arena: AstArena, id: TypeId) -> TypeId | #none {
+  has_facets = match arena_type_facets(arena, id) { #none -> false, _ -> true };
+  has_bounds = match arena_type_bounds(arena, id) { #none -> false, _ -> true };
+  has_grammar = match arena_type_matching_grammar(arena, id) { #none -> false, _ -> true };
+  has_br = match arena_type_bracket_refines(arena, id) { #none -> false, _ -> true };
+  has_wr = match arena_type_where_refines(arena, id) { #none -> false, _ -> true };
+  decorated = has_facets || has_bounds || has_grammar || has_br || has_wr;
+  if decorated { #none } else { match arena_ty(arena, id) { #range(rg) -> rg.base, _ -> #none } }
+}
+
+/// Returns the shared base type when [items] is a parser-desugared compact multi-interval refinement
+/// `base[r1, r2, ...]`.
+///
+/// Mirrors `interval_union_base`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [items]: Union member type handles.
+///
+/// ## Returns
+/// Shared base [TypeId], or `#none`.
+interval_union_base(arena: AstArena, items: [TypeId]) -> TypeId | #none {
+  if items.len < 2 { #none } else {
+    first = items[0] else #outOfBounds -> -1;
+    match plain_range_base(arena, first) {
+      #none -> #none,
+      base -> {
+        all_match = loop {
+          initial i = 1;
+          initial .ok = true;
+          while i < items.len && ok;
+          it = items[i] else #outOfBounds -> -1;
+          ok' = match plain_range_base(arena, it) { #none -> false, b -> b == base };
+          i' = i + 1;
+        }.ok;
+        if all_match then base else #none
+      },
+    }
+  }
+}
+
+/// Returns `true` iff [ty] is a `#or` printed as a compact interval list.
+///
+/// Mirrors `is_interval_union`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [ty]: Optional type node.
+///
+/// ## Returns
+/// `true` when [ty] is `#or(items)` with a shared plain range base.
+is_interval_union(arena: AstArena, ty: Type | #none) -> bool = match ty {
+  #or(items) -> match interval_union_base(arena, items) { #none -> false, _ -> true },
+  _ -> false,
+};
+
+/// Returns `true` iff a range is the parser's single-point form `k` (`low` and `high` are identical under
+/// `#through`).
+///
+/// Mirrors `is_point_range`.
+///
+/// ## Params
+/// - [low]: Optional lower bound expression.
+/// - [kind]: Range exclusivity kind.
+/// - [high]: Optional upper bound expression.
+///
+/// ## Returns
+/// `true` iff `kind == #through` and `low == high` and both are present.
+is_point_range(low: ExprId | #none, kind: RangeKind, high: ExprId | #none) -> bool = if kind
+  != #through then false else match low {
+  #none -> false,
+  lo -> match high { #none -> false, hi -> lo == hi },
+};
+
+/// Computes the formatting precedence of type node [id].
+///
+/// Mirrors `Fmt::ty_prec` and `CanonFmt::ty_prec`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// Integer type precedence level from `tprec_bounds()` to `tprec_atom()`.
+ty_prec_of(arena: AstArena, id: TypeId) -> int {
+  has_bounds = match arena_type_bounds(arena, id) { #none -> false, _ -> true };
+  match arena_type_where_refines(arena, id) {
+    #none -> {
+      has_facets = match arena_type_facets(arena, id) { #none -> false, _ -> true };
+      if has_bounds || has_facets { tprec_bounds() } else {
+        ty = arena_ty(arena, id);
+        has_br = match arena_type_bracket_refines(arena, id) { #none -> false, _ -> true };
+        has_gr = match arena_type_matching_grammar(arena, id) { #none -> false, _ -> true };
+        if has_br || has_gr || is_interval_union(arena, ty) { tprec_postfix() } else {
+          match ty {
+            #arrow(_) -> tprec_arrow(),
+            #or(_) -> tprec_union(),
+            #diff(_) -> tprec_union(),
+            #and(_) -> tprec_and(),
+            #not(_) -> tprec_not(),
+            #range(_) -> tprec_postfix(),
+            _ -> tprec_atom(),
+          }
+        }
+      }
+    },
+    wrs -> if has_bounds { tprec_bounds() } else if wrs.len > 0 {
+      last = wrs[wrs.len - 1] else #outOfBounds -> #none;
+      match last {
+        #none -> tprec_bounds(),
+        w -> match w.binder { #none -> tprec_bounds(), _ -> tprec_atom() },
+      }
+    } else { tprec_bounds() },
+  }
+}

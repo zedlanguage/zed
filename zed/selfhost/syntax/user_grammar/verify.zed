@@ -1,0 +1,303 @@
+//! Iterative `O(V + E)` static verifier facade for [UserGrammarSpec].
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify.rs
+//!
+//! Orchestrates rule indexing, reference checking, strict text/binary mode separation, nullability LFP,
+//! guarded left-recursion analysis, invertibility, binary layout checks, first/continuation/follow-set
+//! computation, and emission-disjointness verification.
+
+import ds.id.{fill_ints};
+
+import syntax.user_grammar.charset.{CharSet256, charset_empty};
+
+import syntax.user_grammar.error.{GrammarVerifyError};
+
+import syntax.user_grammar.ir.{GrammarMode, RelationalConstraint, RuleKind, UserGrammarSpec, spec_sym_str};
+
+import syntax.user_grammar.verify_binary.{analyze_binary_layouts};
+
+import syntax.user_grammar.verify_continue.{compute_continuation_sets};
+
+import syntax.user_grammar.verify_disjoint.{check_emission_disjointness};
+
+import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx};
+
+import syntax.user_grammar.verify_first.{compute_first_sets};
+
+import syntax.user_grammar.verify_follow.{compute_follow_sets};
+
+import syntax.user_grammar.verify_invert.{check_invertibility};
+
+import syntax.user_grammar.verify_lr.{verify_left_recursion};
+
+import syntax.user_grammar.verify_lr_ext.{compute_lr_ext_sets};
+
+import syntax.user_grammar.verify_mode.{check_undefined_refs, verify_strict_mode};
+
+import syntax.user_grammar.verify_null.{compute_nullability};
+
+import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, build_rule_graph, build_rule_index};
+
+import syntax.user_grammar.verify_tok_chars.{compute_ws_delimited_tokens};
+
+/// Verified per-rule static summary produced by [verify_user_grammar].
+///
+/// Mirrors `zed_syntax::user_grammar::VerifiedRuleInfo`.
+///
+/// ## Fields
+/// - [name]: Rule name.
+/// - [kind]: Verified rule kind (with `#binaryStruct` normalized for binary mode).
+/// - [nullable]: Whether this rule can match empty input.
+/// - [left_recursive]: Whether this rule participates in a guarded left-recursive SCC.
+/// - [fixed_bit_width]: Static fixed bit width in binary mode, if constant across all inputs.
+/// - [first_set]: Leading character/byte set for text `O(1)` dispatch and disjointness checks.
+/// - [can_continue]: Greedy continuation character set for minimal-whitespace canonical printing.
+struct VerifiedRuleInfo {
+  name: Utf8String,
+  kind: RuleKind,
+  nullable: bool,
+  left_recursive: bool,
+  fixed_bit_width: int | #none,
+  first_set: CharSet256,
+  can_continue: CharSet256,
+}
+
+/// Complete verification report returned by [verify_user_grammar].
+///
+/// Mirrors `zed_syntax::user_grammar::GrammarVerifyReport`.
+///
+/// ## Fields
+/// - [mode]: Strictly separated mode (`#text` or `#binary`).
+/// - [rules]: Per-rule summaries in declaration order.
+/// - [expr_nullable]: Per-expression nullability table (indexed by `GExprId`).
+/// - [expr_first]: Per-expression first-set table.
+/// - [expr_continue]: Per-expression greedy continuation table.
+/// - [lr_scc_of_rule]: Per-rule left-recursive SCC index (`#none` if not left-recursive).
+/// - [left_recursive_sccs]: Guarded left-recursive strongly connected components (sorted names).
+/// - [constraints]: Derived relational constraints (`length(f)` and `tagged(f, ...)`).
+struct GrammarVerifyReport {
+  mode: GrammarMode,
+  rules: [VerifiedRuleInfo],
+  expr_nullable: [bool],
+  expr_first: [CharSet256],
+  expr_continue: [CharSet256],
+  lr_scc_of_rule: [int | #none],
+  left_recursive_sccs: [[Utf8String]],
+  constraints: [RelationalConstraint],
+}
+
+/// Statically verifies a parsed [UserGrammarSpec] for well-formedness, termination, strict text/binary
+/// separation, explicit binary layout, invertibility, and emission-disjointness.
+///
+/// Mirrors `zed_syntax::user_grammar::verify_user_grammar`.
+///
+/// ## Params
+/// - [spec]: Parsed grammar specification.
+///
+/// ## Returns
+/// [GrammarVerifyReport] on success, or a [GrammarVerifyError].
+verify_user_grammar(spec: UserGrammarSpec) -> GrammarVerifyReport | GrammarVerifyError {
+  match build_rule_index(spec) {
+    RuleIndex(sym_to_rule:) -> {
+      index = RuleIndex(sym_to_rule:);
+      match check_undefined_refs(spec, index) {
+        #ok -> match verify_strict_mode(spec) {
+          #text -> verify_after_mode(spec, index, #text),
+          #binary -> verify_after_mode(spec, index, #binary),
+          e -> e,
+        },
+        e -> e,
+      }
+    },
+    e -> e,
+  }
+}
+
+/// Continues static verification once the rule index, references, and strict mode are established.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [index]: Rule index.
+/// - [mode]: Strict grammar mode.
+///
+/// ## Returns
+/// [GrammarVerifyReport] or a [GrammarVerifyError].
+local verify_after_mode(spec: UserGrammarSpec, index: RuleIndex, mode: GrammarMode) -> GrammarVerifyReport
+  | GrammarVerifyError {
+  graph = build_rule_graph(spec, index);
+  match compute_nullability(spec, index, graph) {
+    (rule_null, expr_null) -> match verify_left_recursion(spec, index, graph, expr_null) {
+      (lr_scc_of_rule, left_recursive_sccs) -> match check_invertibility(spec, mode) {
+        #ok -> match analyze_binary_layouts(spec, index, mode) {
+          (fixed_widths, constraints) -> verify_finish(
+            spec,
+            index,
+            mode,
+            graph,
+            rule_null,
+            expr_null,
+            lr_scc_of_rule,
+            left_recursive_sccs,
+            fixed_widths,
+            constraints,
+          ),
+          e -> e,
+        },
+        e -> e,
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+}
+
+/// Computes first/continuation/follow sets, checks emission-disjointness, and builds report.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [index]: Rule index.
+/// - [mode]: Strict grammar mode.
+/// - [graph]: Rule dependency graph.
+/// - [rule_null]: Per-rule nullability flags.
+/// - [expr_null]: Per-expression nullability flags.
+/// - [lr_scc_of_rule]: Per-rule LR SCC indices.
+/// - [left_recursive_sccs]: Sorted LR SCC rule name lists.
+/// - [fixed_widths]: Per-rule fixed bit widths.
+/// - [constraints]: Derived relational constraints.
+///
+/// ## Returns
+/// [GrammarVerifyReport] or a [GrammarVerifyError].
+local verify_finish(
+  spec: UserGrammarSpec,
+  index: RuleIndex,
+  mode: GrammarMode,
+  graph: RuleGraph,
+  rule_null: [bool],
+  expr_null: [bool],
+  lr_scc_of_rule: [int | #none],
+  left_recursive_sccs: [[Utf8String]],
+  fixed_widths: [int | #none],
+  constraints: [RelationalConstraint],
+) -> GrammarVerifyReport | GrammarVerifyError {
+  (rule_first, expr_first) = compute_first_sets(spec, index, graph, expr_null);
+  lr_ext = compute_lr_ext_sets(spec, index, expr_null, expr_first, lr_scc_of_rule, left_recursive_sccs.len);
+  (rule_cont, expr_cont) = compute_continuation_sets(
+    spec,
+    index,
+    graph,
+    expr_null,
+    expr_first,
+    lr_scc_of_rule,
+    lr_ext,
+  );
+  ws_tok = compute_ws_delimited_tokens(spec, index, graph, expr_null);
+  (follow_ws, follow_nows) = compute_follow_sets(spec, index, graph, expr_null, expr_first, ws_tok);
+  lr_scc_members = build_lr_scc_members(lr_scc_of_rule, left_recursive_sccs.len);
+  ctx = DisjointCtx(
+    spec:,
+    index:,
+    expr_null:,
+    expr_first:,
+    lr_scc: lr_scc_of_rule,
+    lr_scc_members:,
+    lr_ext:,
+    ws_tok:,
+    pf_state: fill_ints(spec.rules.len, 0),
+    pf_epoch: 0,
+  );
+  match check_emission_disjointness(mode, ctx, follow_ws, follow_nows) {
+    #err(e) -> e,
+    #ok -> {
+      rules = build_verified_rule_infos(
+        spec,
+        mode,
+        rule_null,
+        lr_scc_of_rule,
+        fixed_widths,
+        rule_first,
+        rule_cont,
+      );
+      GrammarVerifyReport(
+        mode:,
+        rules:,
+        expr_nullable: expr_null,
+        expr_first:,
+        expr_continue: expr_cont,
+        lr_scc_of_rule:,
+        left_recursive_sccs:,
+        constraints:,
+      )
+    },
+  }
+}
+
+/// Groups rule indices by their LR SCC index.
+///
+/// ## Params
+/// - [lr_scc_of_rule]: Per-rule LR SCC index.
+/// - [scc_count]: Number of LR SCCs.
+///
+/// ## Returns
+/// Member rule index list per LR SCC.
+local build_lr_scc_members(lr_scc_of_rule: [int | #none], scc_count: int) -> [[int]] {
+  init_m = loop i {
+    initial .acc: [[int]] = [];
+    while i < scc_count;
+    acc' = acc.push([]);
+  }.acc;
+  loop ri {
+    initial .m = init_m;
+    while ri < lr_scc_of_rule.len;
+    m' = match lr_scc_of_rule[ri] else #outOfBounds -> #none {
+      #none -> m,
+      s -> {
+        cur: [int] = m[s] else #outOfBounds -> [];
+        m.set(s, cur.push(ri)) else #outOfBounds -> []
+      },
+    };
+  }.m
+}
+
+/// Assembles per-rule [VerifiedRuleInfo] records in declaration order.
+///
+/// Mirrors `build_verified_rule_infos`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [mode]: Strict grammar mode.
+/// - [rule_null]: Per-rule nullability.
+/// - [lr_scc_of_rule]: Per-rule LR SCC index.
+/// - [fixed_widths]: Per-rule fixed bit widths.
+/// - [rule_first]: Per-rule first-sets.
+/// - [rule_cont]: Per-rule continuation sets.
+///
+/// ## Returns
+/// List of [VerifiedRuleInfo].
+local build_verified_rule_infos(
+  spec: UserGrammarSpec,
+  mode: GrammarMode,
+  rule_null: [bool],
+  lr_scc_of_rule: [int | #none],
+  fixed_widths: [int | #none],
+  rule_first: [CharSet256],
+  rule_cont: [CharSet256],
+) -> [VerifiedRuleInfo] = loop i {
+  initial .out: [VerifiedRuleInfo] = [];
+  while i < spec.rules.len;
+  out' = match spec.rules[i] else #outOfBounds -> #none {
+    #none -> out,
+    r -> {
+      kind: RuleKind = if mode == #binary && r.kind == #structPhrase then #binaryStruct else r.kind;
+      info = VerifiedRuleInfo(
+        name: spec_sym_str(spec, r.name),
+        kind:,
+        nullable: rule_null[i] else #outOfBounds -> false,
+        left_recursive: (lr_scc_of_rule[i] else #outOfBounds -> #none) != #none,
+        fixed_bit_width: fixed_widths[i] else #outOfBounds -> #none,
+        first_set: rule_first[i] else #outOfBounds -> charset_empty(),
+        can_continue: rule_cont[i] else #outOfBounds -> charset_empty(),
+      );
+      out.push(info)
+    },
+  };
+}.out;

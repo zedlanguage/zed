@@ -1,0 +1,454 @@
+//! Strictly iterative canonical text printer (`compiled_ug_serialize_text`) for compiled bijective user
+//! grammars (`design/02-02 §7.1`, `design/06-01 §1.7.4`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/print.rs
+//!
+//! Emits minimal whitespace (inserting a single ASCII space only when adjacent phrase-level items would
+//! re-lex differently), canonical Zed float formatting, and handles `10,000+` deep nested structures with
+//! `O(1)` call stack.
+
+import ds.id.{int_to_str};
+
+import syntax.user_grammar.charset.{charset_empty, charset_union};
+
+import syntax.user_grammar.compile_types.{
+  CompiledClauseSlice,
+  CompiledUserGrammar,
+  UserClauseId,
+  UserRuleId,
+  ug_rule_id,
+  ug_rule_name,
+  ug_sym_str,
+};
+
+import syntax.user_grammar.engine_doc.{join_str_parts};
+
+import syntax.user_grammar.engine_leaf.{decode_lit_bytes_utf8};
+
+import syntax.user_grammar.error.{
+  ExecErrModeMismatch,
+  ExecErrSerializeMismatch,
+  ExecErrUnknownRule,
+  GrammarExecError,
+};
+
+import syntax.user_grammar.print_state.{
+  PrintClauseTask,
+  PrintListTask,
+  PrintRuleTask,
+  TextPrinter,
+  format_scalar_canonical,
+  printer_emit_str,
+  printer_push_task,
+  printer_token_text,
+};
+
+import syntax.user_grammar.value.{ParsedDocument, ParsedValueId, doc_field_by_name, doc_node, doc_sym_str};
+
+/// Deterministically serializes [doc] to canonical text under compiled text grammar [gram].
+///
+/// Mirrors `CompiledUserGrammar::serialize_text`.
+///
+/// ## Params
+/// - [gram]: Compiled user grammar.
+/// - [doc]: Parsed document to serialize.
+///
+/// ## Returns
+/// `#ok(text)` or `#err(GrammarExecError)`.
+compiled_ug_serialize_text(gram: CompiledUserGrammar, doc: ParsedDocument) -> #ok(Utf8String)
+  | #err(GrammarExecError) = if gram.mode != #text {
+  #err(#modeMismatch(ExecErrModeMismatch(grammar_mode: gram.mode, requested_mode: #text)))
+} else {
+  root_name = doc_sym_str(doc, doc.root_rule);
+  match ug_rule_id(gram, root_name) {
+    #none -> #err(#unknownRule(ExecErrUnknownRule(name: root_name))),
+    root_id -> {
+      p0 = TextPrinter(
+        gram:,
+        doc:,
+        text_bs: doc.text_pool.bytes(),
+        chunks: [],
+        cur_chunk: "",
+        cur_len: 0,
+        has_emitted: false,
+        tasks: [#rule(PrintRuleTask(rule: root_id, val: doc.root))],
+        tasks_len: 1,
+        pending_continue: #none,
+      );
+      run_printer(p0)
+    },
+  }
+};
+
+/// Runs the explicit-stack printer loop until all tasks complete or an error occurs.
+///
+/// Mirrors `TextPrinter::run`.
+///
+/// ## Params
+/// - [p0]: Initial [TextPrinter].
+///
+/// ## Returns
+/// `#ok(serialized_text)` or `#err(GrammarExecError)`.
+local run_printer(p0: TextPrinter) -> #ok(Utf8String) | #err(GrammarExecError) {
+  r = loop {
+    initial .p: TextPrinter = p0;
+    initial .err: GrammarExecError | #none = #none;
+    while p.tasks_len > 0 && match err { #none -> true, _ -> false };
+    idx = p.tasks_len - 1;
+    task = p.tasks[idx] else #outOfBounds -> #boundary(charset_empty());
+    p1 = p with { tasks_len = idx };
+    step = match task {
+      #boundary(cont) -> {
+        merged = match p1.pending_continue { #none -> cont, existing -> charset_union(existing, cont) };
+        #ok(p1 with { pending_continue = merged })
+      },
+      #rule(rt) -> print_rule(p1, rt.rule, rt.val),
+      #clause(ct) -> print_clause(p1, ct.clause, ct.val, ct.struct_ctx),
+      #listNext(lt) -> #ok(print_list_next(p1, lt)),
+    };
+    match step {
+      #ok(p2) -> {
+        p' = p2;
+      },
+      #err(e) -> {
+        err' = e;
+      },
+    };
+  };
+  match r.err {
+    #none -> {
+      final_chunks = if r.p.cur_chunk != "" then r.p.chunks.push(r.p.cur_chunk) else r.p.chunks;
+      #ok(join_str_parts(final_chunks))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Prints a rule invocation against value [val].
+///
+/// Mirrors `TextPrinter::print_rule`.
+///
+/// ## Params
+/// - [p]: Printer state.
+/// - [rule_id]: Rule handle.
+/// - [val]: Value handle.
+///
+/// ## Returns
+/// `#ok(updated_printer)` or `#err(GrammarExecError)`.
+local print_rule(p: TextPrinter, rule_id: UserRuleId, val: ParsedValueId) -> #ok(TextPrinter)
+  | #err(GrammarExecError) {
+  rname = ug_rule_name(p.gram, rule_id);
+  kind_err = #err(
+    #serializeMismatch(
+      ExecErrSerializeMismatch(rule: rname, detail: "value node kind does not match rule kind"),
+    ),
+  );
+  match p.gram.rules[rule_id] else #outOfBounds -> #none {
+    #none -> #err(#serializeMismatch(ExecErrSerializeMismatch(rule: rname, detail: "missing rule"))),
+    rule -> match doc_node(p.doc, val) {
+      #none -> #err(
+        #serializeMismatch(ExecErrSerializeMismatch(rule: rname, detail: "missing arena value node")),
+      ),
+      #token(_) -> if rule.kind == #token {
+        text = match printer_token_text(p, val) { #none -> "", s -> s };
+        #ok(printer_emit_str(p, text))
+      } else { kind_err },
+      #union(u) -> if rule.kind == #union {
+        print_union_rule(p, rname, rule.body, u.alt_index, u.inner)
+      } else { kind_err },
+      #struct(s) -> if rule.kind == #structPhrase {
+        print_struct_rule(p, rname, rule.body, s.alt_index, val)
+      } else { kind_err },
+      _ -> kind_err,
+    },
+  }
+}
+
+/// Schedules printing for a `#union` rule alternative.
+///
+/// ## Params
+/// - [p]: Printer state.
+/// - [rname]: Rule name for errors.
+/// - [body]: Rule body clause handle.
+/// - [alt_index]: Selected alternative index.
+/// - [inner]: Inner value handle.
+///
+/// ## Returns
+/// `#ok(updated_printer)` or `#err(GrammarExecError)`.
+local print_union_rule(
+  p: TextPrinter,
+  rname: Utf8String,
+  body: UserClauseId,
+  alt_index: int,
+  inner: ParsedValueId,
+) -> #ok(TextPrinter) | #err(GrammarExecError) = match p.gram.clauses[body]
+  else #outOfBounds -> #bytesLit(CompiledClauseSlice(start: 0, len: 0)) {
+  #choice(ch) -> if alt_index < 0 || alt_index >= ch.len {
+    #err(
+      #serializeMismatch(
+        ExecErrSerializeMismatch(
+          rule: rname,
+          detail: "union branch " ++ int_to_str(alt_index) ++ " out of range 0.." ++ int_to_str(ch.len),
+        ),
+      ),
+    )
+  } else {
+    alt_clause = p.gram.children[ch.start + alt_index] else #outOfBounds -> 0;
+    #ok(printer_push_task(p, #clause(PrintClauseTask(clause: alt_clause, val: inner, struct_ctx: #none))))
+  },
+  _ -> #ok(printer_push_task(p, #clause(PrintClauseTask(clause: body, val: inner, struct_ctx: #none)))),
+};
+
+/// Schedules printing for a `#structPhrase` rule body (or selected choice alternative).
+///
+/// ## Params
+/// - [p]: Printer state.
+/// - [rname]: Rule name for errors.
+/// - [body]: Rule body clause handle.
+/// - [alt_index]: Selected alternative index.
+/// - [val]: Struct value handle.
+///
+/// ## Returns
+/// `#ok(updated_printer)` or `#err(GrammarExecError)`.
+local print_struct_rule(
+  p: TextPrinter,
+  rname: Utf8String,
+  body: UserClauseId,
+  alt_index: int,
+  val: ParsedValueId,
+) -> #ok(TextPrinter) | #err(GrammarExecError) = match p.gram.clauses[body]
+  else #outOfBounds -> #bytesLit(CompiledClauseSlice(start: 0, len: 0)) {
+  #choice(ch) -> if alt_index < 0 || alt_index >= ch.len {
+    #err(
+      #serializeMismatch(
+        ExecErrSerializeMismatch(
+          rule: rname,
+          detail: "struct branch " ++ int_to_str(alt_index) ++ " out of range 0.." ++ int_to_str(ch.len),
+        ),
+      ),
+    )
+  } else {
+    alt_clause = p.gram.children[ch.start + alt_index] else #outOfBounds -> 0;
+    #ok(printer_push_task(p, #clause(PrintClauseTask(clause: alt_clause, val:, struct_ctx: val))))
+  },
+  _ -> #ok(printer_push_task(p, #clause(PrintClauseTask(clause: body, val:, struct_ctx: val)))),
+};
+
+/// Dispatches printing for compiled clause [clause_id].
+///
+/// Mirrors `TextPrinter::print_clause`.
+///
+/// ## Params
+/// - [p]: Printer state.
+/// - [clause_id]: Clause handle.
+/// - [val]: Value handle.
+/// - [struct_ctx]: Enclosing `#struct` value handle, if any.
+///
+/// ## Returns
+/// `#ok(updated_printer)` or `#err(GrammarExecError)`.
+local print_clause(
+  p: TextPrinter,
+  clause_id: UserClauseId,
+  val: ParsedValueId,
+  struct_ctx: ParsedValueId | #none,
+) -> #ok(TextPrinter) | #err(GrammarExecError) = match p.gram.clauses[clause_id]
+  else #outOfBounds -> #bytesLit(CompiledClauseSlice(start: 0, len: 0)) {
+  #literal(sl) -> match decode_lit_bytes_utf8(p.gram.lit_bytes, sl.start, sl.len) {
+    #none -> #ok(p),
+    s -> #ok(printer_emit_str(p, s)),
+  },
+  #seq(sq) -> #ok(push_seq_tasks(p, sq.start, sq.len, sq.skip_ws, val, struct_ctx)),
+  #capture(cap) -> {
+    fname = ug_sym_str(p.gram, cap.field);
+    target_opt: ParsedValueId | #none = match struct_ctx {
+      #none -> #none,
+      sid -> doc_field_by_name(p.doc, sid, fname),
+    };
+    match target_opt {
+      #none -> #err(
+        #serializeMismatch(
+          ExecErrSerializeMismatch(rule: fname, detail: "missing captured field `" ++ fname ++ "`"),
+        ),
+      ),
+      target_val -> #ok(
+        printer_push_task(p, #clause(PrintClauseTask(clause: cap.inner, val: target_val, struct_ctx: #none))),
+      ),
+    }
+  },
+  #ruleRef(rid) -> #ok(printer_push_task(p, #rule(PrintRuleTask(rule: rid, val:)))),
+  #repeat(rep) -> print_repeat_clause(p, rep.inner, rep.min, rep.sep, rep.skip_ws, val),
+  #optional(inner) -> print_optional_clause(p, inner, val),
+  #scalar(_) -> print_scalar_clause(p, val),
+  _ -> match printer_token_text(p, val) {
+    #none -> #err(
+      #serializeMismatch(ExecErrSerializeMismatch(rule: "token", detail: "expected Token text value")),
+    ),
+    text -> #ok(printer_emit_str(p, text)),
+  },
+};
+
+/// Pushes sequence children and phrase boundaries in reverse order onto `p.tasks`.
+///
+/// ## Params
+/// - [p0]: Printer state.
+/// - [start]: Start offset in `grammar.children`.
+/// - [len]: Sequence child count.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [val]: Value handle.
+/// - [struct_ctx]: Enclosing `#struct` value handle.
+///
+/// ## Returns
+/// Updated [TextPrinter].
+local push_seq_tasks(
+  p0: TextPrinter,
+  start: int,
+  len: int,
+  skip_ws: bool,
+  val: ParsedValueId,
+  struct_ctx: ParsedValueId | #none,
+) -> TextPrinter = loop {
+  initial i = len - 1;
+  initial .p: TextPrinter = p0;
+  while i >= 0;
+  kid = p.gram.children[start + i] else #outOfBounds -> 0;
+  p1 = if skip_ws && i + 1 < len {
+    cont = p.gram.clause_continue[kid] else #outOfBounds -> charset_empty();
+    printer_push_task(p, #boundary(cont))
+  } else { p };
+  p' = printer_push_task(p1, #clause(PrintClauseTask(clause: kid, val:, struct_ctx:)));
+  i' = i - 1;
+}.p;
+
+/// Validates a `#list` value and schedules `#listNext` when non-empty.
+///
+/// Mirrors `TextPrinter::print_repeat_clause`.
+///
+/// ## Params
+/// - [p]: Printer state.
+/// - [inner]: Element clause handle.
+/// - [min]: Minimum required repetitions.
+/// - [sep]: Optional separator clause handle.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [val]: List value handle.
+///
+/// ## Returns
+/// `#ok(updated_printer)` or `#err(GrammarExecError)`.
+local print_repeat_clause(
+  p: TextPrinter,
+  inner: UserClauseId,
+  min: int,
+  sep: UserClauseId | #none,
+  skip_ws: bool,
+  val: ParsedValueId,
+) -> #ok(TextPrinter) | #err(GrammarExecError) = match doc_node(p.doc, val) {
+  #list(l) -> if l.items_len < min {
+    #err(
+      #serializeMismatch(
+        ExecErrSerializeMismatch(
+          rule: "list",
+          detail: "list has " ++ int_to_str(l.items_len) ++ " items, minimum required is " ++ int_to_str(min),
+        ),
+      ),
+    )
+  } else if l.items_len > 0 {
+    #ok(
+      printer_push_task(
+        p,
+        #listNext(
+          PrintListTask(
+            items_start: l.items_start,
+            items_end: l.items_start + l.items_len,
+            next_idx: l.items_start,
+            elem_clause: inner,
+            sep_clause: sep,
+            skip_ws:,
+          ),
+        ),
+      ),
+    )
+  } else { #ok(p) },
+  _ -> #err(
+    #serializeMismatch(
+      ExecErrSerializeMismatch(rule: "list", detail: "expected List value for repeated grammar item"),
+    ),
+  ),
+};
+
+/// Prints an `#optional` value if present.
+///
+/// Mirrors `TextPrinter::print_optional_clause`.
+///
+/// ## Params
+/// - [p]: Printer state.
+/// - [inner]: Inner clause handle.
+/// - [val]: Optional value handle.
+///
+/// ## Returns
+/// `#ok(updated_printer)` or `#err(GrammarExecError)`.
+local print_optional_clause(p: TextPrinter, inner: UserClauseId, val: ParsedValueId) -> #ok(TextPrinter)
+  | #err(GrammarExecError) = match doc_node(p.doc, val) {
+  #optional(opt) -> match opt {
+    #none -> #ok(p),
+    inner_val -> #ok(
+      printer_push_task(p, #clause(PrintClauseTask(clause: inner, val: inner_val, struct_ctx: #none))),
+    ),
+  },
+  _ -> #err(
+    #serializeMismatch(
+      ExecErrSerializeMismatch(rule: "optional", detail: "expected Optional value for `?` grammar item"),
+    ),
+  ),
+};
+
+/// Prints a `#scalar` leaf using canonical Zed formatting.
+///
+/// Mirrors `TextPrinter::print_scalar_clause`.
+///
+/// ## Params
+/// - [p]: Printer state.
+/// - [val]: Scalar value handle.
+///
+/// ## Returns
+/// `#ok(updated_printer)` or `#err(GrammarExecError)`.
+local print_scalar_clause(p: TextPrinter, val: ParsedValueId) -> #ok(TextPrinter)
+  | #err(GrammarExecError) = match doc_node(p.doc, val) {
+  #scalar(sv) -> #ok(printer_emit_str(p, format_scalar_canonical(sv))),
+  _ -> #err(#serializeMismatch(ExecErrSerializeMismatch(rule: "scalar", detail: "expected Scalar value"))),
+};
+
+/// Schedules the next list element, separator, and phrase boundaries iteratively.
+///
+/// Mirrors `TextPrinter::print_list_next`.
+///
+/// ## Params
+/// - [p0]: Printer state.
+/// - [lt]: List iteration payload.
+///
+/// ## Returns
+/// Updated [TextPrinter].
+local print_list_next(p0: TextPrinter, lt: PrintListTask) -> TextPrinter = if lt.next_idx >= lt.items_end {
+  p0
+} else {
+  item_val = p0.doc.items[lt.next_idx] else #outOfBounds -> 0;
+  p1 = if lt.next_idx + 1 < lt.items_end {
+    pa = printer_push_task(p0, #listNext(lt with { next_idx = lt.next_idx + 1 }));
+    pb = if lt.skip_ws {
+      cont = match lt.sep_clause {
+        #none -> p0.gram.clause_continue[lt.elem_clause] else #outOfBounds -> charset_empty(),
+        sc -> p0.gram.clause_continue[sc] else #outOfBounds -> charset_empty(),
+      };
+      printer_push_task(pa, #boundary(cont))
+    } else { pa };
+    match lt.sep_clause {
+      #none -> pb,
+      sc -> {
+        pc = printer_push_task(pb, #clause(PrintClauseTask(clause: sc, val: item_val, struct_ctx: #none)));
+        if lt.skip_ws {
+          cont_el = p0.gram.clause_continue[lt.elem_clause] else #outOfBounds -> charset_empty();
+          printer_push_task(pc, #boundary(cont_el))
+        } else { pc }
+      },
+    }
+  } else { p0 };
+  printer_push_task(p1, #clause(PrintClauseTask(clause: lt.elem_clause, val: item_val, struct_ctx: #none)))
+};

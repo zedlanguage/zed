@@ -1,0 +1,455 @@
+//! Shared UTF-8 string, byte-slice, whitespace, and escape helpers for the syntax formatter and corpus loader
+//! (`zed/selfhost/syntax/format/text_util.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/doc.rs
+
+import syntax.lexer.scanner.{bytes_text, utf8_char_at};
+
+/// Concatenates [parts] by pairwise rounds in `O(n log k)` byte copies.
+///
+/// ## Params
+/// - [parts]: String chunks in output order.
+///
+/// ## Returns
+/// The concatenated text, or `""` when [parts] is empty.
+join_balanced(parts: [Utf8String]) -> Utf8String {
+  done = loop {
+    initial .cur = parts;
+    while cur.len > 1;
+    next = loop k {
+      initial .acc: [Utf8String] = [];
+      while 2 * k < cur.len;
+      a = cur[2 * k] else #outOfBounds -> "";
+      b = cur[2 * k + 1] else #outOfBounds -> "";
+      acc' = acc.push(a ++ b);
+    }.acc;
+    cur' = next;
+  }.cur;
+  done[0] else #outOfBounds -> ""
+}
+
+/// Builds a string of [n] ASCII space characters in `O(log n)` rope steps.
+///
+/// ## Params
+/// - [n]: Number of spaces to emit.
+///
+/// ## Returns
+/// A string of `max(n, 0)` spaces.
+repeat_spaces(n: int) -> Utf8String {
+  if n <= 0 { "" } else {
+    loop {
+      initial rem = n;
+      initial chunk = " ";
+      initial .acc = "";
+      while rem > 0;
+      acc' = if bitAnd(rem, 1) == 1 then acc ++ chunk else acc;
+      chunk' = chunk ++ chunk;
+      rem' = shr(rem, 1);
+    }.acc
+  }
+}
+
+/// Returns `true` iff [s] begins with byte sequence [prefix].
+///
+/// ## Params
+/// - [s]: Haystack text.
+/// - [prefix]: Prefix text.
+///
+/// ## Returns
+/// `true` when [s] starts with [prefix].
+str_starts_with(s: Utf8String, prefix: Utf8String) -> bool {
+  pn = prefix.byte_len;
+  if pn > s.byte_len { false } else if pn == 0 { true } else { bytes_text(s.bytes(), 0, pn) == prefix }
+}
+
+/// Returns `true` iff [s] ends with byte sequence [suffix].
+///
+/// ## Params
+/// - [s]: Haystack text.
+/// - [suffix]: Suffix text.
+///
+/// ## Returns
+/// `true` when [s] ends with [suffix].
+str_ends_with(s: Utf8String, suffix: Utf8String) -> bool {
+  n = s.byte_len;
+  sn = suffix.byte_len;
+  if sn > n { false } else if sn == 0 { true } else { bytes_text(s.bytes(), n - sn, n) == suffix }
+}
+
+/// Removes leading [prefix] from [s] if present.
+///
+/// ## Params
+/// - [s]: Input text.
+/// - [prefix]: Prefix to strip.
+///
+/// ## Returns
+/// Remaining suffix, or `#none` when [s] does not start with [prefix].
+str_strip_prefix(s: Utf8String, prefix: Utf8String) -> Utf8String | #none {
+  pn = prefix.byte_len;
+  n = s.byte_len;
+  if pn > n { #none } else if pn == 0 { s } else {
+    bs = s.bytes();
+    if bytes_text(bs, 0, pn) == prefix then bytes_text(bs, pn, n) else #none
+  }
+}
+
+/// Removes trailing [suffix] from [s] if present.
+///
+/// ## Params
+/// - [s]: Input text.
+/// - [suffix]: Suffix to strip.
+///
+/// ## Returns
+/// Remaining prefix, or `#none` when [s] does not end with [suffix].
+str_strip_suffix(s: Utf8String, suffix: Utf8String) -> Utf8String | #none {
+  sn = suffix.byte_len;
+  n = s.byte_len;
+  if sn > n { #none } else if sn == 0 { s } else {
+    bs = s.bytes();
+    if bytes_text(bs, n - sn, n) == suffix then bytes_text(bs, 0, n - sn) else #none
+  }
+}
+
+/// Strips trailing ASCII spaces and tabs (`' '`, `'\t'`) from [s].
+///
+/// ## Params
+/// - [s]: Input text.
+///
+/// ## Returns
+/// Prefix of [s] without trailing horizontal whitespace.
+trim_end_hs(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  end = loop {
+    initial .e = bs.len;
+    while e > 0 && ((bs[e - 1] else #outOfBounds -> 0) == 32 || (bs[e - 1] else #outOfBounds -> 0) == 9);
+    e' = e - 1;
+  }.e;
+  if end == bs.len then s else bytes_text(bs, 0, end)
+}
+
+/// Strips trailing ASCII spaces, tabs, and carriage returns (`' '`, `'\t'`, `'\r'`) from [s].
+///
+/// ## Params
+/// - [s]: Input text.
+///
+/// ## Returns
+/// Prefix of [s] without trailing horizontal whitespace or CR.
+trim_end_hs_cr(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  end = loop {
+    initial .e = bs.len;
+    while e > 0 && is_hs_or_cr(bs[e - 1] else #outOfBounds -> 0);
+    e' = e - 1;
+  }.e;
+  if end == bs.len then s else bytes_text(bs, 0, end)
+}
+
+/// Returns `true` for ASCII space, tab, or carriage return.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` iff [b] is `32`, `9`, or `13`.
+local is_hs_or_cr(b: int) -> bool = b == 32 || b == 9 || b == 13;
+
+/// Returns `true` iff [b] is ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\x0C'`, `'\r'`).
+///
+/// Mirrors `u8::is_ascii_whitespace`.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` for the five ASCII whitespace bytes.
+is_ascii_ws_byte(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 12 || b == 13;
+
+/// Returns `true` iff Unicode scalar [cp] has the `White_Space` property.
+///
+/// Mirrors `char::is_whitespace`.
+///
+/// ## Params
+/// - [cp]: Unicode scalar codepoint.
+///
+/// ## Returns
+/// `true` iff [cp] is Unicode whitespace.
+is_unicode_ws(cp: int) -> bool = cp == 32
+  || cp >= 9 && cp <= 13
+  || cp == 0x85
+  || cp == 0xA0
+  || cp == 0x1680
+  || cp >= 0x2000 && cp <= 0x200A
+  || cp == 0x2028
+  || cp == 0x2029
+  || cp == 0x202F
+  || cp == 0x205F
+  || cp == 0x3000;
+
+/// Trims leading Unicode whitespace from [s].
+///
+/// Mirrors `str::trim_start`.
+///
+/// ## Params
+/// - [s]: Input text.
+///
+/// ## Returns
+/// Suffix starting at the first non-whitespace scalar.
+trim_start_ws(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  n = bs.len;
+  start = loop {
+    initial .pos = 0;
+    initial done = false;
+    while pos < n && !done;
+    ch_len = utf8_char_at(bs, pos);
+    (cp, clen) = ch_len;
+    if clen > 0 && is_unicode_ws(cp) {
+      pos' = pos + clen;
+    } else {
+      done' = true;
+    };
+  }.pos;
+  if start == 0 then s else bytes_text(bs, start, n)
+}
+
+/// Trims trailing Unicode whitespace from [s].
+///
+/// Mirrors `str::trim_end`.
+///
+/// ## Params
+/// - [s]: Input text.
+///
+/// ## Returns
+/// Prefix ending after the last non-whitespace scalar.
+trim_end_ws(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  n = bs.len;
+  end = loop {
+    initial .pos = 0;
+    initial .last_non_ws = 0;
+    while pos < n;
+    ch_len = utf8_char_at(bs, pos);
+    (cp, clen) = ch_len;
+    step = if clen > 0 then clen else 1;
+    last_non_ws' = if clen > 0 && is_unicode_ws(cp) then last_non_ws else pos + step;
+    pos' = pos + step;
+  }.last_non_ws;
+  if end == n then s else bytes_text(bs, 0, end)
+}
+
+/// Splits [s] on runs of Unicode whitespace.
+///
+/// Mirrors `str::split_whitespace`.
+///
+/// ## Params
+/// - [s]: Input text.
+///
+/// ## Returns
+/// Non-empty whitespace-delimited words in source order.
+split_unicode_ws(s: Utf8String) -> [Utf8String] {
+  bs = s.bytes();
+  n = bs.len;
+  r = loop {
+    initial pos = 0;
+    initial .word_start = -1;
+    initial .words: [Utf8String] = [];
+    while pos < n;
+    ch_len = utf8_char_at(bs, pos);
+    (cp, clen) = ch_len;
+    step = if clen > 0 then clen else 1;
+    ws = clen > 0 && is_unicode_ws(cp);
+    if ws {
+      if word_start >= 0 {
+        words' = words.push(bytes_text(bs, word_start, pos));
+        word_start' = -1;
+      };
+    } else if word_start < 0 {
+      word_start' = pos;
+    };
+    pos' = pos + step;
+  };
+  if r.word_start >= 0 then r.words.push(bytes_text(bs, r.word_start, n)) else r.words
+}
+
+/// Returns `true` iff [s] contains the raw byte [target].
+///
+/// ## Params
+/// - [s]: Text to scan.
+/// - [target]: Unsigned byte (`0..=255`).
+///
+/// ## Returns
+/// `true` iff [target] occurs in `s.bytes()`.
+str_contains_byte(s: Utf8String, target: int) -> bool {
+  bs = s.bytes();
+  n = bs.len;
+  loop i {
+    initial .found = false;
+    while i < n && !found;
+    found' = (bs[i] else #outOfBounds -> -1) == target;
+  }.found
+}
+
+/// Inspects the last newline in [s] for column tracking in `DocArena` rendering.
+///
+/// ## Params
+/// - [s]: Text chunk emitted into the document buffer.
+///
+/// ## Returns
+/// `(has_nl, col_len, ends_with_nl)` where `col_len` is the scalar count after the last `\n` (or of all of
+/// [s] when `has_nl` is `false`).
+str_last_nl_col(s: Utf8String) -> (bool, int, bool) {
+  bs = s.bytes();
+  n = bs.len;
+  at = loop {
+    initial .i = n - 1;
+    initial .found = -1;
+    while i >= 0 && found < 0;
+    if (bs[i] else #outOfBounds -> -1) == 10 {
+      found' = i;
+    } else {
+      i' = i - 1;
+    };
+  }.found;
+  if at < 0 { (false, s.len, false) } else {
+    tail_chars = bytes_text(bs, at + 1, n).len;
+    (true, tail_chars, at + 1 == n)
+  }
+}
+
+/// Compares two strings lexicographically by UTF-8 bytes.
+///
+/// ## Params
+/// - [a]: Left string.
+/// - [b]: Right string.
+///
+/// ## Returns
+/// `-1` when `a < b`, `0` when `a == b`, `1` when `a > b`.
+str_cmp(a: Utf8String, b: Utf8String) -> int {
+  ab = a.bytes();
+  bb = b.bytes();
+  lim = min(ab.len, bb.len);
+  diff = loop i {
+    initial .res = 0;
+    while i < lim && res == 0;
+    x = ab[i] else #outOfBounds -> 0;
+    y = bb[i] else #outOfBounds -> 0;
+    res' = if x < y then -1 else if x > y then 1 else 0;
+  }.res;
+  if diff != 0 then diff else if ab.len < bb.len then -1 else if ab.len > bb.len then 1 else 0
+}
+
+/// Maps a 4-bit nibble (`0..=15`) to its single uppercase ASCII hex digit.
+///
+/// ## Params
+/// - [nib]: Nibble value.
+///
+/// ## Returns
+/// Single uppercase hex character.
+local hex_upper_digit(nib: int) -> Utf8String = match nib {
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  9 -> "9",
+  10 -> "A",
+  11 -> "B",
+  12 -> "C",
+  13 -> "D",
+  14 -> "E",
+  _ -> "F",
+};
+
+/// Formats Unicode scalar [cp] as a Zed `\u{...}` escape matching `push_unicode_escape`.
+///
+/// ## Params
+/// - [cp]: Unicode scalar value.
+///
+/// ## Returns
+/// Escape text such as `\u{00E9}` or `\u{1F600}`.
+local unicode_escape_text(cp: int) -> Utf8String {
+  digits = if cp > 0xFFFF then 6 else 4;
+  body = loop {
+    initial shift = digits - 1;
+    initial started = false;
+    initial .acc = "";
+    while shift >= 0;
+    sh = shift * 4;
+    nib = if sh >= 0 then bitAnd(shr(cp, sh), 15) else 0;
+    if nib != 0 || started || shift < 4 {
+      started' = true;
+      acc' = acc ++ hex_upper_digit(nib);
+    };
+    shift' = shift - 1;
+  }.acc;
+  "\\u{" ++ body ++ "}"
+}
+
+/// Escapes a decoded interpolated-string literal segment into printable ASCII.
+///
+/// Mirrors `expand_interp_literal` / `push_interp_literal`.
+///
+/// ## Params
+/// - [text]: Decoded literal segment text.
+/// - [followed_by_hole]: `true` when the next segment is an interpolation hole.
+///
+/// ## Returns
+/// Escaped literal text ready to embed inside `"""..."""`.
+interp_literal_escaped(text: Utf8String, followed_by_hole: bool) -> Utf8String {
+  bs = text.bytes();
+  n = bs.len;
+  r = loop {
+    initial pos = 0;
+    initial .run_start = 0;
+    initial .parts: [Utf8String] = [];
+    while pos < n;
+    ch_len = utf8_char_at(bs, pos);
+    (cp, clen) = ch_len;
+    step = if clen > 0 then clen else 1;
+    esc = interp_char_escape(bs, pos, n, cp, step, followed_by_hole);
+    match esc {
+      #none -> {
+        pos' = pos + step;
+      },
+      e -> {
+        p1 = if pos > run_start then parts.push(bytes_text(bs, run_start, pos)) else parts;
+        parts' = p1.push(e);
+        pos' = pos + step;
+        run_start' = pos + step;
+      },
+    };
+  };
+  final_parts = if n > r.run_start then r.parts.push(bytes_text(bs, r.run_start, n)) else r.parts;
+  join_balanced(final_parts)
+}
+
+/// Returns the escape sequence for scalar [cp] at [pos], or `#none` when emitted verbatim.
+///
+/// ## Params
+/// - [bs]: Segment UTF-8 bytes.
+/// - [pos]: Start byte offset of scalar.
+/// - [n]: Byte length of [bs].
+/// - [cp]: Scalar value.
+/// - [step]: Byte length of scalar.
+/// - [followed_by_hole]: Whether a hole immediately follows this literal segment.
+///
+/// ## Returns
+/// Escape replacement string, or `#none` to keep verbatim.
+local interp_char_escape(
+  bs: Bytes,
+  pos: int,
+  n: int,
+  cp: int,
+  step: int,
+  followed_by_hole: bool,
+) -> Utf8String | #none = if cp == 10 { "\\n" } else if cp == 13 { "\\r" } else if cp == 9 {
+  "\\t"
+} else if cp == 0 { "\\0" } else if cp == 92 { "\\\\" } else if cp == 34 { "\\\"" } else if cp == 36
+  && (pos + step < n && (bs[pos + step] else #outOfBounds -> -1) == 123
+    || pos + step >= n && followed_by_hole) { "\\$" } else if cp <= 0x1F || cp >= 0x7F {
+  unicode_escape_text(cp)
+} else { #none };

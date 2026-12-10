@@ -1,0 +1,346 @@
+//! Strictly iterative explicit-stack Squirrel-LR packrat PEG text parser trampoline.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/engine.rs
+//!
+//! Executes arbitrary nesting depth (`10,000+` levels) using `O(1)` call stack via a flat trampoline over
+//! [VmStep] and `TextVm.frames`.
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.compile_types.{CompiledClauseSlice, UserClauseId, UserRuleId};
+
+import syntax.user_grammar.engine_doc.{doc_alloc_node};
+
+import syntax.user_grammar.engine_leaf.{format_literal_expected, match_char_class, match_text_scalar};
+
+import syntax.user_grammar.engine_memo.{vm_try_memo_hit};
+
+import syntax.user_grammar.engine_resume.{vm_step_resume_frame};
+
+import syntax.user_grammar.engine_state.{
+  FrameCapture,
+  FrameChoice,
+  FrameOptional,
+  FrameRepeat,
+  FrameRule,
+  FrameSeq,
+  StepEnterClause,
+  StepEnterRule,
+  TextVm,
+  VmStep,
+  vm_find_viable_alt,
+  vm_next_char,
+  vm_note_fail,
+  vm_pop_frame,
+  vm_push_event,
+  vm_push_frame,
+  vm_push_open,
+};
+
+import syntax.user_grammar.ir.{CharClass, ScalarType, char_class_as_str, scalar_type_as_str};
+
+/// Executes the flat trampoline starting at [root_id] at byte offset `0`.
+///
+/// Mirrors `TextVm::run_root`.
+///
+/// ## Params
+/// - [vm0]: Initialized [TextVm].
+/// - [root_id]: Root rule handle.
+///
+/// ## Returns
+/// `(final_vm, matched_end_byte_or_none)`.
+vm_run_root(vm0: TextVm, root_id: UserRuleId) -> (TextVm, int | #none) {
+  r = loop {
+    initial .vm: TextVm = vm0;
+    initial step: VmStep = #enterRule(StepEnterRule(rule: root_id, pos: 0));
+    initial done = false;
+    initial .result: int | #none = #none;
+    while !done;
+    match step {
+      #enterRule(er) -> {
+        t = step_enter_rule(vm, er.rule, er.pos);
+        (vm2, next_step) = t;
+        vm' = vm2;
+        step' = next_step;
+      },
+      #enterClause(ec) -> {
+        t = step_enter_clause(vm, ec.clause, ec.pos);
+        (vm2, next_step) = t;
+        vm' = vm2;
+        step' = next_step;
+      },
+      #ret(res) -> {
+        popped = vm_pop_frame(vm);
+        (vm2, fr_opt) = popped;
+        match fr_opt {
+          #none -> {
+            vm' = vm2;
+            result' = res;
+            done' = true;
+          },
+          fr -> {
+            t = vm_step_resume_frame(vm2, fr, res);
+            (vm3, next_step) = t;
+            vm' = vm3;
+            step' = next_step;
+          },
+        };
+      },
+    };
+  };
+  (r.vm, r.result)
+}
+
+/// Enters rule [rule_id] at byte offset [pos], checking Packrat/Squirrel-LR memo first.
+///
+/// Mirrors `TextVm::step_enter_rule`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [rule_id]: Rule handle.
+/// - [pos]: Input byte offset.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+local step_enter_rule(vm0: TextVm, rule_id: UserRuleId, pos: int) -> (TextVm, VmStep) {
+  (vm1, hit_opt) = vm_try_memo_hit(vm0, rule_id, pos);
+  match hit_opt {
+    #none -> match vm1.gram.rules[rule_id] else #outOfBounds -> #none {
+      #none -> (vm1, #ret(#none)),
+      rule -> {
+        prev_capturing = vm1.capturing;
+        pushed_open = rule.kind != #token;
+        vm2 = if pushed_open { vm_push_open(vm1, rule_id) } else { vm1 with { capturing = false } };
+        fr = FrameRule(
+          rule: rule_id,
+          start_pos: pos,
+          event_base: vm2.events_len,
+          prev_capturing:,
+          pushed_open:,
+        );
+        frame = match vm2.memo { #none -> #ruleNoMemo(fr), _ -> #ruleMemo(fr) };
+        vm3 = vm_push_frame(
+          vm2 with { stats = vm2.stats with { rule_evals = vm2.stats.rule_evals + 1 } },
+          frame,
+        );
+        (vm3, #enterClause(StepEnterClause(clause: rule.body, pos:)))
+      },
+    },
+    step -> (vm1, step),
+  }
+}
+
+/// Dispatches entry into compiled clause [clause_id] at byte offset [pos].
+///
+/// Mirrors `TextVm::step_enter_clause`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [clause_id]: Compiled clause handle.
+/// - [pos]: Input byte offset.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+local step_enter_clause(vm: TextVm, clause_id: UserClauseId, pos: int) -> (
+  TextVm,
+  VmStep,
+) = match vm.gram.clauses[clause_id] else #outOfBounds -> #bytesLit(CompiledClauseSlice(start: 0, len: 0)) {
+  #literal(sl) -> match_literal_clause(vm, sl.start, sl.len, pos),
+  #charClass(cc) -> match match_char_class(vm.bytes, pos, cc) {
+    #none -> (record_char_class_fail(vm, pos, cc), #ret(#none)),
+    end -> (vm, #ret(end)),
+  },
+  #scalar(sc) -> match match_text_scalar(vm.bytes, pos, sc) {
+    #none -> (record_scalar_fail(vm, pos, sc), #ret(#none)),
+    (end, val) -> if vm.capturing {
+      (doc2, id) = doc_alloc_node(vm.doc, #scalar(val));
+      (vm_push_event(vm with { doc = doc2 }, #val(id)), #ret(end))
+    } else { (vm, #ret(end)) },
+  },
+  #ruleRef(rid) -> (vm, #enterRule(StepEnterRule(rule: rid, pos:))),
+  #choice(ch) -> enter_choice(vm, ch.start, ch.len, ch.record_alt, pos),
+  #seq(sq) -> enter_seq(vm, sq.start, sq.len, sq.skip_ws, pos),
+  #capture(cap) -> enter_capture(vm, cap.field, cap.inner, pos),
+  #repeat(rep) -> enter_repeat(vm, rep.inner, rep.min, rep.sep, rep.skip_ws, pos),
+  #optional(inner) -> {
+    vm2 = vm_push_frame(vm, #optional(FrameOptional(start_pos: pos, event_base: vm.events_len)));
+    (vm2, #enterClause(StepEnterClause(clause: inner, pos:)))
+  },
+  #bytesLit(_) -> (vm, #ret(#none)),
+};
+
+/// Records a `#charClass` failure, deferring label lookup unless diagnostic pass is active.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [pos]: Failure byte offset.
+/// - [cc]: Failed character class.
+///
+/// ## Returns
+/// Updated [TextVm].
+local record_char_class_fail(vm: TextVm, pos: int, cc: CharClass) -> TextVm = match vm.diag {
+  #none -> vm with { farthest_pos = max(vm.farthest_pos, pos) },
+  _ -> vm_note_fail(vm, pos, char_class_as_str(cc)),
+};
+
+/// Records a `#scalar` failure, deferring label lookup unless diagnostic pass is active.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [pos]: Failure byte offset.
+/// - [sc]: Failed scalar type.
+///
+/// ## Returns
+/// Updated [TextVm].
+local record_scalar_fail(vm: TextVm, pos: int, sc: ScalarType) -> TextVm = match vm.diag {
+  #none -> vm with { farthest_pos = max(vm.farthest_pos, pos) },
+  _ -> vm_note_fail(vm, pos, scalar_type_as_str(sc)),
+};
+
+/// Matches a literal byte slice from `grammar.lit_bytes[start..start + len]` at [pos].
+///
+/// Mirrors `TextVm::match_literal_clause`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [start]: Start offset in `grammar.lit_bytes`.
+/// - [len]: Byte length.
+/// - [pos]: Input byte offset.
+///
+/// ## Returns
+/// `(updated_vm, #ret(end_or_none))`.
+local match_literal_clause(vm: TextVm, start: int, len: int, pos: int) -> (TextVm, VmStep) {
+  end = pos + len;
+  ok = if pos < 0 || end > vm.bytes.len { false } else {
+    loop i {
+      initial .eq = true;
+      while eq && i < len;
+      a = vm.bytes[pos + i] else #outOfBounds -> -1;
+      b = vm.gram.lit_bytes[start + i] else #outOfBounds -> -2;
+      eq' = a == b;
+    }.eq
+  };
+  if ok { (vm, #ret(end)) } else {
+    vm2 = match vm.diag {
+      #none -> vm with { farthest_pos = max(vm.farthest_pos, pos) },
+      _ -> vm_note_fail(vm, pos, format_literal_expected(vm.gram, start, len)),
+    };
+    (vm2, #ret(#none))
+  }
+}
+
+/// Enters a sequence clause, immediately succeeding on empty sequences.
+///
+/// Mirrors `TextVm::enter_seq`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [start]: Start index in `grammar.children`.
+/// - [len]: Element count.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [pos]: Current byte offset.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+local enter_seq(vm: TextVm, start: int, len: int, skip_ws: bool, pos: int) -> (TextVm, VmStep) = if len <= 0 {
+  (vm, #ret(pos))
+} else {
+  first = vm.gram.children[start] else #outOfBounds -> 0;
+  vm2 = vm_push_frame(vm, #seq(FrameSeq(start:, len:, cur_idx: 0, event_base: vm.events_len, skip_ws:)));
+  (vm2, #enterClause(StepEnterClause(clause: first, pos:)))
+};
+
+/// Enters a named field capture clause (bypassing frame push when `!vm.capturing`).
+///
+/// Mirrors `TextVm::enter_capture`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [field]: Field symbol.
+/// - [inner]: Inner clause handle.
+/// - [pos]: Current byte offset.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+local enter_capture(vm: TextVm, field: SymId, inner: UserClauseId, pos: int) -> (
+  TextVm,
+  VmStep,
+) = if !vm.capturing { (vm, #enterClause(StepEnterClause(clause: inner, pos:))) } else {
+  vm2 = vm_push_frame(vm, #capture(FrameCapture(field:, start_pos: pos, event_base: vm.events_len)));
+  (vm2, #enterClause(StepEnterClause(clause: inner, pos:)))
+};
+
+/// Enters a repetition clause, starting in `#firstItem` phase.
+///
+/// Mirrors `TextVm::enter_repeat`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [inner]: Element clause handle.
+/// - [min]: Minimum required repetitions.
+/// - [sep]: Optional separator clause handle.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [pos]: Current byte offset.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+local enter_repeat(
+  vm: TextVm,
+  inner: UserClauseId,
+  min: int,
+  sep: UserClauseId | #none,
+  skip_ws: bool,
+  pos: int,
+) -> (TextVm, VmStep) {
+  base = vm.events_len;
+  vm2 = vm_push_frame(
+    vm,
+    #repeat(
+      FrameRepeat(
+        inner:,
+        sep:,
+        min:,
+        skip_ws:,
+        count: 0,
+        last_ok_pos: pos,
+        item_start_pos: pos,
+        list_event_base: base,
+        step_event_base: base,
+        phase: #firstItem,
+      ),
+    ),
+  );
+  (vm2, #enterClause(StepEnterClause(clause: inner, pos:)))
+}
+
+/// Enters an ordered choice clause, using `clause_first` pruning when not diagnosing.
+///
+/// Mirrors `TextVm::enter_choice`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [start]: Start index in `grammar.children`.
+/// - [len]: Alternative count.
+/// - [record_alt]: Whether to record winning branch index.
+/// - [pos]: Current byte offset.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+local enter_choice(vm: TextVm, start: int, len: int, record_alt: bool, pos: int) -> (TextVm, VmStep) = if len
+  <= 0 { (vm, #ret(#none)) } else {
+  next_ch = vm_next_char(vm.bytes, pos);
+  (vm2, idx_opt) = vm_find_viable_alt(vm, start, len, 0, next_ch, pos);
+  match idx_opt {
+    #none -> (vm2, #ret(#none)),
+    idx -> {
+      child = vm2.gram.children[start + idx] else #outOfBounds -> 0;
+      vm3 = vm_push_frame(
+        vm2,
+        #choice(
+          FrameChoice(start:, len:, cur_idx: idx, start_pos: pos, event_base: vm2.events_len, record_alt:),
+        ),
+      );
+      (vm3, #enterClause(StepEnterClause(clause: child, pos:)))
+    },
+  }
+};

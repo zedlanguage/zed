@@ -1,0 +1,154 @@
+//! Compact 4-way checksum entry for the iterative Squirrel-LR Packrat text engine.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/engine.rs
+//!
+//! Imports only the text engine + memo + charset modules so its stripped standalone AOT ELF stays well under
+//! 1 MB.
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_from_char_class, charset_insert_byte};
+
+import syntax.user_grammar.compile_types.{
+  CompiledClauseCapture,
+  CompiledClauseChoice,
+  CompiledClauseRepeat,
+  CompiledClauseSeq,
+  CompiledClauseSlice,
+  CompiledUserGrammar,
+  CompiledUserRule,
+};
+
+import syntax.user_grammar.engine.{vm_run_root};
+
+import syntax.user_grammar.engine_state.{vm_new};
+
+import syntax.user_grammar.ir.{RuleKind};
+
+/// Folds integer [v] into running checksum [acc] modulo `1_000_000_007`.
+///
+/// ## Params
+/// - [acc]: Running checksum.
+/// - [v]: Value to fold.
+///
+/// ## Returns
+/// Updated checksum.
+local fold(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Builds a single text [CompiledUserRule] entry.
+///
+/// ## Params
+/// - [name]: Interned rule name symbol.
+/// - [kind]: Rule kind.
+/// - [body]: Body clause handle.
+/// - [is_lr]: Left-recursive flag.
+/// - [cd]: Digit character set.
+///
+/// ## Returns
+/// Constructed [CompiledUserRule].
+local mk_text_rule(
+  name: SymId,
+  kind: RuleKind,
+  body: int,
+  is_lr: bool,
+  cd: CharSet256,
+) -> CompiledUserRule = CompiledUserRule(
+  name:,
+  kind:,
+  body:,
+  nullable: false,
+  is_left_recursive: is_lr,
+  fixed_bit_width: #none,
+  is_pure_unconstrained_bits: false,
+  first_set: cd,
+  can_continue: cd,
+);
+
+/// Constructs the compiled flat-arena Squirrel-LR grammar `Expr = Add | Atom`.
+///
+/// ## Returns
+/// Compiled [CompiledUserGrammar] identical to `CompiledUserGrammar::compile` on `FOUR_WAY_TEXT_GRAM`.
+local build_lr_expr_grammar() -> CompiledUserGrammar {
+  (i1, s_num) = interner_intern(interner_new(), "Num");
+  (i2, s_add) = interner_intern(i1, "Add");
+  (i3, s_lhs) = interner_intern(i2, "lhs");
+  (i4, s_expr) = interner_intern(i3, "Expr");
+  (i5, s_rhs) = interner_intern(i4, "rhs");
+  (i6, s_atom) = interner_intern(i5, "Atom");
+  (i7, s_n) = interner_intern(i6, "n");
+  um = u32_max();
+  cd = charset_from_char_class(#digit);
+  ce = charset_empty();
+  cp = charset_insert_byte(ce, 43);
+  CompiledUserGrammar(
+    mode: #text,
+    interner: i7,
+    sym_to_rule: [0, 1, um, 3, um, 2, um],
+    rules: [
+      mk_text_rule(s_num, #token, 1, false, cd),
+      mk_text_rule(s_add, #structPhrase, 7, true, cd),
+      mk_text_rule(s_atom, #structPhrase, 9, false, cd),
+      mk_text_rule(s_expr, #union, 12, true, cd),
+    ],
+    clauses: [
+      #charClass(#digit),
+      #repeat(CompiledClauseRepeat(inner: 0, min: 1, sep: #none, skip_ws: false)),
+      #ruleRef(3),
+      #capture(CompiledClauseCapture(field: s_lhs, inner: 2)),
+      #literal(CompiledClauseSlice(start: 0, len: 1)),
+      #ruleRef(2),
+      #capture(CompiledClauseCapture(field: s_rhs, inner: 5)),
+      #seq(CompiledClauseSeq(start: 0, len: 3, skip_ws: true)),
+      #ruleRef(0),
+      #capture(CompiledClauseCapture(field: s_n, inner: 8)),
+      #ruleRef(1),
+      #ruleRef(2),
+      #choice(CompiledClauseChoice(start: 3, len: 2, record_alt: true)),
+    ],
+    clause_first: [cd, cd, cd, cd, cp, cd, cd, cd, cd, cd, cd, cd, cd],
+    clause_nullable: [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+    ],
+    clause_continue: [cd, cd, cd, cd, ce, cd, cd, cd, cd, cd, cd, cd, cd],
+    children: [3, 4, 6, 10, 11],
+    lit_bytes: [43],
+    binary_items: [],
+    binary_plans: [#none, #none, #none, #none],
+    constraints: [],
+    use_memo: true,
+  )
+}
+
+/// Runs the iterative Squirrel-LR text VM on [input] and folds end offset, node count, and Squirrel-LR
+/// telemetry (`cache_hits`, `cycles_closed`, `lr_expansions`) matching Rust.
+///
+/// ## Params
+/// - [input]: Expression text to parse under `Expr`.
+///
+/// ## Returns
+/// Deterministic checksum integer.
+four_way_ug_text_lr_checksum(input: Utf8String) -> int {
+  g = build_lr_expr_grammar();
+  (vm1, res) = vm_run_root(vm_new(g, input, #none), 3);
+  end = match res { #none -> -1, p -> p };
+  a0 = fold(fold(7, end), vm1.doc.nodes.len);
+  a1 = fold(fold(a0, vm1.stats.cache_hits), vm1.stats.cycles_closed);
+  fold(a1, vm1.stats.lr_expansions)
+}

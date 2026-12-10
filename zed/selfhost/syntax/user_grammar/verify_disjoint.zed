@@ -1,0 +1,441 @@
+//! Emission-disjointness verification for ordered choices, repetitions, LR extensions, and empty-capable
+//! alternatives.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_disjoint.rs
+
+import syntax.user_grammar.charset.{
+  CharSet256,
+  charset_empty,
+  charset_from_char_class,
+  charset_intersects,
+  charset_union,
+};
+
+import syntax.user_grammar.error.{GrammarVerifyError, is_no_verify_err};
+
+import syntax.user_grammar.ir.{
+  GExprId,
+  GrammarFacet,
+  GrammarMode,
+  RepeatKind,
+  spec_child_slice,
+  spec_item_facets,
+  spec_sym_str,
+};
+
+import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx, DisjointFrame, overlap_err, push_item_children};
+
+import syntax.user_grammar.verify_disjoint_lr.{check_choice_alts};
+
+import syntax.user_grammar.verify_disjoint_seq.{disjoint_seqs};
+
+import syntax.user_grammar.verify_rule_index.{rule_index_lookup};
+
+import syntax.user_grammar.verify_sets.{compute_prefix_shape, prefix_shapes_disjoint};
+
+/// Checks emission-disjointness for ordered choices, optional/repeated items, LR extensions,
+/// whitespace-starting phrase items, and empty-capable choices.
+///
+/// Mirrors `check_emission_disjointness`.
+///
+/// ## Params
+/// - [mode]: Verified grammar mode.
+/// - [ctx]: Disjointness context.
+/// - [follow_ws]: Per-rule whitespace-separated follow sets.
+/// - [follow_nows]: Per-rule adjacent follow sets.
+///
+/// ## Returns
+/// `#ok` or `#err(GrammarVerifyError)`.
+check_emission_disjointness(
+  mode: GrammarMode,
+  ctx: DisjointCtx,
+  follow_ws: [CharSet256],
+  follow_nows: [CharSet256],
+) -> #ok | #err(GrammarVerifyError) = if mode == #binary { #ok } else {
+  r = loop ri {
+    initial .c = ctx;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && ri < follow_ws.len;
+    fw = follow_ws[ri] else #outOfBounds -> charset_empty();
+    fnw = follow_nows[ri] else #outOfBounds -> charset_empty();
+    chk = check_rule_disjoint(c, ri, fw, fnw);
+    match chk {
+      #ok(c2) -> {
+        c' = c2;
+      },
+      #err(e) -> {
+        err' = e;
+      },
+    };
+  };
+  match r.err { #none -> #ok, e -> #err(e) }
+};
+
+/// Walks rule [ri] iteratively to verify choice, sequence, repetition, and LR-ref disjointness.
+///
+/// Mirrors `DisjointCtx::check_rule_disjoint`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [ri]: Rule index.
+/// - [rule_ws]: Rule follow-ws set.
+/// - [rule_nows]: Rule follow-nows set.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(GrammarVerifyError)`.
+local check_rule_disjoint(ctx: DisjointCtx, ri: int, rule_ws: CharSet256, rule_nows: CharSet256) -> #ok(
+  DisjointCtx,
+)
+  | #err(GrammarVerifyError) {
+  (rname, skip_ws, body) = match ctx.spec.rules[ri] else #outOfBounds -> #none {
+    #none -> ("", false, 0),
+    rule -> (spec_sym_str(ctx.spec, rule.name), rule.kind == #structPhrase, rule.body),
+  };
+  lr_head = (ctx.lr_scc[ri] else #outOfBounds -> #none) != #none;
+  r = loop {
+    initial .c = ctx;
+    initial stk: [DisjointFrame] = [
+      DisjointFrame(id: body, local_tail: [], f_ws: rule_ws, f_nows: rule_nows, is_lr_head: lr_head),
+    ];
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, fr) -> {
+        step = step_rule_disjoint(c, ri, rname, skip_ws, fr, rest);
+        match step {
+          #ok((c2, stk2)) -> {
+            c' = c2;
+            stk' = stk2;
+          },
+          #err(e) -> {
+            err' = e;
+          },
+        };
+      },
+    };
+  };
+  match r.err { #none -> #ok(r.c), e -> #err(e) }
+}
+
+/// Processes one frame of [check_rule_disjoint].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [ri]: Enclosing rule index.
+/// - [rname]: Enclosing rule name.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [fr]: Current frame.
+/// - [rest]: Remaining stack.
+///
+/// ## Returns
+/// `#ok((updated_ctx, updated_stack))` or `#err(GrammarVerifyError)`.
+local step_rule_disjoint(
+  ctx: DisjointCtx,
+  ri: int,
+  rname: Utf8String,
+  skip_ws: bool,
+  fr: DisjointFrame,
+  rest: [DisjointFrame],
+) -> #ok((DisjointCtx, [DisjointFrame])) | #err(GrammarVerifyError) {
+  follow_all = charset_union(fr.f_ws, fr.f_nows);
+  match ctx.spec.exprs[fr.id] else #outOfBounds -> #literal("") {
+    #choice(sl) -> step_choice_disjoint(
+      ctx,
+      ri,
+      rname,
+      skip_ws,
+      fr,
+      spec_child_slice(ctx.spec, sl.start, sl.len),
+      follow_all,
+      rest,
+    ),
+    #seq(sl) -> match push_seq_children(
+      ctx,
+      rname,
+      spec_child_slice(ctx.spec, sl.start, sl.len),
+      fr.local_tail,
+      fr.f_ws,
+      fr.f_nows,
+      skip_ws,
+      fr.is_lr_head,
+      rest,
+    ) {
+      #err(e) -> #err(e),
+      #ok(s2) -> #ok((ctx, s2)),
+    },
+    #item(it) -> step_item_disjoint(
+      ctx,
+      rname,
+      skip_ws,
+      fr,
+      it.primary,
+      it.repeat,
+      it.sep,
+      spec_item_facets(ctx.spec, it.facets_start, it.facets_len),
+      follow_all,
+      rest,
+    ),
+    #ruleRef(sym) -> match rule_index_lookup(ctx.index, sym) {
+      #none -> #ok((ctx, rest)),
+      t -> match ctx.lr_scc[t] else #outOfBounds -> #none {
+        #none -> #ok((ctx, rest)),
+        ts -> {
+          same_lr = fr.is_lr_head && (ctx.lr_scc[ri] else #outOfBounds -> #none) == ts;
+          chk_set = if ctx.ws_tok[t] else #outOfBounds -> false then fr.f_nows else follow_all;
+          if !same_lr && charset_intersects(ctx.lr_ext[ts] else #outOfBounds -> charset_empty(), chk_set) {
+            #err(overlap_err(rname, 0, 1))
+          } else { #ok((ctx, rest)) }
+        },
+      },
+    },
+    _ -> #ok((ctx, rest)),
+  }
+}
+
+/// Checks ordered-choice alternatives and pushes each alternative frame onto [rest].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [ri]: Enclosing rule index.
+/// - [rname]: Enclosing rule name.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [fr]: Current frame.
+/// - [alts]: Choice alternative handles.
+/// - [follow_all]: Combined follow set.
+/// - [rest]: Remaining stack.
+///
+/// ## Returns
+/// `#ok((updated_ctx, updated_stack))` or `#err(GrammarVerifyError)`.
+local step_choice_disjoint(
+  ctx: DisjointCtx,
+  ri: int,
+  rname: Utf8String,
+  skip_ws: bool,
+  fr: DisjointFrame,
+  alts: [GExprId],
+  follow_all: CharSet256,
+  rest: [DisjointFrame],
+) -> #ok((DisjointCtx, [DisjointFrame])) | #err(GrammarVerifyError) {
+  scc = ctx.lr_scc[ri] else #outOfBounds -> #none;
+  match check_choice_alts(ctx, ri, rname, scc, skip_ws, alts, follow_all) {
+    #err(e) -> #err(e),
+    #ok(c2) -> {
+      s2 = loop i {
+        initial .s = rest;
+        while i < alts.len;
+        s' = s.push(
+          DisjointFrame(
+            id: alts[i] else #outOfBounds -> 0,
+            local_tail: fr.local_tail,
+            f_ws: fr.f_ws,
+            f_nows: fr.f_nows,
+            is_lr_head: fr.is_lr_head,
+          ),
+        );
+      }.s;
+      #ok((c2, s2))
+    },
+  }
+}
+
+/// Checks repetition/optional item disjointness and pushes item child frames onto [rest].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Enclosing rule name.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [fr]: Current frame.
+/// - [primary]: Item primary expression handle.
+/// - [repeat]: Repetition kind.
+/// - [sep]: Optional separator handle.
+/// - [facets]: Attached item facets.
+/// - [follow_all]: Combined follow set.
+/// - [rest]: Remaining stack.
+///
+/// ## Returns
+/// `#ok((updated_ctx, updated_stack))` or `#err(GrammarVerifyError)`.
+local step_item_disjoint(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  skip_ws: bool,
+  fr: DisjointFrame,
+  primary: GExprId,
+  repeat: RepeatKind,
+  sep: GExprId | #none,
+  facets: [GrammarFacet],
+  follow_all: CharSet256,
+  rest: [DisjointFrame],
+) -> #ok((DisjointCtx, [DisjointFrame])) | #err(GrammarVerifyError) {
+  after_rep = if repeat != #one || sep != #none {
+    check_repeat_item(ctx, rname, primary, repeat, sep, facets, fr.local_tail, follow_all, skip_ws)
+  } else { #ok(ctx) };
+  match after_rep {
+    #err(e) -> #err(e),
+    #ok(c2) -> {
+      lr_h = fr.is_lr_head && repeat == #one && sep == #none;
+      s2 = push_item_children(
+        rest,
+        c2.expr_null,
+        c2.expr_first,
+        primary,
+        repeat,
+        sep,
+        fr.f_ws,
+        fr.f_nows,
+        skip_ws,
+        lr_h,
+      );
+      #ok((c2, s2))
+    },
+  }
+}
+
+/// Pushes sequence children right-to-left and rejects whitespace-starting later items in phrases.
+///
+/// Mirrors `DisjointCtx::push_seq_children`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [kids]: Sequence children.
+/// - [local_tail]: Enclosing sequence tail.
+/// - [f_ws]: Incoming follow-ws set.
+/// - [f_nows]: Incoming follow-nows set.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [is_lr_head]: Whether sequence starts at LR head.
+/// - [stk]: Traversal stack.
+///
+/// ## Returns
+/// `#ok(updated_stack)` or `#err(#overlappingChoice(...))`.
+local push_seq_children(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  kids: [GExprId],
+  local_tail: [GExprId],
+  f_ws: CharSet256,
+  f_nows: CharSet256,
+  skip_ws: bool,
+  is_lr_head: bool,
+  stk: [DisjointFrame],
+) -> #ok([DisjointFrame]) | #err(GrammarVerifyError) {
+  sp = charset_from_char_class(#space);
+  first_nn = loop i {
+    initial .pos = kids.len;
+    initial found = false;
+    while !found && i < kids.len;
+    if !(ctx.expr_null[kids[i] else #outOfBounds -> 0] else #outOfBounds -> false) {
+      pos' = i;
+      found' = true;
+    };
+  }.pos;
+  r = loop {
+    initial k = kids.len - 1;
+    initial .s = stk;
+    initial cur_ws = f_ws;
+    initial cur_nows = f_nows;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && k >= 0;
+    kid = kids[k] else #outOfBounds -> 0;
+    kf = ctx.expr_first[kid] else #outOfBounds -> charset_empty();
+    if skip_ws && k >= 1 && charset_intersects(kf, sp) {
+      err' = overlap_err(rname, k - 1, k);
+    } else {
+      nt = if k + 1 < kids.len then kids.slice(k + 1, kids.len) else local_tail;
+      lrh = is_lr_head && k <= first_nn;
+      s' = s.push(DisjointFrame(id: kid, local_tail: nt, f_ws: cur_ws, f_nows: cur_nows, is_lr_head: lrh));
+      is_n = ctx.expr_null[kid] else #outOfBounds -> false;
+      if skip_ws {
+        if is_n {
+          cur_ws' = charset_union(cur_ws, kf);
+        } else {
+          cur_ws' = kf;
+          cur_nows' = charset_empty();
+        };
+      } else if is_n {
+        cur_nows' = charset_union(cur_nows, kf);
+      } else {
+        cur_nows' = kf;
+        cur_ws' = charset_empty();
+      };
+    };
+    k' = k - 1;
+  };
+  match r.err { #none -> #ok(r.s), e -> #err(e) }
+}
+
+/// Checks repetition and optional items against their follow set and local tail.
+///
+/// Mirrors `DisjointCtx::check_repeat_item`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [primary]: Repeated element primary.
+/// - [repeat]: Repetition quantifier.
+/// - [sep]: Optional separator handle.
+/// - [facets]: Attached item facets.
+/// - [local_tail]: Enclosing local sequence tail.
+/// - [follow]: Combined follow set.
+/// - [ws]: Phrase whitespace flag.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(#overlappingChoice(...))`.
+local check_repeat_item(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  primary: GExprId,
+  repeat: RepeatKind,
+  sep: GExprId | #none,
+  facets: [GrammarFacet],
+  local_tail: [GExprId],
+  follow: CharSet256,
+  ws: bool,
+) -> #ok(DisjointCtx) | #err(GrammarVerifyError) {
+  sp = charset_from_char_class(#space);
+  multi = repeat == #zeroOrMore || repeat == #oneOrMore || sep != #none;
+  pf = ctx.expr_first[primary] else #outOfBounds -> charset_empty();
+  sep_sp = match sep {
+    #none -> false,
+    s -> charset_intersects(ctx.expr_first[s] else #outOfBounds -> charset_empty(), sp),
+  };
+  if ws && multi && (charset_intersects(pf, sp) || sep_sp) { #err(overlap_err(rname, 0, 1)) } else {
+    bounded = loop i {
+      initial .b = false;
+      while !b && i < facets.len;
+      b' = match facets[i] else #outOfBounds -> #at(0) {
+        #length(_) -> true,
+        #terminated(_) -> true,
+        _ -> false,
+      };
+    }.b;
+    if bounded { #ok(ctx) } else {
+      trig0 = match sep { #none -> pf, s -> ctx.expr_first[s] else #outOfBounds -> charset_empty() };
+      add_p = match sep {
+        #none -> false,
+        s -> repeat == #zeroOrMore || (ctx.expr_null[s] else #outOfBounds -> false),
+      };
+      trigger = if add_p then charset_union(trig0, pf) else trig0;
+      if !charset_intersects(trigger, follow) { #ok(ctx) } else {
+        sep_clash = match sep {
+          #none -> false,
+          s -> charset_intersects(ctx.expr_first[s] else #outOfBounds -> charset_empty(), follow),
+        };
+        if !sep_clash && local_tail.len > 0 {
+          next = local_tail[0] else #outOfBounds -> 0;
+          if !(ctx.expr_null[next] else #outOfBounds -> false) {
+            if prefix_shapes_disjoint(
+              compute_prefix_shape(ctx.spec, ctx.index, primary, ws),
+              compute_prefix_shape(ctx.spec, ctx.index, next, ws),
+            ) { #ok(ctx) } else {
+              (c2, ok) = disjoint_seqs(ctx, primary, next, ws, true);
+              if ok then #ok(c2) else #err(overlap_err(rname, 0, 1))
+            }
+          } else { #err(overlap_err(rname, 0, 1)) }
+        } else { #err(overlap_err(rname, 0, 1)) }
+      }
+    }
+  }
+}

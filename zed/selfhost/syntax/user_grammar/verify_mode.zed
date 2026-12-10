@@ -1,0 +1,214 @@
+//! Reference resolution and strict text-vs-binary mode verification for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify.rs
+//!
+//! Ensures every rule reference resolves to a declared rule, rejects separated optionals, and enforces strict
+//! separation between text and binary grammar rules and items.
+
+import syntax.user_grammar.error.{
+  GrammarVerifyError,
+  VerifyErrRule,
+  VerifyErrRuleDetail,
+  VerifyErrUndefinedRule,
+  is_no_verify_err,
+  is_verify_ok,
+};
+
+import syntax.user_grammar.ir.{
+  GExprId,
+  GrammarMode,
+  UserGrammarSpec,
+  grammar_facet_is_binary,
+  scalar_type_is_binary_only,
+  spec_child_slice,
+  spec_item_facets,
+  spec_sym_str,
+};
+
+import syntax.user_grammar.verify_rule_index.{RuleIndex, push_expr_slice, rule_index_lookup};
+
+/// Checks all rule references are defined and rejects optional items combined with `sep`.
+///
+/// Mirrors `check_undefined_refs`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [index]: Rule index.
+///
+/// ## Returns
+/// `#ok` or a [GrammarVerifyError].
+check_undefined_refs(spec: UserGrammarSpec, index: RuleIndex) -> #ok | GrammarVerifyError = loop ri {
+  initial .res: #ok | GrammarVerifyError = #ok;
+  while is_verify_ok(res) && ri < spec.rules.len;
+  res' = match spec.rules[ri] else #outOfBounds -> #none {
+    #none -> res,
+    rule -> check_rule_refs(spec, index, spec_sym_str(spec, rule.name), rule.body),
+  };
+}.res;
+
+/// Walks one rule body checking undefined references and invalid separated optionals.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [index]: Rule index.
+/// - [rname]: Enclosing rule name.
+/// - [body]: Root expression handle.
+///
+/// ## Returns
+/// `#ok` or a [GrammarVerifyError].
+local check_rule_refs(spec: UserGrammarSpec, index: RuleIndex, rname: Utf8String, body: GExprId) -> #ok
+  | GrammarVerifyError = loop {
+  initial stk: [GExprId] = [body];
+  initial .res: #ok | GrammarVerifyError = #ok;
+  while is_verify_ok(res) && stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, id) -> match spec.exprs[id] else #outOfBounds -> #literal("") {
+      #choice(sl) -> {
+        stk' = push_expr_slice(rest, spec_child_slice(spec, sl.start, sl.len));
+      },
+      #seq(sl) -> {
+        stk' = push_expr_slice(rest, spec_child_slice(spec, sl.start, sl.len));
+      },
+      #item(it) -> if it.repeat == #optional && it.sep != #none {
+        res' = #invalidSeparatedOptional(VerifyErrRule(rule: rname));
+      } else {
+        s1 = rest.push(it.primary);
+        stk' = match it.sep { #none -> s1, s -> s1.push(s) };
+      },
+      #ruleRef(sym) -> {
+        stk' = rest;
+        if rule_index_lookup(index, sym) == #none {
+          res' = #undefinedRule(VerifyErrUndefinedRule(rule: rname, target: spec_sym_str(spec, sym)));
+        };
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.res;
+
+/// Enforces strict separation between text and binary grammar rules and items.
+///
+/// Mirrors `verify_strict_mode`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+///
+/// ## Returns
+/// Verified [GrammarMode] or `#mixedTextAndBinary`.
+verify_strict_mode(spec: UserGrammarSpec) -> GrammarMode | GrammarVerifyError {
+  r = loop ri {
+    initial .saw_text: Utf8String | #none = #none;
+    initial .saw_bin: Utf8String | #none = #none;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && ri < spec.rules.len;
+    r_opt = spec.rules[ri] else #outOfBounds -> #none;
+    has_r = match r_opt { #none -> false, _ -> true };
+    if has_r {
+      rname = match r_opt { #none -> "", rule -> spec_sym_str(spec, rule.name) };
+      pair = match r_opt {
+        #none -> (false, false),
+        rule -> scan_rule_mode(spec, rule.body, rule.kind == #token, rule.kind == #binaryStruct),
+      };
+      (rt, rb) = pair;
+      if rt && rb {
+        err' = #mixedTextAndBinary(
+          VerifyErrRuleDetail(rule: rname, detail: "rule combines text items with binary items or facets"),
+        );
+      } else {
+        if rt && saw_text == #none {
+          saw_text' = rname;
+        };
+        if rb && saw_bin == #none {
+          saw_bin' = rname;
+        };
+      };
+    };
+  };
+  match r.err {
+    #none -> match r.saw_bin {
+      #none -> #text,
+      b_rule -> match r.saw_text {
+        #none -> #binary,
+        t_rule -> #mixedTextAndBinary(
+          VerifyErrRuleDetail(
+            rule: b_rule,
+            detail: "binary rule `" ++ b_rule ++ "` cannot coexist with text rule `" ++ t_rule ++ "`",
+          ),
+        ),
+      },
+    },
+    e -> e,
+  }
+}
+
+/// Scans one rule body for text-only and binary-only markers.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [body]: Root expression handle.
+/// - [init_text]: Initial text-mode flag.
+/// - [init_bin]: Initial binary-mode flag.
+///
+/// ## Returns
+/// `(saw_text, saw_binary)`.
+local scan_rule_mode(spec: UserGrammarSpec, body: GExprId, init_text: bool, init_bin: bool) -> (bool, bool) {
+  r = loop {
+    initial stk: [GExprId] = [body];
+    initial .rt = init_text;
+    initial .rb = init_bin;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, id) -> match spec.exprs[id] else #outOfBounds -> #scalar(#int) {
+        #choice(sl) -> {
+          stk' = push_expr_slice(rest, spec_child_slice(spec, sl.start, sl.len));
+        },
+        #seq(sl) -> {
+          stk' = push_expr_slice(rest, spec_child_slice(spec, sl.start, sl.len));
+        },
+        #item(it) -> {
+          fs = spec_item_facets(spec, it.facets_start, it.facets_len);
+          has_bf = loop i {
+            initial .hit = false;
+            while !hit && i < fs.len;
+            hit' = match fs[i] else #outOfBounds -> #none { #none -> false, f -> grammar_facet_is_binary(f) };
+          }.hit;
+          if has_bf {
+            rb' = true;
+          };
+          s1 = rest.push(it.primary);
+          stk' = match it.sep { #none -> s1, s -> s1.push(s) };
+        },
+        #literal(_) -> {
+          rt' = true;
+          stk' = rest;
+        },
+        #charClass(_) -> {
+          rt' = true;
+          stk' = rest;
+        },
+        #bytesLit(_) -> {
+          rb' = true;
+          stk' = rest;
+        },
+        #scalar(sc) -> {
+          if scalar_type_is_binary_only(sc) {
+            rb' = true;
+          };
+          stk' = rest;
+        },
+        _ -> {
+          stk' = rest;
+        },
+      },
+    };
+  };
+  (r.rt, r.rb)
+}

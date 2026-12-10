@@ -1,0 +1,171 @@
+//! Bijective user-defined grammars facade (`struct T grammar { ... }`,
+//! `type T = Utf8String matching grammar { ... };`, and `type T = A | B;`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar.rs
+//!
+//! Provides Corpus `#7` JSON and Corpus `#30` RPC built-in grammar helpers and the line-by-line Corpus `#7`
+//! JSON round-trip pipeline (`run_corpus_json_lines`).
+
+import ds.id.{int_to_str};
+
+import syntax.user_grammar.compile.{compiled_user_grammar_compile};
+
+import syntax.user_grammar.compile_types.{CompiledUserGrammar};
+
+import syntax.user_grammar.engine_doc.{join_str_parts};
+
+import syntax.user_grammar.engine_recover.{compiled_ug_parse_text_recovering};
+
+import syntax.user_grammar.error.{
+  GrammarExecError,
+  GrammarParseError,
+  GrammarVerifyError,
+  VerifyErrInvalidFacet,
+};
+
+import syntax.user_grammar.ir.{UserGrammarSpec};
+
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+import syntax.user_grammar.print.{compiled_ug_serialize_text};
+
+/// Authoritative Corpus `#7` JSON subset grammar (`zed/corpus/07-json-parser/json.zed`).
+///
+/// Mirrors `CORPUS_JSON_GRAMMAR_SOURCE`.
+///
+/// ## Returns
+/// Canonical Zed source text for the Corpus `#7` JSON grammar.
+corpus_json_grammar_source() -> Utf8String = "\n"
+  ++ "struct KeyVal  grammar { key: JsonStr \":\" value: Json }\n"
+  ++ "struct JsonObj grammar { \"{\" entries: KeyVal* sep \",\" \"}\" }\n"
+  ++ "struct JsonArr grammar { \"[\" items: Json* sep \",\" \"]\" }\n"
+  ++ "type JsonStr = Utf8String matching grammar { \"\\\"\" (alpha | digit | \" \")* \"\\\"\" };\n"
+  ++ "type JsonNum = Utf8String matching grammar { \"-\"? digit+ (\".\" digit+)? };\n"
+  ++ "type JsonLit = Utf8String matching grammar { \"true\" | \"false\" | \"null\" };\n"
+  ++ "type Json    = JsonObj | JsonArr | JsonStr | JsonNum | JsonLit;\n";
+
+/// Authoritative Corpus `#30` client/server RPC grammar (`zed/corpus/30-client-server/api.zed`).
+///
+/// Mirrors `CORPUS_RPC_GRAMMAR_SOURCE`.
+///
+/// ## Returns
+/// Canonical Zed source text for the Corpus `#30` RPC grammar.
+corpus_rpc_grammar_source() -> Utf8String = "\n"
+  ++ "type Word  = Utf8String matching grammar { alpha+ };\n"
+  ++ "type Count = Utf8String matching grammar { digit+ };\n"
+  ++ "struct Get     grammar { \"get\" item: Word }\n"
+  ++ "struct Buy     grammar { \"buy\" item: Word qty: Count }\n"
+  ++ "type Request   = Get | Buy;\n"
+  ++ "struct Price   grammar { item: Word \"=\" amount: Count }\n"
+  ++ "struct Missing grammar { \"missing:\" item: Word }\n"
+  ++ "type Response  = Price | Missing;\n";
+
+/// Parses and returns the Corpus `#7` JSON [UserGrammarSpec].
+///
+/// Mirrors `corpus_json_grammar_spec`.
+///
+/// ## Returns
+/// [UserGrammarSpec] or [GrammarParseError].
+corpus_json_grammar_spec() -> UserGrammarSpec | GrammarParseError = parse_user_grammar_spec(
+  corpus_json_grammar_source(),
+);
+
+/// Parses, verifies, and compiles a grammar from source text [src], mapping parse failures into
+/// `#invalidFacet` under [fallback_rule].
+///
+/// Mirrors `compile_from_source`.
+///
+/// ## Params
+/// - [src]: Grammar source text.
+/// - [fallback_rule]: Rule name reported if [src] fails to parse.
+///
+/// ## Returns
+/// [CompiledUserGrammar] or [GrammarVerifyError].
+compile_from_source(src: Utf8String, fallback_rule: Utf8String) -> CompiledUserGrammar
+  | GrammarVerifyError = match parse_user_grammar_spec(src) {
+  #lex(_) -> #invalidFacet(
+    VerifyErrInvalidFacet(rule: fallback_rule, reason: "built-in corpus grammar failed to parse"),
+  ),
+  #unexpectedToken(_) -> #invalidFacet(
+    VerifyErrInvalidFacet(rule: fallback_rule, reason: "built-in corpus grammar failed to parse"),
+  ),
+  #invalidString(_) -> #invalidFacet(
+    VerifyErrInvalidFacet(rule: fallback_rule, reason: "built-in corpus grammar failed to parse"),
+  ),
+  #invalidFacet(_) -> #invalidFacet(
+    VerifyErrInvalidFacet(rule: fallback_rule, reason: "built-in corpus grammar failed to parse"),
+  ),
+  #emptySpec -> #invalidFacet(
+    VerifyErrInvalidFacet(rule: fallback_rule, reason: "built-in corpus grammar failed to parse"),
+  ),
+  spec -> compiled_user_grammar_compile(spec),
+};
+
+/// Parses, verifies, and compiles the Corpus `#7` JSON grammar.
+///
+/// Mirrors `compile_corpus_json_grammar`.
+///
+/// ## Returns
+/// [CompiledUserGrammar] or [GrammarVerifyError].
+compile_corpus_json_grammar() -> CompiledUserGrammar | GrammarVerifyError = compile_from_source(
+  corpus_json_grammar_source(),
+  "Json",
+);
+
+/// Parses and returns the Corpus `#30` RPC [UserGrammarSpec].
+///
+/// Mirrors `corpus_rpc_grammar_spec`.
+///
+/// ## Returns
+/// [UserGrammarSpec] or [GrammarParseError].
+corpus_rpc_grammar_spec() -> UserGrammarSpec | GrammarParseError = parse_user_grammar_spec(
+  corpus_rpc_grammar_source(),
+);
+
+/// Parses, verifies, and compiles the Corpus `#30` RPC grammar.
+///
+/// Mirrors `compile_corpus_rpc_grammar`.
+///
+/// ## Returns
+/// [CompiledUserGrammar] or [GrammarVerifyError].
+compile_corpus_rpc_grammar() -> CompiledUserGrammar | GrammarVerifyError = compile_from_source(
+  corpus_rpc_grammar_source(),
+  "Request",
+);
+
+/// Executes the Corpus `#7` line-by-line JSON round-trip pipeline: each line prints either its canonical
+/// serialized text or `error at {pos}`.
+///
+/// Mirrors `run_corpus_json_lines`.
+///
+/// ## Params
+/// - [compiled]: Compiled Corpus `#7` JSON grammar.
+/// - [input]: Newline-delimited JSON input lines.
+///
+/// ## Returns
+/// `#ok(output_lines)` or `#err(GrammarExecError)`.
+run_corpus_json_lines(compiled: CompiledUserGrammar, input: Utf8String) -> #ok(Utf8String)
+  | #err(GrammarExecError) = match compiled_ug_parse_text_recovering(compiled, "Json", input, 10) {
+  #err(e) -> #err(e),
+  #ok(batch) -> {
+    r = loop i {
+      initial .parts: [Utf8String] = [];
+      initial .err: GrammarExecError | #none = #none;
+      while match err { #none -> true, _ -> false } && i < batch.records.len;
+      rec_opt = batch.records[i] else #outOfBounds -> #none;
+      step_res: #ok(Utf8String) | #err(GrammarExecError) | #none = match rec_opt {
+        #none -> #none,
+        rec -> match rec.outcome {
+          #ok(doc) -> match compiled_ug_serialize_text(compiled, doc) {
+            #ok(printed) -> #ok(printed ++ "\n"),
+            #err(e) -> #err(e),
+          },
+          #err(se) -> #ok("error at " ++ int_to_str(se.pos) ++ "\n"),
+        },
+      };
+      parts' = match step_res { #ok(line) -> parts.push(line), _ -> parts };
+      err' = match step_res { #err(e) -> e, _ -> err };
+    };
+    match r.err { #none -> #ok(join_str_parts(r.parts)), e -> #err(e) }
+  },
+};

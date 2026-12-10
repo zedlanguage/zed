@@ -1,0 +1,158 @@
+//! Minimal-parentheses lossless iterative AST formatter entry points (`zed/selfhost/syntax/format.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/mod.rs
+//!
+//! Uses an explicit heap work stack (`O(1)` native call stack regardless of AST depth), never slices raw
+//! source text, and guarantees `parse(format(ast)) == ast` round-trip. Canonical 110-column formatting with
+//! comment preservation lives in `syntax.format.canon`; Markdown-aware comment reflow lives in
+//! `syntax.format.comment_reflow` and `syntax.format.comment_reflow_cursor`.
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
+
+import syntax.format.decl.{fmt_expand_decl, fmt_expand_stmt};
+
+import syntax.format.expr.{fmt_expand_expr};
+
+import syntax.format.fmt_core.{
+  Fmt,
+  fmt_flush_pending,
+  fmt_new,
+  fmt_new_with_mode,
+  fmt_push_decl,
+  fmt_push_expr,
+  fmt_push_pat,
+  fmt_push_stmt,
+  fmt_push_str,
+  fmt_push_ty,
+  fmt_sym,
+};
+
+import syntax.format.prec_const.{prec_lambda, tprec_bounds};
+
+import syntax.format.text_util.{join_balanced, repeat_spaces};
+
+import syntax.format.ty_pat.{fmt_expand_pat, fmt_expand_ty};
+
+/// Runs the iterative formatter work loop until empty and joins emitted chunks into one string.
+///
+/// Mirrors `Fmt::run`.
+local fmt_run(f_init: Fmt) -> Utf8String {
+  f0 = fmt_flush_pending(f_init);
+  done = loop {
+    initial .f = f0;
+    initial stop = false;
+    while !stop;
+    popped = f.work.pop();
+    match popped {
+      #empty -> {
+        stop' = true;
+      },
+      (rest, task) -> {
+        f1 = f with { work = rest };
+        f2 = match task {
+          #str(s) -> f1 with { chunks = f1.chunks.push(s) },
+          #sym(s) -> f1 with { chunks = f1.chunks.push(fmt_sym(f1, s)) },
+          #indent(level) -> if level > 0 then f1 with {
+            chunks = f1.chunks.push(repeat_spaces(level * 2)),
+          } else f1,
+          #expr(e) -> fmt_flush_pending(fmt_expand_expr(f1, e.id, e.min_prec, e.ind, e.in_head)),
+          #ty(t) -> fmt_flush_pending(fmt_expand_ty(f1, t.id, t.min_prec)),
+          #pat(pid) -> fmt_flush_pending(fmt_expand_pat(f1, pid)),
+          #stmt(st) -> fmt_flush_pending(fmt_expand_stmt(f1, st.id, st.ind)),
+          #decl(d) -> fmt_flush_pending(fmt_expand_decl(f1, d.id, d.ind)),
+        };
+        f' = f2;
+      },
+    };
+  }.f;
+  join_balanced(done.chunks)
+}
+
+/// Formats a complete module using `arena`'s syntax mode.
+///
+/// Mirrors `zed_syntax::format_module`.
+format_module(arena: AstArena, interner: StringInterner, decls: [DeclId]) -> Utf8String {
+  f = loop idx {
+    initial .cur = fmt_new(arena, interner);
+    while idx < decls.len;
+    c1 = if idx > 0 then fmt_push_str(cur, "\n") else cur;
+    d = decls[idx] else #outOfBounds -> -1;
+    cur' = fmt_push_str(fmt_push_decl(c1, d, 0), "\n");
+  }.cur;
+  fmt_run(f)
+}
+
+/// Formats a complete module under explicit syntax [mode].
+///
+/// Mirrors `zed_syntax::format_module_with_mode`.
+format_module_with_mode(
+  arena: AstArena,
+  interner: StringInterner,
+  decls: [DeclId],
+  mode: SyntaxMode,
+) -> Utf8String {
+  f = loop idx {
+    initial .cur = fmt_new_with_mode(arena, interner, mode);
+    while idx < decls.len;
+    c1 = if idx > 0 then fmt_push_str(cur, "\n") else cur;
+    d = decls[idx] else #outOfBounds -> -1;
+    cur' = fmt_push_str(fmt_push_decl(c1, d, 0), "\n");
+  }.cur;
+  fmt_run(f)
+}
+
+/// Formats a single expression with minimal required parentheses.
+///
+/// Mirrors `zed_syntax::format_expr`.
+format_expr(arena: AstArena, interner: StringInterner, id: ExprId) -> Utf8String = fmt_run(
+  fmt_push_expr(fmt_new(arena, interner), id, prec_lambda(), 0, false),
+);
+
+/// Formats a single expression under explicit syntax [mode].
+///
+/// Mirrors `zed_syntax::format_expr_with_mode`.
+format_expr_with_mode(
+  arena: AstArena,
+  interner: StringInterner,
+  id: ExprId,
+  mode: SyntaxMode,
+) -> Utf8String = fmt_run(
+  fmt_push_expr(fmt_new_with_mode(arena, interner, mode), id, prec_lambda(), 0, false),
+);
+
+/// Formats a single type expression.
+///
+/// Mirrors `zed_syntax::format_type`.
+format_type(arena: AstArena, interner: StringInterner, id: TypeId) -> Utf8String = fmt_run(
+  fmt_push_ty(fmt_new(arena, interner), id, tprec_bounds()),
+);
+
+/// Formats a single pattern.
+///
+/// Mirrors `zed_syntax::format_pat`.
+format_pat(arena: AstArena, interner: StringInterner, id: PatId) -> Utf8String = fmt_run(
+  fmt_push_pat(fmt_new(arena, interner), id),
+);
+
+/// Formats a single statement.
+///
+/// Mirrors `zed_syntax::format_stmt`.
+format_stmt(arena: AstArena, interner: StringInterner, id: StmtId) -> Utf8String = fmt_run(
+  fmt_push_stmt(fmt_new(arena, interner), id, 0),
+);
+
+/// Formats a single statement under explicit syntax [mode].
+///
+/// Mirrors `zed_syntax::format_stmt_with_mode`.
+format_stmt_with_mode(
+  arena: AstArena,
+  interner: StringInterner,
+  id: StmtId,
+  mode: SyntaxMode,
+) -> Utf8String = fmt_run(fmt_push_stmt(fmt_new_with_mode(arena, interner, mode), id, 0));

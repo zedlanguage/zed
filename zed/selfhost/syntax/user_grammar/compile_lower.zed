@@ -1,0 +1,447 @@
+//! Iterative clause lowering from [UserGrammarSpec] expressions into flat `CompiledUserClause` arena entries.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/compile_lower.rs
+//!
+//! Lowers arbitrarily deep expression trees without host recursion and automatically enables Packrat
+//! memoization (`use_memo`) when choices overlap on first-sets or repetitions/optionals contain rule
+//! references.
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_intersects, charset_union};
+
+import syntax.user_grammar.compile_types.{
+  CompiledClauseCapture,
+  CompiledClauseChoice,
+  CompiledClauseRepeat,
+  CompiledClauseSeq,
+  CompiledClauseSlice,
+  CompiledUserGrammar,
+  UserClauseId,
+  ug_push_bytes,
+  ug_push_clause,
+  ug_push_str_bytes,
+  ug_rule_id_by_sym,
+};
+
+import syntax.user_grammar.ir.{GExprId, RepeatKind, UserGrammarSpec, spec_child_slice};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport};
+
+/// Payload of `#enter` work item in [LowerStep].
+local struct LowerEnter { id: GExprId, record_alt: bool }
+
+/// Payload of `#finishChoice` work item in [LowerStep].
+local struct LowerFinishChoice { expr_id: GExprId, count: int, record_alt: bool }
+
+/// Payload of `#finishSeq` work item in [LowerStep].
+local struct LowerFinishSeq { expr_id: GExprId, count: int }
+
+/// Payload of `#finishItem` work item in [LowerStep].
+local struct LowerFinishItem { expr_id: GExprId, capture: SymId | #none, repeat: RepeatKind, has_sep: bool }
+
+/// Explicit work-stack step for iterative post-order clause lowering.
+///
+/// Mirrors `LowerStep`.
+local type LowerStep = #enter(LowerEnter)
+  | #finishChoice(LowerFinishChoice)
+  | #finishSeq(LowerFinishSeq)
+  | #finishItem(LowerFinishItem);
+
+/// Iteratively lowers expression [root] into flat compiled clauses inside [g].
+///
+/// Mirrors `CompiledUserGrammar::lower_expr_iterative`.
+///
+/// ## Params
+/// - [g]: Compiled grammar builder.
+/// - [spec]: Grammar specification.
+/// - [report]: Verified grammar report.
+/// - [root]: Root expression handle.
+/// - [skip_ws]: Phrase whitespace-skipping flag.
+/// - [record_top_alt]: Whether top-level choice records winning alternative index.
+///
+/// ## Returns
+/// `(updated_grammar, root_clause_id)`.
+lower_expr_iterative(
+  g: CompiledUserGrammar,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  root: GExprId,
+  skip_ws: bool,
+  record_top_alt: bool,
+) -> (CompiledUserGrammar, UserClauseId) {
+  r = loop {
+    initial .cg = g;
+    initial work: [LowerStep] = [#enter(LowerEnter(id: root, record_alt: record_top_alt))];
+    initial .results: [UserClauseId] = [];
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      (rest, step) -> match step {
+        #enter(en) -> {
+          t = lower_enter(cg, spec, report, en.id, en.record_alt, rest, results);
+          (g1, w1, r1) = t;
+          cg' = g1;
+          work' = w1;
+          results' = r1;
+        },
+        #finishChoice(fc) -> {
+          t = finish_choice(cg, report, fc.expr_id, fc.count, fc.record_alt, results);
+          (g1, r1) = t;
+          cg' = g1;
+          work' = rest;
+          results' = r1;
+        },
+        #finishSeq(fs) -> {
+          t = finish_seq(cg, report, fs.expr_id, fs.count, skip_ws, results);
+          (g1, r1) = t;
+          cg' = g1;
+          work' = rest;
+          results' = r1;
+        },
+        #finishItem(fi) -> {
+          t = finish_item(cg, report, fi.expr_id, fi.capture, fi.repeat, fi.has_sep, skip_ws, results);
+          (g1, r1) = t;
+          cg' = g1;
+          work' = rest;
+          results' = r1;
+        },
+      },
+    };
+  };
+  root_cid = if r.results.len > 0 then (r.results[r.results.len - 1] else #outOfBounds -> 0) else 0;
+  (r.cg, root_cid)
+}
+
+/// Lowers the top [count] results into a `#choice` clause, enabling memoization on first-set overlap.
+///
+/// Mirrors `CompiledUserGrammar::finish_choice`.
+///
+/// ## Params
+/// - [g]: Compiled grammar builder.
+/// - [report]: Verified grammar report.
+/// - [expr_id]: Source expression handle.
+/// - [count]: Number of alternatives on [results].
+/// - [record_alt]: Whether to record winning alternative index.
+/// - [results]: Value stack of lowered child clauses.
+///
+/// ## Returns
+/// `(updated_grammar, updated_results)`.
+local finish_choice(
+  g: CompiledUserGrammar,
+  report: GrammarVerifyReport,
+  expr_id: GExprId,
+  count: int,
+  record_alt: bool,
+  results: [UserClauseId],
+) -> (CompiledUserGrammar, [UserClauseId]) {
+  base = max(0, results.len - count);
+  start = min(g.children.len, u32_max());
+  len = min(count, u32_max());
+  scan = loop i {
+    initial seen = charset_empty();
+    initial .memo = g.use_memo;
+    initial .ch = g.children;
+    while i < count;
+    cid = results[base + i] else #outOfBounds -> 0;
+    f = g.clause_first[cid] else #outOfBounds -> charset_empty();
+    if charset_intersects(seen, f) {
+      memo' = true;
+    };
+    seen' = charset_union(seen, f);
+    ch' = ch.push(cid);
+  };
+  g1 = g with { use_memo = scan.memo, children = scan.ch };
+  (g2, cid) = ug_push_clause(
+    g1,
+    #choice(CompiledClauseChoice(start:, len:, record_alt:)),
+    report.expr_first[expr_id] else #outOfBounds -> charset_empty(),
+    report.expr_nullable[expr_id] else #outOfBounds -> false,
+    report.expr_continue[expr_id] else #outOfBounds -> charset_empty(),
+  );
+  (g2, results.slice(0, base).push(cid))
+}
+
+/// Lowers the top [count] results into a `#seq` clause.
+///
+/// Mirrors `CompiledUserGrammar::finish_seq`.
+///
+/// ## Params
+/// - [g]: Compiled grammar builder.
+/// - [report]: Verified grammar report.
+/// - [expr_id]: Source expression handle.
+/// - [count]: Number of sequence elements.
+/// - [skip_ws]: Phrase whitespace-skipping flag.
+/// - [results]: Value stack.
+///
+/// ## Returns
+/// `(updated_grammar, updated_results)`.
+local finish_seq(
+  g: CompiledUserGrammar,
+  report: GrammarVerifyReport,
+  expr_id: GExprId,
+  count: int,
+  skip_ws: bool,
+  results: [UserClauseId],
+) -> (CompiledUserGrammar, [UserClauseId]) {
+  base = max(0, results.len - count);
+  start = min(g.children.len, u32_max());
+  len = min(count, u32_max());
+  ch = loop i {
+    initial .acc = g.children;
+    while i < count;
+    acc' = acc.push(results[base + i] else #outOfBounds -> 0);
+  }.acc;
+  (g2, cid) = ug_push_clause(
+    g with { children = ch },
+    #seq(CompiledClauseSeq(start:, len:, skip_ws:)),
+    report.expr_first[expr_id] else #outOfBounds -> charset_empty(),
+    report.expr_nullable[expr_id] else #outOfBounds -> false,
+    report.expr_continue[expr_id] else #outOfBounds -> charset_empty(),
+  );
+  (g2, results.slice(0, base).push(cid))
+}
+
+/// Wraps a lowered primary (and optional separator) with repetition, optional, and capture clauses.
+///
+/// Mirrors `CompiledUserGrammar::finish_item`.
+///
+/// ## Params
+/// - [g]: Compiled grammar builder.
+/// - [report]: Verified grammar report.
+/// - [expr_id]: Source item expression handle.
+/// - [capture]: Optional captured field symbol.
+/// - [repeat]: Repetition quantifier.
+/// - [has_sep]: Whether a separator clause was pushed onto [results].
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [results]: Value stack.
+///
+/// ## Returns
+/// `(updated_grammar, updated_results)`.
+local finish_item(
+  g: CompiledUserGrammar,
+  report: GrammarVerifyReport,
+  expr_id: GExprId,
+  capture: SymId | #none,
+  repeat: RepeatKind,
+  has_sep: bool,
+  skip_ws: bool,
+  results: [UserClauseId],
+) -> (CompiledUserGrammar, [UserClauseId]) {
+  (res1, sep): ([UserClauseId], UserClauseId | #none) = if has_sep {
+    match results.pop() { #empty -> (results, #none), (r, s) -> (r, s) }
+  } else { (results, #none) };
+  (res2, inner) = match res1.pop() { #empty -> (res1, 0), (r, v) -> (r, v) };
+  f = report.expr_first[expr_id] else #outOfBounds -> charset_empty();
+  n = report.expr_nullable[expr_id] else #outOfBounds -> false;
+  c = report.expr_continue[expr_id] else #outOfBounds -> charset_empty();
+  (g1, body) = match repeat {
+    #one -> match sep { #none -> (g, inner), s -> push_repeat(g, inner, 1, s, skip_ws, f, n, c) },
+    #zeroOrMore -> push_repeat(g, inner, 0, sep, skip_ws, f, n, c),
+    #oneOrMore -> push_repeat(g, inner, 1, sep, skip_ws, f, n, c),
+    #optional -> {
+      g0 = if clause_contains_rule_ref(g, inner) then g with { use_memo = true } else g;
+      ug_push_clause(g0, #optional(inner), f, n, c)
+    },
+  };
+  (g2, final_cid) = match capture {
+    #none -> (g1, body),
+    field -> ug_push_clause(g1, #capture(CompiledClauseCapture(field:, inner: body)), f, n, c),
+  };
+  (g2, res2.push(final_cid))
+}
+
+/// Emits a `#repeat` clause, enabling Packrat memoization if inner or sep contains any rule ref.
+///
+/// Mirrors `CompiledUserGrammar::push_repeat`.
+///
+/// ## Params
+/// - [g]: Compiled grammar builder.
+/// - [inner]: Element clause handle.
+/// - [min]: Minimum repetitions (`0` or `1`).
+/// - [sep]: Optional separator clause handle.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [f]: First-set.
+/// - [n]: Nullability.
+/// - [c]: Continuation set.
+///
+/// ## Returns
+/// `(updated_grammar, repeat_clause_id)`.
+local push_repeat(
+  g: CompiledUserGrammar,
+  inner: UserClauseId,
+  min: int,
+  sep: UserClauseId | #none,
+  skip_ws: bool,
+  f: CharSet256,
+  n: bool,
+  c: CharSet256,
+) -> (CompiledUserGrammar, UserClauseId) {
+  sep_has_ref = match sep { #none -> false, s -> clause_contains_rule_ref(g, s) };
+  g1 = if clause_contains_rule_ref(g, inner) || sep_has_ref { g with { use_memo = true } } else { g };
+  ug_push_clause(g1, #repeat(CompiledClauseRepeat(inner:, min:, sep:, skip_ws:)), f, n, c)
+}
+
+/// Expands one `#enter` lowering step.
+///
+/// Mirrors `CompiledUserGrammar::lower_enter`.
+///
+/// ## Params
+/// - [g]: Compiled grammar builder.
+/// - [spec]: Grammar specification.
+/// - [report]: Verified grammar report.
+/// - [id]: Expression handle.
+/// - [record_alt]: Whether a top choice records winning alternative index.
+/// - [work]: Work stack.
+/// - [results]: Value stack.
+///
+/// ## Returns
+/// `(updated_grammar, updated_work, updated_results)`.
+local lower_enter(
+  g: CompiledUserGrammar,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  id: GExprId,
+  record_alt: bool,
+  work: [LowerStep],
+  results: [UserClauseId],
+) -> (CompiledUserGrammar, [LowerStep], [UserClauseId]) {
+  f = report.expr_first[id] else #outOfBounds -> charset_empty();
+  n = report.expr_nullable[id] else #outOfBounds -> false;
+  c = report.expr_continue[id] else #outOfBounds -> charset_empty();
+  match spec.exprs[id] else #outOfBounds -> #literal("") {
+    #choice(sl) -> {
+      kids = spec_child_slice(spec, sl.start, sl.len);
+      w1 = work.push(#finishChoice(LowerFinishChoice(expr_id: id, count: kids.len, record_alt:)));
+      (g, push_children_rev(kids, w1), results)
+    },
+    #seq(sl) -> {
+      kids = spec_child_slice(spec, sl.start, sl.len);
+      w1 = work.push(#finishSeq(LowerFinishSeq(expr_id: id, count: kids.len)));
+      (g, push_children_rev(kids, w1), results)
+    },
+    #item(it) -> {
+      has_sep = it.sep != #none;
+      w1 = work.push(
+        #finishItem(LowerFinishItem(expr_id: id, capture: it.capture, repeat: it.repeat, has_sep:)),
+      );
+      w2: [LowerStep] = match it.sep {
+        #none -> w1,
+        s -> w1.push(#enter(LowerEnter(id: s, record_alt: false))),
+      };
+      (g, w2.push(#enter(LowerEnter(id: it.primary, record_alt: false))), results)
+    },
+    #literal(s) -> {
+      (g1, start, len) = ug_push_str_bytes(g, s);
+      (g2, cid) = ug_push_clause(g1, #literal(CompiledClauseSlice(start:, len:)), f, n, c);
+      (g2, work, results.push(cid))
+    },
+    #bytesLit(bs) -> {
+      (g1, start, len) = ug_push_bytes(g, bs);
+      (g2, cid) = ug_push_clause(g1, #bytesLit(CompiledClauseSlice(start:, len:)), f, n, c);
+      (g2, work, results.push(cid))
+    },
+    #charClass(cc) -> {
+      (g1, cid) = ug_push_clause(g, #charClass(cc), f, n, c);
+      (g1, work, results.push(cid))
+    },
+    #scalar(sc) -> {
+      (g1, cid) = ug_push_clause(g, #scalar(sc), f, n, c);
+      (g1, work, results.push(cid))
+    },
+    #ruleRef(sym) -> {
+      rid = match ug_rule_id_by_sym(g, sym) { #none -> 0, r -> r };
+      (g1, cid) = ug_push_clause(g, #ruleRef(rid), f, n, c);
+      (g1, work, results.push(cid))
+    },
+  }
+}
+
+/// Returns `true` iff compiled clause [root] transitively contains a `#ruleRef`.
+///
+/// Mirrors `CompiledUserGrammar::clause_contains_rule_ref`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [root]: Starting clause handle.
+///
+/// ## Returns
+/// `true` iff any `#ruleRef` is reachable inside [root].
+local clause_contains_rule_ref(g: CompiledUserGrammar, root: UserClauseId) -> bool = loop {
+  initial stk: [UserClauseId] = [root];
+  initial .found = false;
+  while !found && stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, cid) -> match g.clauses[cid] else #outOfBounds -> #charClass(#any) {
+      #ruleRef(_) -> {
+        found' = true;
+        stk' = [];
+      },
+      #choice(ch) -> {
+        stk' = push_clause_children(rest, g.children, ch.start, ch.len);
+      },
+      #seq(sq) -> {
+        stk' = push_clause_children(rest, g.children, sq.start, sq.len);
+      },
+      #capture(cp) -> {
+        stk' = rest.push(cp.inner);
+      },
+      #optional(inner) -> {
+        stk' = rest.push(inner);
+      },
+      #repeat(rp) -> {
+        s1 = rest.push(rp.inner);
+        stk' = match rp.sep { #none -> s1, s -> s1.push(s) };
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.found;
+
+/// Pushes `children[start..start + len]` onto [stk].
+///
+/// ## Params
+/// - [stk]: Clause stack.
+/// - [children]: Flat child handle pool.
+/// - [start]: Start offset.
+/// - [len]: Slice length.
+///
+/// ## Returns
+/// Extended clause stack.
+local push_clause_children(
+  stk: [UserClauseId],
+  children: [UserClauseId],
+  start: int,
+  len: int,
+) -> [UserClauseId] = loop i {
+  initial .s = stk;
+  while i < len;
+  s' = s.push(children[start + i] else #outOfBounds -> 0);
+}.s;
+
+/// Pushes `#enter` steps for [kids] in reverse order so they execute left-to-right.
+///
+/// Mirrors `push_children_rev`.
+///
+/// ## Params
+/// - [kids]: Child expression handles.
+/// - [work]: Work stack.
+///
+/// ## Returns
+/// Extended work stack.
+local push_children_rev(kids: [GExprId], work: [LowerStep]) -> [LowerStep] = loop {
+  initial i = kids.len - 1;
+  initial .w = work;
+  while i >= 0;
+  w' = w.push(#enter(LowerEnter(id: kids[i] else #outOfBounds -> 0, record_alt: false)));
+  i' = i - 1;
+}.w;

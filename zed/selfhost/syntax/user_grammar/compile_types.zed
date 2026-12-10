@@ -1,0 +1,446 @@
+//! Compiled user-grammar arena types, binary plan arena, and `O(1)` lookup accessors.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/compile.rs
+//!
+//! Defines [CompiledUserGrammar], [CompiledUserRule], [CompiledUserClause], [BinaryItemPlan],
+//! [BinaryRulePlan], [UserParseStats], and flat-arena builder/lookup helpers.
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
+
+import syntax.user_grammar.charset.{CharSet256};
+
+import syntax.user_grammar.ir.{
+  BitOrder,
+  CharClass,
+  Endianness,
+  GrammarMode,
+  RelationalConstraint,
+  RuleKind,
+  ScalarType,
+};
+
+/// Compact handle for a compiled user grammar rule.
+///
+/// Mirrors `zed_syntax::user_grammar::UserRuleId`.
+type UserRuleId = int;
+
+/// Compact handle for a compiled user grammar clause.
+///
+/// Mirrors `zed_syntax::user_grammar::UserClauseId`.
+type UserClauseId = int;
+
+/// Compact handle for a compiled [BinaryItemPlan] stored in `CompiledUserGrammar.binary_items`.
+type BinaryItemId = int;
+
+/// Execution telemetry from an iterative Squirrel-LR parse run.
+///
+/// Mirrors `zed_syntax::user_grammar::UserParseStats`.
+///
+/// ## Fields
+/// - [rule_evals]: Number of rule-body evaluations performed.
+/// - [cache_hits]: Number of `O(1)` packrat memo cache hits.
+/// - [cycles_closed]: Number of `O(1)` Squirrel left-recursion cycle closures.
+/// - [lr_expansions]: Number of bottom-up Squirrel left-recursion expansions.
+struct UserParseStats { rule_evals: int, cache_hits: int, cycles_closed: int, lr_expansions: int }
+
+/// Constructs a zeroed [UserParseStats].
+///
+/// ## Returns
+/// Zeroed telemetry counters.
+user_parse_stats_zero() -> UserParseStats = UserParseStats(
+  rule_evals: 0,
+  cache_hits: 0,
+  cycles_closed: 0,
+  lr_expansions: 0,
+);
+
+/// Payload of `#choice` inside [CompiledUserClause].
+///
+/// ## Fields
+/// - [start]: Start index in `CompiledUserGrammar.children`.
+/// - [len]: Number of alternative clause handles.
+/// - [record_alt]: Whether winning alternative index is recorded for struct/union capture.
+struct CompiledClauseChoice { start: int, len: int, record_alt: bool }
+
+/// Payload of `#seq` inside [CompiledUserClause].
+///
+/// ## Fields
+/// - [start]: Start index in `CompiledUserGrammar.children`.
+/// - [len]: Number of sequence element handles.
+/// - [skip_ws]: Whether ASCII whitespace is skipped between elements.
+struct CompiledClauseSeq { start: int, len: int, skip_ws: bool }
+
+/// Payload of `#capture` inside [CompiledUserClause].
+///
+/// ## Fields
+/// - [field]: Captured field name symbol.
+/// - [inner]: Inner clause handle.
+struct CompiledClauseCapture { field: SymId, inner: UserClauseId }
+
+/// Payload of `#repeat` inside [CompiledUserClause].
+///
+/// ## Fields
+/// - [inner]: Element clause handle.
+/// - [min]: Minimum required repetitions (`0` or `1`).
+/// - [sep]: Optional separator clause handle.
+/// - [skip_ws]: Phrase-level whitespace flag.
+struct CompiledClauseRepeat { inner: UserClauseId, min: int, sep: UserClauseId | #none, skip_ws: bool }
+
+/// Payload of `#literal` and `#bytesLit` inside [CompiledUserClause].
+///
+/// ## Fields
+/// - [start]: Byte offset in `CompiledUserGrammar.lit_bytes`.
+/// - [len]: Byte length.
+struct CompiledClauseSlice { start: int, len: int }
+
+/// Flattened clause stored inside [CompiledUserGrammar].
+///
+/// Mirrors `CompiledUserClause`.
+///
+/// ## Variants
+/// - `#choice`: Ordered choice.
+/// - `#seq`: Sequence.
+/// - `#capture`: Named field capture.
+/// - `#repeat`: Repetition with optional separator.
+/// - `#optional`: Optional item.
+/// - `#ruleRef`: Rule reference.
+/// - `#literal`: UTF-8 string literal.
+/// - `#charClass`: Character class.
+/// - `#scalar`: Scalar primitive.
+/// - `#bytesLit`: Fixed binary byte sequence.
+type CompiledUserClause = #choice(CompiledClauseChoice)
+  | #seq(CompiledClauseSeq)
+  | #capture(CompiledClauseCapture)
+  | #repeat(CompiledClauseRepeat)
+  | #optional(UserClauseId)
+  | #ruleRef(UserRuleId)
+  | #literal(CompiledClauseSlice)
+  | #charClass(CharClass)
+  | #scalar(ScalarType)
+  | #bytesLit(CompiledClauseSlice);
+
+/// Metadata for one compiled rule.
+///
+/// Mirrors `zed_syntax::user_grammar::CompiledUserRule`.
+///
+/// ## Fields
+/// - [name]: Interned rule name.
+/// - [kind]: Verified rule kind.
+/// - [body]: Root clause handle.
+/// - [nullable]: Whether the rule can match empty input.
+/// - [is_left_recursive]: Whether the rule belongs to a guarded left-recursive SCC.
+/// - [fixed_bit_width]: Static fixed bit width (binary mode), if constant.
+/// - [is_pure_unconstrained_bits]: `true` when `validate_bytes` can skip in `O(1)`.
+/// - [first_set]: Precomputed leading character/byte set.
+/// - [can_continue]: Precomputed greedy continuation character set.
+struct CompiledUserRule {
+  name: SymId,
+  kind: RuleKind,
+  body: UserClauseId,
+  nullable: bool,
+  is_left_recursive: bool,
+  fixed_bit_width: int | #none,
+  is_pure_unconstrained_bits: bool,
+  first_set: CharSet256,
+  can_continue: CharSet256,
+}
+
+/// Payload of `#binScalar` inside [BinaryItemPlan].
+///
+/// ## Fields
+/// - [field]: Captured field symbol.
+/// - [scalar]: Scalar type.
+/// - [bits]: Resolved bit width (`1..=64`).
+/// - [endian]: Byte endianness.
+/// - [bitorder]: Sub-byte bit order.
+/// - [record_in_scope]: `true` iff a later `length(f)` or `tagged(f, ...)` reads this field.
+struct BinItemScalar {
+  field: SymId,
+  scalar: ScalarType,
+  bits: int,
+  endian: Endianness,
+  bitorder: BitOrder,
+  record_in_scope: bool,
+}
+
+/// Payload of `#binRuleRef` inside [BinaryItemPlan].
+///
+/// ## Fields
+/// - [field]: Captured field symbol.
+/// - [rule]: Referenced binary rule handle.
+struct BinItemRuleRef { field: SymId, rule: UserRuleId }
+
+/// Payload of `#binCountedRepeat` inside [BinaryItemPlan].
+///
+/// ## Fields
+/// - [field]: Captured list field symbol.
+/// - [count_field]: Prior integer count field symbol.
+/// - [elem_bit_width]: Static fixed bit width per element.
+/// - [elem]: Element item plan handle in `binary_items`.
+struct BinItemCountedRepeat { field: SymId, count_field: SymId, elem_bit_width: int, elem: BinaryItemId }
+
+/// Payload of `#binTaggedUnion` inside [BinaryItemPlan].
+///
+/// ## Fields
+/// - [field]: Captured union branch field symbol.
+/// - [tag_field]: Prior integer tag field symbol.
+/// - [tag_keys]: Sorted tag values for zero-allocation `O(log k)` binary search.
+/// - [tag_alts]: Parallel branch indices corresponding to [tag_keys].
+/// - [alts]: Alternative item plan handles in `binary_items`.
+struct BinItemTaggedUnion {
+  field: SymId,
+  tag_field: SymId,
+  tag_keys: [int],
+  tag_alts: [int],
+  alts: [BinaryItemId],
+}
+
+/// Payload of `#binTerminatedBytes` inside [BinaryItemPlan].
+///
+/// ## Fields
+/// - [field]: Captured bytes field symbol.
+/// - [sentinel]: Sentinel terminator byte (`0..=255`).
+struct BinItemTerminatedBytes { field: SymId, sentinel: int }
+
+/// Payload of `#binAtOffset` inside [BinaryItemPlan].
+///
+/// ## Fields
+/// - [byte_offset]: Required byte offset in stream.
+/// - [inner]: Wrapped item plan handle in `binary_items`.
+struct BinItemAtOffset { byte_offset: int, inner: BinaryItemId }
+
+/// Pre-lowered binary item plan stored in `CompiledUserGrammar.binary_items`.
+///
+/// Mirrors `BinaryItemPlan`.
+///
+/// ## Variants
+/// - `#binBytesLit`: Fixed byte literal sequence.
+/// - `#binScalar`: Fixed-width scalar field.
+/// - `#binRuleRef`: Nested binary rule reference.
+/// - `#binCountedRepeat`: `length(f)` counted list.
+/// - `#binTaggedUnion`: `tagged(f, ...)` union.
+/// - `#binTerminatedBytes`: `terminated(byte)` raw byte slice.
+/// - `#binAtOffset`: `at(offset)` byte-position assertion wrapper.
+type BinaryItemPlan = #binBytesLit(CompiledClauseSlice)
+  | #binScalar(BinItemScalar)
+  | #binRuleRef(BinItemRuleRef)
+  | #binCountedRepeat(BinItemCountedRepeat)
+  | #binTaggedUnion(BinItemTaggedUnion)
+  | #binTerminatedBytes(BinItemTerminatedBytes)
+  | #binAtOffset(BinItemAtOffset);
+
+/// Pre-lowered binary rule plan.
+///
+/// Mirrors `BinaryRulePlan`.
+///
+/// ## Variants
+/// - `#structPlan`: Ordered sequence of binary item plan handles.
+/// - `#unionPlan`: Ordered list of member binary rule handles.
+type BinaryRulePlan = #structPlan([BinaryItemId]) | #unionPlan([UserRuleId]);
+
+/// Flat arena compiled user grammar ready for text or binary parsing and printing.
+///
+/// Mirrors `zed_syntax::user_grammar::CompiledUserGrammar`.
+///
+/// ## Fields
+/// - [mode]: Strict grammar mode (`#text` or `#binary`).
+/// - [interner]: Owned identifier interner.
+/// - [sym_to_rule]: Dense symbol-to-rule lookup table (`u32_max()` if absent).
+/// - [rules]: Compiled rules in declaration order.
+/// - [clauses]: Flat compiled clause arena.
+/// - [clause_first]: Per-clause first-sets.
+/// - [clause_nullable]: Per-clause nullability flags.
+/// - [clause_continue]: Per-clause greedy continuation sets.
+/// - [children]: Flat child clause handle pool.
+/// - [lit_bytes]: Contiguous byte pool for literals and `bytes(...)`.
+/// - [binary_items]: Flat arena of lowered [BinaryItemPlan] nodes.
+/// - [binary_plans]: Per-rule optional [BinaryRulePlan].
+/// - [constraints]: Derived relational constraints.
+/// - [use_memo]: Whether Packrat memoization is enabled for text execution.
+struct CompiledUserGrammar {
+  mode: GrammarMode,
+  interner: StringInterner,
+  sym_to_rule: [int],
+  rules: [CompiledUserRule],
+  clauses: [CompiledUserClause],
+  clause_first: [CharSet256],
+  clause_nullable: [bool],
+  clause_continue: [CharSet256],
+  children: [UserClauseId],
+  lit_bytes: [int],
+  binary_items: [BinaryItemPlan],
+  binary_plans: [BinaryRulePlan | #none],
+  constraints: [RelationalConstraint],
+  use_memo: bool,
+}
+
+/// Returns the strict grammar mode (`#text` or `#binary`).
+///
+/// Mirrors `CompiledUserGrammar::mode`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+///
+/// ## Returns
+/// [GrammarMode].
+ug_mode(g: CompiledUserGrammar) -> GrammarMode = g.mode;
+
+/// Returns the number of compiled rules.
+///
+/// Mirrors `CompiledUserGrammar::rule_count`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+///
+/// ## Returns
+/// Number of rules.
+ug_rule_count(g: CompiledUserGrammar) -> int = g.rules.len;
+
+/// Looks up a rule handle by name in `O(1)`.
+///
+/// Mirrors `CompiledUserGrammar::rule_id`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [name]: Rule name text.
+///
+/// ## Returns
+/// [UserRuleId] or `#none`.
+ug_rule_id(g: CompiledUserGrammar, name: Utf8String) -> UserRuleId | #none = match interner_get(
+  g.interner,
+  name,
+) {
+  #none -> #none,
+  sym -> ug_rule_id_by_sym(g, sym),
+};
+
+/// Looks up a rule handle by interned symbol in `O(1)`.
+///
+/// Mirrors `CompiledUserGrammar::rule_id_by_sym`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [sym]: Interned rule symbol.
+///
+/// ## Returns
+/// [UserRuleId] or `#none`.
+ug_rule_id_by_sym(g: CompiledUserGrammar, sym: SymId) -> UserRuleId | #none {
+  if sym.raw < 0 || sym.raw >= g.sym_to_rule.len { #none } else {
+    idx = g.sym_to_rule[sym.raw] else #outOfBounds -> u32_max();
+    if idx == u32_max() then #none else idx
+  }
+}
+
+/// Returns the name of [rule], or `""` when out of range.
+///
+/// Mirrors `CompiledUserGrammar::rule_name`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [rule]: Rule handle.
+///
+/// ## Returns
+/// Rule name string.
+ug_rule_name(g: CompiledUserGrammar, rule: UserRuleId) -> Utf8String = match g.rules[rule]
+  else #outOfBounds -> #none {
+  #none -> "",
+  r -> interner_resolve_or_empty(g.interner, r.name),
+};
+
+/// Resolves [sym] in [g]'s interner, or `""` if unknown.
+///
+/// Mirrors `CompiledUserGrammar::sym_str`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [sym]: Interned symbol.
+///
+/// ## Returns
+/// Resolved UTF-8 string.
+ug_sym_str(g: CompiledUserGrammar, sym: SymId) -> Utf8String = interner_resolve_or_empty(g.interner, sym);
+
+/// Appends one compiled clause and its parallel metadata arrays to [g].
+///
+/// Mirrors `CompiledUserGrammar::push_clause`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [clause]: Clause node.
+/// - [first]: Clause first-set.
+/// - [nullable]: Clause nullability.
+/// - [cont]: Clause continuation set.
+///
+/// ## Returns
+/// `(updated_grammar, clause_id)`.
+ug_push_clause(
+  g: CompiledUserGrammar,
+  clause: CompiledUserClause,
+  first: CharSet256,
+  nullable: bool,
+  cont: CharSet256,
+) -> (CompiledUserGrammar, UserClauseId) {
+  id = min(g.clauses.len, u32_max());
+  g2 = g with {
+    clauses = g.clauses.push(clause),
+    clause_first = g.clause_first.push(first),
+    clause_nullable = g.clause_nullable.push(nullable),
+    clause_continue = g.clause_continue.push(cont),
+  };
+  (g2, id)
+}
+
+/// Appends raw integer bytes [bs] into `g.lit_bytes` and returns `(start, len)`.
+///
+/// Mirrors `CompiledUserGrammar::push_bytes`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Byte slice (`0..=255`).
+///
+/// ## Returns
+/// `(updated_grammar, start, len)`.
+ug_push_bytes(g: CompiledUserGrammar, bs: [int]) -> (CompiledUserGrammar, int, int) {
+  start = min(g.lit_bytes.len, u32_max());
+  len = min(bs.len, u32_max());
+  lb = loop i {
+    initial .acc = g.lit_bytes;
+    while i < bs.len;
+    acc' = acc.push(bs[i] else #outOfBounds -> 0);
+  }.acc;
+  (g with { lit_bytes = lb }, start, len)
+}
+
+/// Appends UTF-8 bytes of [s] into `g.lit_bytes` and returns `(start, len)`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [s]: UTF-8 literal string.
+///
+/// ## Returns
+/// `(updated_grammar, start, len)`.
+ug_push_str_bytes(g: CompiledUserGrammar, s: Utf8String) -> (CompiledUserGrammar, int, int) {
+  bs = s.bytes();
+  start = min(g.lit_bytes.len, u32_max());
+  len = min(bs.len, u32_max());
+  lb = loop i {
+    initial .acc = g.lit_bytes;
+    while i < bs.len;
+    acc' = acc.push(bs[i] else #outOfBounds -> 0);
+  }.acc;
+  (g with { lit_bytes = lb }, start, len)
+}
+
+/// Appends one [BinaryItemPlan] into `g.binary_items` and returns its handle.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [item]: Lowered binary item plan.
+///
+/// ## Returns
+/// `(updated_grammar, binary_item_id)`.
+ug_push_bin_item(g: CompiledUserGrammar, item: BinaryItemPlan) -> (CompiledUserGrammar, BinaryItemId) {
+  id = g.binary_items.len;
+  (g with { binary_items = g.binary_items.push(item) }, id)
+}

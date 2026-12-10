@@ -1,0 +1,365 @@
+//! Atomic inline-span indexing and prose tokenization for Markdown-aware comment reflow
+//! (`zed/selfhost/syntax/format/comment_reflow_spans.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/comment_reflow_wrap.rs
+
+import syntax.format.text_util.{is_ascii_ws_byte, join_balanced};
+
+import syntax.lexer.scanner.{bytes_text, is_ascii_digit, utf8_char_at};
+
+/// Counts consecutive backtick bytes starting at [start] in [bs].
+///
+/// Mirrors `backtick_run_len`.
+local backtick_run_len(bs: Bytes, start: int) -> int {
+  loop {
+    initial .k = 0;
+    while start + k < bs.len && (bs[start + k] else #outOfBounds -> 0) == 96;
+    k' = k + 1;
+  }.k
+}
+
+/// Collapses runs of ASCII whitespace in [src] to single spaces.
+///
+/// Mirrors `push_collapsed_ws`.
+local collapse_ascii_ws(src: Utf8String) -> Utf8String {
+  bs = src.bytes();
+  n = bs.len;
+  st = loop {
+    initial pos = 0;
+    initial .run_start = 0;
+    initial prev_ws = false;
+    initial .parts: [Utf8String] = [];
+    while pos < n;
+    b = bs[pos] else #outOfBounds -> 0;
+    if is_ascii_ws_byte(b) {
+      if prev_ws {
+        p1 = if pos > run_start then parts.push(bytes_text(bs, run_start, pos)) else parts;
+        parts' = p1;
+        run_start' = pos + 1;
+      } else {
+        p1 = if pos > run_start then parts.push(bytes_text(bs, run_start, pos)) else parts;
+        parts' = p1.push(" ");
+        run_start' = pos + 1;
+        prev_ws' = true;
+      };
+      pos' = pos + 1;
+    } else {
+      prev_ws' = false;
+      pos' = pos + 1;
+    };
+  };
+  final_parts = if n > st.run_start then st.parts.push(bytes_text(bs, st.run_start, n)) else st.parts;
+  join_balanced(final_parts)
+}
+
+/// Indexes matched backtick runs into [span_end] in `O(n)` time.
+///
+/// Mirrors `index_backtick_spans`.
+local index_backtick_spans(bs: Bytes, span_end: Map(int, int)) -> Map(int, int) {
+  n = bs.len;
+  runs = loop {
+    initial pos = 0;
+    initial .acc: [(int, int)] = [];
+    while pos < n;
+    if (bs[pos] else #outOfBounds -> 0) == 96 {
+      run = backtick_run_len(bs, pos);
+      acc' = acc.push((pos, run));
+      pos' = pos + run;
+    } else {
+      pos' = pos + 1;
+    };
+  }.acc;
+  if runs.len < 2 { span_end } else {
+    top2 = loop i {
+      initial .m1 = 0;
+      initial .m2 = 0;
+      while i < runs.len;
+      pair = runs[i] else #outOfBounds -> (0, 0);
+      (_, rlen) = pair;
+      if rlen >= m1 {
+        m2' = m1;
+        m1' = rlen;
+      } else if rlen > m2 {
+        m2' = rlen;
+      };
+    };
+    max2 = top2.m2;
+    loop {
+      initial idx = runs.len - 1;
+      initial next_of_len: Map(int, int) = Map();
+      initial .se = span_end;
+      while idx >= 0;
+      pair = runs[idx] else #outOfBounds -> (0, 0);
+      (start, rlen) = pair;
+      if rlen <= max2 {
+        se' = match next_of_len.get(rlen) {
+          #notFound -> se,
+          next_idx -> {
+            np = runs[next_idx] else #outOfBounds -> (0, 0);
+            (ns, _) = np;
+            se.set(start, ns + rlen)
+          },
+        };
+        next_of_len' = next_of_len.set(rlen, idx);
+      };
+      idx' = idx - 1;
+    }.se
+  }
+}
+
+/// Indexes matched `[...]` spans (skipping escaped chars and backtick code spans) into [span_end].
+///
+/// Mirrors `index_bracket_spans`.
+local index_bracket_spans(bs: Bytes, span_end: Map(int, int)) -> Map(int, int) {
+  n = bs.len;
+  loop {
+    initial pos = 0;
+    initial stack: [int] = [];
+    initial .se = span_end;
+    while pos < n;
+    b = bs[pos] else #outOfBounds -> 0;
+    if b == 92 && pos + 1 < n {
+      pos' = pos + 2;
+    } else if b == 96 {
+      end = se.get(pos) else #notFound -> 0;
+      pos' = if end > pos then end else pos + backtick_run_len(bs, pos);
+    } else if b == 91 {
+      stack' = stack.push(pos);
+      pos' = pos + 1;
+    } else if b == 93 {
+      popped = stack.pop();
+      step = match popped { #empty -> (stack, se), (rest, open) -> (rest, se.set(open, pos + 1)) };
+      (ns, nse) = step;
+      stack' = ns;
+      se' = nse;
+      pos' = pos + 1;
+    } else {
+      pos' = pos + 1;
+    };
+  }.se
+}
+
+/// Indexes matched `(...)` spans (skipping escaped chars) into [span_end].
+///
+/// Mirrors `index_paren_spans`.
+local index_paren_spans(bs: Bytes, span_end: Map(int, int)) -> Map(int, int) {
+  n = bs.len;
+  loop {
+    initial pos = 0;
+    initial stack: [int] = [];
+    initial .se = span_end;
+    while pos < n;
+    b = bs[pos] else #outOfBounds -> 0;
+    if b == 92 && pos + 1 < n {
+      pos' = pos + 2;
+    } else if b == 40 {
+      stack' = stack.push(pos);
+      pos' = pos + 1;
+    } else if b == 41 {
+      popped = stack.pop();
+      step = match popped { #empty -> (stack, se), (rest, open) -> (rest, se.set(open, pos + 1)) };
+      (ns, nse) = step;
+      stack' = ns;
+      se' = nse;
+      pos' = pos + 1;
+    } else {
+      pos' = pos + 1;
+    };
+  }.se
+}
+
+/// Builds the delimiter span-end map for backticks, brackets, and parens in [bs].
+///
+/// Mirrors `build_span_end_table`.
+local build_span_end_table(bs: Bytes) -> Map(int, int) {
+  scan = loop i {
+    initial .has_bt = false;
+    initial .has_br = false;
+    initial .has_par = false;
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    if b == 96 {
+      has_bt' = true;
+    } else if b == 91 {
+      has_br' = true;
+    } else if b == 40 {
+      has_par' = true;
+    };
+  };
+  if !scan.has_bt && !scan.has_br { Map() } else {
+    se1 = if scan.has_bt then index_backtick_spans(bs, Map()) else Map();
+    if scan.has_br {
+      se2 = index_bracket_spans(bs, se1);
+      if scan.has_par then index_paren_spans(bs, se2) else se2
+    } else { se1 }
+  }
+}
+
+/// Scans an inline `$math$` span starting at [start], returning the exclusive end offset or `#none`.
+///
+/// Mirrors `scan_inline_math_span`.
+local scan_inline_math_span(bs: Bytes, start: int) -> int | #none {
+  n = bs.len;
+  if start + 1 >= n { #none } else {
+    nxt = bs[start + 1] else #outOfBounds -> 0;
+    if nxt == 36 || is_ascii_ws_byte(nxt) { #none } else {
+      loop {
+        initial pos = start + 1;
+        initial escaped = false;
+        initial .res: int | #none = #none;
+        initial done = false;
+        while pos < n && !done;
+        b = bs[pos] else #outOfBounds -> 0;
+        if escaped {
+          escaped' = false;
+          pos' = pos + 1;
+        } else if b == 92 {
+          escaped' = true;
+          pos' = pos + 1;
+        } else if b == 36 {
+          prev_ws = is_ascii_ws_byte(bs[pos - 1] else #outOfBounds -> 0);
+          after = bs[pos + 1] else #outOfBounds -> -1;
+          next_digit = after >= 0 && is_ascii_digit(after);
+          if !prev_ws && !next_digit && after != 36 {
+            res' = pos + 1;
+          };
+          done' = true;
+        } else {
+          pos' = pos + 1;
+        };
+      }.res
+    }
+  }
+}
+
+/// Looks up a `[link](url)`, `[label][target]`, or `[sym]` span starting at [start].
+///
+/// Mirrors `lookup_link_span`.
+local lookup_link_span(bs: Bytes, span_end: Map(int, int), start: int, next_ws: int) -> int | #none {
+  mid = span_end.get(start) else #notFound -> 0;
+  if mid <= start + 2 { #none } else {
+    after_mid = bs[mid] else #outOfBounds -> -1;
+    chained = if after_mid == 40 || after_mid == 91 {
+      end = span_end.get(mid) else #notFound -> 0;
+      if end > mid then end else #none
+    } else { #none };
+    match chained {
+      #none -> {
+        inner_end = mid - 1;
+        inner_len = inner_end - (start + 1);
+        if next_ws >= inner_end || inner_len <= 40 then mid else #none
+      },
+      end -> end,
+    }
+  }
+}
+
+/// Scans one non-breaking token starting at non-whitespace offset [start_pos], returning
+/// `(token_text, next_pos, updated_next_ws)`.
+local scan_one_token(bs: Bytes, span_end: Map(int, int), start_pos: int, init_next_ws: int) -> (
+  Utf8String,
+  int,
+  int,
+) {
+  n = bs.len;
+  st = loop {
+    initial .pos = start_pos;
+    initial .next_ws = init_next_ws;
+    initial .parts: [Utf8String] = [];
+    while pos < n && !is_ascii_ws_byte(bs[pos] else #outOfBounds -> 32);
+    b = bs[pos] else #outOfBounds -> 0;
+    if b == 96 {
+      end = span_end.get(pos) else #notFound -> 0;
+      if end > pos {
+        parts' = parts.push(bytes_text(bs, pos, end));
+        pos' = end;
+      } else {
+        run = backtick_run_len(bs, pos);
+        parts' = parts.push(bytes_text(bs, pos, pos + run));
+        pos' = pos + run;
+      };
+    } else if b == 36 {
+      match scan_inline_math_span(bs, pos) {
+        #none -> {
+          parts' = parts.push("$");
+          pos' = pos + 1;
+        },
+        end -> {
+          parts' = parts.push(collapse_ascii_ws(bytes_text(bs, pos, end)));
+          pos' = end;
+        },
+      };
+    } else if b == 91 {
+      nw = if next_ws <= pos {
+        loop {
+          initial .p = pos + 1;
+          while p < n && !is_ascii_ws_byte(bs[p] else #outOfBounds -> 32);
+          p' = p + 1;
+        }.p
+      } else { next_ws };
+      next_ws' = nw;
+      match lookup_link_span(bs, span_end, pos, nw) {
+        #none -> {
+          parts' = parts.push("[");
+          pos' = pos + 1;
+        },
+        end -> {
+          parts' = parts.push(collapse_ascii_ws(bytes_text(bs, pos, end)));
+          pos' = end;
+        },
+      };
+    } else {
+      ch_len = utf8_char_at(bs, pos);
+      (_, clen) = ch_len;
+      step = if clen > 0 then clen else 1;
+      parts' = parts.push(bytes_text(bs, pos, pos + step));
+      pos' = pos + step;
+    };
+  };
+  (join_balanced(st.parts), st.pos, st.next_ws)
+}
+
+/// Splits [text] on ASCII whitespace in `O(n)` while keeping balanced inline code, math, and link spans
+/// atomic.
+///
+/// Mirrors `tokenize_inline_spans`.
+tokenize_inline_spans(text: Utf8String) -> [Utf8String] {
+  bs = text.bytes();
+  n = bs.len;
+  span_end = build_span_end_table(bs);
+  loop {
+    initial pos = 0;
+    initial next_ws = 0;
+    initial .tokens: [Utf8String] = [];
+    while pos < n;
+    p1 = loop {
+      initial .p = pos;
+      while p < n && is_ascii_ws_byte(bs[p] else #outOfBounds -> 0);
+      p' = p + 1;
+    }.p;
+    if p1 >= n {
+      pos' = n;
+    } else {
+      tok_res = scan_one_token(bs, span_end, p1, next_ws);
+      (tok, p2, nw2) = tok_res;
+      tokens' = if tok != "" then tokens.push(tok) else tokens;
+      pos' = p2;
+      next_ws' = nw2;
+    };
+  }.tokens
+}
+
+/// Joins non-empty trimmed prose [lines] with single spaces and tokenizes them into atomic inline spans.
+///
+/// Mirrors `tokenize_prose_lines`.
+tokenize_prose_lines(lines: [Utf8String]) -> [Utf8String] {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < lines.len;
+    trimmed = (lines[i] else #outOfBounds -> "").trim();
+    if trimmed != "" {
+      acc' = if acc.len > 0 then acc.push(" ").push(trimmed) else acc.push(trimmed);
+    };
+  }.acc;
+  tokenize_inline_spans(join_balanced(parts))
+}

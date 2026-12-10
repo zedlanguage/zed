@@ -1,0 +1,467 @@
+//! Explicit-stack VM state, `O(1)` stack helpers, and AST node builders for the iterative text parser engine.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/engine.rs
+//!
+//! Keeps logical lengths (`frames_len`, `events_len`, `open_len`) alongside backing buffers so frame push/pop
+//! and event truncation execute in `O(1)` with Perceus `RC=1` in-place reuse.
+
+import intern.interner.{SymId};
+
+import syntax.peg.types.{peg_decode_at};
+
+import syntax.user_grammar.charset.{charset_contains_char, charset_empty};
+
+import syntax.user_grammar.compile_types.{
+  CompiledUserGrammar,
+  UserClauseId,
+  UserParseStats,
+  UserRuleId,
+  user_parse_stats_zero,
+};
+
+import syntax.user_grammar.engine_doc.{
+  CaptureEvent,
+  DiagCollector,
+  DocBuilder,
+  diag_collector_record,
+  doc_alloc_node,
+  doc_alloc_struct,
+  doc_alloc_token_span,
+  doc_builder_new,
+};
+
+import syntax.user_grammar.memo.{UserSparseMemo, user_memo_with_input_hint};
+
+import syntax.user_grammar.value.{ParsedField, ParsedNodeUnion, ParsedValueId};
+
+/// Execution phase for an iterative repetition frame.
+///
+/// Mirrors `RepeatPhase`.
+///
+/// ## Variants
+/// - `#firstItem`: Matching the first element.
+/// - `#sep`: Matching the separator before the next element.
+/// - `#nextItem`: Matching a subsequent element.
+type RepeatPhase = #firstItem | #sep | #nextItem;
+
+/// Payload for `#ruleNoMemo` and `#ruleMemo` frames.
+///
+/// ## Fields
+/// - [rule]: Rule being evaluated.
+/// - [start_pos]: Byte offset where [rule] began.
+/// - [event_base]: Logical `events_len` upon entry.
+/// - [prev_capturing]: Caller's `capturing` flag.
+/// - [pushed_open]: Whether [rule] was pushed onto `open_rules`.
+struct FrameRule {
+  rule: UserRuleId,
+  start_pos: int,
+  event_base: int,
+  prev_capturing: bool,
+  pushed_open: bool,
+}
+
+/// Payload for `#choice` frames.
+///
+/// ## Fields
+/// - [start]: Start index in `grammar.children`.
+/// - [len]: Alternative count.
+/// - [cur_idx]: Active alternative index.
+/// - [start_pos]: Byte offset where choice began.
+/// - [event_base]: Logical `events_len` before trying [cur_idx].
+/// - [record_alt]: Whether to record winning `#branch(cur_idx)`.
+struct FrameChoice { start: int, len: int, cur_idx: int, start_pos: int, event_base: int, record_alt: bool }
+
+/// Payload for `#seq` frames.
+///
+/// ## Fields
+/// - [start]: Start index in `grammar.children`.
+/// - [len]: Sequence element count.
+/// - [cur_idx]: Active element index.
+/// - [event_base]: Logical `events_len` upon sequence entry.
+/// - [skip_ws]: Phrase whitespace-skipping flag.
+struct FrameSeq { start: int, len: int, cur_idx: int, event_base: int, skip_ws: bool }
+
+/// Payload for `#capture` frames.
+///
+/// ## Fields
+/// - [field]: Captured field name symbol.
+/// - [start_pos]: Start byte offset of captured clause.
+/// - [event_base]: Logical `events_len` before captured clause.
+struct FrameCapture { field: SymId, start_pos: int, event_base: int }
+
+/// Payload for `#repeat` frames.
+///
+/// ## Fields
+/// - [inner]: Element clause handle.
+/// - [sep]: Optional separator clause handle.
+/// - [min]: Minimum required repetitions.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [count]: Matched element count so far.
+/// - [last_ok_pos]: Byte offset after the last matched element.
+/// - [item_start_pos]: Start byte offset of the in-flight element.
+/// - [list_event_base]: Logical `events_len` when repetition began.
+/// - [step_event_base]: Logical `events_len` before the in-flight element/separator.
+/// - [phase]: Current [RepeatPhase].
+struct FrameRepeat {
+  inner: UserClauseId,
+  sep: UserClauseId | #none,
+  min: int,
+  skip_ws: bool,
+  count: int,
+  last_ok_pos: int,
+  item_start_pos: int,
+  list_event_base: int,
+  step_event_base: int,
+  phase: RepeatPhase,
+}
+
+/// Payload for `#optional` frames.
+///
+/// ## Fields
+/// - [start_pos]: Start byte offset.
+/// - [event_base]: Logical `events_len` before inner clause.
+struct FrameOptional { start_pos: int, event_base: int }
+
+/// Explicit continuation frame on `TextVm.frames`.
+///
+/// Mirrors `EvalFrame`.
+type EvalFrame = #ruleNoMemo(FrameRule)
+  | #ruleMemo(FrameRule)
+  | #choice(FrameChoice)
+  | #seq(FrameSeq)
+  | #capture(FrameCapture)
+  | #repeat(FrameRepeat)
+  | #optional(FrameOptional);
+
+/// Payload for `#enterRule` trampoline step.
+struct StepEnterRule { rule: UserRuleId, pos: int }
+
+/// Payload for `#enterClause` trampoline step.
+struct StepEnterClause { clause: UserClauseId, pos: int }
+
+/// Flat trampoline step for [TextVm].
+///
+/// Mirrors `VmStep`.
+type VmStep = #enterRule(StepEnterRule) | #enterClause(StepEnterClause) | #ret(int | #none);
+
+/// Strictly iterative zero-recursion Squirrel-LR text parsing VM state.
+///
+/// Mirrors `TextVm`.
+///
+/// ## Fields
+/// - [gram]: Compiled user grammar.
+/// - [input]: Original input UTF-8 string.
+/// - [bytes]: Pre-extracted input bytes.
+/// - [memo]: Optional sparse packrat memo table.
+/// - [doc]: Flat AST arena builder.
+/// - [frames]: Backing frame stack buffer.
+/// - [frames_len]: Active logical depth of [frames].
+/// - [events]: Backing capture event stack buffer.
+/// - [events_len]: Active logical length of [events].
+/// - [open_rules]: Backing open rule stack buffer.
+/// - [open_len]: Active logical length of [open_rules].
+/// - [capturing]: Whether value/field capture is enabled (false inside `#token`).
+/// - [farthest_pos]: Farthest byte offset where a failure occurred.
+/// - [diag]: Optional diagnostic collector (diagnostic pass only).
+/// - [stats]: Parse execution telemetry counters.
+struct TextVm {
+  gram: CompiledUserGrammar,
+  input: Utf8String,
+  bytes: Bytes,
+  memo: UserSparseMemo | #none,
+  doc: DocBuilder,
+  frames: [EvalFrame],
+  frames_len: int,
+  events: [CaptureEvent],
+  events_len: int,
+  open_rules: [UserRuleId],
+  open_len: int,
+  capturing: bool,
+  farthest_pos: int,
+  diag: DiagCollector | #none,
+  stats: UserParseStats,
+}
+
+/// Initializes a fresh [TextVm] for parsing [input] under [gram].
+///
+/// Mirrors `TextVm::new`.
+///
+/// ## Params
+/// - [gram]: Compiled user grammar.
+/// - [input]: Input UTF-8 text.
+/// - [diag]: Optional diagnostic collector.
+///
+/// ## Returns
+/// Initialized [TextVm].
+vm_new(gram: CompiledUserGrammar, input: Utf8String, diag: DiagCollector | #none) -> TextVm {
+  bs = input.bytes();
+  memo: UserSparseMemo | #none = if gram.use_memo { user_memo_with_input_hint(bs.len) } else { #none };
+  TextVm(
+    gram:,
+    input:,
+    bytes: bs,
+    memo:,
+    doc: doc_builder_new(input),
+    frames: [],
+    frames_len: 0,
+    events: [],
+    events_len: 0,
+    open_rules: [],
+    open_len: 0,
+    capturing: true,
+    farthest_pos: 0,
+    diag:,
+    stats: user_parse_stats_zero(),
+  )
+}
+
+/// Pushes [frame] onto `vm.frames` in `O(1)` amortized time reusing capacity.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [frame]: Frame to push.
+///
+/// ## Returns
+/// Updated [TextVm].
+vm_push_frame(vm: TextVm, frame: EvalFrame) -> TextVm {
+  n = vm.frames_len;
+  fs = if n < vm.frames.len { vm.frames.set(n, frame) else #outOfBounds -> [] } else {
+    vm.frames.push(frame)
+  };
+  vm with { frames = fs, frames_len = n + 1 }
+}
+
+/// Pops the top frame from `vm.frames` in `O(1)`.
+///
+/// ## Params
+/// - [vm]: VM state.
+///
+/// ## Returns
+/// `(updated_vm, popped_frame_or_none)`.
+vm_pop_frame(vm: TextVm) -> (TextVm, EvalFrame | #none) = if vm.frames_len <= 0 { (vm, #none) } else {
+  idx = vm.frames_len - 1;
+  fr = vm.frames[idx] else #outOfBounds -> #none;
+  (vm with { frames_len = idx }, fr)
+};
+
+/// Pushes [ev] onto `vm.events` in `O(1)` amortized time reusing capacity.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [ev]: Capture event.
+///
+/// ## Returns
+/// Updated [TextVm].
+vm_push_event(vm: TextVm, ev: CaptureEvent) -> TextVm {
+  n = vm.events_len;
+  es = if n < vm.events.len { vm.events.set(n, ev) else #outOfBounds -> [] } else { vm.events.push(ev) };
+  vm with { events = es, events_len = n + 1 }
+}
+
+/// Truncates `vm.events` logically to [base] in `O(1)` with zero allocation.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [base]: New logical event length.
+///
+/// ## Returns
+/// Updated [TextVm].
+vm_truncate_events(vm: TextVm, base: int) -> TextVm = vm with {
+  events_len = min(vm.events_len, max(0, base)),
+};
+
+/// Pushes [rule] onto `vm.open_rules` in `O(1)` amortized time.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [rule]: Rule handle.
+///
+/// ## Returns
+/// Updated [TextVm].
+vm_push_open(vm: TextVm, rule: UserRuleId) -> TextVm {
+  n = vm.open_len;
+  os = if n < vm.open_rules.len { vm.open_rules.set(n, rule) else #outOfBounds -> [] } else {
+    vm.open_rules.push(rule)
+  };
+  vm with { open_rules = os, open_len = n + 1 }
+}
+
+/// Pops the top rule from `vm.open_rules` in `O(1)`.
+///
+/// ## Params
+/// - [vm]: VM state.
+///
+/// ## Returns
+/// Updated [TextVm].
+vm_pop_open(vm: TextVm) -> TextVm = if vm.open_len > 0 { vm with { open_len = vm.open_len - 1 } } else { vm };
+
+/// Records a leaf failure at [pos], updating `farthest_pos` and any active [DiagCollector].
+///
+/// Mirrors `TextVm::note_fail`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [pos]: Byte offset of failure.
+/// - [label]: Expected construct label (computed lazily by caller when `diag` is active).
+///
+/// ## Returns
+/// Updated [TextVm].
+vm_note_fail(vm: TextVm, pos: int, label: Utf8String) -> TextVm {
+  fp = max(vm.farthest_pos, pos);
+  match vm.diag {
+    #none -> vm with { farthest_pos = fp },
+    d -> if pos == d.target_pos {
+      d2 = diag_collector_record(d, pos, label, vm.open_rules, vm.open_len);
+      vm with { farthest_pos = fp, diag = d2 }
+    } else { vm with { farthest_pos = fp } },
+  }
+}
+
+/// Decodes the next UTF-8 code point at [pos] in `vm.bytes`, or `#none` at EOF.
+///
+/// ## Params
+/// - [bs]: Input bytes.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// Unicode code point, or `#none` at EOF.
+vm_next_char(bs: Bytes, pos: int) -> int | #none = if pos < 0 || pos >= bs.len { #none } else {
+  peg_decode_at(bs, pos)
+};
+
+/// Finds the next viable choice alternative index from [from] using precomputed `clause_first` filtering when
+/// not in diagnostic mode.
+///
+/// Mirrors `TextVm::find_viable_alt`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [start]: Start index in `grammar.children`.
+/// - [len]: Alternative count.
+/// - [from]: First alternative index to inspect.
+/// - [next_ch]: Next UTF-8 code point at [pos], or `#none` at EOF.
+/// - [pos]: Current byte offset.
+///
+/// ## Returns
+/// `(updated_vm, viable_alt_index_or_none)`.
+vm_find_viable_alt(vm: TextVm, start: int, len: int, from: int, next_ch: int | #none, pos: int) -> (
+  TextVm,
+  int | #none,
+) {
+  no_diag = match vm.diag { #none -> true, _ -> false };
+  r = loop {
+    initial idx = from;
+    initial .fp = vm.farthest_pos;
+    initial .found: int | #none = #none;
+    while found == #none && idx < len;
+    cid = vm.gram.children[start + idx] else #outOfBounds -> 0;
+    skip = no_diag
+      && !(vm.gram.clause_nullable[cid] else #outOfBounds -> false)
+      && match next_ch {
+        #none -> false,
+        ch -> !charset_contains_char(vm.gram.clause_first[cid] else #outOfBounds -> charset_empty(), ch),
+      };
+    if skip {
+      fp' = max(fp, pos);
+      idx' = idx + 1;
+    } else {
+      found' = idx;
+    };
+  };
+  (vm with { farthest_pos = r.fp }, r.found)
+}
+
+/// Takes the last `#val` event in `events[event_base..events_len]`, or allocates a token span.
+///
+/// Mirrors `TextVm::take_or_wrap_value`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [fallback_sym]: Rule/field symbol used if wrapping raw slice as a `#token`.
+/// - [start_pos]: Inclusive start byte offset.
+/// - [end_pos]: Exclusive end byte offset.
+/// - [event_base]: Start of active event slice.
+///
+/// ## Returns
+/// `(updated_vm, value_id)`.
+vm_take_or_wrap_value(vm: TextVm, fallback_sym: SymId, start_pos: int, end_pos: int, event_base: int) -> (
+  TextVm,
+  ParsedValueId,
+) {
+  found = loop {
+    initial k = vm.events_len - 1;
+    initial .hit: ParsedValueId | #none = #none;
+    while hit == #none && k >= event_base;
+    hit' = match vm.events[k] else #outOfBounds -> #branch(0) { #val(v) -> v, _ -> hit };
+    k' = k - 1;
+  }.hit;
+  match found {
+    #none -> {
+      (doc2, vid) = doc_alloc_token_span(vm.doc, fallback_sym, start_pos, end_pos);
+      (vm with { doc = doc2 }, vid)
+    },
+    v -> (vm, v),
+  }
+}
+
+/// Constructs the AST arena value node for completed rule [rule_id].
+///
+/// Mirrors `TextVm::build_rule_value`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [rule_id]: Completed rule handle.
+/// - [start_pos]: Rule start byte offset.
+/// - [end_pos]: Rule end byte offset.
+/// - [event_base]: Start of rule's event slice.
+///
+/// ## Returns
+/// `(updated_vm, value_id_or_none)`.
+vm_build_rule_value(vm: TextVm, rule_id: UserRuleId, start_pos: int, end_pos: int, event_base: int) -> (
+  TextVm,
+  ParsedValueId | #none,
+) = match vm.gram.rules[rule_id] else #outOfBounds -> #none {
+  #none -> (vm, #none),
+  rule -> match rule.kind {
+    #token -> {
+      (doc2, vid) = doc_alloc_token_span(vm.doc, rule.name, start_pos, end_pos);
+      (vm with { doc = doc2 }, vid)
+    },
+    #union -> {
+      scan = loop {
+        initial k = event_base;
+        initial .alt = 0;
+        initial .inner: ParsedValueId | #none = #none;
+        while k < vm.events_len;
+        ev = vm.events[k] else #outOfBounds -> #branch(0);
+        alt' = match ev { #branch(b) -> b, _ -> alt };
+        inner' = match ev { #val(v) -> v, _ -> inner };
+        k' = k + 1;
+      };
+      match scan.inner {
+        #none -> (vm, #none),
+        iv -> {
+          (doc2, vid) = doc_alloc_node(
+            vm.doc,
+            #union(ParsedNodeUnion(rule: rule.name, alt_index: scan.alt, inner: iv)),
+          );
+          (vm with { doc = doc2 }, vid)
+        },
+      }
+    },
+    _ -> {
+      scan = loop {
+        initial k = event_base;
+        initial .alt = 0;
+        initial .fs: [ParsedField] = [];
+        while k < vm.events_len;
+        ev = vm.events[k] else #outOfBounds -> #branch(0);
+        alt' = match ev { #branch(b) -> b, _ -> alt };
+        fs' = match ev { #field((name, value)) -> fs.push(ParsedField(name:, value:)), _ -> fs };
+        k' = k + 1;
+      };
+      (doc2, vid) = doc_alloc_struct(vm.doc, rule.name, scan.alt, scan.fs);
+      (vm with { doc = doc2 }, vid)
+    },
+  },
+};

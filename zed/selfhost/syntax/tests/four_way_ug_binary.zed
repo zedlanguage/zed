@@ -1,0 +1,195 @@
+//! Compact 4-way checksum entry for the iterative binary decoder, encoder, validator, and `O(log k)`
+//! tagged-union lookup.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/binary.rs
+//!
+//! Imports only binary runtime modules (no lexer/verifier/text engine) so its stripped standalone AOT ELF
+//! stays well under 1 MB.
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
+
+import syntax.user_grammar.binary_encode.{compiled_ug_serialize_bytes};
+
+import syntax.user_grammar.binary_validate.{compiled_ug_lookup_tagged_alt, compiled_ug_validate_bytes};
+
+import syntax.user_grammar.charset.{charset_empty};
+
+import syntax.user_grammar.compile_types.{
+  BinItemAtOffset,
+  BinItemCountedRepeat,
+  BinItemRuleRef,
+  BinItemScalar,
+  BinItemTaggedUnion,
+  BinaryItemPlan,
+  CompiledClauseSlice,
+  CompiledUserGrammar,
+  CompiledUserRule,
+};
+
+import syntax.user_grammar.ir.{Endianness, ScalarType};
+
+import syntax.user_grammar.value.{doc_node_count};
+
+import syntax.user_grammar.value_eq.{documents_equal};
+
+/// Folds integer [v] into running checksum [acc] modulo `1_000_000_007`.
+///
+/// ## Params
+/// - [acc]: Running checksum.
+/// - [v]: Value to fold.
+///
+/// ## Returns
+/// Updated checksum.
+local fold(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Constructs a scalar binary item plan entry.
+///
+/// ## Params
+/// - [field]: Field symbol.
+/// - [scalar]: Scalar type.
+/// - [bits]: Bit width.
+/// - [endian]: Byte endianness.
+/// - [rec]: Whether recorded in control scope.
+///
+/// ## Returns
+/// `#binScalar` item plan.
+local mk_bin_sc(
+  field: SymId,
+  scalar: ScalarType,
+  bits: int,
+  endian: Endianness,
+  rec: bool,
+) -> BinaryItemPlan = #binScalar(
+  BinItemScalar(field:, scalar:, bits:, endian:, bitorder: #msb, record_in_scope: rec),
+);
+
+/// Builds the binary item plan arena for `Elem` and `Pkt`.
+///
+/// ## Params
+/// - [s_v]: Symbol for `v`.
+/// - [s_tag]: Symbol for `tag`.
+/// - [s_body]: Symbol for `body`.
+/// - [s_n]: Symbol for `n`.
+/// - [s_elems]: Symbol for `elems`.
+///
+/// ## Returns
+/// Flat `BinaryItemPlan` array.
+local build_pkt_items(
+  s_v: SymId,
+  s_tag: SymId,
+  s_body: SymId,
+  s_n: SymId,
+  s_elems: SymId,
+) -> [BinaryItemPlan] = [
+  mk_bin_sc(s_v, #u16, 16, #little, false),
+  #binBytesLit(CompiledClauseSlice(start: 0, len: 2)),
+  #binAtOffset(BinItemAtOffset(byte_offset: 0, inner: 1)),
+  mk_bin_sc(s_tag, #u8, 8, #big, true),
+  mk_bin_sc(s_body, #u8, 8, #big, false),
+  mk_bin_sc(s_body, #u16, 16, #big, false),
+  #binTaggedUnion(
+    BinItemTaggedUnion(field: s_body, tag_field: s_tag, tag_keys: [10, 20], tag_alts: [0, 1], alts: [4, 5]),
+  ),
+  mk_bin_sc(s_n, #u8, 8, #big, true),
+  #binRuleRef(BinItemRuleRef(field: s_elems, rule: 0)),
+  #binCountedRepeat(BinItemCountedRepeat(field: s_elems, count_field: s_n, elem_bit_width: 16, elem: 8)),
+];
+
+/// Constructs the compiled binary packet grammar `Pkt` with `at(0)`, `bytesLit`, `tagged`, and `length(n)`
+/// counted `Elem*`.
+///
+/// ## Returns
+/// Compiled [CompiledUserGrammar] identical to `CompiledUserGrammar::compile` on `FOUR_WAY_BIN_GRAM`.
+local build_binary_pkt_grammar() -> CompiledUserGrammar {
+  (i1, s_elem) = interner_intern(interner_new(), "Elem");
+  (i2, s_v) = interner_intern(i1, "v");
+  (i3, s_pkt) = interner_intern(i2, "Pkt");
+  (i4, s_tag) = interner_intern(i3, "tag");
+  (i5, s_body) = interner_intern(i4, "body");
+  (i6, s_n) = interner_intern(i5, "n");
+  (i7, s_elems) = interner_intern(i6, "elems");
+  um = u32_max();
+  ce = charset_empty();
+  CompiledUserGrammar(
+    mode: #binary,
+    interner: i7,
+    sym_to_rule: [0, um, 1, um, um, um, um],
+    rules: [
+      CompiledUserRule(
+        name: s_elem,
+        kind: #binaryStruct,
+        body: 0,
+        nullable: false,
+        is_left_recursive: false,
+        fixed_bit_width: 16,
+        is_pure_unconstrained_bits: true,
+        first_set: ce,
+        can_continue: ce,
+      ),
+      CompiledUserRule(
+        name: s_pkt,
+        kind: #binaryStruct,
+        body: 0,
+        nullable: false,
+        is_left_recursive: false,
+        fixed_bit_width: #none,
+        is_pure_unconstrained_bits: false,
+        first_set: ce,
+        can_continue: ce,
+      ),
+    ],
+    clauses: [#bytesLit(CompiledClauseSlice(start: 0, len: 2))],
+    clause_first: [ce],
+    clause_nullable: [false],
+    clause_continue: [ce],
+    children: [],
+    lit_bytes: [90, 69],
+    binary_items: build_pkt_items(s_v, s_tag, s_body, s_n, s_elems),
+    binary_plans: [#structPlan([0]), #structPlan([2, 3, 6, 7, 9])],
+    constraints: [],
+    use_memo: false,
+  )
+}
+
+/// Runs binary validate, decode, re-encode, re-decode, `documents_equal`, and `lookup_tagged_alt` on the
+/// built-in packet grammar, matching `oracle_four_way_binary_checksum`.
+///
+/// ## Params
+/// - [wire]: Wire bytes (`0..=255`).
+/// - [tag_val]: Tag value to query.
+///
+/// ## Returns
+/// Deterministic checksum integer.
+four_way_ug_binary_only_checksum(wire: [int], tag_val: int) -> int {
+  g = build_binary_pkt_grammar();
+  match compiled_ug_validate_bytes(g, "Pkt", wire) {
+    #err(_) -> 12,
+    #ok(vlen) -> match compiled_ug_parse_bytes(g, "Pkt", wire) {
+      #err(_) -> 13,
+      #ok(doc) -> match compiled_ug_serialize_bytes(g, doc) {
+        #err(_) -> 14,
+        #ok(wire2) -> match compiled_ug_parse_bytes(g, "Pkt", wire2) {
+          #err(_) -> 15,
+          #ok(doc2) -> {
+            a0 = fold(fold(17, vlen), doc_node_count(doc));
+            a1 = fold(a0, if documents_equal(doc, doc2) then 1 else 0);
+            alt = match compiled_ug_lookup_tagged_alt(g, "Pkt", "body", tag_val) { #none -> 999, idx -> idx };
+            a2 = fold(a1, alt);
+            loop i {
+              initial .a = fold(a2, wire2.len);
+              while i < wire2.len;
+              a' = fold(a, wire2[i] else #outOfBounds -> 0);
+            }.a
+          },
+        },
+      },
+    },
+  }
+}

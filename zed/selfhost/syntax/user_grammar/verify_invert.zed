@@ -1,0 +1,365 @@
+//! Struct invertibility checks for text and binary user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_binary_width.rs
+//!
+//! Verifies that in every struct rule, every non-constant-literal item is captured by a unique field name
+//! within its sequence and contains no nested captures or non-invertible text groups.
+
+import ds.id.{int_to_str};
+
+import syntax.user_grammar.error.{
+  GrammarVerifyError,
+  VerifyErrRuleField,
+  VerifyErrUncaptured,
+  format_debug_str,
+  is_verify_ok,
+};
+
+import syntax.user_grammar.ir.{
+  GExprId,
+  GExprItem,
+  GrammarMode,
+  UserGrammarSpec,
+  char_class_as_str,
+  scalar_type_as_str,
+  spec_child_slice,
+  spec_sym_str,
+};
+
+/// Checks invertibility: in struct rules, every variable item must be captured by a unique field name within
+/// its sequence.
+///
+/// Mirrors `check_invertibility`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [mode]: Verified grammar mode.
+///
+/// ## Returns
+/// `#ok` or a [GrammarVerifyError].
+check_invertibility(spec: UserGrammarSpec, mode: GrammarMode) -> #ok | GrammarVerifyError = loop ri {
+  initial .res: #ok | GrammarVerifyError = #ok;
+  while is_verify_ok(res) && ri < spec.rules.len;
+  res' = match spec.rules[ri] else #outOfBounds -> #none {
+    #none -> res,
+    rule -> if rule.kind == #structPhrase || rule.kind == #binaryStruct {
+      rname = spec_sym_str(spec, rule.name);
+      match spec.exprs[rule.body] else #outOfBounds -> #literal("") {
+        #choice(sl) -> {
+          alts = spec_child_slice(spec, sl.start, sl.len);
+          loop k {
+            initial .r: #ok | GrammarVerifyError = #ok;
+            while is_verify_ok(r) && k < alts.len;
+            r' = check_struct_seq_invertible(spec, mode, rname, alts[k] else #outOfBounds -> 0);
+          }.r
+        },
+        _ -> check_struct_seq_invertible(spec, mode, rname, rule.body),
+      }
+    } else { res },
+  };
+}.res;
+
+/// Returns `true` when [id] unwraps to a plain constant literal or bytes literal.
+///
+/// Mirrors `is_const_literal`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// `true` iff [id] is a constant literal.
+local is_const_literal(spec: UserGrammarSpec, id: GExprId) -> bool {
+  leaf = loop {
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    match spec.exprs[cur] else #outOfBounds -> #scalar(#int) {
+      #item(it) -> {
+        no_cap = match it.capture { #none -> true, _ -> false };
+        if no_cap && it.repeat == #one && it.sep == #none {
+          cur' = it.primary;
+        } else {
+          done' = true;
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match spec.exprs[leaf] else #outOfBounds -> #scalar(#int) {
+    #literal(_) -> true,
+    #bytesLit(_) -> true,
+    _ -> false,
+  }
+}
+
+/// Returns `true` when [root] is a pure choice of literals and character classes.
+///
+/// Mirrors `is_pure_token_choice`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [root]: Expression handle.
+///
+/// ## Returns
+/// `true` iff every branch is a literal or character class.
+local is_pure_token_choice(spec: UserGrammarSpec, root: GExprId) -> bool = loop {
+  initial stk: [GExprId] = [root];
+  initial .ok = true;
+  while ok && stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, id) -> match spec.exprs[id] else #outOfBounds -> #scalar(#int) {
+      #literal(_) -> {
+        stk' = rest;
+      },
+      #charClass(_) -> {
+        stk' = rest;
+      },
+      #item(it) -> {
+        no_cap = match it.capture { #none -> true, _ -> false };
+        if no_cap && it.repeat == #one && it.sep == #none {
+          stk' = rest.push(it.primary);
+        } else {
+          ok' = false;
+          stk' = [];
+        };
+      },
+      #choice(sl) -> {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        stk' = loop i {
+          initial .s = rest;
+          while i < kids.len;
+          s' = s.push(kids[i] else #outOfBounds -> 0);
+        }.s;
+      },
+      _ -> {
+        ok' = false;
+        stk' = [];
+      },
+    },
+  };
+}.ok;
+
+/// Validates that a captured item expression contains no nested captures or non-invertible groups.
+///
+/// Mirrors `check_captured_expr_invertible`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [mode]: Grammar mode.
+/// - [rname]: Enclosing rule name.
+/// - [root]: Captured primary handle.
+///
+/// ## Returns
+/// `#ok` or `#uncapturedVariableItem`.
+local check_captured_expr_invertible(
+  spec: UserGrammarSpec,
+  mode: GrammarMode,
+  rname: Utf8String,
+  root: GExprId,
+) -> #ok | GrammarVerifyError = loop {
+  initial stk: [GExprId] = [root];
+  initial .res: #ok | GrammarVerifyError = #ok;
+  while is_verify_ok(res) && stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, id) -> match spec.exprs[id] else #outOfBounds -> #literal("") {
+      #item(it) -> {
+        has_cap = match it.capture { #none -> false, _ -> true };
+        if has_cap {
+          res' = #uncapturedVariableItem(
+            VerifyErrUncaptured(rule: rname, item: describe_expr_short(spec, id)),
+          );
+        } else {
+          sep_bad = match it.sep { #none -> false, s -> !is_const_literal(spec, s) };
+          if sep_bad {
+            sep_id = match it.sep { #none -> id, s -> s };
+            res' = #uncapturedVariableItem(
+              VerifyErrUncaptured(rule: rname, item: describe_expr_short(spec, sep_id)),
+            );
+          } else {
+            stk' = rest.push(it.primary);
+          };
+        };
+      },
+      #seq(sl) -> if mode == #text {
+        res' = #uncapturedVariableItem(VerifyErrUncaptured(rule: rname, item: describe_expr_short(spec, id)));
+      } else {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        stk' = loop i {
+          initial .s = rest;
+          while i < kids.len;
+          s' = s.push(kids[i] else #outOfBounds -> 0);
+        }.s;
+      },
+      #choice(sl) -> if mode == #text && !is_pure_token_choice(spec, id) {
+        res' = #uncapturedVariableItem(VerifyErrUncaptured(rule: rname, item: describe_expr_short(spec, id)));
+      } else {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        stk' = loop i {
+          initial .s = rest;
+          while i < kids.len;
+          s' = s.push(kids[i] else #outOfBounds -> 0);
+        }.s;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.res;
+
+/// Checks invertibility and capture uniqueness for one struct sequence alternative.
+///
+/// Mirrors `check_struct_seq_invertible`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [mode]: Grammar mode.
+/// - [rname]: Enclosing rule name.
+/// - [seq_id0]: Sequence or single-item expression handle.
+///
+/// ## Returns
+/// `#ok` or a [GrammarVerifyError].
+local check_struct_seq_invertible(
+  spec: UserGrammarSpec,
+  mode: GrammarMode,
+  rname: Utf8String,
+  seq_id0: GExprId,
+) -> #ok | GrammarVerifyError {
+  seq_id = loop {
+    initial .cur = seq_id0;
+    initial done = false;
+    while !done;
+    match spec.exprs[cur] else #outOfBounds -> #literal("") {
+      #item(it) -> {
+        no_cap = match it.capture { #none -> true, _ -> false };
+        if no_cap && it.repeat == #one && it.sep == #none {
+          is_seq = match spec.exprs[it.primary] else #outOfBounds -> #literal("") {
+            #seq(_) -> true,
+            _ -> false,
+          };
+          if is_seq {
+            cur' = it.primary;
+          } else {
+            done' = true;
+          };
+        } else {
+          done' = true;
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  items: [GExprId] = match spec.exprs[seq_id] else #outOfBounds -> #literal("") {
+    #seq(sl) -> spec_child_slice(spec, sl.start, sl.len),
+    _ -> [seq_id],
+  };
+  loop i {
+    initial seen: Set(int) = Set();
+    initial .res: #ok | GrammarVerifyError = #ok;
+    while is_verify_ok(res) && i < items.len;
+    item_id = items[i] else #outOfBounds -> 0;
+    step = match spec.exprs[item_id] else #outOfBounds -> #literal("") {
+      #item(it) -> check_struct_item_invertible(spec, mode, rname, item_id, it, seen),
+      _ -> (#ok, seen),
+    };
+    (step_r, seen1) = step;
+    res' = step_r;
+    seen' = seen1;
+  }.res
+}
+
+/// Checks invertibility and capture uniqueness for a single `#item` in a struct sequence.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [mode]: Grammar mode.
+/// - [rname]: Enclosing rule name.
+/// - [item_id]: Expression handle of the item.
+/// - [it]: Item payload.
+/// - [seen]: Set of field symbol IDs seen so far.
+///
+/// ## Returns
+/// `(#ok | GrammarVerifyError, updated_seen)`.
+local check_struct_item_invertible(
+  spec: UserGrammarSpec,
+  mode: GrammarMode,
+  rname: Utf8String,
+  item_id: GExprId,
+  it: GExprItem,
+  seen: Set(int),
+) -> (#ok | GrammarVerifyError, Set(int)) = match it.capture {
+  #none -> {
+    is_const = it.repeat == #one
+      && it.sep == #none
+      && match spec.exprs[it.primary] else #outOfBounds -> #scalar(#int) {
+        #literal(_) -> true,
+        #bytesLit(_) -> true,
+        _ -> false,
+      };
+    if !is_const {
+      e = #uncapturedVariableItem(
+        VerifyErrUncaptured(rule: rname, item: describe_expr_short(spec, it.primary)),
+      );
+      (e, seen)
+    } else { (#ok, seen) }
+  },
+  field_sym -> if seen.contains(field_sym.raw) {
+    e = #duplicateCaptureField(VerifyErrRuleField(rule: rname, field: spec_sym_str(spec, field_sym)));
+    (e, seen)
+  } else {
+    seen1 = seen.insert(field_sym.raw);
+    sep_bad = match it.sep { #none -> false, s -> !is_const_literal(spec, s) };
+    if sep_bad {
+      sep_id = match it.sep { #none -> item_id, s -> s };
+      e = #uncapturedVariableItem(VerifyErrUncaptured(rule: rname, item: describe_expr_short(spec, sep_id)));
+      (e, seen1)
+    } else { (check_captured_expr_invertible(spec, mode, rname, it.primary), seen1) }
+  },
+};
+
+/// Returns a short diagnostic description of expression [id0].
+///
+/// Mirrors `describe_expr_short`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [id0]: Expression handle.
+///
+/// ## Returns
+/// Short human-readable description.
+local describe_expr_short(spec: UserGrammarSpec, id0: GExprId) -> Utf8String {
+  id = loop {
+    initial .cur = id0;
+    initial done = false;
+    while !done;
+    match spec.exprs[cur] else #outOfBounds -> #literal("") {
+      #item(it) -> {
+        cur' = it.primary;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match spec.exprs[id] else #outOfBounds -> #literal("") {
+    #literal(s) -> format_debug_str(s),
+    #bytesLit(bs) -> "bytes(len=" ++ int_to_str(bs.len) ++ ")",
+    #charClass(cc) -> char_class_as_str(cc),
+    #scalar(sc) -> scalar_type_as_str(sc),
+    #ruleRef(sym) -> spec_sym_str(spec, sym),
+    #choice(_) -> "choice group",
+    #seq(_) -> "sequence group",
+    #item(_) -> "item",
+  }
+}

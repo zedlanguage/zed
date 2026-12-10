@@ -1,0 +1,266 @@
+//! Top-level declaration parser for Zed embedded user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/parse_spec.rs
+//!
+//! Parses `struct Name grammar { ... }`, `type Name = Utf8String matching grammar { ... };`, and
+//! `type Name = Alt1 | Alt2;` into a [UserGrammarSpec].
+
+import intern.interner.{SymId, interner_new};
+
+import span.types.{Span, file_id_new};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.user_grammar.error.{GrammarParseError, is_no_parse_err};
+
+import syntax.user_grammar.ir.{GExprId, RuleKind, UserGrammarRule, UserGrammarSpec};
+
+import syntax.user_grammar.parse_cursor.{
+  SpecParser,
+  sp_bump,
+  sp_expect_ident,
+  sp_expect_kind,
+  sp_expr_contains_binary_marker,
+  sp_is_ident_word,
+  sp_peek,
+  sp_peek_at,
+  sp_push_expr,
+  sp_tok_eq,
+  sp_unexpected,
+};
+
+import syntax.user_grammar.parse_spec_expr.{append_choice, parse_galt_iterative};
+
+/// Parses one or more embedded user grammar declarations from Zed source text.
+///
+/// Mirrors `zed_syntax::user_grammar::parse_user_grammar_spec`.
+///
+/// ## Params
+/// - [source]: Zed source text containing grammar declarations.
+///
+/// ## Returns
+/// Parsed [UserGrammarSpec] or a [GrammarParseError].
+parse_user_grammar_spec(source: Utf8String) -> UserGrammarSpec | GrammarParseError {
+  (it, lexed) = lex_recovering(file_id_new(0), source, interner_new());
+  first_err = lexed.errors[0] else #outOfBounds -> #none;
+  match first_err {
+    #none -> {
+      p0 = SpecParser(
+        source_bytes: source.bytes(),
+        tokens: lexed.tokens,
+        pos: 0,
+        interner: it,
+        rules: [],
+        exprs: [],
+        children: [],
+        facets: [],
+      );
+      match parse_all(p0) {
+        #lex(e) -> #lex(e),
+        #unexpectedToken(e) -> #unexpectedToken(e),
+        #invalidString(e) -> #invalidString(e),
+        #invalidFacet(e) -> #invalidFacet(e),
+        #emptySpec -> #emptySpec,
+        p1 -> if p1.rules.len == 0 { #emptySpec } else {
+          UserGrammarSpec(
+            interner: p1.interner,
+            rules: p1.rules,
+            exprs: p1.exprs,
+            children: p1.children,
+            facets: p1.facets,
+          )
+        },
+      }
+    },
+    e -> #lex(e),
+  }
+}
+
+/// Parses declarations until `#eof`.
+///
+/// Mirrors `SpecParser::parse_all`.
+///
+/// ## Params
+/// - [p]: Initial parser state.
+///
+/// ## Returns
+/// Final parser state or a [GrammarParseError].
+local parse_all(p: SpecParser) -> SpecParser | GrammarParseError {
+  r = loop {
+    initial .cur = p;
+    initial .err: GrammarParseError | #none = #none;
+    while is_no_parse_err(err) && !sp_tok_eq(sp_peek(cur), #eof);
+    step = match sp_peek(cur) {
+      #kw(#struct) -> parse_struct_grammar(cur),
+      #kw(#type) -> parse_type_grammar(cur),
+      _ -> sp_unexpected(cur, "`struct` or `type` grammar declaration"),
+    };
+    match step {
+      #lex(e) -> {
+        err' = #lex(e);
+      },
+      #unexpectedToken(e) -> {
+        err' = #unexpectedToken(e);
+      },
+      #invalidString(e) -> {
+        err' = #invalidString(e);
+      },
+      #invalidFacet(e) -> {
+        err' = #invalidFacet(e);
+      },
+      #emptySpec -> {
+        err' = #emptySpec;
+      },
+      next -> {
+        cur' = next;
+      },
+    };
+  };
+  match r.err { #none -> r.cur, e -> e }
+}
+
+/// Parses `struct Name grammar { GAlt }`.
+///
+/// Mirrors `SpecParser::parse_struct_grammar`.
+///
+/// ## Params
+/// - [p]: Parser positioned at `struct`.
+///
+/// ## Returns
+/// Updated parser state or a [GrammarParseError].
+local parse_struct_grammar(p: SpecParser) -> SpecParser | GrammarParseError {
+  (p1, kw_tok) = sp_bump(p);
+  match sp_expect_ident(p1, "struct grammar name") {
+    (p2, name, _) -> match sp_expect_kind(p2, #kw(#grammar), "`grammar`") {
+      (p3, _) -> match sp_expect_kind(p3, #lBrace, "`{`") {
+        (p4, _) -> match parse_galt_iterative(p4, #rBrace) {
+          (p5, body) -> match sp_expect_kind(p5, #rBrace, "`}`") {
+            (p6, close) -> {
+              kind: RuleKind = if sp_expr_contains_binary_marker(p6, body) { #binaryStruct } else {
+                #structPhrase
+              };
+              rule = UserGrammarRule(name:, kind:, body:, span: kw_tok.span.merge(close.span));
+              p6 with { rules = p6.rules.push(rule) }
+            },
+            e -> e,
+          },
+          e -> e,
+        },
+        e -> e,
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+}
+
+/// Parses `type Name = Utf8String matching grammar { ... };` or `type Name = Alt1 | Alt2;`.
+///
+/// Mirrors `SpecParser::parse_type_grammar`.
+///
+/// ## Params
+/// - [p]: Parser positioned at `type`.
+///
+/// ## Returns
+/// Updated parser state or a [GrammarParseError].
+local parse_type_grammar(p: SpecParser) -> SpecParser | GrammarParseError {
+  (p1, kw_tok) = sp_bump(p);
+  match sp_expect_ident(p1, "type grammar name") {
+    (p2, name, _) -> match sp_expect_kind(p2, #eq, "`=`") {
+      (p3, _) -> {
+        is_tok = match sp_peek(p3) {
+          #ident(sym) -> sp_is_ident_word(p3, sym, "Utf8String")
+            && sp_tok_eq(sp_peek_at(p3, 1), #kw(#matching)),
+          _ -> false,
+        };
+        if is_tok then parse_token_type(p3, name, kw_tok.span) else parse_union_type(p3, name, kw_tok.span)
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+}
+
+/// Parses the `Utf8String matching grammar { GAlt };` tail of a token rule.
+///
+/// ## Params
+/// - [p]: Parser positioned at `Utf8String`.
+/// - [name]: Rule name symbol.
+/// - [start]: Start span of `type`.
+///
+/// ## Returns
+/// Updated parser state or a [GrammarParseError].
+local parse_token_type(p: SpecParser, name: SymId, start: Span) -> SpecParser | GrammarParseError {
+  (p1, _) = sp_bump(p);
+  (p2, _) = sp_bump(p1);
+  match sp_expect_kind(p2, #kw(#grammar), "`grammar`") {
+    (p3, _) -> match sp_expect_kind(p3, #lBrace, "`{`") {
+      (p4, _) -> match parse_galt_iterative(p4, #rBrace) {
+        (p5, body) -> match sp_expect_kind(p5, #rBrace, "`}`") {
+          (p6, _) -> match sp_expect_kind(p6, #semi, "`;`") {
+            (p7, semi) -> {
+              rule = UserGrammarRule(name:, kind: #token, body:, span: start.merge(semi.span));
+              p7 with { rules = p7.rules.push(rule) }
+            },
+            e -> e,
+          },
+          e -> e,
+        },
+        e -> e,
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+}
+
+/// Parses the `Alt1 | Alt2 | ...;` tail of a union rule.
+///
+/// ## Params
+/// - [p]: Parser positioned at the first member rule name.
+/// - [name]: Union rule name symbol.
+/// - [start]: Start span of `type`.
+///
+/// ## Returns
+/// Updated parser state or a [GrammarParseError].
+local parse_union_type(p: SpecParser, name: SymId, start: Span) -> SpecParser | GrammarParseError {
+  r = loop {
+    initial .cur = p;
+    initial .alts: [GExprId] = [];
+    initial .err: GrammarParseError | #none = #none;
+    initial done = false;
+    while !done && is_no_parse_err(err);
+    id_res = sp_expect_ident(cur, "union member rule name");
+    match id_res {
+      (p1, alt_sym, _) -> {
+        pe_res = sp_push_expr(p1, #ruleRef(alt_sym));
+        (p2, ref_id) = pe_res;
+        alts' = alts.push(ref_id);
+        if sp_tok_eq(sp_peek(p2), #pipe) {
+          b_res = sp_bump(p2);
+          (p3, _) = b_res;
+          cur' = p3;
+        } else {
+          cur' = p2;
+          done' = true;
+        };
+      },
+      e -> {
+        err' = e;
+      },
+    };
+  };
+  match r.err {
+    #none -> match sp_expect_kind(r.cur, #semi, "`;`") {
+      (p4, semi) -> {
+        (p5, body) = if r.alts.len == 1 { (p4, r.alts[0] else #outOfBounds -> 0) } else {
+          append_choice(p4, r.alts)
+        };
+        rule = UserGrammarRule(name:, kind: #union, body:, span: start.merge(semi.span));
+        p5 with { rules = p5.rules.push(rule) }
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+}

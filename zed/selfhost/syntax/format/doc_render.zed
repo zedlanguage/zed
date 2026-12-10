@@ -1,0 +1,261 @@
+//! Strictly iterative `O(n)` Wadler–Lindig renderer for [DocArena]
+//! (`zed/selfhost/syntax/format/doc_render.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/doc.rs
+
+import syntax.format.comment_reflow.{reflow_comment_block};
+
+import syntax.format.doc.{DocArena, DocId, DocNode, doc_broken, doc_flat_len};
+
+import syntax.format.text_util.{join_balanced, repeat_spaces, str_last_nl_col};
+
+import syntax.lexer.scanner.{bytes_text};
+
+/// Layout mode of one frame on the Wadler–Lindig render stack.
+///
+/// Mirrors `format::doc::Mode`.
+///
+/// ## Variants
+/// - `#flat`: Render soft/line breaks inline.
+/// - `#break`: Emit line breaks with indentation.
+type DocMode = #flat | #break;
+
+/// Render stack item: `(indent, mode, doc_id)`.
+struct RenderCmd { ind: int, mode: DocMode, id: DocId }
+
+/// Iterative Wadler–Lindig layout state.
+///
+/// Mirrors `format::doc::RenderState`.
+struct RenderState {
+  chunks: [Utf8String],
+  out_empty: bool,
+  stack: [RenderCmd],
+  max_width: int,
+  col: int,
+  pending_indent: int,
+  trailing_newlines: int,
+}
+
+/// Emits text chunk [s] into [st], flushing pending indentation and updating column tracking.
+///
+/// Mirrors `RenderState::emit_text`.
+local emit_text(st: RenderState, s: Utf8String) -> RenderState = if s == "" { st } else {
+  (chunks1, col1, pi1) = if st.col == 0 && st.pending_indent > 0 {
+    (st.chunks.push(repeat_spaces(st.pending_indent)), st.pending_indent, 0)
+  } else { (st.chunks, st.col, st.pending_indent) };
+  chunks2 = chunks1.push(s);
+  (has_nl, tail_chars, ends_nl) = str_last_nl_col(s);
+  next_col = if has_nl then tail_chars else col1 + tail_chars;
+  next_tnl = if has_nl && ends_nl then 1 else 0;
+  st with {
+    chunks = chunks2,
+    out_empty = false,
+    col = next_col,
+    pending_indent = pi1,
+    trailing_newlines = next_tnl,
+  }
+};
+
+/// Emits at most one newline and records [ind] as pending indentation.
+///
+/// Mirrors `RenderState::emit_newline`.
+local emit_newline(st: RenderState, ind: int) -> RenderState = if st.out_empty {
+  st with { pending_indent = ind }
+} else {
+  (chunks1, tnl1) = if st.trailing_newlines == 0 then (st.chunks.push("\n"), 1) else (
+    st.chunks,
+    st.trailing_newlines,
+  );
+  st with { chunks = chunks1, trailing_newlines = tnl1, col = 0, pending_indent = ind }
+};
+
+/// Emits newlines until at least two trailing newlines (one blank line) are present.
+///
+/// Mirrors `RenderState::emit_blank_line`.
+local emit_blank_line(st: RenderState, ind: int) -> RenderState = if st.out_empty {
+  st with { pending_indent = ind }
+} else {
+  add = if st.trailing_newlines == 0 then "\n\n" else if st.trailing_newlines == 1 then "\n" else "";
+  chunks1 = if add == "" then st.chunks else st.chunks.push(add);
+  tnl1 = max(st.trailing_newlines, 2);
+  st with { chunks = chunks1, trailing_newlines = tnl1, col = 0, pending_indent = ind }
+};
+
+/// Advances [doc_fits] across one `#break`-mode [DocNode], returning `(scratch, rem, ok, done)`.
+local doc_fits_break_node(a: DocArena, id: DocId, rem: int, sc1: [(DocMode, DocId)], broken: int) -> (
+  [(DocMode, DocId)],
+  int,
+  bool,
+  bool,
+) = match a.nodes[id] else #outOfBounds -> #empty {
+  #empty -> (sc1, rem, true, false),
+  #line -> (sc1, rem, true, true),
+  #softLine -> (sc1, rem, true, true),
+  #hardLine -> (sc1, rem, true, true),
+  #blankLine -> (sc1, rem, true, true),
+  #text(s) -> {
+    w = doc_flat_len(a, id);
+    if w == broken {
+      first_line = s.split("\n")[0] else #outOfBounds -> "";
+      (sc1, rem, first_line.len <= rem, true)
+    } else if w > rem { (sc1, rem, false, true) } else { (sc1, rem - w, true, false) }
+  },
+  #ifBreak((br, _)) -> (sc1.push((#break, br)), rem, true, false),
+  #nest((_, doc)) -> (sc1.push((#break, doc)), rem, true, false),
+  #group(doc) -> (sc1.push((#break, doc)), rem, true, false),
+  #concat((start, len)) -> {
+    sc2 = loop {
+      initial k = start + len - 1;
+      initial .acc = sc1;
+      while k >= start;
+      acc' = acc.push((#break, a.children[k] else #outOfBounds -> a.empty_id));
+      k' = k - 1;
+    }.acc;
+    (sc2, rem, true, false)
+  },
+  #commentReflow(_) -> (sc1, rem, false, true),
+};
+
+/// Checks in `O(max_width)` time whether flattening [inner] followed by [rest] fits within [rem_init]
+/// remaining columns.
+///
+/// Mirrors `DocArena::fits`.
+local doc_fits(a: DocArena, rem_init: int, inner: DocId, rest: [RenderCmd]) -> bool {
+  broken = doc_broken();
+  iw = doc_flat_len(a, inner);
+  if iw == broken || iw > rem_init { false } else {
+    loop {
+      initial rem = rem_init - iw;
+      initial scratch: [(DocMode, DocId)] = [];
+      initial rest_idx = rest.len;
+      initial .ok = true;
+      initial done = false;
+      while !done;
+      pop_step = match scratch.pop() {
+        #empty -> if rest_idx > 0 {
+          match rest[rest_idx - 1] else #outOfBounds -> #none {
+            #none -> (scratch, rest_idx - 1, #none),
+            cmd -> (scratch, rest_idx - 1, (cmd.mode, cmd.id)),
+          }
+        } else { (scratch, rest_idx, #none) },
+        (s_rest, pair) -> (s_rest, rest_idx, pair),
+      };
+      (sc1, ri1, next_item) = pop_step;
+      rest_idx' = ri1;
+      step = match next_item {
+        #none -> (sc1, rem, ok, true),
+        pair -> {
+          (mode, id) = pair;
+          if mode == #flat {
+            w = doc_flat_len(a, id);
+            if w == broken || w > rem then (sc1, rem, false, true) else (sc1, rem - w, ok, false)
+          } else { doc_fits_break_node(a, id, rem, sc1, broken) }
+        },
+      };
+      (sc2, rem2, ok2, done2) = step;
+      scratch' = sc2;
+      rem' = rem2;
+      ok' = ok2;
+      done' = done2;
+    }.ok
+  }
+}
+
+/// Processes one popped [DocNode] on [st].
+///
+/// Mirrors `DocArena::step_render`.
+local step_render(
+  a: DocArena,
+  ind: int,
+  mode: DocMode,
+  node: DocNode,
+  st: RenderState,
+) -> RenderState = match node {
+  #empty -> st,
+  #text(s) -> emit_text(st, s),
+  #line -> if mode == #flat then emit_text(st, " ") else emit_newline(st, ind),
+  #softLine -> if mode == #break then emit_newline(st, ind) else st,
+  #hardLine -> emit_newline(st, ind),
+  #blankLine -> emit_blank_line(st, ind),
+  #ifBreak((broken, flat)) -> {
+    chosen = if mode == #flat then flat else broken;
+    st with { stack = st.stack.push(RenderCmd(ind:, mode:, id: chosen)) }
+  },
+  #nest((n_ind, doc)) -> st with { stack = st.stack.push(RenderCmd(ind: ind + n_ind, mode:, id: doc)) },
+  #group(inner) -> {
+    chosen: DocMode = if mode == #flat { #flat } else {
+      eff_col = if st.col == 0 then st.pending_indent else st.col;
+      rem = max(st.max_width - eff_col, 0);
+      if doc_fits(a, rem, inner, st.stack) then #flat else #break
+    };
+    st with { stack = st.stack.push(RenderCmd(ind:, mode: chosen, id: inner)) }
+  },
+  #concat((start, len)) -> {
+    st2_stack = loop {
+      initial k = start + len - 1;
+      initial .acc = st.stack;
+      while k >= start;
+      child = a.children[k] else #outOfBounds -> a.empty_id;
+      acc' = acc.push(RenderCmd(ind:, mode:, id: child));
+      k' = k - 1;
+    }.acc;
+    st with { stack = st2_stack }
+  },
+  #commentReflow(cr) -> {
+    bodies = cr.raw_bodies.split("\n");
+    lines = reflow_comment_block(cr.prefix, bodies, ind, st.max_width);
+    loop idx {
+      initial .cur = st;
+      while idx < lines.len;
+      cur1 = if idx > 0 then emit_newline(cur, ind) else cur;
+      cur' = emit_text(cur1, lines[idx] else #outOfBounds -> "");
+    }.cur
+  },
+};
+
+/// Strips trailing newlines, spaces, and tabs, then appends one `\n` if non-empty.
+///
+/// Mirrors `finalize_output`.
+local finalize_output(raw: Utf8String) -> Utf8String {
+  bs = raw.bytes();
+  end = loop {
+    initial .e = bs.len;
+    while e > 0 && is_trailing_out_ws(bs[e - 1] else #outOfBounds -> 0);
+    e' = e - 1;
+  }.e;
+  if end == 0 then "" else bytes_text(bs, 0, end) ++ "\n"
+}
+
+/// Returns `true` for trailing `\n`, `' '`, or `'\t'`.
+local is_trailing_out_ws(b: int) -> bool = b == 10 || b == 32 || b == 9;
+
+/// Renders [root] using strictly iterative Wadler–Lindig layout at [max_width] columns.
+///
+/// Mirrors `DocArena::render`.
+doc_render(a: DocArena, root: DocId, max_width: int) -> Utf8String {
+  init_st = RenderState(
+    chunks: [],
+    out_empty: true,
+    stack: [RenderCmd(ind: 0, mode: #break, id: root)],
+    max_width:,
+    col: 0,
+    pending_indent: 0,
+    trailing_newlines: 0,
+  );
+  done = loop {
+    initial .st = init_st;
+    initial finished = false;
+    while !finished;
+    popped = st.stack.pop();
+    match popped {
+      #empty -> {
+        finished' = true;
+      },
+      (rest, cmd) -> {
+        node = a.nodes[cmd.id] else #outOfBounds -> #empty;
+        st' = step_render(a, cmd.ind, cmd.mode, node, st with { stack = rest });
+      },
+    };
+  }.st;
+  finalize_output(join_balanced(done.chunks))
+}

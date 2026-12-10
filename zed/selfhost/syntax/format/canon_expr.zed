@@ -1,0 +1,418 @@
+//! Iterative expression, binary-chain, and fluent method-chain Doc builders for [CanonFmt]
+//! (`zed/selfhost/syntax/format/canon_expr.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon_expr.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, ParBoolOp, bin_op_as_str, par_bool_op_as_str, range_kind_as_str};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.format.canon_core.{
+  CanonFmt,
+  canon_begin_frame,
+  canon_end_group,
+  canon_end_nest,
+  canon_expr_end,
+  canon_expr_start,
+  canon_push_drain_between,
+  canon_push_drain_trailing,
+  canon_push_expr,
+  canon_push_line,
+  canon_push_soft_line,
+  canon_push_sym,
+  canon_push_text,
+  canon_push_ty,
+  canon_sym,
+};
+
+import syntax.format.canon_expr_ext.{canon_expand_expr_compound};
+
+import syntax.format.canon_items.{canon_expand_string_interp, canon_push_expr_call_args};
+
+import syntax.format.prec.{binary_lhs_min_prec_of, expr_prec_of, head_unsafe_of, infix_operand_needs_parens};
+
+import syntax.format.prec_const.{
+  bin_prec_bounds,
+  par_bool_prec,
+  prec_infix,
+  prec_lambda,
+  prec_postfix,
+  prec_prefix,
+  prec_range,
+  prec_rel,
+  tprec_union,
+};
+
+/// Payload of `#method` in [ChainStep].
+struct ChainStepMethod { id: ExprId, method: SymId, mutable: bool }
+
+/// Payload of `#field`, `#safeField`, or `#readFacet` in [ChainStep].
+struct ChainStepMember { id: ExprId, name: SymId }
+
+/// Payload of `#index` in [ChainStep].
+struct ChainStepIndex { id: ExprId, index: ExprId }
+
+/// One step in a fluent postfix method chain.
+///
+/// Mirrors `format::canon_expr::ChainStep`.
+type ChainStep = #method(ChainStepMethod)
+  | #field(ChainStepMember)
+  | #safeField(ChainStepMember)
+  | #readFacet(ChainStepMember)
+  | #index(ChainStepIndex);
+
+/// Returns the AST [ExprId] of [step].
+local chain_step_expr_id(step: ChainStep) -> ExprId = match step {
+  #method(m) -> m.id,
+  #field(f) -> f.id,
+  #safeField(f) -> f.id,
+  #readFacet(f) -> f.id,
+  #index(ix) -> ix.id,
+};
+
+/// Returns the associative binary-chain tier (`1..=4`, or `0` if non-chainable).
+///
+/// Mirrors `chain_tier`.
+local chain_tier(op: BinOp) -> int = match op {
+  #or -> 1,
+  #and -> 2,
+  #add -> 3,
+  #sub -> 3,
+  #concat -> 3,
+  #mul -> 4,
+  #div -> 4,
+  #intDiv -> 4,
+  #mod -> 4,
+  _ -> 0,
+};
+
+/// Pushes an operand of an `~infix~` call, parenthesizing when guarded.
+local canon_push_infix_operand(c: CanonFmt, id: ExprId, min_prec: int, is_lhs: bool) -> CanonFmt {
+  needs_guard = expr_prec_of(c.arena, id) >= min_prec && infix_operand_needs_parens(c.arena, id, is_lhs);
+  if needs_guard {
+    canon_push_text(canon_push_expr(canon_push_text(c, "("), id, prec_lambda(), false), ")")
+  } else { canon_push_expr(c, id, min_prec, false) }
+}
+
+/// Formats a flattened left-associative binary chain at [tier].
+local canon_expand_binary_chain(c: CanonFmt, tier: int, op: BinOp, lhs: ExprId, rhs: ExprId) -> CanonFmt {
+  st = loop {
+    initial .steps: [(BinOp, ExprId)] = [(op, rhs)];
+    initial .head = lhs;
+    initial .head_op = op;
+    initial done = false;
+    while !done;
+    match arena_expr(c.arena, head) {
+      #binary(cur) -> {
+        bounds = bin_prec_bounds(head_op);
+        (lp, _) = bounds;
+        if chain_tier(cur.op) != tier || binary_lhs_min_prec_of(c.arena, head_op, head, lp) > lp {
+          done' = true;
+        } else {
+          steps' = steps.push((cur.op, cur.rhs));
+          head' = cur.lhs;
+          head_op' = cur.op;
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (base_lp, _) = bin_prec_bounds(st.head_op);
+  head_min = binary_lhs_min_prec_of(c.arena, st.head_op, st.head, base_lp);
+  c0 = canon_begin_frame(canon_push_expr(canon_begin_frame(c), st.head, head_min, false));
+  c1 = loop {
+    initial i = st.steps.len - 1;
+    initial .cur = c0;
+    initial prev_end = canon_expr_end(c0, st.head);
+    while i >= 0;
+    pair = st.steps[i] else #outOfBounds -> (op, rhs);
+    (step_op, step_rhs) = pair;
+    bounds = bin_prec_bounds(step_op);
+    (_, rp) = bounds;
+    rhs_start = canon_expr_start(cur, step_rhs);
+    ca = canon_push_line(canon_push_drain_between(cur, prev_end, rhs_start));
+    cur' = canon_push_expr(canon_push_text(ca, bin_op_as_str(step_op) ++ " "), step_rhs, rp, false);
+    prev_end' = canon_expr_end(cur, step_rhs);
+    i' = i - 1;
+  }.cur;
+  canon_end_group(canon_end_nest(c1))
+}
+
+/// Formats a binary expression, flattening chainable tiers and keeping `^` tight.
+local canon_expand_binary(c: CanonFmt, op: BinOp, lhs: ExprId, rhs: ExprId) -> CanonFmt = if op == #pow {
+  (lp, rp) = bin_prec_bounds(op);
+  left_min = binary_lhs_min_prec_of(c.arena, op, lhs, lp);
+  canon_push_expr(canon_push_text(canon_push_expr(c, lhs, left_min, false), "^"), rhs, rp, false)
+} else {
+  tier = chain_tier(op);
+  if tier == 0 {
+    (lp, rp) = bin_prec_bounds(op);
+    left_min = binary_lhs_min_prec_of(c.arena, op, lhs, lp);
+    c1 = canon_begin_frame(canon_push_expr(canon_begin_frame(c), lhs, left_min, false));
+    c2 = canon_push_line(canon_push_drain_between(c1, canon_expr_end(c1, lhs), canon_expr_start(c1, rhs)));
+    c3 = canon_push_expr(canon_push_text(c2, bin_op_as_str(op) ++ " "), rhs, rp, false);
+    canon_end_group(canon_end_nest(c3))
+  } else { canon_expand_binary_chain(c, tier, op, lhs, rhs) }
+};
+
+/// Formats a parallel boolean chain (`&&&` / `|||`).
+local canon_expand_par_bool(c: CanonFmt, op: ParBoolOp, operands: [ExprId]) -> CanonFmt = if operands.len
+  == 0 { c } else {
+  child_prec = par_bool_prec(op) + 1;
+  first = operands[0] else #outOfBounds -> -1;
+  c1 = canon_push_expr(canon_begin_frame(c), first, child_prec, false);
+  c2 = if operands.len <= 1 { c1 } else {
+    op_str = par_bool_op_as_str(op) ++ " ";
+    ca = loop {
+      initial i = 1;
+      initial .cur = canon_begin_frame(c1);
+      initial prev_end = canon_expr_end(c1, first);
+      while i < operands.len;
+      operand = operands[i] else #outOfBounds -> -1;
+      cb = canon_push_line(canon_push_drain_between(cur, prev_end, canon_expr_start(cur, operand)));
+      cur' = canon_push_expr(canon_push_text(cb, op_str), operand, child_prec, false);
+      prev_end' = canon_expr_end(cur, operand);
+      i' = i + 1;
+    }.cur;
+    canon_end_nest(ca)
+  };
+  canon_end_group(c2)
+};
+
+/// Formats unary, binary, parallel-boolean, `is`, range, and infix-call operators.
+local canon_expand_operator(c: CanonFmt, expr: Expr) -> CanonFmt = match expr {
+  #unary(u) -> {
+    op_str = match u.op { #neg -> "-", #not -> "!" };
+    canon_push_expr(canon_push_text(c, op_str), u.operand, prec_prefix(), false)
+  },
+  #binary(b) -> canon_expand_binary(c, b.op, b.lhs, b.rhs),
+  #parBool(pb) -> canon_expand_par_bool(c, pb.op, pb.operands),
+  #is(e) -> {
+    c1 = canon_push_expr(c, e.expr, prec_rel() + 1, false);
+    canon_push_ty(canon_push_text(c1, if e.negated then " is not " else " is "), e.ty, tprec_union())
+  },
+  #range(rg) -> {
+    c1 = canon_push_text(canon_push_expr(c, rg.start, prec_range() + 1, false), range_kind_as_str(rg.kind));
+    match rg.end { #none -> c1, hi -> canon_push_expr(c1, hi, prec_range() + 1, false) }
+  },
+  #infixCall(ic) -> {
+    c1 = canon_begin_frame(canon_push_infix_operand(canon_begin_frame(c), ic.lhs, prec_infix(), true));
+    c2 = canon_push_line(
+      canon_push_drain_between(c1, canon_expr_end(c1, ic.lhs), canon_expr_start(c1, ic.rhs)),
+    );
+    c3 = canon_push_text(canon_push_sym(canon_push_text(c2, "~"), ic.op), "~ ");
+    canon_end_group(canon_end_nest(canon_push_infix_operand(c3, ic.rhs, prec_infix() + 1, false)))
+  },
+  _ -> c,
+};
+
+/// Collects a fluent method chain (`>= 2` method calls) rooted at [id], returning `(root, reversed_steps)` or
+/// `#none`.
+local collect_fluent_chain(c: CanonFmt, id: ExprId) -> (ExprId, [ChainStep]) | #none {
+  st = loop {
+    initial .steps: [ChainStep] = [];
+    initial .method_count = 0;
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    match arena_expr(c.arena, cur) {
+      #methodCall(mc) -> {
+        method_count' = method_count + 1;
+        steps' = steps.push(#method(ChainStepMethod(id: cur, method: mc.method, mutable: false)));
+        cur' = mc.receiver;
+      },
+      #mutMethodCall(mc) -> {
+        method_count' = method_count + 1;
+        steps' = steps.push(#method(ChainStepMethod(id: cur, method: mc.method, mutable: true)));
+        cur' = mc.receiver;
+      },
+      #field(f) -> {
+        steps' = steps.push(#field(ChainStepMember(id: cur, name: f.field)));
+        cur' = f.receiver;
+      },
+      #safeField(f) -> {
+        steps' = steps.push(#safeField(ChainStepMember(id: cur, name: f.field)));
+        cur' = f.receiver;
+      },
+      #readFacet(f) -> {
+        steps' = steps.push(#readFacet(ChainStepMember(id: cur, name: f.facet)));
+        cur' = f.receiver;
+      },
+      #index(ix) -> {
+        steps' = steps.push(#index(ChainStepIndex(id: cur, index: ix.index)));
+        cur' = ix.receiver;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if st.method_count < 2 { #none } else {
+    rev = loop {
+      initial i = st.steps.len - 1;
+      initial .acc: [ChainStep] = [];
+      while i >= 0;
+      acc' = match st.steps[i] else #outOfBounds -> #none { #none -> acc, s -> acc.push(s) };
+      i' = i - 1;
+    }.acc;
+    (st.cur, rev)
+  }
+}
+
+/// Returns the argument list of a `#methodCall` or `#mutMethodCall` node.
+local method_args(c: CanonFmt, id: ExprId) -> [CallArg] | #none = match arena_expr(c.arena, id) {
+  #methodCall(mc) -> mc.args,
+  #mutMethodCall(mc) -> mc.args,
+  _ -> #none,
+};
+
+/// Formats a fluent postfix method chain with soft line breaks before each method step.
+local emit_fluent_chain(c: CanonFmt, root: ExprId, steps: [ChainStep]) -> CanonFmt {
+  c0 = canon_begin_frame(canon_push_expr(canon_begin_frame(c), root, prec_postfix(), false));
+  c1 = loop i {
+    initial .cur = c0;
+    initial prev_end = canon_expr_end(c0, root);
+    while i < steps.len;
+    step_out = match steps[i] else #outOfBounds -> #none {
+      #none -> (cur, prev_end),
+      step -> {
+        step_end = canon_expr_end(cur, chain_step_expr_id(step));
+        next_bound = match steps[i + 1] else #outOfBounds -> #none {
+          #none -> step_end,
+          ns -> canon_expr_end(cur, chain_step_expr_id(ns)),
+        };
+        nc = match step {
+          #method(m) -> {
+            ca = canon_push_soft_line(canon_push_drain_trailing(cur, prev_end, step_end, true));
+            cb = canon_push_sym(canon_push_text(ca, if m.mutable then "*." else "."), m.method);
+            cc = match method_args(cb, m.id) {
+              #none -> cb,
+              args -> canon_push_expr_call_args(cb, m.id, args),
+            };
+            if i + 1 < steps.len then canon_push_drain_trailing(cc, step_end, next_bound, true) else cc
+          },
+          #field(f) -> canon_push_sym(canon_push_text(cur, "."), f.name),
+          #safeField(f) -> canon_push_sym(canon_push_text(cur, "?."), f.name),
+          #readFacet(f) -> canon_push_sym(canon_push_text(cur, "::"), f.name),
+          #index(ix) -> canon_push_text(
+            canon_push_expr(canon_push_text(cur, "["), ix.index, prec_lambda(), false),
+            "]",
+          ),
+        };
+        (nc, step_end)
+      },
+    };
+    (ncur, nprev) = step_out;
+    cur' = ncur;
+    prev_end' = nprev;
+  }.cur;
+  canon_end_group(canon_end_nest(c1))
+}
+
+/// Formats postfix calls, method chains, field/safe-field/facet reads, and indexing.
+local canon_expand_postfix(c: CanonFmt, id: ExprId, expr: Expr) -> CanonFmt = match collect_fluent_chain(
+  c,
+  id,
+) {
+  #none -> match expr {
+    #call(cl) -> {
+      wrap_field = match arena_expr(c.arena, cl.callee) { #field(_) -> true, _ -> false };
+      c1 = if wrap_field then canon_push_text(c, "(") else c;
+      c2 = canon_push_expr(c1, cl.callee, prec_postfix(), false);
+      c3 = if wrap_field then canon_push_text(c2, ")") else c2;
+      canon_push_expr_call_args(c3, id, cl.args)
+    },
+    #methodCall(mc) -> {
+      c1 = canon_push_sym(
+        canon_push_text(canon_push_expr(c, mc.receiver, prec_postfix(), false), "."),
+        mc.method,
+      );
+      canon_push_expr_call_args(c1, id, mc.args)
+    },
+    #mutMethodCall(mc) -> {
+      c1 = canon_push_sym(
+        canon_push_text(canon_push_expr(c, mc.receiver, prec_postfix(), false), "*."),
+        mc.method,
+      );
+      canon_push_expr_call_args(c1, id, mc.args)
+    },
+    #field(f) -> canon_push_sym(
+      canon_push_text(canon_push_expr(c, f.receiver, prec_postfix(), false), "."),
+      f.field,
+    ),
+    #safeField(f) -> canon_push_sym(
+      canon_push_text(canon_push_expr(c, f.receiver, prec_postfix(), false), "?."),
+      f.field,
+    ),
+    #readFacet(f) -> canon_push_sym(
+      canon_push_text(canon_push_expr(c, f.receiver, prec_postfix(), false), "::"),
+      f.facet,
+    ),
+    #index(ix) -> canon_push_text(
+      canon_push_expr(
+        canon_push_text(canon_push_expr(c, ix.receiver, prec_postfix(), false), "["),
+        ix.index,
+        prec_lambda(),
+        false,
+      ),
+      "]",
+    ),
+    _ -> c,
+  },
+  (root, steps) -> emit_fluent_chain(c, root, steps),
+};
+
+/// Expands one expression task on [c].
+///
+/// Mirrors `CanonFmt::expand_expr`.
+canon_expand_expr(
+  c: CanonFmt,
+  id: ExprId,
+  min_prec: int,
+  in_head: bool,
+  force_multiline_block: bool,
+) -> CanonFmt = match arena_expr(c.arena, id) {
+  #none -> c,
+  expr -> {
+    prec = expr_prec_of(c.arena, id);
+    needs_parens = prec < min_prec || in_head && head_unsafe_of(c.arena, id);
+    c1 = if needs_parens then canon_push_text(c, "(") else c;
+    c2 = match expr {
+      #int(s) -> canon_push_sym(c1, s),
+      #rat(s) -> canon_push_sym(c1, s),
+      #float(s) -> canon_push_sym(c1, s),
+      #string(s) -> canon_push_sym(c1, s),
+      #name(s) -> canon_push_sym(c1, s),
+      #stringInterp(si) -> if canon_sym(c1, si.raw) != "" then canon_push_sym(
+        c1,
+        si.raw,
+      ) else canon_expand_string_interp(c1, si.parts),
+      #bool(b) -> canon_push_text(c1, if b then "true" else "false"),
+      #this -> canon_push_text(c1, "this"),
+      #atom(s) -> canon_push_sym(canon_push_text(c1, "#"), s),
+      #unary(_) -> canon_expand_operator(c1, expr),
+      #binary(_) -> canon_expand_operator(c1, expr),
+      #is(_) -> canon_expand_operator(c1, expr),
+      #range(_) -> canon_expand_operator(c1, expr),
+      #infixCall(_) -> canon_expand_operator(c1, expr),
+      #parBool(_) -> canon_expand_operator(c1, expr),
+      #call(_) -> canon_expand_postfix(c1, id, expr),
+      #methodCall(_) -> canon_expand_postfix(c1, id, expr),
+      #mutMethodCall(_) -> canon_expand_postfix(c1, id, expr),
+      #field(_) -> canon_expand_postfix(c1, id, expr),
+      #safeField(_) -> canon_expand_postfix(c1, id, expr),
+      #readFacet(_) -> canon_expand_postfix(c1, id, expr),
+      #index(_) -> canon_expand_postfix(c1, id, expr),
+      _ -> canon_expand_expr_compound(c1, id, expr, force_multiline_block),
+    };
+    if needs_parens then canon_push_text(c2, ")") else c2
+  },
+};

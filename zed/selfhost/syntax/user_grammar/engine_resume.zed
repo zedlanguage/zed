@@ -1,0 +1,324 @@
+//! Frame-resumption continuations for the iterative explicit-stack [TextVm].
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/engine_resume.rs
+//!
+//! Handles resumption of rule, choice, sequence, capture, repetition, and optional frames with `O(1)`
+//! stack/event manipulation and zero recursion depth.
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.compile_types.{UserClauseId};
+
+import syntax.user_grammar.engine_doc.{doc_alloc_list, doc_alloc_node};
+
+import syntax.user_grammar.engine_leaf.{skip_ascii_ws};
+
+import syntax.user_grammar.engine_memo.{vm_resume_rule_memo};
+
+import syntax.user_grammar.engine_state.{
+  EvalFrame,
+  FrameCapture,
+  FrameChoice,
+  FrameOptional,
+  FrameRepeat,
+  FrameRule,
+  FrameSeq,
+  RepeatPhase,
+  StepEnterClause,
+  TextVm,
+  VmStep,
+  vm_build_rule_value,
+  vm_find_viable_alt,
+  vm_next_char,
+  vm_pop_open,
+  vm_push_event,
+  vm_push_frame,
+  vm_take_or_wrap_value,
+  vm_truncate_events,
+};
+
+import syntax.user_grammar.value.{ParsedValueId};
+
+/// Dispatches resumption of popped continuation [frame] given child match outcome [res].
+///
+/// Mirrors `TextVm::step_resume_frame`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [frame]: Popped continuation frame.
+/// - [res]: Child match end byte offset, or `#none` on mismatch.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+vm_step_resume_frame(vm: TextVm, frame: EvalFrame, res: int | #none) -> (TextVm, VmStep) = match frame {
+  #ruleNoMemo(fr) -> resume_rule_no_memo(vm, fr, res),
+  #ruleMemo(fr) -> vm_resume_rule_memo(vm, fr, res),
+  #choice(fc) -> resume_choice(vm, fc, res),
+  #seq(fs) -> resume_seq(vm, fs, res),
+  #capture(fcap) -> resume_capture(vm, fcap, res),
+  #repeat(frep) -> resume_repeat(vm, frep, res),
+  #optional(fopt) -> resume_optional(vm, fopt, res),
+};
+
+/// Resumes a non-memoized rule frame after its body finishes.
+///
+/// Mirrors `TextVm::resume_rule_no_memo`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [fr]: Rule frame payload.
+/// - [res]: Body return offset or `#none`.
+///
+/// ## Returns
+/// `(updated_vm, #ret(end_or_none))`.
+local resume_rule_no_memo(vm0: TextVm, fr: FrameRule, res: int | #none) -> (TextVm, VmStep) {
+  vm1 = vm0 with { capturing = fr.prev_capturing };
+  vm2 = if fr.pushed_open then vm_pop_open(vm1) else vm1;
+  match res {
+    #none -> (vm_truncate_events(vm2, fr.event_base), #ret(#none)),
+    end_pos -> if vm2.capturing {
+      (vm3, v_opt) = vm_build_rule_value(vm2, fr.rule, fr.start_pos, end_pos, fr.event_base);
+      vm4 = vm_truncate_events(vm3, fr.event_base);
+      match v_opt { #none -> (vm4, #ret(#none)), vid -> (vm_push_event(vm4, #val(vid)), #ret(end_pos)) }
+    } else { (vm_truncate_events(vm2, fr.event_base), #ret(end_pos)) },
+  }
+}
+
+/// Resumes an ordered choice frame, advancing to the next viable alternative on failure.
+///
+/// Mirrors `TextVm::resume_choice`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [fc]: Choice frame payload.
+/// - [res]: Current alternative outcome.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+local resume_choice(vm0: TextVm, fc: FrameChoice, res: int | #none) -> (TextVm, VmStep) = match res {
+  #none -> {
+    vm1 = vm_truncate_events(vm0, fc.event_base);
+    next_ch = vm_next_char(vm1.bytes, fc.start_pos);
+    (vm2, next_opt) = vm_find_viable_alt(vm1, fc.start, fc.len, fc.cur_idx + 1, next_ch, fc.start_pos);
+    match next_opt {
+      #none -> (vm2, #ret(#none)),
+      next_idx -> {
+        child = vm2.gram.children[fc.start + next_idx] else #outOfBounds -> 0;
+        vm3 = vm_push_frame(vm2, #choice(fc with { cur_idx = next_idx }));
+        (vm3, #enterClause(StepEnterClause(clause: child, pos: fc.start_pos)))
+      },
+    }
+  },
+  end_pos -> {
+    vm1 = if fc.record_alt && vm0.capturing { vm_push_event(vm0, #branch(fc.cur_idx)) } else { vm0 };
+    (vm1, #ret(end_pos))
+  },
+};
+
+/// Resumes a sequence frame, advancing to the next element (skipping whitespace in phrase mode).
+///
+/// Mirrors `TextVm::resume_seq`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [fs]: Sequence frame payload.
+/// - [res]: Current element outcome.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+local resume_seq(vm0: TextVm, fs: FrameSeq, res: int | #none) -> (TextVm, VmStep) = match res {
+  #none -> (vm_truncate_events(vm0, fs.event_base), #ret(#none)),
+  cur_pos0 -> {
+    next_idx = fs.cur_idx + 1;
+    if next_idx >= fs.len { (vm0, #ret(cur_pos0)) } else {
+      cur_pos = if fs.skip_ws then skip_ascii_ws(vm0.bytes, cur_pos0) else cur_pos0;
+      child = vm0.gram.children[fs.start + next_idx] else #outOfBounds -> 0;
+      vm1 = vm_push_frame(vm0, #seq(fs with { cur_idx = next_idx }));
+      (vm1, #enterClause(StepEnterClause(clause: child, pos: cur_pos)))
+    }
+  },
+};
+
+/// Resumes a named field capture frame and emits `#field((field, val_id))`.
+///
+/// Mirrors `TextVm::resume_capture`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [fcap]: Capture frame payload.
+/// - [res]: Inner clause outcome.
+///
+/// ## Returns
+/// `(updated_vm, #ret(end_or_none))`.
+local resume_capture(vm0: TextVm, fcap: FrameCapture, res: int | #none) -> (TextVm, VmStep) = match res {
+  #none -> (vm_truncate_events(vm0, fcap.event_base), #ret(#none)),
+  end_pos -> {
+    (vm1, val_id) = vm_take_or_wrap_value(vm0, fcap.field, fcap.start_pos, end_pos, fcap.event_base);
+    vm2 = vm_truncate_events(vm1, fcap.event_base);
+    (vm_push_event(vm2, #field((fcap.field, val_id))), #ret(end_pos))
+  },
+};
+
+/// Resumes an optional `?` frame and wraps the matched value (or `#none`) into `#optional`.
+///
+/// Mirrors `TextVm::resume_optional`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [fopt]: Optional frame payload.
+/// - [res]: Inner clause outcome.
+///
+/// ## Returns
+/// `(updated_vm, #ret(end_pos))`.
+local resume_optional(vm0: TextVm, fopt: FrameOptional, res: int | #none) -> (TextVm, VmStep) {
+  if !vm0.capturing {
+    end_pos = match res { #none -> fopt.start_pos, p -> p };
+    (vm0, #ret(end_pos))
+  } else {
+    match res {
+      #none -> {
+        vm1 = vm_truncate_events(vm0, fopt.event_base);
+        (doc2, opt_id) = doc_alloc_node(vm1.doc, #optional(#none));
+        (vm_push_event(vm1 with { doc = doc2 }, #val(opt_id)), #ret(fopt.start_pos))
+      },
+      end_pos -> {
+        (vm1, val) = vm_take_or_wrap_value(vm0, SymId(raw: 0), fopt.start_pos, end_pos, fopt.event_base);
+        vm2 = vm_truncate_events(vm1, fopt.event_base);
+        (doc2, opt_id) = doc_alloc_node(vm2.doc, #optional(val));
+        (vm_push_event(vm2 with { doc = doc2 }, #val(opt_id)), #ret(end_pos))
+      },
+    }
+  }
+}
+
+/// Resumes an iterative repetition frame (`*`, `+`, or separated repetition).
+///
+/// Mirrors `TextVm::resume_repeat`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [fr]: Repeat frame payload.
+/// - [res]: Outcome of the in-flight element or separator.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+local resume_repeat(vm0: TextVm, fr: FrameRepeat, res: int | #none) -> (TextVm, VmStep) {
+  if fr.phase == #sep {
+    vm1 = vm_truncate_events(vm0, fr.step_event_base);
+    match res {
+      #none -> finish_repeat(vm1, fr.min, fr.count, fr.last_ok_pos, fr.list_event_base),
+      after_sep -> {
+        next_pos = if fr.skip_ws then skip_ascii_ws(vm1.bytes, after_sep) else after_sep;
+        push_repeat_step(vm1, fr, fr.count, fr.last_ok_pos, next_pos, fr.step_event_base, #nextItem, fr.inner)
+      },
+    }
+  } else {
+    progressed: int | #none = match res {
+      #none -> #none,
+      end -> if fr.phase == #firstItem || end > fr.last_ok_pos then end else #none,
+    };
+    match progressed {
+      #none -> finish_repeat(
+        vm_truncate_events(vm0, fr.step_event_base),
+        fr.min,
+        fr.count,
+        fr.last_ok_pos,
+        fr.list_event_base,
+      ),
+      end_pos -> {
+        vm1 = if vm0.capturing {
+          (vma, val) = vm_take_or_wrap_value(
+            vm0,
+            SymId(raw: 0),
+            fr.item_start_pos,
+            end_pos,
+            fr.step_event_base,
+          );
+          vm_push_event(vm_truncate_events(vma, fr.step_event_base), #val(val))
+        } else { vm_truncate_events(vm0, fr.step_event_base) };
+        next_count = fr.count + 1;
+        next_step_base = vm1.events_len;
+        next_pos = if fr.skip_ws then skip_ascii_ws(vm1.bytes, end_pos) else end_pos;
+        match fr.sep {
+          #none -> push_repeat_step(
+            vm1,
+            fr,
+            next_count,
+            end_pos,
+            next_pos,
+            next_step_base,
+            #nextItem,
+            fr.inner,
+          ),
+          sep_id -> push_repeat_step(vm1, fr, next_count, end_pos, next_pos, next_step_base, #sep, sep_id),
+        }
+      },
+    }
+  }
+}
+
+/// Pushes the next `#repeat` continuation frame and enters [next_clause] at [next_pos].
+///
+/// Mirrors `TextVm::push_repeat_step`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [fr]: Base repeat frame.
+/// - [count]: Updated matched count.
+/// - [last_ok_pos]: Updated last successful end byte offset.
+/// - [next_pos]: Start byte offset for [next_clause].
+/// - [step_event_base]: Event base for the next step.
+/// - [phase]: Next [RepeatPhase].
+/// - [next_clause]: Next clause handle to evaluate.
+///
+/// ## Returns
+/// `(updated_vm, #enterClause(...))`.
+local push_repeat_step(
+  vm: TextVm,
+  fr: FrameRepeat,
+  count: int,
+  last_ok_pos: int,
+  next_pos: int,
+  step_event_base: int,
+  phase: RepeatPhase,
+  next_clause: UserClauseId,
+) -> (TextVm, VmStep) {
+  next_fr = fr with {
+    count = count,
+    last_ok_pos = last_ok_pos,
+    item_start_pos = next_pos,
+    step_event_base = step_event_base,
+    phase = phase,
+  };
+  (vm_push_frame(vm, #repeat(next_fr)), #enterClause(StepEnterClause(clause: next_clause, pos: next_pos)))
+}
+
+/// Finalizes a completed repetition, enforcing [min] and building `#list` when capturing.
+///
+/// Mirrors `TextVm::finish_repeat`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [min]: Minimum required repetitions.
+/// - [count]: Matched element count.
+/// - [last_ok_pos]: Byte offset after the last matched element.
+/// - [list_event_base]: Event base when repetition started.
+///
+/// ## Returns
+/// `(updated_vm, #ret(end_or_none))`.
+local finish_repeat(vm0: TextVm, min: int, count: int, last_ok_pos: int, list_event_base: int) -> (
+  TextVm,
+  VmStep,
+) = if count < min { (vm_truncate_events(vm0, list_event_base), #ret(#none)) } else if vm0.capturing {
+  items = loop {
+    initial k = list_event_base;
+    initial .acc: [ParsedValueId] = [];
+    while k < vm0.events_len;
+    ev = vm0.events[k] else #outOfBounds -> #branch(0);
+    acc' = match ev { #val(v) -> acc.push(v), _ -> acc };
+    k' = k + 1;
+  }.acc;
+  vm1 = vm_truncate_events(vm0, list_event_base);
+  (doc2, list_id) = doc_alloc_list(vm1.doc, items);
+  (vm_push_event(vm1 with { doc = doc2 }, #val(list_id)), #ret(last_ok_pos))
+} else { (vm_truncate_events(vm0, list_event_base), #ret(last_ok_pos)) };

@@ -1,0 +1,182 @@
+//! Standard [Fmt] formatting helpers for `without`, `interface`, `law`, `proof`, `emit`, struct laws, and
+//! proof trailers (`zed/selfhost/syntax/format/decl_spec.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/decl_spec.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_item.{Decl, InterfaceMember, TypeParamDecl};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.spec_meta.{StructLaw};
+
+import syntax.ast.spec_meta_arena.{arena_decl_proofs, arena_is_erased_param};
+
+import syntax.format.fmt_core.{
+  Fmt,
+  fmt_push_decl_params,
+  fmt_push_expr,
+  fmt_push_expr_call_args,
+  fmt_push_path,
+  fmt_push_push_inner,
+  fmt_push_str,
+  fmt_push_sym,
+  fmt_push_ty,
+  fmt_push_type_args,
+  fmt_push_type_param_decls,
+};
+
+import syntax.format.prec_const.{prec_lambda, prec_reduce, tprec_bounds};
+
+/// Formats a `without` facet-removal expression.
+///
+/// Mirrors `Fmt::expand_without`.
+fmt_expand_without(f: Fmt, id: ExprId, base: ExprId, facet: SymId, args: [CallArg] | #none, ind: int) -> Fmt {
+  f1 = fmt_push_sym(fmt_push_str(fmt_push_expr(f, base, prec_reduce(), ind, false), " without "), facet);
+  match args { #none -> f1, ca -> fmt_push_expr_call_args(f1, id, ca, ind) }
+}
+
+/// Formats an `emit` statement.
+///
+/// Mirrors `Fmt::expand_emit`.
+fmt_expand_emit(f: Fmt, target: PushTarget | #none, value: ExprId, ind: int) -> Fmt {
+  f1 = fmt_push_str(f, "emit ");
+  match target {
+    #none -> fmt_push_str(fmt_push_expr(f1, value, prec_lambda(), ind, false), ";"),
+    t -> fmt_push_push_inner(f1, t, value, ind),
+  }
+}
+
+/// Formats an inline parameter list for law members (without destructuring patterns).
+local fmt_push_inline_params(f: Fmt, params: [Param], ind: int) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "(");
+    while i < params.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match params[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      p -> {
+        c2 = if arena_is_erased_param(c1.arena, p) then fmt_push_str(c1, "@erased ") else c1;
+        c3 = fmt_push_sym(c2, p.name);
+        c4 = match p.ty { #none -> c3, ty -> fmt_push_ty(fmt_push_str(c3, ": "), ty, tprec_bounds()) };
+        cur' = match p.default {
+          #none -> c4,
+          def -> fmt_push_expr(fmt_push_str(c4, " = "), def, prec_lambda(), ind, false),
+        };
+      },
+    };
+  }.cur;
+  fmt_push_str(f1, ")")
+}
+
+/// Formats one member inside an `interface` declaration.
+local fmt_push_interface_member(f: Fmt, member: InterfaceMember, ind: int) -> Fmt = match member {
+  #field(fld) -> fmt_push_ty(fmt_push_str(fmt_push_sym(f, fld.name), ": "), fld.ty, tprec_bounds()),
+  #import(imp) -> {
+    f1 = fmt_push_path(fmt_push_str(f, "import "), imp.path);
+    if imp.args.len > 0 then fmt_push_type_args(f1, imp.args) else f1
+  },
+  #law(lw) -> {
+    f1 = fmt_push_inline_params(fmt_push_sym(fmt_push_str(f, "law "), lw.name), lw.params, ind);
+    fmt_push_expr(fmt_push_str(f1, " = "), lw.body, prec_lambda(), ind, false)
+  },
+};
+
+/// Formats an `interface` declaration.
+///
+/// Mirrors `Fmt::expand_interface`.
+local fmt_expand_interface(
+  f: Fmt,
+  is_local: bool,
+  name: SymId,
+  type_params: [TypeParamDecl],
+  members: [InterfaceMember],
+  ind: int,
+) -> Fmt {
+  f1 = if is_local then fmt_push_str(f, "local ") else f;
+  f2 = fmt_push_type_param_decls(fmt_push_sym(fmt_push_str(f1, "interface "), name), type_params);
+  f3 = loop i {
+    initial .cur = fmt_push_str(f2, " { ");
+    while i < members.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match members[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      m -> {
+        cur' = fmt_push_interface_member(c1, m, ind);
+      },
+    };
+  }.cur;
+  fmt_push_str(f3, " }")
+}
+
+/// Formats an inline struct `law` entry.
+///
+/// Mirrors `Fmt::push_struct_law`.
+fmt_push_struct_law(f: Fmt, sl: StructLaw, ind: int) -> Fmt {
+  f1 = fmt_push_inline_params(fmt_push_sym(fmt_push_str(f, "law "), sl.name), sl.params, ind);
+  fmt_push_expr(fmt_push_str(f1, " = "), sl.body, prec_lambda(), ind, false)
+}
+
+/// Formats a standalone `proof` declaration.
+///
+/// Mirrors `Fmt::expand_proof`.
+local fmt_expand_proof(
+  f: Fmt,
+  id: DeclId,
+  is_local: bool,
+  name: SymId | #none,
+  params: [Param],
+  body: ExprId,
+  ind: int,
+) -> Fmt {
+  f1 = if is_local then fmt_push_str(f, "local ") else f;
+  f2 = fmt_push_str(f1, "proof");
+  f3 = match name {
+    #none -> f2,
+    n -> {
+      fa = fmt_push_sym(fmt_push_str(f2, " "), n);
+      if params.len > 0 then fmt_push_decl_params(fa, id, params, ind) else fa
+    },
+  };
+  fmt_push_expr(fmt_push_str(f3, " "), body, prec_lambda(), ind, false)
+}
+
+/// Formats an `#interface`, `#law`, or `#proof` specification declaration.
+///
+/// Mirrors `Fmt::expand_spec_decl`.
+fmt_expand_spec_decl(f: Fmt, id: DeclId, decl: Decl, ind: int) -> Fmt = match decl {
+  #interface(itf) -> fmt_expand_interface(f, itf.is_local, itf.name, itf.type_params, itf.members, ind),
+  #law(lw) -> {
+    f1 = if lw.is_local then fmt_push_str(f, "local ") else f;
+    f2 = fmt_push_decl_params(fmt_push_sym(fmt_push_str(f1, "law "), lw.name), id, lw.params, ind);
+    f3 = fmt_push_expr(fmt_push_str(f2, " = "), lw.body, prec_lambda(), ind, false);
+    match lw.proof_expr {
+      #none -> fmt_push_str(f3, ";"),
+      p -> fmt_push_expr(fmt_push_str(f3, " proof "), p, prec_lambda(), ind, false),
+    }
+  },
+  #proof(pr) -> fmt_expand_proof(f, id, pr.is_local, pr.name, pr.params, pr.body, ind),
+  _ -> f,
+};
+
+/// Formats trailing `proof { ... }` blocks attached to callable declaration [id].
+///
+/// Mirrors `Fmt::push_decl_proof_trailers`.
+fmt_push_decl_proof_trailers(f: Fmt, id: DeclId, ind: int) -> Fmt {
+  proofs = arena_decl_proofs(f.arena, id);
+  loop i {
+    initial .cur = f;
+    while i < proofs.len;
+    p = proofs[i] else #outOfBounds -> -1;
+    cur' = fmt_push_expr(fmt_push_str(cur, " proof "), p, prec_lambda(), ind, false);
+  }.cur
+}

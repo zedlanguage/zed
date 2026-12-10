@@ -1,0 +1,291 @@
+//! Strict text parsing entrypoints, diagnostic `#syntaxError` assembly, and linear-time multi-record text
+//! error recovery (`parse_text_recovering`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/engine_recover.rs
+//!
+//! Provides [compiled_ug_parse_text], [compiled_ug_parse_text_with_stats], and
+//! [compiled_ug_parse_text_recovering], guaranteeing `O(N)` recovery across sync-delimited streams.
+
+import ds.id.{u32_max};
+
+import syntax.lexer.scanner.{bytes_text};
+
+import syntax.peg.verify_lr.{sort_strs};
+
+import syntax.user_grammar.compile_types.{
+  CompiledUserGrammar,
+  UserParseStats,
+  UserRuleId,
+  ug_rule_id,
+  ug_rule_name,
+};
+
+import syntax.user_grammar.engine.{vm_run_root};
+
+import syntax.user_grammar.engine_doc.{diag_collector_new};
+
+import syntax.user_grammar.engine_leaf.{byte_to_codepoint_offset};
+
+import syntax.user_grammar.engine_state.{TextVm, vm_new};
+
+import syntax.user_grammar.error.{
+  ExecErrInputTooLarge,
+  ExecErrInvalidSyncDelim,
+  ExecErrModeMismatch,
+  ExecErrUnknownRule,
+  GrammarExecError,
+  GrammarSyntaxError,
+};
+
+import syntax.user_grammar.value.{ParsedDocument, RecoveredBatch, RecoveredRecord};
+
+/// Parses [input] against [root_rule] in strict text mode (`design/06-01 §1.7.1`).
+///
+/// Mirrors `CompiledUserGrammar::parse_text`.
+///
+/// ## Params
+/// - [gram]: Compiled user grammar.
+/// - [root_rule]: Root rule name.
+/// - [input]: Input UTF-8 text.
+///
+/// ## Returns
+/// `#ok(doc)` or `#err(GrammarExecError)`.
+compiled_ug_parse_text(gram: CompiledUserGrammar, root_rule: Utf8String, input: Utf8String) -> #ok(
+  ParsedDocument,
+)
+  | #err(GrammarExecError) = match compiled_ug_parse_text_with_stats(gram, root_rule, input) {
+  #ok((doc, _)) -> #ok(doc),
+  #err(e) -> #err(e),
+};
+
+/// Parses [input] against [root_rule] in strict text mode, returning parse telemetry.
+///
+/// Mirrors `CompiledUserGrammar::parse_text_with_stats`.
+///
+/// ## Params
+/// - [gram]: Compiled user grammar.
+/// - [root_rule]: Root rule name.
+/// - [input]: Input UTF-8 text.
+///
+/// ## Returns
+/// `#ok((doc, stats))` or `#err(GrammarExecError)`.
+compiled_ug_parse_text_with_stats(gram: CompiledUserGrammar, root_rule: Utf8String, input: Utf8String) -> #ok(
+  (ParsedDocument, UserParseStats),
+)
+  | #err(GrammarExecError) = if gram.mode != #text {
+  #err(#modeMismatch(ExecErrModeMismatch(grammar_mode: gram.mode, requested_mode: #text)))
+} else {
+  match ug_rule_id(gram, root_rule) {
+    #none -> #err(#unknownRule(ExecErrUnknownRule(name: root_rule))),
+    root_id -> {
+      in_len = input.bytes().len;
+      if in_len >= u32_max() { #err(#inputTooLarge(ExecErrInputTooLarge(len: in_len))) } else {
+        vm0 = vm_new(gram, input, #none);
+        (vm1, res) = vm_run_root(vm0, root_id);
+        match check_full_match(gram, root_id, in_len, vm1, res) {
+          #none -> {
+            target_byte = match res { #none -> vm1.farthest_pos, end_pos -> max(vm1.farthest_pos, end_pos) };
+            #err(#syntax(compiled_ug_collect_syntax_error(gram, root_id, input, target_byte, res)))
+          },
+          doc -> #ok((doc, vm1.stats)),
+        }
+      }
+    },
+  }
+};
+
+/// Validates that [vm] consumed all [in_len] bytes and produced a root value, returning the assembled
+/// [ParsedDocument].
+///
+/// ## Params
+/// - [gram]: Compiled user grammar.
+/// - [root_id]: Root rule handle.
+/// - [in_len]: Expected input byte length.
+/// - [vm]: Final VM state.
+/// - [res]: VM return byte offset or `#none`.
+///
+/// ## Returns
+/// Assembled [ParsedDocument], or `#none` when parse failed or left trailing input.
+local check_full_match(
+  gram: CompiledUserGrammar,
+  root_id: UserRuleId,
+  in_len: int,
+  vm: TextVm,
+  res: int | #none,
+) -> ParsedDocument | #none = match res {
+  #none -> #none,
+  end_pos -> if end_pos != in_len || vm.events_len <= 0 { #none } else {
+    last_ev = vm.events[vm.events_len - 1] else #outOfBounds -> #branch(0);
+    match last_ev {
+      #val(root_val) -> match gram.rules[root_id] else #outOfBounds -> #none {
+        #none -> #none,
+        rr -> ParsedDocument(
+          interner: gram.interner,
+          root_rule: rr.name,
+          root: root_val,
+          nodes: vm.doc.nodes,
+          fields: vm.doc.fields,
+          items: vm.doc.items,
+          text_pool: vm.doc.text_pool,
+          byte_pool: vm.doc.byte_pool,
+        ),
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Parses a multi-record text stream split by ASCII [sync_delim] (`0..=127`) in `O(N)` time, emitting
+/// structured `#syntaxError` diagnostics for malformed records without blocking later ones.
+///
+/// Mirrors `CompiledUserGrammar::parse_text_recovering`.
+///
+/// ## Params
+/// - [gram]: Compiled user grammar.
+/// - [root_rule]: Root rule name.
+/// - [input]: Full input stream.
+/// - [sync_delim]: ASCII record separator byte (e.g. `10` for `'\n'`).
+///
+/// ## Returns
+/// `#ok(RecoveredBatch)` or `#err(GrammarExecError)`.
+compiled_ug_parse_text_recovering(
+  gram: CompiledUserGrammar,
+  root_rule: Utf8String,
+  input: Utf8String,
+  sync_delim: int,
+) -> #ok(RecoveredBatch) | #err(GrammarExecError) = if sync_delim < 0 || sync_delim > 127 {
+  #err(#invalidSyncDelimiter(ExecErrInvalidSyncDelim(byte: sync_delim)))
+} else if gram.mode != #text {
+  #err(#modeMismatch(ExecErrModeMismatch(grammar_mode: gram.mode, requested_mode: #text)))
+} else {
+  match ug_rule_id(gram, root_rule) {
+    #none -> #err(#unknownRule(ExecErrUnknownRule(name: root_rule))),
+    _ -> recover_stream_loop(gram, root_rule, input.bytes(), sync_delim),
+  }
+};
+
+/// Splits [bs] on [sync_delim] and parses each record independently in `O(N)` time.
+///
+/// ## Params
+/// - [gram]: Compiled user grammar.
+/// - [root_rule]: Root rule name.
+/// - [bs]: Stream bytes.
+/// - [sync_delim]: ASCII delimiter byte.
+///
+/// ## Returns
+/// `#ok(RecoveredBatch)` or fatal `#err(GrammarExecError)`.
+local recover_stream_loop(
+  gram: CompiledUserGrammar,
+  root_rule: Utf8String,
+  bs: Bytes,
+  sync_delim: int,
+) -> #ok(RecoveredBatch) | #err(GrammarExecError) {
+  r = loop {
+    initial start = 0;
+    initial idx = 0;
+    initial .records: [RecoveredRecord] = [];
+    initial .ok_count = 0;
+    initial .error_count = 0;
+    initial .fatal: GrammarExecError | #none = #none;
+    while start < bs.len && match fatal { #none -> true, _ -> false };
+    end = scan_to_delim(bs, start, sync_delim);
+    raw_end = if sync_delim == 10 && end > start && (bs[end - 1] else #outOfBounds -> 0) == 13 {
+      end - 1
+    } else { end };
+    seg = bytes_text(bs, start, raw_end);
+    parsed = compiled_ug_parse_text(gram, root_rule, seg);
+    match parsed {
+      #ok(doc) -> {
+        ok_count' = ok_count + 1;
+        records' = records.push(RecoveredRecord(index: idx, stream_byte_offset: start, outcome: #ok(doc)));
+      },
+      #err(#syntax(err)) -> {
+        error_count' = error_count + 1;
+        records' = records.push(RecoveredRecord(index: idx, stream_byte_offset: start, outcome: #err(err)));
+      },
+      #err(other) -> {
+        fatal' = other;
+      },
+    };
+    idx' = idx + 1;
+    start' = if end < bs.len then end + 1 else end;
+  };
+  match r.fatal {
+    #none -> #ok(RecoveredBatch(records: r.records, ok_count: r.ok_count, error_count: r.error_count)),
+    e -> #err(e),
+  }
+}
+
+/// Scans forward from [start] to the next occurrence of [sync_delim] or end of [bs].
+///
+/// ## Params
+/// - [bs]: Input bytes.
+/// - [start]: Start offset.
+/// - [sync_delim]: Delimiter byte.
+///
+/// ## Returns
+/// Index of [sync_delim] or `bs.len`.
+local scan_to_delim(bs: Bytes, start: int, sync_delim: int) -> int = loop {
+  initial .end = start;
+  while end < bs.len && (bs[end] else #outOfBounds -> -1) != sync_delim;
+  end' = end + 1;
+}.end;
+
+/// Runs the focused diagnostic pass at [target_byte] and assembles [GrammarSyntaxError].
+///
+/// Mirrors `CompiledUserGrammar::collect_syntax_error`.
+///
+/// ## Params
+/// - [gram]: Compiled user grammar.
+/// - [root_id]: Root rule handle.
+/// - [input]: Original input UTF-8 string.
+/// - [target_byte]: Farthest byte offset.
+/// - [partial_end]: Optional partial match end byte offset.
+///
+/// ## Returns
+/// Structured [GrammarSyntaxError].
+compiled_ug_collect_syntax_error(
+  gram: CompiledUserGrammar,
+  root_id: UserRuleId,
+  input: Utf8String,
+  target_byte: int,
+  partial_end: int | #none,
+) -> GrammarSyntaxError {
+  dvm0 = vm_new(gram, input, diag_collector_new(target_byte));
+  (dvm1, _ignored) = vm_run_root(dvm0, root_id);
+  _ = match _ignored { #none -> 0, x -> x };
+  exp0: [Utf8String] = match dvm1.diag { #none -> [], d -> d.expected };
+  open_ids: [UserRuleId] = match dvm1.diag { #none -> [], d -> d.open };
+  exp1: [Utf8String] = match partial_end {
+    #none -> exp0,
+    p -> if p == target_byte then exp0.push("end of input") else exp0,
+  };
+  expected = dedup_sorted_strs(sort_strs(exp1));
+  open = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < open_ids.len;
+    rid = open_ids[i] else #outOfBounds -> 0;
+    acc' = acc.push(ug_rule_name(gram, rid));
+  }.acc;
+  GrammarSyntaxError(
+    pos: byte_to_codepoint_offset(input.bytes(), target_byte),
+    byte_pos: target_byte,
+    expected:,
+    open:,
+  )
+}
+
+/// Deduplicates an already sorted array of strings in `O(n)`.
+///
+/// ## Params
+/// - [xs]: Sorted string array.
+///
+/// ## Returns
+/// Deduplicated sorted string array.
+local dedup_sorted_strs(xs: [Utf8String]) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < xs.len;
+  cur = xs[i] else #outOfBounds -> "";
+  keep = i == 0 || cur != (xs[i - 1] else #outOfBounds -> "");
+  out' = if keep then out.push(cur) else out;
+}.out;

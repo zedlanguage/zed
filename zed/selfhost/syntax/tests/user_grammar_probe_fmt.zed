@@ -1,0 +1,244 @@
+//! Deterministic formatting helpers for differential `user_grammar_probe.zed` dumps.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/error.rs
+
+import ds.id.{int_to_str};
+
+import syntax.user_grammar.compile.{compiled_user_grammar_compile};
+
+import syntax.user_grammar.compile_types.{CompiledUserGrammar};
+
+import syntax.user_grammar.engine_doc.{join_str_parts};
+
+import syntax.user_grammar.error.{
+  GrammarExecError,
+  GrammarParseError,
+  GrammarSyntaxError,
+  GrammarVerifyError,
+  grammar_exec_error_display,
+};
+
+import syntax.user_grammar.ir.{RuleKind, UserGrammarSpec};
+
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+/// Formats a boolean as `"true"` or `"false"`.
+///
+/// ## Params
+/// - [b]: Boolean value.
+///
+/// ## Returns
+/// `"true"` or `"false"`.
+ug_bool_str(b: bool) -> Utf8String = if b then "true" else "false";
+
+/// Formats a [RuleKind] tag deterministically.
+///
+/// ## Params
+/// - [k]: Rule kind.
+///
+/// ## Returns
+/// Canonical tag string.
+ug_rule_kind_str(k: RuleKind) -> Utf8String = match k {
+  #structPhrase -> "structPhrase",
+  #binaryStruct -> "binaryStruct",
+  #token -> "token",
+  #union -> "union",
+};
+
+/// Formats a [GrammarParseError] into a deterministic tag + payload string.
+///
+/// ## Params
+/// - [e]: Parse error.
+///
+/// ## Returns
+/// Deterministic error string.
+ug_fmt_parse_err(e: GrammarParseError) -> Utf8String = match e {
+  #lex(_) -> "lex",
+  #unexpectedToken(u) -> "unexpected:" ++ int_to_str(u.offset) ++ ":" ++ u.expected ++ ":" ++ u.found,
+  #invalidString(s) -> "invalidString:" ++ int_to_str(s.offset) ++ ":" ++ s.message,
+  #invalidFacet(f) -> "invalidFacet:" ++ f.facet ++ ":" ++ int_to_str(f.offset) ++ ":" ++ f.reason,
+  #emptySpec -> "emptySpec",
+};
+
+/// Formats a [GrammarVerifyError] into a deterministic variant tag + payload string matching Rust.
+///
+/// ## Params
+/// - [e]: Verification error.
+///
+/// ## Returns
+/// Deterministic error string.
+ug_fmt_verify_err(e: GrammarVerifyError) -> Utf8String = match e {
+  #duplicateRule(d) -> "duplicateRule:" ++ d.name,
+  #undefinedRule(u) -> "undefinedRule:" ++ u.rule ++ ":" ++ u.target,
+  #duplicateCaptureField(f) -> "duplicateCaptureField:" ++ f.rule ++ ":" ++ f.field,
+  #invalidSeparatedOptional(r) -> "invalidSeparatedOptional:" ++ r.rule,
+  #nullableRepetition(r) -> "nullableRepetition:" ++ r.rule,
+  #nullableSeparatedList(r) -> "nullableSeparatedList:" ++ r.rule,
+  #unguardedLeftRecursion(c) -> "unguardedLeftRecursion:" ++ join_csv(c.cycle),
+  #mixedTextAndBinary(m) -> "mixedTextAndBinary:" ++ m.rule ++ ":" ++ m.detail,
+  #missingEndianness(m) -> "missingEndianness:" ++ m.rule ++ ":" ++ m.scalar,
+  #missingBitOrder(m) -> "missingBitOrder:" ++ m.rule ++ ":" ++ int_to_str(m.bits),
+  #unalignedBitWidth(u) -> "unalignedBitWidth:" ++ u.rule ++ ":" ++ int_to_str(u.total_bits),
+  #unknownLengthField(f) -> "unknownLengthField:" ++ f.rule ++ ":" ++ f.field,
+  #nonIntegerLengthField(f) -> "nonIntegerLengthField:" ++ f.rule ++ ":" ++ f.field,
+  #variableWidthLengthElement(f) -> "variableWidthLengthElement:" ++ f.rule ++ ":" ++ f.field,
+  #unknownTagField(f) -> "unknownTagField:" ++ f.rule ++ ":" ++ f.field,
+  #duplicateUnionTag(d) -> "duplicateUnionTag:" ++ d.rule ++ ":" ++ int_to_str(d.tag),
+  #tagCountMismatch(t) -> "tagCountMismatch:"
+    ++ t.rule
+    ++ ":"
+    ++ int_to_str(t.tags)
+    ++ ":"
+    ++ int_to_str(t.alts),
+  #uncapturedVariableItem(u) -> "uncapturedVariableItem:" ++ u.rule ++ ":" ++ u.item,
+  #overlappingChoice(o) -> "overlappingChoice:"
+    ++ o.rule
+    ++ ":"
+    ++ int_to_str(o.earlier_alt)
+    ++ ":"
+    ++ int_to_str(o.later_alt),
+  #invalidFacet(f) -> "invalidFacet:" ++ f.rule ++ ":" ++ f.reason,
+};
+
+/// Formats a [GrammarSyntaxError] with codepoint offset, byte offset, expected list, and open rules.
+///
+/// ## Params
+/// - [s]: Syntax error payload.
+///
+/// ## Returns
+/// Deterministic syntax error string.
+ug_fmt_syntax_err(s: GrammarSyntaxError) -> Utf8String = "syntax:"
+  ++ int_to_str(s.pos)
+  ++ ":"
+  ++ int_to_str(s.byte_pos)
+  ++ ":exp=["
+  ++ join_csv(s.expected)
+  ++ "]:open=["
+  ++ join_csv(s.open)
+  ++ "]";
+
+/// Formats a [GrammarExecError] including `grammar_exec_error_display` and structured `#syntax`.
+///
+/// ## Params
+/// - [e]: Execution error.
+///
+/// ## Returns
+/// Deterministic execution error string.
+ug_fmt_exec_err(e: GrammarExecError) -> Utf8String {
+  disp = grammar_exec_error_display(e);
+  match e { #syntax(s) -> ug_fmt_syntax_err(s) ++ "|disp=" ++ disp, _ -> "exec|disp=" ++ disp }
+}
+
+/// Joins strings with commas in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: String slice.
+///
+/// ## Returns
+/// Comma-separated string.
+join_csv(xs: [Utf8String]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < xs.len;
+    cur = xs[i] else #outOfBounds -> "";
+    acc' = if i == 0 then acc.push(cur) else acc.push("," ++ cur);
+  }.acc;
+  join_str_parts(parts)
+}
+
+/// Encodes a raw byte array (`0..=255`) as lowercase hexadecimal.
+///
+/// ## Params
+/// - [bs]: Raw bytes (`0..=255`).
+///
+/// ## Returns
+/// Lowercase hex string.
+ug_bytes_hex(bs: [int]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < bs.len;
+    b = bitAnd(bs[i] else #outOfBounds -> 0, 255);
+    hi = bitAnd(shr(b, 4), 15);
+    lo = bitAnd(b, 15);
+    h = "0123456789abcdef".slice(hi, hi + 1);
+    l = "0123456789abcdef".slice(lo, lo + 1);
+    acc' = acc.push(h ++ l);
+  }.acc;
+  join_str_parts(parts)
+}
+
+/// Separates a parsed [UserGrammarSpec] from a [GrammarParseError].
+///
+/// ## Params
+/// - [res]: Result of `parse_user_grammar_spec`.
+///
+/// ## Returns
+/// `#ok(UserGrammarSpec)` or `#err(formatted_error)`.
+ug_split_spec(res: UserGrammarSpec | GrammarParseError) -> #ok(UserGrammarSpec)
+  | #err(Utf8String) = match res {
+  #lex(e) -> #err(ug_fmt_parse_err(#lex(e))),
+  #unexpectedToken(u) -> #err(ug_fmt_parse_err(#unexpectedToken(u))),
+  #invalidString(s) -> #err(ug_fmt_parse_err(#invalidString(s))),
+  #invalidFacet(f) -> #err(ug_fmt_parse_err(#invalidFacet(f))),
+  #emptySpec -> #err(ug_fmt_parse_err(#emptySpec)),
+  spec -> #ok(spec),
+};
+
+/// Separates a compiled [CompiledUserGrammar] from a [GrammarVerifyError].
+///
+/// ## Params
+/// - [res]: Result of `compiled_user_grammar_compile` or built-in corpus compiler.
+///
+/// ## Returns
+/// `#ok(CompiledUserGrammar)` or `#err(formatted_error)`.
+ug_split_compiled(res: CompiledUserGrammar | GrammarVerifyError) -> #ok(CompiledUserGrammar)
+  | #err(Utf8String) = match res {
+  CompiledUserGrammar(
+    mode:,
+    interner:,
+    sym_to_rule:,
+    rules:,
+    clauses:,
+    clause_first:,
+    clause_nullable:,
+    clause_continue:,
+    children:,
+    lit_bytes:,
+    binary_items:,
+    binary_plans:,
+    constraints:,
+    use_memo:,
+  ) -> #ok(
+    CompiledUserGrammar(
+      mode:,
+      interner:,
+      sym_to_rule:,
+      rules:,
+      clauses:,
+      clause_first:,
+      clause_nullable:,
+      clause_continue:,
+      children:,
+      lit_bytes:,
+      binary_items:,
+      binary_plans:,
+      constraints:,
+      use_memo:,
+    ),
+  ),
+  ve -> #err(ug_fmt_verify_err(ve)),
+};
+
+/// Parses and compiles [src], separating `#ok(CompiledUserGrammar)` from `#err(formatted_error)`.
+///
+/// ## Params
+/// - [src]: Grammar source text.
+///
+/// ## Returns
+/// `#ok(CompiledUserGrammar)` or `#err(formatted_error)`.
+ug_compile_spec_ok(src: Utf8String) -> #ok(CompiledUserGrammar) | #err(Utf8String) = match ug_split_spec(
+  parse_user_grammar_spec(src),
+) {
+  #err(pe) -> #err("PARSE:" ++ pe),
+  #ok(spec) -> ug_split_compiled(compiled_user_grammar_compile(spec)),
+};

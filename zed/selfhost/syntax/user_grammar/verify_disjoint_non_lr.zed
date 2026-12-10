@@ -1,0 +1,484 @@
+//! Non-LR choice-alternative disjointness checks via `O(k log k)` literal sorting and ASCII bucketing.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_disjoint_lr.rs
+//!
+//! Verifies emission-disjointness across non-LR alternatives of an ordered choice without quadratic pairwise
+//! scanning over large keyword/literal alternations.
+
+import syntax.user_grammar.charset.{CharSet256, charset_contains_byte, charset_empty, charset_intersects};
+
+import syntax.user_grammar.error.{GrammarVerifyError, is_no_verify_err};
+
+import syntax.user_grammar.ir.{GExprId};
+
+import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx, has_hint_alt, overlap_err};
+
+import syntax.user_grammar.verify_disjoint_seq.{disjoint_seqs};
+
+import syntax.user_grammar.verify_sets.{
+  PrefixShape,
+  compute_prefix_shape,
+  prefix_shapes_disjoint,
+  str_starts_with,
+};
+
+/// Checks emission-disjointness across non-LR alternatives using `O(k log k)` literal sorting and ASCII
+/// bucketing.
+///
+/// Mirrors `DisjointCtx::check_non_lr_choice_alts`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [ws]: Phrase whitespace flag.
+/// - [alts]: Choice alternatives.
+/// - [idxs]: Non-LR arm indices.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(GrammarVerifyError)`.
+check_non_lr_choice_alts(ctx: DisjointCtx, rname: Utf8String, ws: bool, alts: [GExprId], idxs: [int]) -> #ok(
+  DisjointCtx,
+)
+  | #err(GrammarVerifyError) = if idxs.len <= 1 { #ok(ctx) } else {
+  split = loop k {
+    initial .lits: [(int, Utf8String)] = [];
+    initial .others: [(int, PrefixShape)] = [];
+    while k < idxs.len;
+    i = idxs[k] else #outOfBounds -> 0;
+    shape = compute_prefix_shape(ctx.spec, ctx.index, alts[i] else #outOfBounds -> 0, ws);
+    match shape {
+      #fixedLit(lit) -> {
+        lits' = lits.push((i, lit));
+      },
+      _ -> {
+        others' = others.push((i, shape));
+      },
+    };
+  };
+  sorted_lits = sort_lit_alts(split.lits);
+  lit_chk = check_sorted_lit_alts(ctx, rname, ws, alts, sorted_lits);
+  match lit_chk {
+    #err(e) -> #err(e),
+    #ok(ctx2) -> if split.others.len == 0 { #ok(ctx2) } else {
+      check_other_choice_alts(ctx2, rname, ws, alts, sorted_lits, split.others)
+    },
+  }
+};
+
+/// Checks disjointness between two non-LR expressions [a] and [b].
+///
+/// Mirrors `DisjointCtx::non_lr_exprs_disjoint`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [ws]: Phrase whitespace flag.
+/// - [a]: Earlier expression handle.
+/// - [in_s]: `true` when [a] came from inside a sequence wrapper.
+/// - [b]: Later expression handle.
+///
+/// ## Returns
+/// `(updated_ctx, disjoint)`.
+non_lr_exprs_disjoint(ctx: DisjointCtx, ws: bool, a: GExprId, in_s: bool, b: GExprId) -> (
+  DisjointCtx,
+  bool,
+) = if ctx.expr_null[a] else #outOfBounds -> false { (ctx, false) } else if !charset_intersects(
+  ctx.expr_first[a] else #outOfBounds -> charset_empty(),
+  ctx.expr_first[b] else #outOfBounds -> charset_empty(),
+) { (ctx, true) } else if prefix_shapes_disjoint(
+  compute_prefix_shape(ctx.spec, ctx.index, a, ws),
+  compute_prefix_shape(ctx.spec, ctx.index, b, ws),
+) { (ctx, true) } else if !in_s && has_hint_alt(ctx.spec, b) { disjoint_seqs(ctx, a, b, ws, false) } else {
+  (ctx, false)
+};
+
+/// Iterative bottom-up stable merge sort of `(alt_idx, lit)` by `(lit, alt_idx)`.
+///
+/// ## Params
+/// - [xs]: Unsorted literal alternatives.
+///
+/// ## Returns
+/// Sorted literal alternatives.
+local sort_lit_alts(xs: [(int, Utf8String)]) -> [(int, Utf8String)] {
+  n = xs.len;
+  loop {
+    initial .arr = xs;
+    initial width = 1;
+    while width < n;
+    arr' = merge_lit_pass(arr, width);
+    width' = width * 2;
+  }.arr
+}
+
+/// Executes one bottom-up merge pass over sorted runs of length [width].
+///
+/// ## Params
+/// - [arr]: Current array of `(alt_idx, lit)` pairs.
+/// - [width]: Current run width.
+///
+/// ## Returns
+/// Array with adjacent runs merged.
+local merge_lit_pass(arr: [(int, Utf8String)], width: int) -> [(int, Utf8String)] {
+  n = arr.len;
+  loop {
+    initial left = 0;
+    initial .out: [(int, Utf8String)] = [];
+    while left < n;
+    mid = min(left + width, n);
+    right = min(left + width * 2, n);
+    out' = merge_lit_run(arr, left, mid, right, out);
+    left' = right;
+  }.out
+}
+
+/// Merges `arr[left..mid]` and `arr[mid..right]` onto [out0].
+///
+/// ## Params
+/// - [arr]: Source pair array.
+/// - [left]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [right]: End of right run.
+/// - [out0]: Destination accumulator.
+///
+/// ## Returns
+/// Extended accumulator.
+local merge_lit_run(
+  arr: [(int, Utf8String)],
+  left: int,
+  mid: int,
+  right: int,
+  out0: [(int, Utf8String)],
+) -> [(int, Utf8String)] = loop {
+  initial i = left;
+  initial j = mid;
+  initial .out = out0;
+  while i < mid || j < right;
+  a = arr[i] else #outOfBounds -> (0, "");
+  b = arr[j] else #outOfBounds -> (0, "");
+  (ai, as_) = a;
+  (bi, bs_) = b;
+  le = as_ < bs_ || as_ == bs_ && ai <= bi;
+  if j >= right || i < mid && le {
+    out' = out.push(a);
+    i' = i + 1;
+  } else {
+    out' = out.push(b);
+    j' = j + 1;
+  };
+}.out;
+
+/// Checks sorted literal alternatives for prefix collisions (requiring `with alt(...)` witnesses).
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [ws]: Phrase whitespace flag.
+/// - [alts]: Choice alternatives.
+/// - [lit_alts]: Sorted `(alt_idx, lit)` pairs.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(#overlappingChoice(...))`.
+local check_sorted_lit_alts(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  ws: bool,
+  alts: [GExprId],
+  lit_alts: [(int, Utf8String)],
+) -> #ok(DisjointCtx) | #err(GrammarVerifyError) {
+  r = loop p {
+    initial .c = ctx;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && p < lit_alts.len;
+    lp = lit_alts[p] else #outOfBounds -> (0, "");
+    (pi, pstr) = lp;
+    inner = loop {
+      initial q = p + 1;
+      initial .c2 = c;
+      initial .e2: GrammarVerifyError | #none = #none;
+      initial done = false;
+      while !done && is_no_verify_err(e2) && q < lit_alts.len;
+      lq = lit_alts[q] else #outOfBounds -> (0, "");
+      (qi, qstr) = lq;
+      if !str_starts_with(qstr, pstr) {
+        done' = true;
+      } else {
+        i = min(pi, qi);
+        j = max(pi, qi);
+        ai = alts[i] else #outOfBounds -> 0;
+        aj = alts[j] else #outOfBounds -> 0;
+        if !has_hint_alt(c2.spec, aj) {
+          e2' = overlap_err(rname, i, j);
+        } else {
+          t = disjoint_seqs(c2, ai, aj, ws, false);
+          (c3, ok) = t;
+          c2' = c3;
+          if !ok {
+            e2' = overlap_err(rname, i, j);
+          };
+        };
+        q' = q + 1;
+      };
+    };
+    c' = inner.c2;
+    err' = inner.e2;
+  };
+  match r.err { #none -> #ok(r.c), e -> #err(e) }
+}
+
+/// Checks `other_alts` against ASCII-bucketed `lit_alts` and pairwise against each other.
+///
+/// Mirrors `DisjointCtx::check_other_choice_alts`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [ws]: Phrase whitespace flag.
+/// - [alts]: Choice alternatives.
+/// - [lit_alts]: Sorted fixed-literal alternatives.
+/// - [other_alts]: Non-fixed-literal alternatives with their shapes.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(GrammarVerifyError)`.
+local check_other_choice_alts(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  ws: bool,
+  alts: [GExprId],
+  lit_alts: [(int, Utf8String)],
+  other_alts: [(int, PrefixShape)],
+) -> #ok(DisjointCtx) | #err(GrammarVerifyError) {
+  after_lits = if lit_alts.len > 0 { check_other_vs_lits(ctx, rname, ws, alts, lit_alts, other_alts) } else {
+    #ok(ctx)
+  };
+  match after_lits { #err(e) -> #err(e), #ok(ctx2) -> check_other_pairs(ctx2, rname, ws, alts, other_alts) }
+}
+
+/// Buckets [lit_alts] by leading byte and checks each `other` arm against colliding buckets.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [ws]: Phrase whitespace flag.
+/// - [alts]: Choice alternatives.
+/// - [lit_alts]: Fixed-literal alternatives.
+/// - [other_alts]: Non-literal alternatives.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(GrammarVerifyError)`.
+local check_other_vs_lits(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  ws: bool,
+  alts: [GExprId],
+  lit_alts: [(int, Utf8String)],
+  other_alts: [(int, PrefixShape)],
+) -> #ok(DisjointCtx) | #err(GrammarVerifyError) {
+  init_b = loop i {
+    initial .bs: [[int]] = [];
+    while i < 128;
+    bs' = bs.push([]);
+  }.bs;
+  buckets = loop pos {
+    initial .ascii_b = init_b;
+    initial .na: [int] = [];
+    while pos < lit_alts.len;
+    lp = lit_alts[pos] else #outOfBounds -> (0, "");
+    (_, lit) = lp;
+    if lit.byte_len > 0 {
+      b0 = lit.bytes()[0] else #outOfBounds -> 0;
+      if b0 < 128 {
+        cur: [int] = ascii_b[b0] else #outOfBounds -> [];
+        ascii_b' = ascii_b.set(b0, cur.push(pos)) else #outOfBounds -> [];
+      } else {
+        na' = na.push(pos);
+      };
+    };
+  };
+  r = loop k {
+    initial .c = ctx;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && k < other_alts.len;
+    op = other_alts[k] else #outOfBounds -> (0, #other);
+    (oi, oshape) = op;
+    fo = c.expr_first[alts[oi] else #outOfBounds -> 0] else #outOfBounds -> charset_empty();
+    chk = check_one_other_vs_buckets(
+      c,
+      rname,
+      ws,
+      alts,
+      lit_alts,
+      oi,
+      oshape,
+      fo,
+      buckets.ascii_b,
+      buckets.na,
+    );
+    match chk {
+      #ok(c2) -> {
+        c' = c2;
+      },
+      #err(e) -> {
+        err' = e;
+      },
+    };
+  };
+  match r.err { #none -> #ok(r.c), e -> #err(e) }
+}
+
+/// Checks one non-literal alternative [oi] against all matching ASCII and non-ASCII literal buckets.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [ws]: Phrase whitespace flag.
+/// - [alts]: Choice alternatives.
+/// - [lit_alts]: Fixed-literal alternatives.
+/// - [oi]: Index of this non-literal alternative.
+/// - [oshape]: Prefix shape of [oi].
+/// - [fo]: First-set of [oi].
+/// - [ascii_b]: 128 ASCII leading-byte buckets.
+/// - [na]: Non-ASCII literal positions.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(GrammarVerifyError)`.
+local check_one_other_vs_buckets(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  ws: bool,
+  alts: [GExprId],
+  lit_alts: [(int, Utf8String)],
+  oi: int,
+  oshape: PrefixShape,
+  fo: CharSet256,
+  ascii_b: [[int]],
+  na: [int],
+) -> #ok(DisjointCtx) | #err(GrammarVerifyError) {
+  r = loop b {
+    initial .c = ctx;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && b < 128;
+    bk: [int] = ascii_b[b] else #outOfBounds -> [];
+    if bk.len > 0 && charset_contains_byte(fo, b) {
+      chk = check_other_vs_bucket(c, rname, ws, alts, lit_alts, oi, oshape, bk);
+      match chk {
+        #ok(c2) -> {
+          c' = c2;
+        },
+        #err(e) -> {
+          err' = e;
+        },
+      };
+    };
+  };
+  match r.err {
+    #none -> if fo.non_ascii { check_other_vs_bucket(r.c, rname, ws, alts, lit_alts, oi, oshape, na) } else {
+      #ok(r.c)
+    },
+    e -> #err(e),
+  }
+}
+
+/// Checks one non-literal alternative [oi] against every literal position in [bucket].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [ws]: Phrase whitespace flag.
+/// - [alts]: Choice alternatives.
+/// - [lit_alts]: Fixed-literal alternatives.
+/// - [oi]: Non-literal arm index.
+/// - [oshape]: Non-literal prefix shape.
+/// - [bucket]: Indices into [lit_alts].
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(GrammarVerifyError)`.
+local check_other_vs_bucket(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  ws: bool,
+  alts: [GExprId],
+  lit_alts: [(int, Utf8String)],
+  oi: int,
+  oshape: PrefixShape,
+  bucket: [int],
+) -> #ok(DisjointCtx) | #err(GrammarVerifyError) {
+  r = loop k {
+    initial .c = ctx;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && k < bucket.len;
+    lp = bucket[k] else #outOfBounds -> 0;
+    pair = lit_alts[lp] else #outOfBounds -> (0, "");
+    (li, lstr) = pair;
+    i = min(oi, li);
+    j = max(oi, li);
+    if !prefix_shapes_disjoint(oshape, #fixedLit(lstr)) {
+      ai = alts[i] else #outOfBounds -> 0;
+      aj = alts[j] else #outOfBounds -> 0;
+      if !has_hint_alt(c.spec, aj) {
+        err' = overlap_err(rname, i, j);
+      } else {
+        t = disjoint_seqs(c, ai, aj, ws, false);
+        (c2, ok) = t;
+        c' = c2;
+        if !ok {
+          err' = overlap_err(rname, i, j);
+        };
+      };
+    };
+  };
+  match r.err { #none -> #ok(r.c), e -> #err(e) }
+}
+
+/// Checks every pair of non-literal alternatives in [other_alts].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [ws]: Phrase whitespace flag.
+/// - [alts]: Choice alternatives.
+/// - [other_alts]: Non-literal alternatives.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(GrammarVerifyError)`.
+local check_other_pairs(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  ws: bool,
+  alts: [GExprId],
+  other_alts: [(int, PrefixShape)],
+) -> #ok(DisjointCtx) | #err(GrammarVerifyError) {
+  r = loop p {
+    initial .c = ctx;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && p < other_alts.len;
+    op = other_alts[p] else #outOfBounds -> (0, #other);
+    (i, si) = op;
+    fi = c.expr_first[alts[i] else #outOfBounds -> 0] else #outOfBounds -> charset_empty();
+    inner = loop {
+      initial q = p + 1;
+      initial .c2 = c;
+      initial .e2: GrammarVerifyError | #none = #none;
+      while is_no_verify_err(e2) && q < other_alts.len;
+      oq = other_alts[q] else #outOfBounds -> (0, #other);
+      (j, sj) = oq;
+      fj = c2.expr_first[alts[j] else #outOfBounds -> 0] else #outOfBounds -> charset_empty();
+      if charset_intersects(fi, fj) && !prefix_shapes_disjoint(si, sj) {
+        ai = alts[i] else #outOfBounds -> 0;
+        aj = alts[j] else #outOfBounds -> 0;
+        if !has_hint_alt(c2.spec, aj) {
+          e2' = overlap_err(rname, i, j);
+        } else {
+          t = disjoint_seqs(c2, ai, aj, ws, false);
+          (c3, ok) = t;
+          c2' = c3;
+          if !ok {
+            e2' = overlap_err(rname, i, j);
+          };
+        };
+      };
+      q' = q + 1;
+    };
+    c' = inner.c2;
+    err' = inner.e2;
+  };
+  match r.err { #none -> #ok(r.c), e -> #err(e) }
+}

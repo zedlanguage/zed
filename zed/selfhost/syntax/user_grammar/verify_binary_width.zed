@@ -1,0 +1,367 @@
+//! Strictly iterative `O(V + E)` fixed binary bit-width analysis for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_binary_width.rs
+//!
+//! Computes static per-rule and per-expression bit widths using bottom-up Kahn topological propagation and an
+//! explicit post-order evaluation stack.
+
+import ds.id.{fill_ints, set_int};
+
+import syntax.user_grammar.ir.{
+  GExprId,
+  GrammarFacet,
+  UserGrammarSpec,
+  scalar_type_binary_bit_width,
+  spec_child_slice,
+  spec_item_facets,
+};
+
+import syntax.user_grammar.verify_rule_index.{RuleIndex, rule_index_lookup};
+
+/// Computes static fixed bit widths for every rule in strictly `O(V + E)` time via bottom-up Kahn topological
+/// propagation (cyclic rules remain `#none`).
+///
+/// Mirrors `compute_fixed_bit_widths`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+///
+/// ## Returns
+/// Per-rule fixed bit width (`int | #none`).
+compute_fixed_bit_widths(spec: UserGrammarSpec, ix: RuleIndex) -> [int | #none] {
+  n = spec.rules.len;
+  dep_init = loop i {
+    initial .d: [[int]] = [];
+    while i < n;
+    d' = d.push([]);
+  }.d;
+  g = loop ri {
+    initial .dependents = dep_init;
+    initial .unresolved = fill_ints(n, 0);
+    initial ep = fill_ints(n, 0);
+    while ri < n;
+    body = match spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+    t = collect_width_deps(spec, ix, body, ri, dependents, unresolved, ep, ri + 1);
+    (d1, u1, e1) = t;
+    dependents' = d1;
+    unresolved' = u1;
+    ep' = e1;
+  };
+  w_init = loop i {
+    initial .w: [int | #none] = [];
+    while i < n;
+    w' = w.push(#none);
+  }.w;
+  ready_init = loop ri {
+    initial .r: [int] = [];
+    while ri < n;
+    if (g.unresolved[ri] else #outOfBounds -> 1) == 0 {
+      r' = r.push(ri);
+    };
+  }.r;
+  loop {
+    initial .widths = w_init;
+    initial unres = g.unresolved;
+    initial ready = ready_init;
+    while ready.len > 0;
+    match ready.pop() {
+      #empty -> {
+        ready' = [];
+      },
+      (rest, ri) -> {
+        body = match spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+        w = fixed_expr_bit_width(spec, ix, body, [], widths);
+        widths' = widths.set(ri, w) else #outOfBounds -> [];
+        owners: [int] = g.dependents[ri] else #outOfBounds -> [];
+        upd = loop k {
+          initial .u = unres;
+          initial .rd = rest;
+          while k < owners.len;
+          owner = owners[k] else #outOfBounds -> 0;
+          nv = max(0, (u[owner] else #outOfBounds -> 0) - 1);
+          u' = set_int(u, owner, nv);
+          if nv == 0 {
+            rd' = rd.push(owner);
+          };
+        };
+        unres' = upd.u;
+        ready' = upd.rd;
+      },
+    };
+  }.widths
+}
+
+/// Collects reverse dependencies and unresolved dependency count for rule [ri].
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [body]: Rule body handle.
+/// - [ri]: Rule index.
+/// - [dependents]: Reverse adjacency lists.
+/// - [unresolved]: Per-rule unresolved counts.
+/// - [ep]: Reusable epoch array.
+/// - [epoch]: Current unique epoch.
+///
+/// ## Returns
+/// `(updated_dependents, updated_unresolved, updated_ep)`.
+local collect_width_deps(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  body: GExprId,
+  ri: int,
+  dependents: [[int]],
+  unresolved: [int],
+  ep: [int],
+  epoch: int,
+) -> ([[int]], [int], [int]) {
+  r = loop {
+    initial stk: [GExprId] = [body];
+    initial .deps = dependents;
+    initial .unres = unresolved;
+    initial .seen = ep;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, id) -> match spec.exprs[id] else #outOfBounds -> #literal("") {
+        #ruleRef(sym) -> {
+          stk' = rest;
+          d_opt = rule_index_lookup(ix, sym);
+          if d_opt != #none {
+            dep = match d_opt { #none -> -1, v -> v };
+            if dep >= 0 && (seen[dep] else #outOfBounds -> 0) != epoch {
+              seen' = set_int(seen, dep, epoch);
+              cur_d: [int] = deps[dep] else #outOfBounds -> [];
+              deps' = deps.set(dep, cur_d.push(ri)) else #outOfBounds -> [];
+              unres' = set_int(unres, ri, (unres[ri] else #outOfBounds -> 0) + 1);
+            };
+          };
+        },
+        #choice(sl) -> {
+          kids = spec_child_slice(spec, sl.start, sl.len);
+          stk' = loop i {
+            initial .s = rest;
+            while i < kids.len;
+            s' = s.push(kids[i] else #outOfBounds -> 0);
+          }.s;
+        },
+        #seq(sl) -> {
+          kids = spec_child_slice(spec, sl.start, sl.len);
+          stk' = loop i {
+            initial .s = rest;
+            while i < kids.len;
+            s' = s.push(kids[i] else #outOfBounds -> 0);
+          }.s;
+        },
+        #item(it) -> {
+          s1 = rest.push(it.primary);
+          stk' = match it.sep { #none -> s1, s -> s1.push(s) };
+        },
+        _ -> {
+          stk' = rest;
+        },
+      },
+    };
+  };
+  (r.deps, r.unres, r.seen)
+}
+
+/// Work item for iterative post-order bit-width evaluation.
+local type WidthTask = #enter((GExprId, int | #none)) | #combineSeq(int) | #combineChoice(int);
+
+/// Strictly iterative post-order computation of static bit width for [root].
+///
+/// Mirrors `fixed_expr_bit_width`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [root]: Expression handle.
+/// - [outer_facets]: Outer item facets overriding width (`bits(n)`).
+/// - [rule_widths]: Already-computed per-rule fixed bit widths.
+///
+/// ## Returns
+/// Static bit width in bits, or `#none` when variable.
+fixed_expr_bit_width(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  root: GExprId,
+  outer_facets: [GrammarFacet],
+  rule_widths: [int | #none],
+) -> int | #none {
+  init_bits = extract_bits_facet(outer_facets);
+  vals = loop {
+    initial tasks: [WidthTask] = [#enter((root, init_bits))];
+    initial .vs: [int | #none] = [];
+    while tasks.len > 0;
+    match tasks.pop() {
+      #empty -> {
+        tasks' = [];
+      },
+      (rest, task) -> match task {
+        #enter((id, bits_ov)) -> match bits_ov {
+          #none -> {
+            t = step_enter_width(spec, ix, id, rule_widths, rest, vs);
+            (t2, v2) = t;
+            tasks' = t2;
+            vs' = v2;
+          },
+          bits -> {
+            tasks' = rest;
+            vs' = vs.push(bits);
+          },
+        },
+        #combineSeq(count) -> {
+          tasks' = rest;
+          vs' = combine_seq_widths(vs, count);
+        },
+        #combineChoice(count) -> {
+          tasks' = rest;
+          vs' = combine_choice_widths(vs, count);
+        },
+      },
+    };
+  }.vs;
+  if vals.len > 0 then (vals[vals.len - 1] else #outOfBounds -> #none) else #none
+}
+
+/// Combines the top [count] sequence child bit widths by checked `u64` addition.
+///
+/// ## Params
+/// - [vs]: Value stack.
+/// - [count]: Number of sequence children.
+///
+/// ## Returns
+/// Updated value stack with sum pushed.
+local combine_seq_widths(vs: [int | #none], count: int) -> [int | #none] {
+  start = max(0, vs.len - count);
+  u64_max = 0xFFFF_FFFF_FFFF_FFFF;
+  sum = loop i {
+    initial .acc: int | #none = 0;
+    while i < count;
+    w = vs[start + i] else #outOfBounds -> #none;
+    acc' = match (acc, w) {
+      (#none, _) -> #none,
+      (_, #none) -> #none,
+      (a, b) -> if a + b <= u64_max then a + b else #none,
+    };
+  }.acc;
+  vs.slice(0, start).push(sum)
+}
+
+/// Combines the top [count] choice branch bit widths (fixed iff all branches share one width).
+///
+/// ## Params
+/// - [vs]: Value stack.
+/// - [count]: Number of alternatives.
+///
+/// ## Returns
+/// Updated value stack with common width (or `#none`) pushed.
+local combine_choice_widths(vs: [int | #none], count: int) -> [int | #none] {
+  start = max(0, vs.len - count);
+  first = if count > 0 then (vs[start] else #outOfBounds -> #none) else #none;
+  res = match first {
+    #none -> #none,
+    f -> {
+      all_eq = loop i {
+        initial .ok = true;
+        while ok && i < count;
+        ok' = (vs[start + i] else #outOfBounds -> #none) == f;
+      }.ok;
+      if all_eq then f else #none
+    },
+  };
+  vs.slice(0, start).push(res)
+}
+
+/// Expands one `#enter` task for [fixed_expr_bit_width].
+///
+/// Mirrors `step_enter_width`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [id]: Expression handle.
+/// - [rule_widths]: Per-rule fixed bit widths.
+/// - [tasks]: Remaining task stack.
+/// - [vs]: Value stack.
+///
+/// ## Returns
+/// `(updated_tasks, updated_vs)`.
+local step_enter_width(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  id: GExprId,
+  rule_widths: [int | #none],
+  tasks: [WidthTask],
+  vs: [int | #none],
+) -> ([WidthTask], [int | #none]) = match spec.exprs[id] else #outOfBounds -> #literal("") {
+  #bytesLit(bs) -> (tasks, vs.push(bs.len * 8)),
+  #scalar(sc) -> (tasks, vs.push(scalar_type_binary_bit_width(sc))),
+  #ruleRef(sym) -> {
+    w = match rule_index_lookup(ix, sym) { #none -> #none, ri -> rule_widths[ri] else #outOfBounds -> #none };
+    (tasks, vs.push(w))
+  },
+  #item(it) -> if it.repeat != #one { (tasks, vs.push(#none)) } else {
+    facets = spec_item_facets(spec, it.facets_start, it.facets_len);
+    has_dyn = loop i {
+      initial .d = false;
+      while !d && i < facets.len;
+      d' = match facets[i] else #outOfBounds -> #bits(0) {
+        #length(_) -> true,
+        #terminated(_) -> true,
+        _ -> false,
+      };
+    }.d;
+    if has_dyn { (tasks, vs.push(#none)) } else {
+      (tasks.push(#enter((it.primary, extract_bits_facet(facets)))), vs)
+    }
+  },
+  #seq(sl) -> {
+    kids = spec_child_slice(spec, sl.start, sl.len);
+    t1 = tasks.push(#combineSeq(kids.len));
+    (push_width_kids_rev(t1, kids), vs)
+  },
+  #choice(sl) -> {
+    kids = spec_child_slice(spec, sl.start, sl.len);
+    if kids.len == 0 { (tasks, vs.push(#none)) } else {
+      t1 = tasks.push(#combineChoice(kids.len));
+      (push_width_kids_rev(t1, kids), vs)
+    }
+  },
+  _ -> (tasks, vs.push(#none)),
+};
+
+/// Pushes child `#enter` tasks in reverse order.
+///
+/// ## Params
+/// - [tasks]: Task stack.
+/// - [kids]: Child handles.
+///
+/// ## Returns
+/// Extended task stack.
+local push_width_kids_rev(tasks: [WidthTask], kids: [GExprId]) -> [WidthTask] = loop {
+  initial i = kids.len - 1;
+  initial .t = tasks;
+  while i >= 0;
+  t' = t.push(#enter((kids[i] else #outOfBounds -> 0, #none)));
+  i' = i - 1;
+}.t;
+
+/// Extracts the first `bits(n)` facet width from [facets], if any.
+///
+/// Mirrors `extract_bits_facet`.
+///
+/// ## Params
+/// - [facets]: Facet slice.
+///
+/// ## Returns
+/// Bit width, or `#none`.
+local extract_bits_facet(facets: [GrammarFacet]) -> int | #none = loop i {
+  initial .found: int | #none = #none;
+  while found == #none && i < facets.len;
+  found' = match facets[i] else #outOfBounds -> #at(0) { #bits(b) -> b, _ -> found };
+}.found;

@@ -1,0 +1,301 @@
+//! Linear-time SCC whitespace-free token alphabet analysis for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify.rs
+//!
+//! Computes `ws_tok[ri]` (`true` iff rule `ri` is a non-nullable, whitespace-free `#token` rule) in
+//! `O(V + E)` via bottom-up SCC propagation.
+
+import ds.id.{fill_bools, set_bool};
+
+import syntax.peg.types.{peg_decode_at, peg_utf8_width};
+
+import syntax.user_grammar.charset.{
+  CharSet256,
+  charset_empty,
+  charset_eq,
+  charset_from_char_class,
+  charset_insert_char,
+  charset_intersects,
+  charset_union,
+};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
+
+import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, rule_index_lookup};
+
+/// Computes `ws_tok[ri]` (`true` iff rule `ri` is a non-nullable, space-free `Token` rule).
+///
+/// Mirrors `compute_ws_delimited_tokens`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Per-expression nullability flags.
+///
+/// ## Returns
+/// Per-rule whitespace-free token flags.
+compute_ws_delimited_tokens(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  expr_null: [bool],
+) -> [bool] {
+  init_rc = loop ri {
+    initial .acc: [CharSet256 | #none] = [];
+    while ri < spec.rules.len;
+    v: CharSet256 | #none = match spec.rules[ri] else #outOfBounds -> #none {
+      #none -> #none,
+      r -> if r.kind == #token then charset_empty() else #none,
+    };
+    acc' = acc.push(v);
+  }.acc;
+  init_ec = loop i {
+    initial .acc: [CharSet256 | #none] = [];
+    while i < spec.exprs.len;
+    acc' = acc.push(charset_empty());
+  }.acc;
+  done = loop ci {
+    initial .rc = init_rc;
+    initial .ec = init_ec;
+    while ci < graph.sccs.len;
+    scc = graph.sccs[ci] else #outOfBounds -> [];
+    is_cyc = graph.scc_cyclic[ci] else #outOfBounds -> false;
+    t = if !is_cyc { step_tok_acyclic(spec, ix, graph, scc, rc, ec) } else {
+      step_tok_cyclic(spec, ix, graph, scc, rc, ec)
+    };
+    (rc1, ec1) = t;
+    rc' = rc1;
+    ec' = ec1;
+  };
+  sp = charset_from_char_class(#space);
+  loop ri {
+    initial .out: [bool] = [];
+    while ri < spec.rules.len;
+    ok = match spec.rules[ri] else #outOfBounds -> #none {
+      #none -> false,
+      r -> if r.kind == #token && !(expr_null[r.body] else #outOfBounds -> false) {
+        match done.rc[ri] else #outOfBounds -> #none { #none -> false, cs -> !charset_intersects(cs, sp) }
+      } else { false },
+    };
+    out' = out.push(ok);
+  }.out
+}
+
+/// Propagates token character alphabets once across an acyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [scc]: Rules in the SCC.
+/// - [rc]: Rule character alphabets.
+/// - [ec]: Expression character alphabets.
+///
+/// ## Returns
+/// Updated `(rc, ec)`.
+local step_tok_acyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  scc: [int],
+  rc: [CharSet256 | #none],
+  ec: [CharSet256 | #none],
+) -> ([CharSet256 | #none], [CharSet256 | #none]) {
+  r = loop k {
+    initial .r_out = rc;
+    initial .e_out = ec;
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    t = eval_rule_tok_chars(spec, ix, graph.rule_exprs[ri] else #outOfBounds -> [], ri, r_out, e_out);
+    (r1, e1, _) = t;
+    r_out' = r1;
+    e_out' = e1;
+  };
+  (r.r_out, r.e_out)
+}
+
+/// Runs the worklist for token character alphabets inside a cyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [scc]: Rules in the cyclic SCC.
+/// - [rc]: Rule character alphabets.
+/// - [ec]: Expression character alphabets.
+///
+/// ## Returns
+/// Updated `(rc, ec)`.
+local step_tok_cyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  scc: [int],
+  rc: [CharSet256 | #none],
+  ec: [CharSet256 | #none],
+) -> ([CharSet256 | #none], [CharSet256 | #none]) {
+  init_q = loop k {
+    initial .q: [int] = [];
+    initial .inq = fill_bools(spec.rules.len, false);
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    q' = q.push(ri);
+    inq' = set_bool(inq, ri, true);
+  };
+  r = loop {
+    initial .r_out = rc;
+    initial .e_out = ec;
+    initial q = init_q.q;
+    initial head = 0;
+    initial inq = init_q.inq;
+    while head < q.len;
+    ri = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    inq1 = set_bool(inq, ri, false);
+    t = eval_rule_tok_chars(spec, ix, graph.rule_exprs[ri] else #outOfBounds -> [], ri, r_out, e_out);
+    (r1, e1, changed) = t;
+    r_out' = r1;
+    e_out' = e1;
+    if changed {
+      callers: [int] = graph.rev_in_scc[ri] else #outOfBounds -> [];
+      enq = loop k {
+        initial .qq = q;
+        initial .iq = inq1;
+        while k < callers.len;
+        c = callers[k] else #outOfBounds -> 0;
+        if !(iq[c] else #outOfBounds -> false) {
+          iq' = set_bool(iq, c, true);
+          qq' = qq.push(c);
+        };
+      };
+      q' = enq.qq;
+      inq' = enq.iq;
+    } else {
+      inq' = inq1;
+    };
+  };
+  (r.r_out, r.e_out)
+}
+
+/// Evaluates token character alphabets bottom-up for rule [ri].
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [exprs]: Post-order expression handles.
+/// - [ri]: Rule index.
+/// - [rc]: Rule alphabets.
+/// - [ec]: Expression alphabets.
+///
+/// ## Returns
+/// `(updated_rc, updated_ec, changed)`.
+local eval_rule_tok_chars(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  exprs: [GExprId],
+  ri: int,
+  rc: [CharSet256 | #none],
+  ec: [CharSet256 | #none],
+) -> ([CharSet256 | #none], [CharSet256 | #none], bool) = match spec.rules[ri] else #outOfBounds -> #none {
+  #none -> (rc, ec, false),
+  rule -> if rule.kind != #token { (rc, ec, false) } else {
+    ec1 = loop k {
+      initial .e = ec;
+      while k < exprs.len;
+      ei = exprs[k] else #outOfBounds -> 0;
+      v = step_tok_chars(spec, ix, ei, rc, e);
+      e' = e.set(ei, v) else #outOfBounds -> [];
+    }.e;
+    nxt = ec1[rule.body] else #outOfBounds -> #none;
+    prev = rc[ri] else #outOfBounds -> #none;
+    changed = !opt_charset_eq(prev, nxt);
+    (rc.set(ri, nxt) else #outOfBounds -> [], ec1, changed)
+  },
+};
+
+/// Equality on optional [CharSet256].
+///
+/// ## Params
+/// - [a]: First optional set.
+/// - [b]: Second optional set.
+///
+/// ## Returns
+/// `true` iff equal.
+local opt_charset_eq(a: CharSet256 | #none, b: CharSet256 | #none) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  x -> match b { #none -> false, y -> charset_eq(x, y) },
+};
+
+/// Single token-alphabet transfer step on expression [id].
+///
+/// Mirrors `step_tok_chars`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [id]: Expression handle.
+/// - [rc]: Rule alphabets.
+/// - [ec]: Expression alphabets.
+///
+/// ## Returns
+/// Resulting [CharSet256], or `#none` for non-token items.
+local step_tok_chars(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  id: GExprId,
+  rc: [CharSet256 | #none],
+  ec: [CharSet256 | #none],
+) -> CharSet256 | #none = match spec.exprs[id] else #outOfBounds -> #scalar(#int) {
+  #charClass(cc) -> charset_from_char_class(cc),
+  #literal(s) -> {
+    bs = s.bytes();
+    loop {
+      initial pos = 0;
+      initial .set = charset_empty();
+      while pos < bs.len;
+      b = bs[pos] else #outOfBounds -> 0;
+      set' = charset_insert_char(set, peg_decode_at(bs, pos));
+      pos' = pos + max(1, peg_utf8_width(b));
+    }.set
+  },
+  #choice(sl) -> union_opt_kids(ec, spec_child_slice(spec, sl.start, sl.len)),
+  #seq(sl) -> union_opt_kids(ec, spec_child_slice(spec, sl.start, sl.len)),
+  #item(it) -> match ec[it.primary] else #outOfBounds -> #none {
+    #none -> #none,
+    ps -> match it.sep {
+      #none -> ps,
+      s -> match ec[s] else #outOfBounds -> #none { #none -> #none, ss -> charset_union(ps, ss) },
+    },
+  },
+  #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+    #none -> #none,
+    ri -> rc[ri] else #outOfBounds -> #none,
+  },
+  _ -> #none,
+};
+
+/// Unions optional character sets across [kids], returning `#none` if any child is `#none`.
+///
+/// ## Params
+/// - [ec]: Expression alphabet table.
+/// - [kids]: Child handles.
+///
+/// ## Returns
+/// Unioned [CharSet256] or `#none`.
+local union_opt_kids(ec: [CharSet256 | #none], kids: [GExprId]) -> CharSet256 | #none {
+  r = loop i {
+    initial .acc = charset_empty();
+    initial .ok = true;
+    while ok && i < kids.len;
+    match ec[kids[i] else #outOfBounds -> 0] else #outOfBounds -> #none {
+      #none -> {
+        ok' = false;
+      },
+      cs -> {
+        acc' = charset_union(acc, cs);
+      },
+    };
+  };
+  if r.ok then r.acc else #none
+}

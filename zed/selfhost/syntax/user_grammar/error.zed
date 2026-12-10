@@ -1,0 +1,380 @@
+//! Typed error enums and structured syntax-error payloads for user-defined grammars
+//! (`zed/selfhost/syntax/user_grammar/error.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/error.rs
+
+import ds.id.{int_to_str};
+
+import syntax.error.{SyntaxError};
+
+import syntax.user_grammar.ir.{GrammarMode, grammar_mode_as_str};
+
+/// Payload of `GrammarParseError::UnexpectedToken`.
+///
+/// ## Fields
+/// - [offset]: Byte offset in source.
+/// - [expected]: Expected construct description.
+/// - [found]: Actual token description.
+struct GrammarParseUnexpectedToken { offset: int, expected: Utf8String, found: Utf8String }
+
+/// Payload of `GrammarParseError::InvalidString`.
+///
+/// ## Fields
+/// - [offset]: Byte offset in source.
+/// - [message]: Error explanation.
+struct GrammarParseInvalidString { offset: int, message: Utf8String }
+
+/// Payload of `GrammarParseError::InvalidFacet`.
+///
+/// ## Fields
+/// - [facet]: Facet name.
+/// - [offset]: Byte offset in source.
+/// - [reason]: Reason for rejection.
+struct GrammarParseInvalidFacet { facet: Utf8String, offset: int, reason: Utf8String }
+
+/// Errors returned while parsing user grammar source text into `UserGrammarSpec`.
+///
+/// Mirrors `zed_syntax::user_grammar::GrammarParseError`.
+///
+/// ## Variants
+/// - `#lex`: Underlying Zed lexical error.
+/// - `#unexpectedToken`: Unexpected token in grammar declaration.
+/// - `#invalidString`: Malformed string literal escape sequence.
+/// - `#invalidFacet`: Malformed facet call inside a grammar item.
+/// - `#emptySpec`: Source contained zero grammar declarations.
+type GrammarParseError = #lex(SyntaxError)
+  | #unexpectedToken(GrammarParseUnexpectedToken)
+  | #invalidString(GrammarParseInvalidString)
+  | #invalidFacet(GrammarParseInvalidFacet)
+  | #emptySpec;
+
+/// Payload carrying a single rule name.
+///
+/// ## Fields
+/// - [name]: Rule name.
+struct VerifyErrName { name: Utf8String }
+
+/// Payload carrying an enclosing rule name.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+struct VerifyErrRule { rule: Utf8String }
+
+/// Payload of `GrammarVerifyError::UndefinedRule`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [target]: Missing target rule name.
+struct VerifyErrUndefinedRule { rule: Utf8String, target: Utf8String }
+
+/// Payload carrying a rule name and a referenced field name.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [field]: Referenced field name.
+struct VerifyErrRuleField { rule: Utf8String, field: Utf8String }
+
+/// Payload of `GrammarVerifyError::UnguardedLeftRecursion`.
+///
+/// ## Fields
+/// - [cycle]: Sorted member rule names of the unproductive cycle.
+struct VerifyErrCycle { cycle: [Utf8String] }
+
+/// Payload of `GrammarVerifyError::MixedTextAndBinary`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [detail]: Explanation of the conflicting items.
+struct VerifyErrRuleDetail { rule: Utf8String, detail: Utf8String }
+
+/// Payload of `GrammarVerifyError::MissingEndianness`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [scalar]: Scalar type name.
+struct VerifyErrMissingEndian { rule: Utf8String, scalar: Utf8String }
+
+/// Payload of `GrammarVerifyError::MissingBitOrder`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [bits]: Declared bit width (`1..=7`).
+struct VerifyErrMissingBitOrder { rule: Utf8String, bits: int }
+
+/// Payload of `GrammarVerifyError::UnalignedBitWidth`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [total_bits]: Total static bit width.
+struct VerifyErrUnalignedBits { rule: Utf8String, total_bits: int }
+
+/// Payload of `GrammarVerifyError::DuplicateUnionTag`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [tag]: Duplicated tag constant.
+struct VerifyErrDupTag { rule: Utf8String, tag: int }
+
+/// Payload of `GrammarVerifyError::TagCountMismatch`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [tags]: Number of declared tags.
+/// - [alts]: Number of alternatives.
+struct VerifyErrTagCount { rule: Utf8String, tags: int, alts: int }
+
+/// Payload of `GrammarVerifyError::UncapturedVariableItem`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [item]: Description of the uncaptured item.
+struct VerifyErrUncaptured { rule: Utf8String, item: Utf8String }
+
+/// Payload of `GrammarVerifyError::OverlappingChoice`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [earlier_alt]: 0-based index of earlier shadowing alternative.
+/// - [later_alt]: 0-based index of later shadowed alternative.
+struct VerifyErrOverlap { rule: Utf8String, earlier_alt: int, later_alt: int }
+
+/// Payload of `GrammarVerifyError::InvalidFacet`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [reason]: Explanation.
+struct VerifyErrInvalidFacet { rule: Utf8String, reason: Utf8String }
+
+/// Static verification errors enforcing bijectivity, termination, and mode separation.
+///
+/// Mirrors `zed_syntax::user_grammar::GrammarVerifyError`.
+///
+/// ## Variants
+/// - `#duplicateRule`, `#undefinedRule`, `#duplicateCaptureField`, `#invalidSeparatedOptional`,
+///   `#nullableRepetition`, `#nullableSeparatedList`, `#unguardedLeftRecursion`, `#mixedTextAndBinary`,
+///   `#missingEndianness`, `#missingBitOrder`, `#unalignedBitWidth`, `#unknownLengthField`,
+///   `#nonIntegerLengthField`, `#variableWidthLengthElement`, `#unknownTagField`, `#duplicateUnionTag`,
+///   `#tagCountMismatch`, `#uncapturedVariableItem`, `#overlappingChoice`, `#invalidFacet`: one variant per
+///   static verifier refusal.
+type GrammarVerifyError = #duplicateRule(VerifyErrName)
+  | #undefinedRule(VerifyErrUndefinedRule)
+  | #duplicateCaptureField(VerifyErrRuleField)
+  | #invalidSeparatedOptional(VerifyErrRule)
+  | #nullableRepetition(VerifyErrRule)
+  | #nullableSeparatedList(VerifyErrRule)
+  | #unguardedLeftRecursion(VerifyErrCycle)
+  | #mixedTextAndBinary(VerifyErrRuleDetail)
+  | #missingEndianness(VerifyErrMissingEndian)
+  | #missingBitOrder(VerifyErrMissingBitOrder)
+  | #unalignedBitWidth(VerifyErrUnalignedBits)
+  | #unknownLengthField(VerifyErrRuleField)
+  | #nonIntegerLengthField(VerifyErrRuleField)
+  | #variableWidthLengthElement(VerifyErrRuleField)
+  | #unknownTagField(VerifyErrRuleField)
+  | #duplicateUnionTag(VerifyErrDupTag)
+  | #tagCountMismatch(VerifyErrTagCount)
+  | #uncapturedVariableItem(VerifyErrUncaptured)
+  | #overlappingChoice(VerifyErrOverlap)
+  | #invalidFacet(VerifyErrInvalidFacet);
+
+/// Structured `#syntaxError(pos:, expected:, open:)` payload.
+///
+/// Mirrors `zed_syntax::user_grammar::GrammarSyntaxError`.
+///
+/// ## Fields
+/// - [pos]: Farthest Unicode code-point offset (text mode) or byte offset (binary mode).
+/// - [byte_pos]: Exact byte offset corresponding to [pos].
+/// - [expected]: Canonical sorted deduplicated list of expected literals or rules at [pos].
+/// - [open]: Active stack of open grammar rules at the farthest failure site.
+struct GrammarSyntaxError { pos: int, byte_pos: int, expected: [Utf8String], open: [Utf8String] }
+
+/// Payload of `GrammarExecError::UnknownRule`.
+///
+/// ## Fields
+/// - [name]: Missing rule name.
+struct ExecErrUnknownRule { name: Utf8String }
+
+/// Payload of `GrammarExecError::ModeMismatch`.
+///
+/// ## Fields
+/// - [grammar_mode]: Actual mode of the compiled grammar.
+/// - [requested_mode]: Requested API mode.
+struct ExecErrModeMismatch { grammar_mode: GrammarMode, requested_mode: GrammarMode }
+
+/// Payload of `GrammarExecError::SerializeMismatch`.
+///
+/// ## Fields
+/// - [rule]: Rule name being serialized.
+/// - [detail]: Human-readable mismatch reason.
+struct ExecErrSerializeMismatch { rule: Utf8String, detail: Utf8String }
+
+/// Payload of `GrammarExecError::InputTooLarge`.
+///
+/// ## Fields
+/// - [len]: Input byte length.
+struct ExecErrInputTooLarge { len: int }
+
+/// Payload of `GrammarExecError::InvalidSyncDelimiter`.
+///
+/// ## Fields
+/// - [byte]: Rejected non-ASCII delimiter byte.
+struct ExecErrInvalidSyncDelim { byte: int }
+
+/// Runtime parsing and printing errors for a compiled user grammar.
+///
+/// Mirrors `zed_syntax::user_grammar::GrammarExecError`.
+///
+/// ## Variants
+/// - `#unknownRule`: Requested root rule is not declared.
+/// - `#modeMismatch`: Text API called on binary grammar or vice versa.
+/// - `#syntax`: Input failed to parse.
+/// - `#serializeMismatch`: Value supplied to serializer violates schema or relational constraints.
+/// - `#inputTooLarge`: Input exceeds 32-bit offset capacity.
+/// - `#invalidSyncDelimiter`: Non-ASCII recovery delimiter byte.
+type GrammarExecError = #unknownRule(ExecErrUnknownRule)
+  | #modeMismatch(ExecErrModeMismatch)
+  | #syntax(GrammarSyntaxError)
+  | #serializeMismatch(ExecErrSerializeMismatch)
+  | #inputTooLarge(ExecErrInputTooLarge)
+  | #invalidSyncDelimiter(ExecErrInvalidSyncDelim);
+
+/// Formats a [GrammarExecError] as a diagnostic message matching Rust `Display`.
+///
+/// Mirrors `Display for GrammarExecError`.
+///
+/// ## Params
+/// - [e]: Execution error.
+///
+/// ## Returns
+/// Formatted error message.
+grammar_exec_error_display(e: GrammarExecError) -> Utf8String = match e {
+  #unknownRule(u) -> "unknown grammar root rule `" ++ u.name ++ "`",
+  #modeMismatch(m) -> "grammar mode mismatch: grammar is "
+    ++ grammar_mode_as_str(m.grammar_mode)
+    ++ " mode, cannot invoke "
+    ++ grammar_mode_as_str(m.requested_mode)
+    ++ " operation",
+  #syntax(s) -> {
+    joined = loop i {
+      initial .acc = "";
+      while i < s.expected.len;
+      part = s.expected[i] else #outOfBounds -> "";
+      acc' = if i == 0 then part else acc ++ ", " ++ part;
+    }.acc;
+    "syntax error at " ++ int_to_str(s.pos) ++ " (expected: " ++ joined ++ ")"
+  },
+  #serializeMismatch(s) -> "serialization schema mismatch in rule `" ++ s.rule ++ "`: " ++ s.detail,
+  #inputTooLarge(l) -> "input length " ++ int_to_str(l.len) ++ " exceeds 32-bit grammar offset limit",
+  #invalidSyncDelimiter(d) -> "recovery sync delimiter 0x"
+    ++ hex_byte_lower(d.byte)
+    ++ " must be an ASCII byte (0x00..=0x7f)",
+};
+
+/// Returns `true` iff [e] is `#none` (no parse error recorded yet).
+///
+/// ## Params
+/// - [e]: Optional parse error.
+///
+/// ## Returns
+/// `true` iff `#none`.
+is_no_parse_err(e: GrammarParseError | #none) -> bool = match e { #none -> true, _ -> false };
+
+/// Returns `true` iff [e] is `#none` (no verification error recorded yet).
+///
+/// ## Params
+/// - [e]: Optional verification error.
+///
+/// ## Returns
+/// `true` iff `#none`.
+is_no_verify_err(e: GrammarVerifyError | #none) -> bool = match e { #none -> true, _ -> false };
+
+/// Returns `true` iff [r] is `#ok`.
+///
+/// ## Params
+/// - [r]: Verification check outcome.
+///
+/// ## Returns
+/// `true` iff `#ok`.
+is_verify_ok(r: #ok | GrammarVerifyError) -> bool = match r { #ok -> true, _ -> false };
+
+/// Formats a byte (`0..=255`) as two lowercase hexadecimal digits.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// Two-character lowercase hex string.
+local hex_byte_lower(b: int) -> Utf8String {
+  hi = bitAnd(shr(b, 4), 15);
+  lo = bitAnd(b, 15);
+  hex_nib(hi) ++ hex_nib(lo)
+}
+
+/// Maps a 4-bit nibble (`0..=15`) to a single lowercase hex character.
+///
+/// ## Params
+/// - [n]: Nibble value.
+///
+/// ## Returns
+/// Single-character hex string.
+local hex_nib(n: int) -> Utf8String = if n >= 0 && n <= 15 { "0123456789abcdef".slice(n, n + 1) } else {
+  "0"
+};
+
+/// Formats [s] with Rust `{s:?}` double-quoted escaping for error messages.
+///
+/// ## Params
+/// - [s]: Raw UTF-8 text.
+///
+/// ## Returns
+/// Quoted and escaped string matching Rust `Debug` for `str`.
+format_debug_str(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  body = loop i {
+    initial .out = "";
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    chunk = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 10 { "\\n" } else if b == 13 {
+      "\\r"
+    } else if b == 9 { "\\t" } else if b == 0 { "\\0" } else if b < 32 || b == 127 {
+      "\\u{" ++ hex_u32_lower(b) ++ "}"
+    } else if b >= 32 && b < 128 { from_codepoint(b) } else {
+      // Preserve valid non-ASCII UTF-8 bytes as a slice; handled below in byte order.
+      ""
+    };
+    if bitAnd(b, 0xC0) != 0x80 {
+      if b >= 128 {
+        w = if b < 0xE0 then 2 else if b < 0xF0 then 3 else 4;
+        seg = str_from_bytes(bs.slice(i, min(i + w, bs.len))) else #badEncoding -> "";
+        out' = out ++ seg;
+      } else {
+        out' = out ++ chunk;
+      };
+    };
+  }.out;
+  "\"" ++ body ++ "\""
+}
+
+/// Formats a non-negative integer as lowercase hexadecimal without leading zeros.
+///
+/// ## Params
+/// - [v]: Non-negative integer.
+///
+/// ## Returns
+/// Lowercase hex string.
+local hex_u32_lower(v: int) -> Utf8String = if v <= 0 { "0" } else {
+  rev = loop {
+    initial cur = v;
+    initial .acc: [int] = [];
+    while cur > 0;
+    acc' = acc.push(bitAnd(cur, 15));
+    cur' = shr(cur, 4);
+  }.acc;
+  loop {
+    initial k = rev.len - 1;
+    initial .out = "";
+    while k >= 0;
+    out' = out ++ hex_nib(rev[k] else #outOfBounds -> 0);
+    k' = k - 1;
+  }.out
+};

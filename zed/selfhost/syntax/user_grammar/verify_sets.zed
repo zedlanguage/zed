@@ -1,0 +1,363 @@
+//! Token-alphabet collection and syntactic prefix-shape analysis for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_sets.rs
+//!
+//! Provides [collect_token_all_chars], [leading_literal], [compute_prefix_shape], [str_starts_with], and
+//! [prefix_shapes_disjoint] for fast static disjointness proofs.
+
+import syntax.peg.types.{peg_decode_at, peg_utf8_width};
+
+import syntax.user_grammar.charset.{
+  CharSet256,
+  charset_contains_char,
+  charset_empty,
+  charset_from_char_class,
+  charset_insert_char,
+  charset_union,
+};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
+
+import syntax.user_grammar.verify_rule_index.{RuleIndex, rule_index_lookup};
+
+/// Collects the full alphabet of characters producible by a token sub-expression.
+///
+/// Mirrors `collect_token_all_chars`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [root]: Expression handle.
+///
+/// ## Returns
+/// Character set alphabet, or `#none` when a non-token construct is reached.
+collect_token_all_chars(spec: UserGrammarSpec, ix: RuleIndex, root: GExprId) -> CharSet256 | #none {
+  r = loop {
+    initial visited: Set(int) = Set();
+    initial .set = charset_empty();
+    initial stk: [GExprId] = [root];
+    initial .ok = true;
+    while ok && stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, id) -> match spec.exprs[id] else #outOfBounds -> #bytesLit([]) {
+        #charClass(cc) -> {
+          set' = charset_union(set, charset_from_char_class(cc));
+          stk' = rest;
+        },
+        #literal(s) -> {
+          set' = insert_str_chars(set, s);
+          stk' = rest;
+        },
+        #choice(sl) -> {
+          stk' = push_kids_all(rest, spec_child_slice(spec, sl.start, sl.len));
+        },
+        #seq(sl) -> {
+          stk' = push_kids_all(rest, spec_child_slice(spec, sl.start, sl.len));
+        },
+        #item(it) -> {
+          s1 = rest.push(it.primary);
+          stk' = match it.sep { #none -> s1, sep_id -> s1.push(sep_id) };
+        },
+        #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+          #none -> {
+            ok' = false;
+            stk' = [];
+          },
+          ri -> match spec.rules[ri] else #outOfBounds -> #none {
+            #none -> {
+              ok' = false;
+              stk' = [];
+            },
+            rule -> if rule.kind != #token {
+              ok' = false;
+              stk' = [];
+            } else if !visited.contains(ri) {
+              visited' = visited.insert(ri);
+              stk' = rest.push(rule.body);
+            } else {
+              stk' = rest;
+            },
+          },
+        },
+        _ -> {
+          ok' = false;
+          stk' = [];
+        },
+      },
+    };
+  };
+  if r.ok then r.set else #none
+}
+
+/// Inserts every Unicode scalar of [s] into [set].
+///
+/// ## Params
+/// - [set]: Initial character set.
+/// - [s]: UTF-8 string.
+///
+/// ## Returns
+/// Updated [CharSet256].
+local insert_str_chars(set: CharSet256, s: Utf8String) -> CharSet256 {
+  bs = s.bytes();
+  loop {
+    initial pos = 0;
+    initial .acc = set;
+    while pos < bs.len;
+    b = bs[pos] else #outOfBounds -> 0;
+    cp = peg_decode_at(bs, pos);
+    acc' = charset_insert_char(acc, cp);
+    pos' = pos + max(1, peg_utf8_width(b));
+  }.acc
+}
+
+/// Appends every element of [kids] to [stk].
+///
+/// ## Params
+/// - [stk]: Stack.
+/// - [kids]: Handles to push.
+///
+/// ## Returns
+/// Extended stack.
+local push_kids_all(stk: [GExprId], kids: [GExprId]) -> [GExprId] = loop i {
+  initial .s = stk;
+  while i < kids.len;
+  s' = s.push(kids[i] else #outOfBounds -> 0);
+}.s;
+
+/// Payload of `PrefixShape::TokenThenLit`.
+///
+/// ## Fields
+/// - [chars]: Alphabet of the leading token.
+/// - [delim]: Leading code point of the following literal.
+/// - [ws]: Whether phrase-level whitespace may appear between token and delimiter.
+struct TokenThenLitShape { chars: CharSet256, delim: int, ws: bool }
+
+/// Leading syntactic prefix shape for fast disjointness proofs.
+///
+/// Mirrors `PrefixShape`.
+///
+/// ## Variants
+/// - `#fixedLit`: Non-empty fixed leading string literal.
+/// - `#tokenThenLit`: Leading token followed by a fixed literal delimiter not in the token alphabet.
+/// - `#other`: General expression.
+type PrefixShape = #fixedLit(Utf8String) | #tokenThenLit(TokenThenLitShape) | #other;
+
+/// Extracts a guaranteed non-empty leading string literal from [cur], if any.
+///
+/// Mirrors `leading_literal`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [cur]: Expression handle.
+///
+/// ## Returns
+/// Leading literal text, or `#none`.
+leading_literal(spec: UserGrammarSpec, ix: RuleIndex, cur: GExprId) -> Utf8String | #none = loop {
+  initial id = cur;
+  initial seen: Set(int) = Set();
+  initial .found: Utf8String | #none = #none;
+  initial done = false;
+  while !done && found == #none && !seen.contains(id);
+  seen' = seen.insert(id);
+  match spec.exprs[id] else #outOfBounds -> #bytesLit([]) {
+    #literal(s) -> if s.byte_len > 0 {
+      found' = s;
+    } else {
+      done' = true;
+    },
+    #item(it) -> if it.repeat == #one {
+      id' = it.primary;
+    } else {
+      done' = true;
+    },
+    #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+      #none -> {
+        done' = true;
+      },
+      ri -> {
+        id' = match spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+      },
+    },
+    #seq(sl) -> {
+      kids = spec_child_slice(spec, sl.start, sl.len);
+      if kids.len > 0 {
+        id' = kids[0] else #outOfBounds -> 0;
+      } else {
+        done' = true;
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;
+
+/// Computes the [PrefixShape] of expression [cur] under phrase mode [ws0].
+///
+/// Mirrors `compute_prefix_shape`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [cur]: Expression handle.
+/// - [ws0]: Phrase-level whitespace flag.
+///
+/// ## Returns
+/// Derived [PrefixShape].
+compute_prefix_shape(spec: UserGrammarSpec, ix: RuleIndex, cur: GExprId, ws0: bool) -> PrefixShape = loop {
+  initial id = cur;
+  initial ws = ws0;
+  initial seen: Set(int) = Set();
+  initial .out: PrefixShape = #other;
+  initial done = false;
+  while !done && !seen.contains(id);
+  seen' = seen.insert(id);
+  match spec.exprs[id] else #outOfBounds -> #bytesLit([]) {
+    #literal(s) -> {
+      if s.byte_len > 0 {
+        out' = #fixedLit(s);
+      };
+      done' = true;
+    },
+    #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+      #none -> {
+        done' = true;
+      },
+      ri -> match spec.rules[ri] else #outOfBounds -> #none {
+        #none -> {
+          done' = true;
+        },
+        r -> {
+          ws' = r.kind == #structPhrase;
+          id' = r.body;
+        },
+      },
+    },
+    #item(it) -> if it.repeat == #one {
+      id' = it.primary;
+    } else {
+      done' = true;
+    },
+    #seq(sl) -> {
+      out' = seq_prefix_shape(spec, ix, spec_child_slice(spec, sl.start, sl.len), ws);
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.out;
+
+/// Computes the [PrefixShape] of a sequence's first one or two items.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [kids]: Sequence children.
+/// - [ws]: Phrase-level whitespace flag.
+///
+/// ## Returns
+/// Derived [PrefixShape].
+local seq_prefix_shape(spec: UserGrammarSpec, ix: RuleIndex, kids: [GExprId], ws: bool) -> PrefixShape {
+  if kids.len == 0 { #other } else {
+    first = kids[0] else #outOfBounds -> 0;
+    match leading_literal(spec, ix, first) {
+      #none -> if kids.len >= 2 {
+        sec = kids[1] else #outOfBounds -> 0;
+        match leading_literal(spec, ix, sec) {
+          #none -> #other,
+          lit -> {
+            lbs = lit.bytes();
+            d = peg_decode_at(lbs, 0);
+            match collect_token_all_chars(spec, ix, first) {
+              #none -> #other,
+              tok -> if !charset_contains_char(tok, d) {
+                #tokenThenLit(TokenThenLitShape(chars: tok, delim: d, ws:))
+              } else { #other },
+            }
+          },
+        }
+      } else { #other },
+      lit -> #fixedLit(lit),
+    }
+  }
+}
+
+/// Returns `true` when [a] begins with all bytes of [b].
+///
+/// ## Params
+/// - [a]: Candidate string.
+/// - [b]: Prefix string.
+///
+/// ## Returns
+/// `true` iff `a` starts with `b`.
+str_starts_with(a: Utf8String, b: Utf8String) -> bool {
+  ab = a.bytes();
+  bb = b.bytes();
+  if bb.len > ab.len { false } else {
+    loop i {
+      initial .ok = true;
+      while ok && i < bb.len;
+      ok' = (ab[i] else #outOfBounds -> -1) == (bb[i] else #outOfBounds -> -2);
+    }.ok
+  }
+}
+
+/// Tests whether two [PrefixShape]s are guaranteed emission-disjoint.
+///
+/// Mirrors `prefix_shapes_disjoint`.
+///
+/// ## Params
+/// - [a]: First shape.
+/// - [b]: Second shape.
+///
+/// ## Returns
+/// `true` iff [a] and [b] cannot match any common prefix.
+prefix_shapes_disjoint(a: PrefixShape, b: PrefixShape) -> bool = match (a, b) {
+  (#fixedLit(la), #fixedLit(lb)) -> !str_starts_with(la, lb) && !str_starts_with(lb, la),
+  (#tokenThenLit(t), #fixedLit(lit)) -> token_then_lit_disjoint(t, lit),
+  (#fixedLit(lit), #tokenThenLit(t)) -> token_then_lit_disjoint(t, lit),
+  _ -> false,
+};
+
+/// Checks disjointness between a `TokenThenLitShape` and a fixed literal.
+///
+/// ## Params
+/// - [t]: Token-then-delimiter shape.
+/// - [lit]: Fixed literal text.
+///
+/// ## Returns
+/// `true` iff after stripping leading token chars (and optional ASCII whitespace), the next char exists and
+/// differs from `t.delim`.
+local token_then_lit_disjoint(t: TokenThenLitShape, lit: Utf8String) -> bool {
+  bs = lit.bytes();
+  p1 = loop {
+    initial .pos = 0;
+    initial done = false;
+    while !done && pos < bs.len;
+    b = bs[pos] else #outOfBounds -> 0;
+    cp = peg_decode_at(bs, pos);
+    if charset_contains_char(t.chars, cp) {
+      pos' = pos + max(1, peg_utf8_width(b));
+    } else {
+      done' = true;
+    };
+  }.pos;
+  p2 = if t.ws {
+    loop {
+      initial .pos = p1;
+      while pos < bs.len;
+      b = bs[pos] else #outOfBounds -> 0;
+      if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 {
+        pos' = pos + 1;
+      } else {
+        break;
+      };
+    }.pos
+  } else { p1 };
+  p2 < bs.len && peg_decode_at(bs, p2) != t.delim
+}

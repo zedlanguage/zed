@@ -1,0 +1,377 @@
+//! Multi-hop LR extension extraction and mixed-LR base collection for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_disjoint_lr.rs
+//!
+//! Analyzes left-recursive choice alternatives to determine whether they are purely head-recursive, collect
+//! non-LR base escapes, and extract immediate extension first-sets and unique literals.
+
+import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_union, charset_union_changed};
+
+import syntax.user_grammar.ir.{GExprId, spec_child_slice};
+
+import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx};
+
+import syntax.user_grammar.verify_lr_ext.{alt_starts_in_scc, tail_first_set};
+
+import syntax.user_grammar.verify_rule_index.{rule_index_lookup};
+
+import syntax.user_grammar.verify_sets.{leading_literal};
+
+/// Collected extension summary for one LR choice alternative.
+///
+/// ## Fields
+/// - [first]: Union of immediate extension first-sets.
+/// - [lit]: Unique leading extension literal if all paths share one.
+/// - [valid]: `true` when at least one valid head-recursive spine exists.
+struct LrAltExt { first: CharSet256, lit: Utf8String | #none, valid: bool }
+
+/// Frame for [collect_lr_alt_ext] multi-hop suffix walk.
+///
+/// ## Fields
+/// - [id]: Current expression handle.
+/// - [suf]: Accumulated extension first-set.
+/// - [suf_null]: Whether suffix can still be empty.
+/// - [lit]: Candidate unique leading literal.
+/// - [via_rule]: Whether we have traversed through a rule reference.
+local struct LrExtFrame {
+  id: GExprId,
+  suf: CharSet256,
+  suf_null: bool,
+  lit: Utf8String | #none,
+  via_rule: bool,
+}
+
+/// Returns `true` when every left-corner path of [alt] reaches [head_ri] strictly within [scc].
+///
+/// Mirrors `DisjointCtx::is_purely_lr_in_scc`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [alt]: Alternative handle.
+/// - [scc]: Target LR SCC index.
+/// - [head_ri]: Head rule index.
+///
+/// ## Returns
+/// `true` iff [alt] has no non-LR base escape.
+is_purely_lr_in_scc(ctx: DisjointCtx, alt: GExprId, scc: int, head_ri: int) -> bool = loop {
+  initial visiting: Set(int) = Set();
+  initial stk: [GExprId] = [alt];
+  initial .ok = true;
+  while ok && stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, id) -> match ctx.spec.exprs[id] else #outOfBounds -> #bytesLit([]) {
+      #ruleRef(sym) -> match rule_index_lookup(ctx.index, sym) {
+        #none -> {
+          ok' = false;
+          stk' = [];
+        },
+        ri -> if ri == head_ri {
+          stk' = rest;
+        } else if (ctx.lr_scc[ri] else #outOfBounds -> #none) != scc {
+          ok' = false;
+          stk' = [];
+        } else if !visiting.contains(ri) {
+          visiting' = visiting.insert(ri);
+          body = match ctx.spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+          stk' = rest.push(body);
+        } else {
+          stk' = rest;
+        },
+      },
+      #choice(sl) -> if sl.len > 0 {
+        kids = spec_child_slice(ctx.spec, sl.start, sl.len);
+        stk' = loop i {
+          initial .s = rest;
+          while i < kids.len;
+          s' = s.push(kids[i] else #outOfBounds -> 0);
+        }.s;
+      } else {
+        ok' = false;
+        stk' = [];
+      },
+      #seq(sl) -> if sl.len > 0 {
+        first = spec_child_slice(ctx.spec, sl.start, sl.len)[0] else #outOfBounds -> 0;
+        if ctx.expr_null[first] else #outOfBounds -> false {
+          ok' = false;
+          stk' = [];
+        } else {
+          stk' = rest.push(first);
+        };
+      } else {
+        ok' = false;
+        stk' = [];
+      },
+      #item(it) -> if it.repeat == #one || it.repeat == #oneOrMore {
+        stk' = rest.push(it.primary);
+      } else {
+        ok' = false;
+        stk' = [];
+      },
+      _ -> {
+        ok' = false;
+        stk' = [];
+      },
+    },
+  };
+}.ok;
+
+/// Collects all non-LR base expressions reachable through a mixed LR alternative.
+///
+/// Mirrors `DisjointCtx::collect_non_lr_bases`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [alt]: Mixed LR alternative handle.
+/// - [scc]: Active LR SCC index.
+/// - [head_ri]: Head rule index.
+///
+/// ## Returns
+/// List of `(base_expr, came_from_seq)`, or `#none` when unanalyzable.
+collect_non_lr_bases(ctx: DisjointCtx, alt: GExprId, scc: int, head_ri: int) -> [(GExprId, bool)] | #none {
+  r = loop {
+    initial .bases: [(GExprId, bool)] = [];
+    initial visited: Set(int) = Set(head_ri);
+    initial stk: [(GExprId, bool)] = [(alt, false)];
+    initial .ok = true;
+    while ok && stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, item) -> {
+        (id, in_seq) = item;
+        if !alt_starts_in_scc(ctx.spec, ctx.index, ctx.expr_null, ctx.lr_scc, id, scc) {
+          bases' = bases.push((id, in_seq));
+          stk' = rest;
+        } else {
+          match ctx.spec.exprs[id] else #outOfBounds -> #bytesLit([]) {
+            #choice(sl) -> {
+              kids = spec_child_slice(ctx.spec, sl.start, sl.len);
+              stk' = loop i {
+                initial .s = rest;
+                while i < kids.len;
+                s' = s.push((kids[i] else #outOfBounds -> 0, in_seq));
+              }.s;
+            },
+            #item(it) -> if it.repeat == #one && it.sep == #none {
+              stk' = rest.push((it.primary, in_seq));
+            } else {
+              ok' = false;
+              stk' = [];
+            },
+            #ruleRef(sym) -> match rule_index_lookup(ctx.index, sym) {
+              #none -> {
+                ok' = false;
+                stk' = [];
+              },
+              ri -> if !visited.contains(ri) {
+                visited' = visited.insert(ri);
+                body = match ctx.spec.rules[ri] else #outOfBounds -> #none { #none -> 0, rl -> rl.body };
+                stk' = rest.push((body, in_seq));
+              } else {
+                stk' = rest;
+              },
+            },
+            #seq(sl) -> if sl.len > 0 {
+              first = spec_child_slice(ctx.spec, sl.start, sl.len)[0] else #outOfBounds -> 0;
+              if ctx.expr_null[first] else #outOfBounds -> false {
+                ok' = false;
+                stk' = [];
+              } else {
+                stk' = rest.push((first, true));
+              };
+            } else {
+              ok' = false;
+              stk' = [];
+            },
+            _ -> {
+              ok' = false;
+              stk' = [];
+            },
+          };
+        };
+      },
+    };
+  };
+  if r.ok then r.bases else #none
+}
+
+/// Extracts immediate extension first-set and optional unique leading literal for one LR arm.
+///
+/// Mirrors `DisjointCtx::collect_lr_alt_ext`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [alt]: LR alternative handle.
+/// - [scc]: Active LR SCC index.
+/// - [head_ri]: Head rule index.
+///
+/// ## Returns
+/// [LrAltExt] summary.
+collect_lr_alt_ext(ctx: DisjointCtx, alt: GExprId, scc: int, head_ri: int) -> LrAltExt {
+  r = loop {
+    initial .ext = charset_empty();
+    initial .unique_lit: Utf8String | #none = #none;
+    initial .hits = 0;
+    initial seen: Map(int, (CharSet256, bool, bool)) = Map();
+    initial stk: [LrExtFrame] = [
+      LrExtFrame(id: alt, suf: charset_empty(), suf_null: true, lit: #none, via_rule: false),
+    ];
+    initial .abort = false;
+    while !abort && stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, fr) -> match ctx.spec.exprs[fr.id] else #outOfBounds -> #bytesLit([]) {
+        #ruleRef(sym) -> match rule_index_lookup(ctx.index, sym) {
+          #none -> {
+            stk' = rest;
+          },
+          ri -> if ri == head_ri {
+            ext' = charset_union(ext, fr.suf);
+            nh = hits + 1;
+            hits' = nh;
+            unique_lit' = if nh == 1 then fr.lit else #none;
+            stk' = rest;
+          } else if (ctx.lr_scc[ri] else #outOfBounds -> #none) == scc {
+            t = step_lr_ext_ref(ctx, ri, fr, seen, rest);
+            (seen2, stk2) = t;
+            seen' = seen2;
+            stk' = stk2;
+          } else {
+            stk' = rest;
+          },
+        },
+        #choice(sl) -> if fr.via_rule {
+          stk' = push_lr_ext_choice(ctx, spec_child_slice(ctx.spec, sl.start, sl.len), scc, fr, rest);
+        } else {
+          abort' = true;
+          stk' = [];
+        },
+        #item(it) -> if it.repeat == #one && it.sep == #none {
+          nf = LrExtFrame(
+            id: it.primary,
+            suf: fr.suf,
+            suf_null: fr.suf_null,
+            lit: fr.lit,
+            via_rule: fr.via_rule,
+          );
+          stk' = rest.push(nf);
+        } else {
+          abort' = true;
+          stk' = [];
+        },
+        #seq(sl) -> match step_lr_ext_seq(ctx, spec_child_slice(ctx.spec, sl.start, sl.len), fr) {
+          #none -> {
+            abort' = true;
+            stk' = [];
+          },
+          nf -> {
+            stk' = rest.push(nf);
+          },
+        },
+        _ -> {
+          abort' = true;
+          stk' = [];
+        },
+      },
+    };
+  };
+  if r.abort { LrAltExt(first: charset_empty(), lit: #none, valid: false) } else {
+    LrAltExt(first: r.ext, lit: r.unique_lit, valid: r.hits > 0)
+  }
+}
+
+/// Pushes LR-starting alternatives of a choice encountered via a rule ref inside [collect_lr_alt_ext].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [kids]: Choice alternatives.
+/// - [scc]: Target LR SCC index.
+/// - [fr]: Parent frame.
+/// - [rest]: Remaining stack.
+///
+/// ## Returns
+/// Extended frame stack.
+local push_lr_ext_choice(
+  ctx: DisjointCtx,
+  kids: [GExprId],
+  scc: int,
+  fr: LrExtFrame,
+  rest: [LrExtFrame],
+) -> [LrExtFrame] = loop i {
+  initial .s = rest;
+  while i < kids.len;
+  c = kids[i] else #outOfBounds -> 0;
+  if alt_starts_in_scc(ctx.spec, ctx.index, ctx.expr_null, ctx.lr_scc, c, scc) {
+    s' = s.push(LrExtFrame(id: c, suf: fr.suf, suf_null: fr.suf_null, lit: fr.lit, via_rule: true));
+  };
+}.s;
+
+/// Advances [collect_lr_alt_ext] into the non-nullable head of a sequence, returning `#none` on abort.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [kids]: Sequence children.
+/// - [fr]: Current frame.
+///
+/// ## Returns
+/// Next [LrExtFrame], or `#none` when the sequence is empty or starts with a nullable item.
+local step_lr_ext_seq(ctx: DisjointCtx, kids: [GExprId], fr: LrExtFrame) -> LrExtFrame | #none {
+  if kids.len == 0 { #none } else {
+    k0 = kids[0] else #outOfBounds -> 0;
+    if ctx.expr_null[k0] else #outOfBounds -> false { #none } else {
+      (nf0, nn) = tail_first_set(ctx.expr_null, ctx.expr_first, kids.slice(1, kids.len));
+      next_lit: Utf8String | #none = if kids.len >= 2 {
+        k1 = kids[1] else #outOfBounds -> 0;
+        if !(ctx.expr_null[k1] else #outOfBounds -> false) { leading_literal(ctx.spec, ctx.index, k1) } else {
+          #none
+        }
+      } else { fr.lit };
+      nf = if nn then charset_union(nf0, fr.suf) else nf0;
+      LrExtFrame(id: k0, suf: nf, suf_null: nn && fr.suf_null, lit: next_lit, via_rule: fr.via_rule)
+    }
+  }
+}
+
+/// Handles an intra-SCC non-head rule reference inside [collect_lr_alt_ext].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [ri]: Target rule index in the same SCC.
+/// - [fr]: Incoming traversal frame.
+/// - [seen]: Map from `ri` to `(accumulated_suf, accumulated_null, multi_hit)`.
+/// - [rest]: Remaining traversal stack.
+///
+/// ## Returns
+/// `(updated_seen, updated_stack)`.
+local step_lr_ext_ref(
+  ctx: DisjointCtx,
+  ri: int,
+  fr: LrExtFrame,
+  seen: Map(int, (CharSet256, bool, bool)),
+  rest: [LrExtFrame],
+) -> (Map(int, (CharSet256, bool, bool)), [LrExtFrame]) {
+  body = match ctx.spec.rules[ri] else #outOfBounds -> #none { #none -> 0, rl -> rl.body };
+  match seen.get(ri) {
+    #notFound -> (
+      seen.set(ri, (fr.suf, fr.suf_null, false)),
+      rest.push(LrExtFrame(id: body, suf: fr.suf, suf_null: fr.suf_null, lit: fr.lit, via_rule: true)),
+    ),
+    entry -> {
+      (s_all, n_all, multi) = entry;
+      (s_new, grew_s) = charset_union_changed(s_all, fr.suf);
+      n_new = n_all || fr.suf_null;
+      grew = grew_s || fr.suf_null && !n_all || !multi;
+      seen2 = seen.set(ri, (s_new, n_new, true));
+      stk2 = if grew {
+        rest.push(LrExtFrame(id: body, suf: s_new, suf_null: n_new, lit: #none, via_rule: true))
+      } else { rest };
+      (seen2, stk2)
+    },
+  }
+}

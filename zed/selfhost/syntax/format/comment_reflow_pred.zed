@@ -1,0 +1,287 @@
+//! Line-prefix, blockquote, list-marker, fence, heading, and table predicates for Markdown-aware comment
+//! reflow (`zed/selfhost/syntax/format/comment_reflow_pred.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/comment_reflow_parse.rs
+
+import syntax.format.text_util.{
+  str_contains_byte,
+  str_starts_with,
+  str_strip_prefix,
+  str_strip_suffix,
+  trim_end_hs,
+  trim_end_hs_cr,
+  trim_end_ws,
+  trim_start_ws,
+};
+
+import syntax.lexer.scanner.{bytes_text, is_ascii_digit};
+
+/// Maximum leading spaces for a CommonMark non-indented block marker (`3`).
+local max_block_lead() -> int = 3;
+
+/// Maximum leading spaces recognized before a list marker (`8`).
+local max_list_lead() -> int = 8;
+
+/// Counts leading ASCII spaces (`' '`) at the start of [bs].
+local count_lead_spaces(bs: Bytes) -> int {
+  loop {
+    initial .i = 0;
+    while i < bs.len && (bs[i] else #outOfBounds -> 0) == 32;
+    i' = i + 1;
+  }.i
+}
+
+/// Counts leading bytes equal to [target] starting at byte offset [start] in [bs].
+local count_byte_run(bs: Bytes, start: int, target: int) -> int {
+  loop {
+    initial .k = 0;
+    while start + k < bs.len && (bs[start + k] else #outOfBounds -> -1) == target;
+    k' = k + 1;
+  }.k
+}
+
+/// Returns the canonical line-comment prefix (`"//"`, `"///"`, or `"//!"`) when [raw] is a reflowable line
+/// comment, or `#none` for block comments and `////...` separator banners.
+///
+/// Mirrors `line_comment_prefix`.
+line_comment_prefix(raw: Utf8String) -> Utf8String | #none = if str_starts_with(raw, "////") {
+  #none
+} else if str_starts_with(raw, "///") { "///" } else if str_starts_with(raw, "//!") {
+  "//!"
+} else if str_starts_with(raw, "//") { "//" } else { #none };
+
+/// Strips [prefix] and at most one canonical separating space from a line-comment token, trimming trailing
+/// horizontal whitespace and CR.
+///
+/// Mirrors `strip_comment_body`.
+strip_comment_body(raw: Utf8String, prefix: Utf8String) -> Utf8String {
+  after_p = match str_strip_prefix(raw, prefix) { #none -> raw, r -> r };
+  rest = trim_end_hs_cr(after_p);
+  match str_strip_prefix(rest, " ") { #none -> rest, stripped -> stripped }
+}
+
+/// Parsed standalone line-comment row from raw source text.
+///
+/// Mirrors `RawCommentLine`.
+///
+/// ## Fields
+/// - [indent]: Leading ASCII space indentation.
+/// - [prefix]: Canonical prefix (`"//"`, `"///"`, or `"//!"`).
+/// - [body]: Stripped comment body text.
+/// - [body_start_col]: 0-based scalar column where [body] starts on the original line.
+struct RawCommentLine { indent: Utf8String, prefix: Utf8String, body: Utf8String, body_start_col: int }
+
+/// Parses a raw source line as a standalone reflowable line comment (`//`, `///`, or `//!` preceded solely by
+/// ASCII spaces).
+///
+/// Mirrors `parse_raw_comment_line`.
+parse_raw_comment_line(raw_line: Utf8String) -> RawCommentLine | #none {
+  line = match str_strip_suffix(raw_line, "\r") { #none -> raw_line, r -> r };
+  bs = line.bytes();
+  ind_len = count_lead_spaces(bs);
+  indent = bytes_text(bs, 0, ind_len);
+  after_ind = bytes_text(bs, ind_len, bs.len);
+  match line_comment_prefix(after_ind) {
+    #none -> #none,
+    prefix -> {
+      after_prefix = bytes_text(bs, ind_len + prefix.byte_len, bs.len);
+      has_sp = str_starts_with(after_prefix, " ");
+      body_raw = if has_sp then bytes_text(bs, ind_len + prefix.byte_len + 1, bs.len) else after_prefix;
+      body = trim_end_hs(body_raw);
+      body_start_col = ind_len + prefix.byte_len + (if has_sp then 1 else 0);
+      RawCommentLine(indent:, prefix:, body:, body_start_col:)
+    },
+  }
+}
+
+/// Formats a single comment body with canonical prefix and zero trailing spaces.
+///
+/// Mirrors `format_comment_line`.
+format_comment_line(indent: Utf8String, prefix: Utf8String, body: Utf8String) -> Utf8String {
+  trimmed_end = trim_end_hs(body);
+  if trimmed_end == "" then indent ++ prefix else indent ++ prefix ++ " " ++ trimmed_end
+}
+
+/// Parses an opening fenced code block (` ``` ` or `~~~`), returning `(fence_byte, run_len)`.
+///
+/// Mirrors `parse_fence_open`.
+parse_fence_open(line: Utf8String) -> (int, int) | #none {
+  bs = line.bytes();
+  lead = count_lead_spaces(bs);
+  if lead > max_block_lead() || lead >= bs.len { #none } else {
+    first = bs[lead] else #outOfBounds -> 0;
+    if first != 96 && first != 126 { #none } else {
+      run = count_byte_run(bs, lead, first);
+      if run < 3 { #none } else {
+        info = bytes_text(bs, lead + run, bs.len);
+        if first == 96 && str_contains_byte(info, 96) then #none else (first, run)
+      }
+    }
+  }
+}
+
+/// Returns `true` iff [line] closes an open fenced code block of `(fch, open_len)`.
+///
+/// Mirrors `is_fence_close`.
+is_fence_close(line: Utf8String, fch: int, open_len: int) -> bool {
+  bs = line.bytes();
+  lead = count_lead_spaces(bs);
+  if lead > max_block_lead() { false } else {
+    run = count_byte_run(bs, lead, fch);
+    run >= open_len && bytes_text(bs, lead + run, bs.len).trim() == ""
+  }
+}
+
+/// Returns `true` iff [line] is a non-blank 4-space or tab indented code line.
+///
+/// Mirrors `is_indented_code_line`.
+is_indented_code_line(line: Utf8String) -> bool = line.trim() != ""
+  && (str_starts_with(line, "    ") || str_starts_with(line, "\t"));
+
+/// Returns `true` iff [line] is an ATX Markdown heading (`#`..`######`).
+///
+/// Mirrors `is_atx_heading`.
+is_atx_heading(line: Utf8String) -> bool {
+  bs = line.bytes();
+  lead = count_lead_spaces(bs);
+  if lead > max_block_lead() { false } else {
+    hashes = count_byte_run(bs, lead, 35);
+    if hashes < 1 || hashes > 6 { false } else {
+      at = lead + hashes;
+      if at >= bs.len { true } else {
+        b = bs[at] else #outOfBounds -> 0;
+        b == 32 || b == 9
+      }
+    }
+  }
+}
+
+/// Returns `true` iff [line] is a thematic break or separator banner (`---`, `***`, `___`, `===`).
+///
+/// Mirrors `is_thematic_or_banner_break`.
+is_thematic_or_banner_break(line: Utf8String) -> bool {
+  bs = line.bytes();
+  lead = count_lead_spaces(bs);
+  if lead > max_block_lead() { false } else {
+    rest = trim_end_ws(bytes_text(bs, lead, bs.len));
+    rbs = rest.bytes();
+    if rbs.len == 0 { false } else {
+      first = rbs[0] else #outOfBounds -> 0;
+      if first != 45 && first != 42 && first != 95 && first != 61 { false } else {
+        st = loop i {
+          initial .cnt = 0;
+          initial .ok = true;
+          while i < rbs.len && ok;
+          b = rbs[i] else #outOfBounds -> 0;
+          if b == first {
+            cnt' = cnt + 1;
+          } else if b != 32 && b != 9 {
+            ok' = false;
+          };
+        };
+        st.ok && st.cnt >= 3
+      }
+    }
+  }
+}
+
+/// Returns `true` iff [line] is a corpus `layer L<digits>` header directive.
+///
+/// Mirrors `is_corpus_layer_directive`.
+is_corpus_layer_directive(line: Utf8String) -> bool = match str_strip_prefix(line.trim(), "layer L") {
+  #none -> false,
+  rest -> {
+    bs = rest.bytes();
+    bs.len > 0
+      && loop i {
+        initial .ok = true;
+        while i < bs.len && ok;
+        ok' = is_ascii_digit(bs[i] else #outOfBounds -> 0);
+      }.ok
+  },
+};
+
+/// Returns `true` iff [line] starts a Markdown pipe table row.
+///
+/// Mirrors `is_table_row`.
+is_table_row(line: Utf8String) -> bool = str_starts_with(trim_start_ws(line), "|");
+
+/// Counts leading Markdown blockquote `>` depth (0 if not a blockquote line).
+///
+/// Mirrors `blockquote_depth`.
+blockquote_depth(line: Utf8String) -> int {
+  bs = line.bytes();
+  n = bs.len;
+  loop {
+    initial pos = 0;
+    initial .depth = 0;
+    initial done = false;
+    while depth < 16 && !done;
+    lead = count_byte_run(bs, pos, 32);
+    if lead > max_block_lead() || pos + lead >= n || (bs[pos + lead] else #outOfBounds -> 0) != 62 {
+      done' = true;
+    } else {
+      after = pos + lead + 1;
+      nxt = if after < n then (bs[after] else #outOfBounds -> -1) else -1;
+      if nxt >= 0 && nxt != 32 && nxt != 9 {
+        done' = true;
+      } else {
+        depth' = depth + 1;
+        pos' = if nxt == 32 || nxt == 9 then after + 1 else after;
+      };
+    };
+  }.depth
+}
+
+/// Strips [depth] levels of leading `>` blockquote markers, returning `(inner_slice, stripped_cols)`.
+///
+/// Mirrors `strip_blockquote_depth`.
+strip_blockquote_depth(line: Utf8String, depth: int) -> (Utf8String, int) {
+  bs = line.bytes();
+  n = bs.len;
+  st = loop k {
+    initial .pos = 0;
+    initial .cols = 0;
+    initial done = false;
+    while k < depth && !done;
+    lead = count_byte_run(bs, pos, 32);
+    after = pos + lead + 1;
+    nxt = if after < n then (bs[after] else #outOfBounds -> -1) else -1;
+    if pos + lead < n && (bs[pos + lead] else #outOfBounds -> 0) == 62 && (nxt < 0 || nxt == 32 || nxt == 9) {
+      has_ws = nxt == 32 || nxt == 9;
+      cols' = cols + lead + 1 + (if has_ws then 1 else 0);
+      pos' = if has_ws then after + 1 else after;
+    } else {
+      cols' = cols + lead;
+      pos' = pos + lead;
+      done' = true;
+    };
+  };
+  (bytes_text(bs, st.pos, n), st.cols)
+}
+
+/// Parses an unordered (`- `, `* `, `+ `) or ordered (`1. `, `1) `) list marker, returning
+/// `(leading_spaces, marker_byte_len)`.
+///
+/// Mirrors `parse_list_marker`.
+parse_list_marker(line: Utf8String) -> (int, int) | #none {
+  bs = line.bytes();
+  lead = count_lead_spaces(bs);
+  if lead > max_list_lead() { #none } else {
+    rem = bs.len - lead;
+    b0 = bs[lead] else #outOfBounds -> -1;
+    b1 = bs[lead + 1] else #outOfBounds -> -1;
+    if rem >= 2 && (b0 == 45 || b0 == 42 || b0 == 43) && b1 == 32 { (lead, 2) } else {
+      digits = loop {
+        initial .d = 0;
+        while lead + d < bs.len && is_ascii_digit(bs[lead + d] else #outOfBounds -> 0);
+        d' = d + 1;
+      }.d;
+      punct = bs[lead + digits] else #outOfBounds -> -1;
+      sp = bs[lead + digits + 1] else #outOfBounds -> -1;
+      if digits >= 1 && digits <= 4 && (punct == 46 || punct == 41) && sp == 32 { (lead, digits + 2) } else {
+        #none
+      }
+    }
+  }
+}

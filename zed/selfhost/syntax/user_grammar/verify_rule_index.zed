@@ -1,0 +1,330 @@
+//! Dense symbol-to-rule lookup index and SCC rule-dependency graph for user-grammar verification.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_lr.rs
+//!
+//! Builds [RuleIndex] (rejecting duplicate rule names) and [RuleGraph] via `ds.scc.tarjan_scc` with bottom-up
+//! post-order expression lists for strictly `O(V + E)` dataflow.
+
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId, fill_ints, set_int, u32_max};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrName};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_sym_str};
+
+/// Dense lookup table mapping `SymId.raw` to rule index (`u32_max()` if absent).
+///
+/// Mirrors `RuleIndex`.
+///
+/// ## Fields
+/// - [sym_to_rule]: Dense array indexed by `SymId.raw`.
+struct RuleIndex { sym_to_rule: [int] }
+
+/// Builds the dense symbol-to-rule lookup table and rejects duplicate rule declarations.
+///
+/// Mirrors `build_rule_index` in `verify.rs`.
+///
+/// ## Params
+/// - [spec]: Parsed grammar specification.
+///
+/// ## Returns
+/// [RuleIndex] or `#duplicateRule`.
+build_rule_index(spec: UserGrammarSpec) -> RuleIndex | GrammarVerifyError {
+  max_sym = loop i {
+    initial .m = -1;
+    while i < spec.rules.len;
+    r = spec.rules[i] else #outOfBounds -> #none;
+    m' = match r { #none -> m, rule -> max(m, rule.name.raw) };
+  }.m;
+  init_tbl = fill_ints(max_sym + 1, u32_max());
+  res = loop i {
+    initial .tbl = init_tbl;
+    initial .dup: Utf8String | #none = #none;
+    while dup == #none && i < spec.rules.len;
+    has_r = match spec.rules[i] else #outOfBounds -> #none { #none -> false, _ -> true };
+    if has_r {
+      slot = match spec.rules[i] else #outOfBounds -> #none { #none -> 0, rule -> rule.name.raw };
+      if (tbl[slot] else #outOfBounds -> u32_max()) != u32_max() {
+        dup' = match spec.rules[i] else #outOfBounds -> #none {
+          #none -> "",
+          rule -> spec_sym_str(spec, rule.name),
+        };
+      } else {
+        tbl' = set_int(tbl, slot, i);
+      };
+    };
+  };
+  match res.dup { #none -> RuleIndex(sym_to_rule: res.tbl), name -> #duplicateRule(VerifyErrName(name:)) }
+}
+
+/// Looks up the rule index for [sym], or `#none` when absent.
+///
+/// Mirrors `RuleIndex::lookup`.
+///
+/// ## Params
+/// - [ix]: Rule index.
+/// - [sym]: Interned rule symbol.
+///
+/// ## Returns
+/// Zero-based rule index, or `#none`.
+rule_index_lookup(ix: RuleIndex, sym: SymId) -> int | #none {
+  if sym.raw < 0 || sym.raw >= ix.sym_to_rule.len { #none } else {
+    v = ix.sym_to_rule[sym.raw] else #outOfBounds -> u32_max();
+    if v == u32_max() then #none else v
+  }
+}
+
+/// Precomputed rule-dependency SCC condensation, intra-SCC reverse edges, and per-rule post-order expression
+/// lists enabling strictly `O(V + E)` dataflow.
+///
+/// Mirrors `RuleGraph`.
+///
+/// ## Fields
+/// - [sccs]: Strongly connected components in reverse topological order (callees before callers).
+/// - [scc_of_rule]: Component index for each rule.
+/// - [scc_cyclic]: `true` iff component contains a cycle (size > 1 or self-loop).
+/// - [rev_in_scc]: Intra-SCC reverse-dependency lists (`callee -> callers in same cyclic SCC`).
+/// - [rule_exprs]: Bottom-up post-order expression handles for each rule body.
+struct RuleGraph {
+  sccs: [[int]],
+  scc_of_rule: [int],
+  scc_cyclic: [bool],
+  rev_in_scc: [[int]],
+  rule_exprs: [[GExprId]],
+}
+
+/// Computes SCCs of an integer adjacency list using live `ds.scc.tarjan_scc`.
+///
+/// ## Params
+/// - [adj]: Successor lists per vertex `0..adj.len`.
+///
+/// ## Returns
+/// List of vertex-index components in reverse topological order.
+tarjan_sccs_from_adj(adj: [[int]]) -> [[int]] {
+  edges = loop u {
+    initial .es: [(NodeId, NodeId)] = [];
+    while u < adj.len;
+    succs: [int] = adj[u] else #outOfBounds -> [];
+    es' = loop k {
+      initial .acc = es;
+      while k < succs.len;
+      acc' = acc.push((NodeId(raw: u), NodeId(raw: succs[k] else #outOfBounds -> 0)));
+    }.acc;
+  }.es;
+  comps = tarjan_scc(digraph_from_edges(adj.len, edges)).components;
+  loop c {
+    initial .out: [[int]] = [];
+    while c < comps.len;
+    comp: [NodeId] = comps[c] else #outOfBounds -> [];
+    ids = loop k {
+      initial .row: [int] = [];
+      while k < comp.len;
+      row' = row.push((comp[k] else #outOfBounds -> NodeId(raw: 0)).raw);
+    }.row;
+    out' = out.push(ids);
+  }.out
+}
+
+/// Returns `true` when [xs] contains [target].
+///
+/// ## Params
+/// - [xs]: Integer slice.
+/// - [target]: Value to find.
+///
+/// ## Returns
+/// `true` iff [target] occurs in [xs].
+ints_has(xs: [int], target: int) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < xs.len;
+  hit' = (xs[i] else #outOfBounds -> -1) == target;
+}.hit;
+
+/// Pushes every handle in [kids] onto [stk].
+///
+/// ## Params
+/// - [stk]: Traversal stack.
+/// - [kids]: Handles to push.
+///
+/// ## Returns
+/// Extended stack.
+push_expr_slice(stk: [GExprId], kids: [GExprId]) -> [GExprId] = loop i {
+  initial .s = stk;
+  while i < kids.len;
+  s' = s.push(kids[i] else #outOfBounds -> 0);
+}.s;
+
+/// Builds the rule-dependency SCC condensation and per-rule post-order tables in `O(V + E)`.
+///
+/// Mirrors `build_rule_graph`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+///
+/// ## Returns
+/// Constructed [RuleGraph].
+build_rule_graph(spec: UserGrammarSpec, ix: RuleIndex) -> RuleGraph {
+  n = spec.rules.len;
+  collected = loop ri {
+    initial .adj: [[int]] = [];
+    initial .rule_exprs: [[GExprId]] = [];
+    initial .seen_ep = fill_ints(n, 0);
+    while ri < n;
+    body = match spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+    pair = collect_rule_postorder(spec, ix, body, seen_ep, ri + 1);
+    (deps, exprs, ep2) = pair;
+    adj' = adj.push(deps);
+    rule_exprs' = rule_exprs.push(exprs);
+    seen_ep' = ep2;
+  };
+  sccs = tarjan_sccs_from_adj(collected.adj);
+  meta = loop ci {
+    initial .sof = fill_ints(n, 0);
+    initial .cyc: [bool] = [];
+    while ci < sccs.len;
+    comp: [int] = sccs[ci] else #outOfBounds -> [];
+    sof' = loop k {
+      initial .s = sof;
+      while k < comp.len;
+      s' = set_int(s, comp[k] else #outOfBounds -> 0, ci);
+    }.s;
+    head = comp[0] else #outOfBounds -> 0;
+    head_adj: [int] = collected.adj[head] else #outOfBounds -> [];
+    is_c = comp.len > 1 || comp.len == 1 && ints_has(head_adj, head);
+    cyc' = cyc.push(is_c);
+  };
+  rev_in = build_rev_in_scc(n, collected.adj, meta.sof, meta.cyc);
+  RuleGraph(
+    sccs:,
+    scc_of_rule: meta.sof,
+    scc_cyclic: meta.cyc,
+    rev_in_scc: rev_in,
+    rule_exprs: collected.rule_exprs,
+  )
+}
+
+/// Builds intra-SCC reverse dependency lists (`callee -> callers in same cyclic SCC`).
+///
+/// ## Params
+/// - [n]: Rule count.
+/// - [adj]: Forward rule dependency lists.
+/// - [sof]: Per-rule SCC index table.
+/// - [cyc]: Per-SCC cyclicity flags.
+///
+/// ## Returns
+/// Per-rule reverse dependency lists restricted to cyclic SCCs.
+local build_rev_in_scc(n: int, adj: [[int]], sof: [int], cyc: [bool]) -> [[int]] {
+  rev_init = loop i {
+    initial .r: [[int]] = [];
+    while i < n;
+    r' = r.push([]);
+  }.r;
+  loop ri {
+    initial .rev = rev_init;
+    while ri < n;
+    ci = sof[ri] else #outOfBounds -> 0;
+    if cyc[ci] else #outOfBounds -> false {
+      deps: [int] = adj[ri] else #outOfBounds -> [];
+      rev' = loop k {
+        initial .rv = rev;
+        while k < deps.len;
+        dep = deps[k] else #outOfBounds -> 0;
+        if (sof[dep] else #outOfBounds -> -1) == ci {
+          cur_list: [int] = rv[dep] else #outOfBounds -> [];
+          rv' = rv.set(dep, cur_list.push(ri)) else #outOfBounds -> [];
+        };
+      }.rv;
+    };
+  }.rev
+}
+
+/// Collects unique rule dependencies and bottom-up post-order expression IDs for [body].
+///
+/// Mirrors `collect_rule_postorder`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [body]: Rule root expression handle.
+/// - [seen_ep]: Reusable per-rule epoch array.
+/// - [epoch]: Current unique rule epoch.
+///
+/// ## Returns
+/// `(deps, postorder_exprs, updated_seen_ep)`.
+local collect_rule_postorder(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  body: GExprId,
+  seen_ep: [int],
+  epoch: int,
+) -> ([int], [GExprId], [int]) {
+  r = loop {
+    initial stk: [(GExprId, bool)] = [(body, false)];
+    initial .deps: [int] = [];
+    initial .exprs: [GExprId] = [];
+    initial .ep = seen_ep;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, item) -> {
+        (id, ready) = item;
+        if ready {
+          exprs' = exprs.push(id);
+          stk' = rest;
+        } else {
+          s1 = rest.push((id, true));
+          match spec.exprs[id] else #outOfBounds -> #literal("") {
+            #choice(sl) -> {
+              stk' = push_post_children(s1, spec_child_slice(spec, sl.start, sl.len));
+            },
+            #seq(sl) -> {
+              stk' = push_post_children(s1, spec_child_slice(spec, sl.start, sl.len));
+            },
+            #item(it) -> {
+              s2: [(GExprId, bool)] = match it.sep { #none -> s1, sep_id -> s1.push((sep_id, false)) };
+              stk' = s2.push((it.primary, false));
+            },
+            #ruleRef(sym) -> {
+              stk' = s1;
+              tgt = rule_index_lookup(ix, sym);
+              if tgt != #none {
+                target = match tgt { #none -> -1, v -> v };
+                if target >= 0 && (ep[target] else #outOfBounds -> 0) != epoch {
+                  ep' = set_int(ep, target, epoch);
+                  deps' = deps.push(target);
+                };
+              };
+            },
+            _ -> {
+              stk' = s1;
+            },
+          };
+        };
+      },
+    };
+  };
+  (r.deps, r.exprs, r.ep)
+}
+
+/// Pushes child expression handles in reverse order for post-order traversal.
+///
+/// ## Params
+/// - [stk]: Traversal stack.
+/// - [kids]: Child slice.
+///
+/// ## Returns
+/// Extended stack.
+local push_post_children(stk: [(GExprId, bool)], kids: [GExprId]) -> [(GExprId, bool)] = loop {
+  initial i = kids.len - 1;
+  initial .s = stk;
+  while i >= 0;
+  s' = s.push((kids[i] else #outOfBounds -> 0, false));
+  i' = i - 1;
+}.s;

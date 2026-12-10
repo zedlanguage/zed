@@ -1,0 +1,357 @@
+//! Exact 256-bit ASCII/byte bitmap plus non-ASCII flag for `O(1)` grammar first-set and continuation-set
+//! checks (`zed/selfhost/syntax/user_grammar/charset.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/charset.rs
+//!
+//! Uses eight unboxed 32-bit unsigned integer lanes (`w0..w7`) so every bitmap operation remains in inline
+//! 64-bit integer arithmetic with zero `BigInt` allocations, while `charset_words` exports the exact four
+//! 64-bit words matching Rust `CharSet256::words`.
+
+import ds.bit_ops.{bs_word_popcount};
+
+import syntax.user_grammar.ir.{CharClass, ScalarType};
+
+/// Exact 256-bit ASCII/byte bitmap plus non-ASCII flag for `O(1)` set operations.
+///
+/// Mirrors `zed_syntax::user_grammar::CharSet256`.
+///
+/// ## Fields
+/// - [w0]: Bits for bytes `0..=31`.
+/// - [w1]: Bits for bytes `32..=63`.
+/// - [w2]: Bits for bytes `64..=95`.
+/// - [w3]: Bits for bytes `96..=127`.
+/// - [w4]: Bits for bytes `128..=159`.
+/// - [w5]: Bits for bytes `160..=191`.
+/// - [w6]: Bits for bytes `192..=223`.
+/// - [w7]: Bits for bytes `224..=255`.
+/// - [non_ascii]: `true` when non-ASCII UTF-8 scalar values may match.
+struct CharSet256 { w0: int, w1: int, w2: int, w3: int, w4: int, w5: int, w6: int, w7: int, non_ascii: bool }
+
+/// Returns the empty character set.
+///
+/// Mirrors `CharSet256::empty`.
+///
+/// ## Returns
+/// A [CharSet256] with no bytes and `non_ascii == false`.
+charset_empty() -> CharSet256 = CharSet256(
+  w0: 0,
+  w1: 0,
+  w2: 0,
+  w3: 0,
+  w4: 0,
+  w5: 0,
+  w6: 0,
+  w7: 0,
+  non_ascii: false,
+);
+
+/// Packs the eight 32-bit lanes of [cs] into four 64-bit unsigned words matching Rust `CharSet256.words`.
+///
+/// ## Params
+/// - [cs]: Character set.
+///
+/// ## Returns
+/// Four 64-bit words covering bytes `0..=255`.
+charset_words(cs: CharSet256) -> [int] = [
+  bitOr(cs.w0, shl(cs.w1, 32)),
+  bitOr(cs.w2, shl(cs.w3, 32)),
+  bitOr(cs.w4, shl(cs.w5, 32)),
+  bitOr(cs.w6, shl(cs.w7, 32)),
+];
+
+/// Inserts a single byte [b] (`0..=255`) into [cs].
+///
+/// Mirrors `CharSet256::insert_byte`.
+///
+/// ## Params
+/// - [cs]: Character set.
+/// - [b]: Byte value in `0..=255`.
+///
+/// ## Returns
+/// Updated [CharSet256].
+charset_insert_byte(cs: CharSet256, b: int) -> CharSet256 {
+  lane = shr(b, 5);
+  mask = shl(1, bitAnd(b, 31));
+  match lane {
+    0 -> cs with { w0 = bitOr(cs.w0, mask) },
+    1 -> cs with { w1 = bitOr(cs.w1, mask) },
+    2 -> cs with { w2 = bitOr(cs.w2, mask) },
+    3 -> cs with { w3 = bitOr(cs.w3, mask) },
+    4 -> cs with { w4 = bitOr(cs.w4, mask) },
+    5 -> cs with { w5 = bitOr(cs.w5, mask) },
+    6 -> cs with { w6 = bitOr(cs.w6, mask) },
+    _ -> cs with { w7 = bitOr(cs.w7, mask) },
+  }
+}
+
+/// Inserts Unicode scalar code point [cp] into [cs].
+///
+/// Mirrors `CharSet256::insert_char`.
+///
+/// ## Params
+/// - [cs]: Character set.
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// Updated [CharSet256].
+charset_insert_char(cs: CharSet256, cp: int) -> CharSet256 = if cp >= 0 && cp < 128 {
+  charset_insert_byte(cs, cp)
+} else { cs with { non_ascii = true } };
+
+/// Tests whether byte [b] (`0..=255`) is present in [cs].
+///
+/// Mirrors `CharSet256::contains_byte`.
+///
+/// ## Params
+/// - [cs]: Character set.
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` iff [b] is set.
+charset_contains_byte(cs: CharSet256, b: int) -> bool {
+  lane = shr(b, 5);
+  mask = shl(1, bitAnd(b, 31));
+  word = match lane {
+    0 -> cs.w0,
+    1 -> cs.w1,
+    2 -> cs.w2,
+    3 -> cs.w3,
+    4 -> cs.w4,
+    5 -> cs.w5,
+    6 -> cs.w6,
+    _ -> cs.w7,
+  };
+  bitAnd(word, mask) != 0
+}
+
+/// Tests whether Unicode scalar code point [cp] is present in [cs].
+///
+/// Mirrors `CharSet256::contains_char`.
+///
+/// ## Params
+/// - [cs]: Character set.
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// `true` iff [cp] matches [cs].
+charset_contains_char(cs: CharSet256, cp: int) -> bool = if cp >= 0 && cp < 128 {
+  charset_contains_byte(cs, cp)
+} else { cs.non_ascii };
+
+/// Tests whether UTF-8 leading byte [b] could begin a character in [cs].
+///
+/// Mirrors `CharSet256::may_match_utf8_lead_byte`.
+///
+/// ## Params
+/// - [cs]: Character set.
+/// - [b]: Leading UTF-8 byte (`0..=255`).
+///
+/// ## Returns
+/// `cs.non_ascii` for `b >= 128`, or exact ASCII bitmap test for `b < 128`.
+charset_may_match_utf8_lead_byte(cs: CharSet256, b: int) -> bool = if b >= 128 { cs.non_ascii } else {
+  charset_contains_byte(cs, b)
+};
+
+/// Returns the union of [a] and [b].
+///
+/// ## Params
+/// - [a]: First set.
+/// - [b]: Second set.
+///
+/// ## Returns
+/// Combined [CharSet256].
+charset_union(a: CharSet256, b: CharSet256) -> CharSet256 = CharSet256(
+  w0: bitOr(a.w0, b.w0),
+  w1: bitOr(a.w1, b.w1),
+  w2: bitOr(a.w2, b.w2),
+  w3: bitOr(a.w3, b.w3),
+  w4: bitOr(a.w4, b.w4),
+  w5: bitOr(a.w5, b.w5),
+  w6: bitOr(a.w6, b.w6),
+  w7: bitOr(a.w7, b.w7),
+  non_ascii: a.non_ascii || b.non_ascii,
+);
+
+/// Returns `true` when [a] and [b] contain the exact same bytes and non-ASCII flag.
+///
+/// ## Params
+/// - [a]: First set.
+/// - [b]: Second set.
+///
+/// ## Returns
+/// `true` iff all lanes and `non_ascii` are equal.
+charset_eq(a: CharSet256, b: CharSet256) -> bool = a.w0 == b.w0
+  && a.w1 == b.w1
+  && a.w2 == b.w2
+  && a.w3 == b.w3
+  && a.w4 == b.w4
+  && a.w5 == b.w5
+  && a.w6 == b.w6
+  && a.w7 == b.w7
+  && a.non_ascii == b.non_ascii;
+
+/// Unions [b] into [a] and reports whether [a] changed.
+///
+/// Mirrors `CharSet256::union_with`.
+///
+/// ## Params
+/// - [a]: Target set.
+/// - [b]: Incoming set.
+///
+/// ## Returns
+/// `(merged, changed)`.
+charset_union_changed(a: CharSet256, b: CharSet256) -> (CharSet256, bool) {
+  merged = charset_union(a, b);
+  (merged, !charset_eq(a, merged))
+}
+
+/// Returns `true` when [cs] is empty.
+///
+/// ## Params
+/// - [cs]: Character set.
+///
+/// ## Returns
+/// `true` iff every bit and `non_ascii` is clear.
+charset_is_empty(cs: CharSet256) -> bool = cs.w0 == 0
+  && cs.w1 == 0
+  && cs.w2 == 0
+  && cs.w3 == 0
+  && cs.w4 == 0
+  && cs.w5 == 0
+  && cs.w6 == 0
+  && cs.w7 == 0
+  && !cs.non_ascii;
+
+/// Returns `true` when [a] and [b] share at least one character or byte.
+///
+/// Mirrors `CharSet256::intersects`.
+///
+/// ## Params
+/// - [a]: First set.
+/// - [b]: Second set.
+///
+/// ## Returns
+/// `true` iff intersection is non-empty.
+charset_intersects(a: CharSet256, b: CharSet256) -> bool = bitAnd(a.w0, b.w0) != 0
+  || bitAnd(a.w1, b.w1) != 0
+  || bitAnd(a.w2, b.w2) != 0
+  || bitAnd(a.w3, b.w3) != 0
+  || bitAnd(a.w4, b.w4) != 0
+  || bitAnd(a.w5, b.w5) != 0
+  || bitAnd(a.w6, b.w6) != 0
+  || bitAnd(a.w7, b.w7) != 0
+  || a.non_ascii && b.non_ascii;
+
+/// Returns the number of byte bits set in [cs].
+///
+/// Mirrors `CharSet256::ascii_count`.
+///
+/// ## Params
+/// - [cs]: Character set.
+///
+/// ## Returns
+/// Population count over all 256 byte slots.
+charset_ascii_count(cs: CharSet256) -> int = bs_word_popcount(cs.w0)
+  + bs_word_popcount(cs.w1)
+  + bs_word_popcount(cs.w2)
+  + bs_word_popcount(cs.w3)
+  + bs_word_popcount(cs.w4)
+  + bs_word_popcount(cs.w5)
+  + bs_word_popcount(cs.w6)
+  + bs_word_popcount(cs.w7);
+
+/// Constructs the exact bitmap for a built-in [CharClass].
+///
+/// Mirrors `CharSet256::from_char_class`.
+///
+/// ## Params
+/// - [cc]: Character class.
+///
+/// ## Returns
+/// Exact [CharSet256] bitmap.
+charset_from_char_class(cc: CharClass) -> CharSet256 = match cc {
+  // 'A'..='Z' are bits 1..=26 of lane 2 (64..95); 'a'..='z' are bits 1..=26 of lane 3 (96..127).
+  #alpha -> CharSet256(
+    w0: 0,
+    w1: 0,
+    w2: 0x07FF_FFFE,
+    w3: 0x07FF_FFFE,
+    w4: 0,
+    w5: 0,
+    w6: 0,
+    w7: 0,
+    non_ascii: false,
+  ),
+  // '0'..='9' (48..=57) are bits 16..=25 of lane 1 (32..63).
+  #digit -> CharSet256(w0: 0, w1: 0x03FF_0000, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0, non_ascii: false),
+  #alnum -> CharSet256(
+    w0: 0,
+    w1: 0x03FF_0000,
+    w2: 0x07FF_FFFE,
+    w3: 0x07FF_FFFE,
+    w4: 0,
+    w5: 0,
+    w6: 0,
+    w7: 0,
+    non_ascii: false,
+  ),
+  // '\t'(9), '\n'(10), '\r'(13) in lane 0; ' '(32) is bit 0 of lane 1.
+  #space -> CharSet256(w0: 0x2600, w1: 1, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0, non_ascii: false),
+  #any -> CharSet256(
+    w0: 0xFFFF_FFFF,
+    w1: 0xFFFF_FFFF,
+    w2: 0xFFFF_FFFF,
+    w3: 0xFFFF_FFFF,
+    w4: 0xFFFF_FFFF,
+    w5: 0xFFFF_FFFF,
+    w6: 0xFFFF_FFFF,
+    w7: 0xFFFF_FFFF,
+    non_ascii: true,
+  ),
+};
+
+/// Returns the first-character set for a text [ScalarType].
+///
+/// Mirrors `CharSet256::from_text_scalar_first`.
+///
+/// ## Params
+/// - [sc]: Scalar type.
+///
+/// ## Returns
+/// First-character [CharSet256].
+charset_from_text_scalar_first(sc: ScalarType) -> CharSet256 = match sc {
+  #bool -> charset_insert_byte(charset_insert_byte(charset_empty(), 116), 102),
+  #f64 -> charset_insert_byte(
+    charset_insert_byte(charset_insert_byte(charset_from_char_class(#digit), 45), 105),
+    110,
+  ),
+  #f32 -> charset_insert_byte(
+    charset_insert_byte(charset_insert_byte(charset_from_char_class(#digit), 45), 105),
+    110,
+  ),
+  _ -> charset_insert_byte(charset_from_char_class(#digit), 45),
+};
+
+/// Returns the continuation-character set that could extend a greedy text [ScalarType].
+///
+/// Mirrors `CharSet256::from_text_scalar_continue`.
+///
+/// ## Params
+/// - [sc]: Scalar type.
+///
+/// ## Returns
+/// Continuation [CharSet256].
+charset_from_text_scalar_continue(sc: ScalarType) -> CharSet256 = match sc {
+  #bool -> charset_empty(),
+  #f64 -> {
+    s0 = charset_from_char_class(#digit);
+    s1 = charset_insert_byte(charset_insert_byte(charset_insert_byte(s0, 46), 101), 69);
+    charset_insert_byte(charset_insert_byte(s1, 43), 45)
+  },
+  #f32 -> {
+    s0 = charset_from_char_class(#digit);
+    s1 = charset_insert_byte(charset_insert_byte(charset_insert_byte(s0, 46), 101), 69);
+    charset_insert_byte(charset_insert_byte(s1, 43), 45)
+  },
+  _ -> charset_from_char_class(#digit),
+};

@@ -1,0 +1,398 @@
+//! Iterative precedence, head-safety, leading-token, and open-`if` analysis helpers for the syntax formatters
+//! (`zed/selfhost/syntax/format/prec.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/prec.rs
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.dot_assign_arena.{arena_if_style};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.format.prec_const.{
+  bin_prec,
+  bin_prec_bounds,
+  par_bool_prec,
+  prec_atom,
+  prec_else,
+  prec_infix,
+  prec_lambda,
+  prec_or,
+  prec_postfix,
+  prec_prefix,
+  prec_range,
+  prec_reduce,
+  prec_rel,
+};
+
+/// Returns `true` for arithmetic and power binary operators guarded inside `~infix~` operands.
+///
+/// ## Params
+/// - [op]: Binary operator.
+///
+/// ## Returns
+/// `true` iff [op] must be parenthesized as an immediate operand of `~infix~`.
+local is_infix_guarded_binop(op: BinOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #concat -> true,
+  #mul -> true,
+  #div -> true,
+  #intDiv -> true,
+  #mod -> true,
+  #pow -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [id] as an immediate operand of `~infix~` must be parenthesized under Zed's
+/// non-transitive infix precedence rule.
+///
+/// Mirrors `infix_operand_needs_parens`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [id]: Immediate operand expression handle.
+/// - [is_lhs]: `true` for the left operand, `false` for the right operand.
+///
+/// ## Returns
+/// `true` iff parentheses are required around [id].
+infix_operand_needs_parens(arena: AstArena, id: ExprId, is_lhs: bool) -> bool = match arena_expr(arena, id) {
+  #binary(b) -> is_infix_guarded_binop(b.op),
+  #unary(u) -> match u.op {
+    #neg -> is_lhs
+      || match arena_expr(arena, u.operand) {
+        #int(_) -> false,
+        #float(_) -> false,
+        #rat(_) -> false,
+        _ -> true,
+      },
+    #not -> true,
+  },
+  _ -> false,
+};
+
+/// Returns `true` if [id] begins with `{ ... }` at expression-start (iterative `O(depth)`).
+///
+/// Mirrors `starts_with_block_of`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// `true` iff formatting [id] without outer parens starts with `{`.
+starts_with_block_of(arena: AstArena, id: ExprId) -> bool {
+  loop {
+    initial cur = id;
+    initial .res = false;
+    initial done = false;
+    while !done;
+    match arena_expr(arena, cur) {
+      #block(_) -> {
+        res' = true;
+        done' = true;
+      },
+      #record(_) -> {
+        res' = true;
+        done' = true;
+      },
+      #display(_) -> {
+        res' = true;
+        done' = true;
+      },
+      #binary(b) -> {
+        cur' = b.lhs;
+      },
+      #infixCall(ic) -> {
+        cur' = ic.lhs;
+      },
+      #is(is_e) -> {
+        cur' = is_e.expr;
+      },
+      #range(rg) -> {
+        cur' = rg.start;
+      },
+      #call(c) -> {
+        cur' = c.callee;
+      },
+      #methodCall(mc) -> {
+        cur' = mc.receiver;
+      },
+      #mutMethodCall(mc) -> {
+        cur' = mc.receiver;
+      },
+      #field(f) -> {
+        cur' = f.receiver;
+      },
+      #safeField(f) -> {
+        cur' = f.receiver;
+      },
+      #readFacet(f) -> {
+        cur' = f.receiver;
+      },
+      #index(ix) -> {
+        cur' = ix.receiver;
+      },
+      #else(el) -> {
+        cur' = el.expr;
+      },
+      #with(w) -> {
+        cur' = w.base;
+      },
+      #withFacet(w) -> {
+        cur' = w.base;
+      },
+      #without(w) -> {
+        cur' = w.base;
+      },
+      #parBool(pb) -> if pb.operands.len > 0 {
+        cur' = pb.operands[0] else #outOfBounds -> -1;
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.res
+}
+
+/// Pushes child expressions of [id] onto [stack] for [head_unsafe_of], returning `(stack, is_block)`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [stack]: Remaining work stack.
+/// - [id]: Expression handle to inspect.
+///
+/// ## Returns
+/// `(updated_stack, true)` when [id] is a `#block`, else `(updated_stack, false)`.
+local head_unsafe_step(arena: AstArena, stack: [ExprId], id: ExprId) -> ([ExprId], bool) = match arena_expr(
+  arena,
+  id,
+) {
+  #block(_) -> (stack, true),
+  #unary(u) -> (stack.push(u.operand), false),
+  #annotated(a) -> (stack.push(a.expr), false),
+  #parBool(pb) -> (
+    loop i {
+      initial .acc = stack;
+      while i < pb.operands.len;
+      acc' = match pb.operands[i] else #outOfBounds -> #none { #none -> acc, op -> acc.push(op) };
+    }.acc,
+    false,
+  ),
+  #binary(b) -> (stack.push(b.lhs).push(b.rhs), false),
+  #infixCall(ic) -> (stack.push(ic.lhs).push(ic.rhs), false),
+  #is(e) -> (stack.push(e.expr), false),
+  #call(c) -> (stack.push(c.callee), false),
+  #methodCall(mc) -> (stack.push(mc.receiver), false),
+  #mutMethodCall(mc) -> (stack.push(mc.receiver), false),
+  #field(f) -> (stack.push(f.receiver), false),
+  #safeField(f) -> (stack.push(f.receiver), false),
+  #readFacet(f) -> (stack.push(f.receiver), false),
+  #index(ix) -> (stack.push(ix.receiver), false),
+  #with(w) -> (stack.push(w.base), false),
+  #withFacet(w) -> (stack.push(w.base), false),
+  #without(w) -> (stack.push(w.base), false),
+  #range(rg) -> match rg.end {
+    #none -> (stack.push(rg.start), false),
+    hi -> (stack.push(rg.start).push(hi), false),
+  },
+  #else(el) -> {
+    s1 = loop k {
+      initial .acc = stack.push(el.expr);
+      while k < el.arms.len;
+      acc' = match el.arms[k] else #outOfBounds -> #none { #none -> acc, a -> acc.push(a.body) };
+    }.acc;
+    (s1, false)
+  },
+  _ -> (stack, false),
+};
+
+/// Returns `true` if [root] contains an unparenthesized `{ ... }` block that would confuse an
+/// `if`/`match`/`for` head (iterative DFS).
+///
+/// Mirrors `head_unsafe_of`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [root]: Head expression handle.
+///
+/// ## Returns
+/// `true` iff [root] needs parentheses in head position.
+head_unsafe_of(arena: AstArena, root: ExprId) -> bool {
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .unsafe = false;
+    initial done = false;
+    while !done;
+    popped = stack.pop();
+    match popped {
+      #empty -> {
+        done' = true;
+      },
+      (rest, cur) -> {
+        step_res = head_unsafe_step(arena, rest, cur);
+        (next_stack, hit) = step_res;
+        stack' = next_stack;
+        if hit {
+          unsafe' = true;
+          done' = true;
+        };
+      },
+    };
+  }.unsafe
+}
+
+/// Returns the binding precedence of [id] in [arena].
+///
+/// Mirrors `expr_prec_of`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// Integer precedence level from `prec_lambda()` to `prec_atom()`.
+expr_prec_of(arena: AstArena, id: ExprId) -> int = match arena_expr(arena, id) {
+  #lambda(_) -> prec_lambda(),
+  #else(_) -> prec_else(),
+  #binary(b) -> bin_prec(b.op),
+  #parBool(pb) -> par_bool_prec(pb.op),
+  #annotated(_) -> prec_or(),
+  #if(_) -> if arena_if_style(arena, id) == #thenElse then prec_or() else prec_atom(),
+  #is(_) -> prec_rel(),
+  #with(_) -> prec_reduce(),
+  #withFacet(_) -> prec_reduce(),
+  #without(_) -> prec_reduce(),
+  #range(_) -> prec_range(),
+  #infixCall(_) -> prec_infix(),
+  #unary(_) -> prec_prefix(),
+  #call(_) -> prec_postfix(),
+  #methodCall(_) -> prec_postfix(),
+  #mutMethodCall(_) -> prec_postfix(),
+  #field(_) -> prec_postfix(),
+  #safeField(_) -> prec_postfix(),
+  #readFacet(_) -> prec_postfix(),
+  #index(_) -> prec_postfix(),
+  _ -> prec_atom(),
+};
+
+/// Returns `true` if formatting [id] without outer parens ends with an open `if ... { ... }` lacking an
+/// `else` clause.
+///
+/// Mirrors `ends_with_open_if_of`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// `true` iff a following `else` would bind into [id].
+ends_with_open_if_of(arena: AstArena, id: ExprId) -> bool {
+  loop {
+    initial cur = id;
+    initial .open = false;
+    initial done = false;
+    while !done;
+    match arena_expr(arena, cur) {
+      #if(ife) -> match ife.else_branch {
+        #none -> {
+          open' = true;
+          done' = true;
+        },
+        eb -> {
+          cur' = eb;
+        },
+      },
+      #binary(b) -> {
+        bounds = bin_prec_bounds(b.op);
+        (_, rp) = bounds;
+        if expr_prec_of(arena, b.rhs) < rp {
+          done' = true;
+        } else {
+          cur' = b.rhs;
+        };
+      },
+      #infixCall(ic) -> if expr_prec_of(arena, ic.rhs) < prec_infix() + 1 {
+        done' = true;
+      } else {
+        cur' = ic.rhs;
+      },
+      #unary(u) -> if expr_prec_of(arena, u.operand) < prec_prefix() {
+        done' = true;
+      } else {
+        cur' = u.operand;
+      },
+      #range(rg) -> match rg.end {
+        #none -> {
+          done' = true;
+        },
+        hi -> if expr_prec_of(arena, hi) < prec_range() + 1 {
+          done' = true;
+        } else {
+          cur' = hi;
+        },
+      },
+      #parBool(pb) -> if pb.operands.len == 0 {
+        done' = true;
+      } else {
+        last = pb.operands[pb.operands.len - 1] else #outOfBounds -> -1;
+        if expr_prec_of(arena, last) < par_bool_prec(pb.op) + 1 {
+          done' = true;
+        } else {
+          cur' = last;
+        };
+      },
+      #annotated(a) -> if expr_prec_of(arena, a.expr) < prec_or() {
+        done' = true;
+      } else {
+        cur' = a.expr;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.open
+}
+
+/// Computes the left-operand minimum precedence for binary operator [op], adding `+ 1` where mixing parallel
+/// boolean, annotated, or `if..then..else` operands requires parentheses.
+///
+/// Mirrors `binary_lhs_min_prec_of`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [op]: Binary operator.
+/// - [lhs]: Left operand handle.
+/// - [base_lp]: Base left precedence from `bin_prec_bounds`.
+///
+/// ## Returns
+/// Effective minimum precedence for [lhs].
+binary_lhs_min_prec_of(arena: AstArena, op: BinOp, lhs: ExprId, base_lp: int) -> int = match (
+  op,
+  arena_expr(arena, lhs),
+) {
+  (#and, #parBool(pb)) -> if pb.op == #and then base_lp + 1 else base_lp,
+  (#or, #parBool(pb)) -> if pb.op == #or then base_lp + 1 else base_lp,
+  (#or, #annotated(_)) -> base_lp + 1,
+  (#or, #if(_)) -> if arena_if_style(arena, lhs) == #thenElse then base_lp + 1 else base_lp,
+  _ -> base_lp,
+};
+
+/// Returns `true` when arrow body [body] starts with `{` yet is not a `#block` expression.
+///
+/// Mirrors `needs_brace_body_parens_of`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [body]: Body expression handle.
+///
+/// ## Returns
+/// `true` iff outer parentheses are needed to avoid reparsing as a block.
+needs_brace_body_parens_of(arena: AstArena, body: ExprId) -> bool = match arena_expr(arena, body) {
+  #block(_) -> false,
+  _ -> starts_with_block_of(arena, body),
+};

@@ -1,0 +1,187 @@
+//! Iterative formatting helpers for generation `loop`, `IndexedDef`, `*.` mutating calls, `with facet(...)`,
+//! and bracket type refinements (`zed/selfhost/syntax/format/gen.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/gen.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.expr_ops.{CallArg, RangeKind, range_kind_as_str};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.ty_pat_refine.{
+  BracketRefineItem,
+  float_class_as_str,
+  refine_cmp_op_as_str,
+  refine_measure_as_str,
+};
+
+import syntax.format.fmt_core.{Fmt, fmt_push_expr, fmt_push_expr_call_args, fmt_push_str, fmt_push_sym};
+
+import syntax.format.prec_const.{prec_add, prec_lambda, prec_postfix, prec_reduce};
+
+import syntax.format.ty_helpers.{is_point_range};
+
+/// Formats a generation `loop` expression.
+///
+/// Mirrors `Fmt::expand_loop`.
+fmt_expand_loop(f: Fmt, step_var: SymId | #none, body: ExprId, ind: int) -> Fmt {
+  f1 = fmt_push_str(f, "loop ");
+  f2 = match step_var { #none -> f1, var -> fmt_push_str(fmt_push_sym(f1, var), " ") };
+  fmt_push_expr(f2, body, prec_lambda(), ind, false)
+}
+
+/// Formats a mutating method call `receiver*.method(args...)`.
+///
+/// Mirrors `Fmt::expand_mut_method_call`.
+fmt_expand_mut_method_call(
+  f: Fmt,
+  id: ExprId,
+  receiver: ExprId,
+  method: SymId,
+  args: [CallArg],
+  ind: int,
+) -> Fmt {
+  f1 = fmt_push_expr(f, receiver, prec_postfix(), ind, false);
+  f2 = fmt_push_sym(fmt_push_str(f1, "*."), method);
+  fmt_push_expr_call_args(f2, id, args, ind)
+}
+
+/// Formats a facet modifier expression `base with facet(args...)`.
+///
+/// Mirrors `Fmt::expand_with_facet`.
+fmt_expand_with_facet(f: Fmt, id: ExprId, base: ExprId, facet: SymId, args: [CallArg], ind: int) -> Fmt {
+  f1 = fmt_push_expr(f, base, prec_reduce(), ind, false);
+  f2 = fmt_push_sym(fmt_push_str(f1, " with "), facet);
+  fmt_push_expr_call_args(f2, id, args, ind)
+}
+
+/// Formats an indexed family definition `[local] name[keys...] = value [with boundaries...];`.
+///
+/// Mirrors `Fmt::push_indexed_def`.
+fmt_push_indexed_def(
+  f: Fmt,
+  is_local: bool,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  ind: int,
+) -> Fmt {
+  f1 = if is_local then fmt_push_str(f, "local ") else f;
+  f2 = fmt_push_index_keys(fmt_push_sym(f1, name), keys, ind);
+  f3 = fmt_push_expr(fmt_push_str(f2, " = "), value, prec_lambda(), ind, false);
+  f4 = if boundaries.len == 0 { f3 } else {
+    loop i {
+      initial .cur = fmt_push_str(f3, " with ");
+      while i < boundaries.len;
+      c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+      match boundaries[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = c1;
+        },
+        item -> {
+          c2 = fmt_push_index_keys(fmt_push_sym(c1, item.name), item.keys, ind);
+          cur' = fmt_push_expr(fmt_push_str(c2, " = "), item.value, prec_lambda(), ind, false);
+        },
+      };
+    }.cur
+  };
+  fmt_push_str(f4, ";")
+}
+
+/// Formats a sequence of bracketed index keys `[k1][k2]...`.
+///
+/// Mirrors `Fmt::push_index_keys`.
+fmt_push_index_keys(f: Fmt, keys: [IndexKey], ind: int) -> Fmt {
+  loop i {
+    initial .cur = f;
+    while i < keys.len;
+    cur' = match keys[i] else #outOfBounds -> #none {
+      #none -> cur,
+      key -> {
+        c1 = fmt_push_str(cur, "[");
+        c2 = match key {
+          #bound(b) -> fmt_push_expr(
+            fmt_push_str(fmt_push_sym(c1, b.name), " in "),
+            b.iter,
+            prec_lambda(),
+            ind,
+            false,
+          ),
+          #expr(e) -> fmt_push_expr(c1, e.expr, prec_lambda(), ind, false),
+        };
+        fmt_push_str(c2, "]")
+      },
+    };
+  }.cur
+}
+
+/// Formats one numeric range item inside `T[...]` (collapsing point ranges `k..=k` to `k`).
+///
+/// Mirrors `Fmt::push_range_item`.
+fmt_push_range_item(f: Fmt, low: ExprId | #none, kind: RangeKind, high: ExprId | #none) -> Fmt {
+  if is_point_range(low, kind, high) {
+    match low { #none -> f, pt -> fmt_push_expr(f, pt, prec_add(), 0, false) }
+  } else {
+    f1 = match low { #none -> fmt_push_str(f, "_"), lo -> fmt_push_expr(f, lo, prec_add(), 0, false) };
+    f2 = fmt_push_str(f1, range_kind_as_str(kind));
+    if kind == #open { f2 } else {
+      match high { #none -> fmt_push_str(f2, "_"), hi -> fmt_push_expr(f2, hi, prec_add(), 0, false) }
+    }
+  }
+}
+
+/// Formats one semantic bracket refinement item inside `T[...]`.
+///
+/// Mirrors `Fmt::push_bracket_refine_item`.
+local fmt_push_bracket_refine_item(f: Fmt, item: BracketRefineItem) -> Fmt = match item {
+  #cmp(c) -> {
+    f1 = match c.binder { #none -> f, b -> fmt_push_str(fmt_push_sym(f, b), " ") };
+    f2 = fmt_push_str(fmt_push_str(f1, refine_cmp_op_as_str(c.op)), " ");
+    fmt_push_expr(f2, c.rhs, prec_add(), 0, false)
+  },
+  #floatClass(fc) -> fmt_push_str(f, float_class_as_str(fc.class)),
+  #measure(m) -> {
+    f1 = fmt_push_str(fmt_push_str(f, refine_measure_as_str(m.measure)), " ");
+    match m.constraint {
+      #range(rg) -> fmt_push_range_item(f1, rg.low, rg.kind, rg.high),
+      #cmp(c) -> fmt_push_expr(
+        fmt_push_str(fmt_push_str(f1, refine_cmp_op_as_str(c.op)), " "),
+        c.rhs,
+        prec_add(),
+        0,
+        false,
+      ),
+    }
+  },
+  #range(rg) -> fmt_push_range_item(f, rg.low, rg.kind, rg.high),
+  #unknownWord(uw) -> fmt_push_sym(f, uw.name),
+};
+
+/// Formats attached bracket refinement groups `[r1, r2][r3]`.
+///
+/// Mirrors `Fmt::expand_ty_bracket_refines`.
+fmt_expand_ty_bracket_refines(f: Fmt, groups: [[BracketRefineItem]]) -> Fmt {
+  loop gi {
+    initial .cur = f;
+    while gi < groups.len;
+    group: [BracketRefineItem] = groups[gi] else #outOfBounds -> [];
+    c1 = loop i {
+      initial .g = fmt_push_str(cur, "[");
+      while i < group.len;
+      g1 = if i > 0 then fmt_push_str(g, ", ") else g;
+      match group[i] else #outOfBounds -> #none {
+        #none -> {
+          g' = g1;
+        },
+        item -> {
+          g' = fmt_push_bracket_refine_item(g1, item);
+        },
+      };
+    }.g;
+    cur' = fmt_push_str(c1, "]");
+  }.cur
+}

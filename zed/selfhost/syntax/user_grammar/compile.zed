@@ -1,0 +1,213 @@
+//! Flat arena compiler facade lowering a verified [UserGrammarSpec] into [CompiledUserGrammar].
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/compile.rs
+//!
+//! Orchestrates [verify_user_grammar], iterative clause lowering (`compile_lower`), and binary plan lowering
+//! (`compile_binary`).
+
+import ds.id.{fill_ints, set_int, u32_max};
+
+import syntax.user_grammar.compile_binary.{lower_binary_rule};
+
+import syntax.user_grammar.compile_binary_pure.{compute_pure_binary_rules};
+
+import syntax.user_grammar.compile_lower.{lower_expr_iterative};
+
+import syntax.user_grammar.compile_types.{BinaryRulePlan, CompiledUserGrammar, CompiledUserRule};
+
+import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrInvalidFacet, is_no_verify_err};
+
+import syntax.user_grammar.ir.{RuleKind, UserGrammarSpec, spec_sym_str};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
+
+/// Verifies and compiles a [UserGrammarSpec] into flat arena tables.
+///
+/// Mirrors `CompiledUserGrammar::compile`.
+///
+/// ## Params
+/// - [spec]: Parsed grammar specification.
+///
+/// ## Returns
+/// [CompiledUserGrammar] on success, or a [GrammarVerifyError].
+compiled_user_grammar_compile(spec: UserGrammarSpec) -> CompiledUserGrammar | GrammarVerifyError {
+  match verify_user_grammar(spec) {
+    GrammarVerifyReport(
+      mode:,
+      rules:,
+      expr_nullable:,
+      expr_first:,
+      expr_continue:,
+      lr_scc_of_rule:,
+      left_recursive_sccs:,
+      constraints:,
+    ) -> compiled_user_grammar_compile_with_report(
+      spec,
+      GrammarVerifyReport(
+        mode:,
+        rules:,
+        expr_nullable:,
+        expr_first:,
+        expr_continue:,
+        lr_scc_of_rule:,
+        left_recursive_sccs:,
+        constraints:,
+      ),
+    ),
+    e -> e,
+  }
+}
+
+/// Compiles a [UserGrammarSpec] using an already-computed [GrammarVerifyReport].
+///
+/// Mirrors `CompiledUserGrammar::compile_with_report`.
+///
+/// ## Params
+/// - [spec]: Parsed grammar specification.
+/// - [report]: Verification report matching [spec].
+///
+/// ## Returns
+/// [CompiledUserGrammar] on success, or a [GrammarVerifyError].
+compiled_user_grammar_compile_with_report(
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+) -> CompiledUserGrammar | GrammarVerifyError = if report.rules.len != spec.rules.len
+  || report.expr_first.len != spec.exprs.len
+  || report.expr_nullable.len != spec.exprs.len
+  || report.expr_continue.len != spec.exprs.len {
+  #invalidFacet(
+    VerifyErrInvalidFacet(rule: "", reason: "verification report does not match grammar specification"),
+  )
+} else {
+  sym_to_rule = build_sym_to_rule(spec);
+  init_bp = loop i {
+    initial .bp: [BinaryRulePlan | #none] = [];
+    while i < spec.rules.len;
+    bp' = bp.push(#none);
+  }.bp;
+  cg0 = CompiledUserGrammar(
+    mode: report.mode,
+    interner: spec.interner,
+    sym_to_rule:,
+    rules: [],
+    clauses: [],
+    clause_first: [],
+    clause_nullable: [],
+    clause_continue: [],
+    children: [],
+    lit_bytes: [],
+    binary_items: [],
+    binary_plans: init_bp,
+    constraints: report.constraints,
+    use_memo: report.left_recursive_sccs.len > 0,
+  );
+  cg1 = lower_all_text_rules(cg0, spec, report);
+  if report.mode == #binary { lower_all_binary_rules(cg1, spec, report) } else { cg1 }
+};
+
+/// Builds the dense `sym.raw -> rule_index` table (`u32_max()` if absent).
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+///
+/// ## Returns
+/// Dense symbol lookup array.
+local build_sym_to_rule(spec: UserGrammarSpec) -> [int] {
+  max_sym = loop i {
+    initial .m = -1;
+    while i < spec.rules.len;
+    m' = match spec.rules[i] else #outOfBounds -> #none { #none -> m, r -> max(m, r.name.raw) };
+  }.m;
+  loop i {
+    initial .tbl = fill_ints(max_sym + 1, u32_max());
+    while i < spec.rules.len;
+    tbl' = match spec.rules[i] else #outOfBounds -> #none {
+      #none -> tbl,
+      r -> set_int(tbl, r.name.raw, min(i, u32_max())),
+    };
+  }.tbl
+}
+
+/// Lowers every rule body into flat text/shared clauses and appends [CompiledUserRule] entries.
+///
+/// ## Params
+/// - [g0]: Initial compiled grammar.
+/// - [spec]: Grammar specification.
+/// - [report]: Verified report.
+///
+/// ## Returns
+/// Updated [CompiledUserGrammar].
+local lower_all_text_rules(
+  g0: CompiledUserGrammar,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+) -> CompiledUserGrammar = loop ri {
+  initial .cg = g0;
+  while ri < spec.rules.len;
+  cg' = match spec.rules[ri] else #outOfBounds -> #none {
+    #none -> cg,
+    rule -> match report.rules[ri] else #outOfBounds -> #none {
+      #none -> cg,
+      info -> {
+        is_phrase = info.kind == #structPhrase;
+        rec_alt = info.kind == #structPhrase || info.kind == #union;
+        (cg1, body) = lower_expr_iterative(cg, spec, report, rule.body, is_phrase, rec_alt);
+        cr = CompiledUserRule(
+          name: rule.name,
+          kind: info.kind,
+          body:,
+          nullable: info.nullable,
+          is_left_recursive: info.left_recursive,
+          fixed_bit_width: info.fixed_bit_width,
+          is_pure_unconstrained_bits: false,
+          first_set: info.first_set,
+          can_continue: info.can_continue,
+        );
+        cg1 with { rules = cg1.rules.push(cr) }
+      },
+    },
+  };
+}.cg;
+
+/// Lowers every rule into its [BinaryRulePlan] and populates `is_pure_unconstrained_bits`.
+///
+/// ## Params
+/// - [g0]: Compiled grammar after clause lowering.
+/// - [spec]: Grammar specification.
+/// - [report]: Verified report.
+///
+/// ## Returns
+/// Final [CompiledUserGrammar] or a [GrammarVerifyError].
+local lower_all_binary_rules(
+  g0: CompiledUserGrammar,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+) -> CompiledUserGrammar | GrammarVerifyError {
+  r = loop ri {
+    initial .cg = g0;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && ri < spec.rules.len;
+    has_r = match spec.rules[ri] else #outOfBounds -> #none { #none -> false, _ -> true };
+    if has_r {
+      (rname, body) = match spec.rules[ri] else #outOfBounds -> #none {
+        #none -> ("", 0),
+        rule -> (spec_sym_str(spec, rule.name), rule.body),
+      };
+      kind: RuleKind = match report.rules[ri] else #outOfBounds -> #none {
+        #none -> #binaryStruct,
+        info -> info.kind,
+      };
+      step = lower_binary_rule(cg, spec, report, rname, body, kind);
+      match step {
+        #ok((cg1, plan)) -> {
+          bp = cg1.binary_plans.set(ri, plan) else #outOfBounds -> [];
+          cg' = cg1 with { binary_plans = bp };
+        },
+        #err(e) -> {
+          err' = e;
+        },
+      };
+    };
+  };
+  match r.err { #none -> compute_pure_binary_rules(r.cg), e -> e }
+}

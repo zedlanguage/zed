@@ -1,0 +1,332 @@
+//! Choice-alternative emission-disjointness coordinator for LR and non-LR alternatives.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_disjoint_lr.rs
+//!
+//! Partitions choice alternatives into LR-starting and non-LR groups, verifies nullable arms, validates LR
+//! extension disjointness and mixed-LR base escapes, and delegates non-LR arms.
+
+import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_intersects, charset_is_empty};
+
+import syntax.user_grammar.error.{GrammarVerifyError, is_no_verify_err};
+
+import syntax.user_grammar.ir.{GExprId};
+
+import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx, overlap_err};
+
+import syntax.user_grammar.verify_disjoint_lr_ext.{
+  LrAltExt,
+  collect_lr_alt_ext,
+  collect_non_lr_bases,
+  is_purely_lr_in_scc,
+};
+
+import syntax.user_grammar.verify_disjoint_non_lr.{check_non_lr_choice_alts, non_lr_exprs_disjoint};
+
+import syntax.user_grammar.verify_lr_ext.{alt_starts_in_scc};
+
+import syntax.user_grammar.verify_sets.{str_starts_with};
+
+/// Checks emission-disjointness across all alternatives of a choice expression.
+///
+/// Mirrors `DisjointCtx::check_choice_alts`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [head_ri]: Enclosing rule index.
+/// - [rname]: Enclosing rule name.
+/// - [scc]: Optional LR SCC index of [head_ri].
+/// - [ws]: Phrase-level whitespace flag.
+/// - [alts]: Choice alternative expression handles.
+/// - [follow]: Combined follow set after this choice.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(GrammarVerifyError)`.
+check_choice_alts(
+  ctx: DisjointCtx,
+  head_ri: int,
+  rname: Utf8String,
+  scc: int | #none,
+  ws: bool,
+  alts: [GExprId],
+  follow: CharSet256,
+) -> #ok(DisjointCtx) | #err(GrammarVerifyError) {
+  n = alts.len;
+  if n <= 1 { #ok(ctx) } else {
+    null_err = check_nullable_choice_arms(ctx, rname, alts, follow);
+    match null_err {
+      #err(e) -> #err(e),
+      #ok -> match partition_lr_choice_arms(ctx, rname, scc, alts) {
+        #err(e) -> #err(e),
+        #ok((lr_idxs, non_lr_idxs)) -> {
+          after_lr = match scc {
+            #none -> #ok(ctx),
+            s -> if lr_idxs.len > 0 {
+              check_lr_choice_alts(ctx, head_ri, rname, s, ws, alts, lr_idxs, non_lr_idxs)
+            } else { #ok(ctx) },
+          };
+          match after_lr {
+            #err(e) -> #err(e),
+            #ok(ctx2) -> check_non_lr_choice_alts(ctx2, rname, ws, alts, non_lr_idxs),
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Rejects any earlier nullable arm and any final nullable arm colliding with [follow].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [alts]: Choice alternatives (`len >= 2`).
+/// - [follow]: Follow character set.
+///
+/// ## Returns
+/// `#ok` or `#err(#overlappingChoice(...))`.
+local check_nullable_choice_arms(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  alts: [GExprId],
+  follow: CharSet256,
+) -> #ok | #err(GrammarVerifyError) {
+  n = alts.len;
+  e1 = loop i {
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && i < n - 1;
+    if ctx.expr_null[alts[i] else #outOfBounds -> 0] else #outOfBounds -> false {
+      err' = overlap_err(rname, i, i + 1);
+    };
+  }.err;
+  match e1 {
+    #none -> if ctx.expr_null[alts[n - 1] else #outOfBounds -> 0] else #outOfBounds -> false {
+      e2 = loop i {
+        initial .err: GrammarVerifyError | #none = #none;
+        while is_no_verify_err(err) && i < n - 1;
+        fa = ctx.expr_first[alts[i] else #outOfBounds -> 0] else #outOfBounds -> charset_empty();
+        if charset_intersects(fa, follow) {
+          err' = overlap_err(rname, i, n - 1);
+        };
+      }.err;
+      match e2 { #none -> #ok, e -> #err(e) }
+    } else { #ok },
+    e -> #err(e),
+  }
+}
+
+/// Splits choice alternatives into LR-starting and non-LR indices, rejecting LR arms after non-LR.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [scc]: Optional LR SCC index.
+/// - [alts]: Choice alternatives.
+///
+/// ## Returns
+/// `#ok((lr_idxs, non_lr_idxs))` or `#err(#overlappingChoice(...))`.
+local partition_lr_choice_arms(ctx: DisjointCtx, rname: Utf8String, scc: int | #none, alts: [GExprId]) -> #ok(
+  ([int], [int]),
+)
+  | #err(GrammarVerifyError) {
+  r = loop i {
+    initial .lr: [int] = [];
+    initial .non_lr: [int] = [];
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && i < alts.len;
+    alt = alts[i] else #outOfBounds -> 0;
+    in_scc = match scc {
+      #none -> false,
+      s -> alt_starts_in_scc(ctx.spec, ctx.index, ctx.expr_null, ctx.lr_scc, alt, s),
+    };
+    if in_scc {
+      if non_lr.len > 0 {
+        err' = overlap_err(rname, non_lr[0] else #outOfBounds -> 0, i);
+      } else {
+        lr' = lr.push(i);
+      };
+    } else {
+      non_lr' = non_lr.push(i);
+    };
+  };
+  match r.err { #none -> #ok((r.lr, r.non_lr)), e -> #err(e) }
+}
+
+/// Checks LR-vs-LR extension disjointness and mixed-LR-vs-base disjointness.
+///
+/// Mirrors `DisjointCtx::check_lr_choice_alts`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [head_ri]: Head rule index.
+/// - [rname]: Rule name.
+/// - [s]: Active LR SCC index.
+/// - [ws]: Phrase whitespace flag.
+/// - [alts]: Choice alternatives.
+/// - [lr_idxs]: Indices of LR-starting arms.
+/// - [non_lr_idxs]: Indices of non-LR base arms.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(GrammarVerifyError)`.
+local check_lr_choice_alts(
+  ctx: DisjointCtx,
+  head_ri: int,
+  rname: Utf8String,
+  s: int,
+  ws: bool,
+  alts: [GExprId],
+  lr_idxs: [int],
+  non_lr_idxs: [int],
+) -> #ok(DisjointCtx) | #err(GrammarVerifyError) {
+  sufs = loop i {
+    initial .out: [LrAltExt] = [];
+    while i < lr_idxs.len;
+    alt = alts[lr_idxs[i] else #outOfBounds -> 0] else #outOfBounds -> 0;
+    out' = out.push(collect_lr_alt_ext(ctx, alt, s, head_ri));
+  }.out;
+  r = loop p {
+    initial .c = ctx;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && p < lr_idxs.len;
+    e_pairs = check_lr_ext_pairs(rname, lr_idxs, sufs, p);
+    match e_pairs {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok -> {
+        idx_p = lr_idxs[p] else #outOfBounds -> 0;
+        alt_p = alts[idx_p] else #outOfBounds -> 0;
+        if !is_purely_lr_in_scc(c, alt_p, s, head_ri) {
+          if p + 1 < lr_idxs.len {
+            err' = overlap_err(rname, idx_p, lr_idxs[p + 1] else #outOfBounds -> 0);
+          } else {
+            mb = check_mixed_lr_bases(c, rname, s, head_ri, ws, alts, idx_p, non_lr_idxs);
+            match mb {
+              #ok(c2) -> {
+                c' = c2;
+              },
+              #err(e) -> {
+                err' = e;
+              },
+            };
+          };
+        };
+      },
+    };
+  };
+  match r.err { #none -> #ok(r.c), e -> #err(e) }
+}
+
+/// Compares LR extension summary [p] against every later LR arm `q > p`.
+///
+/// ## Params
+/// - [rname]: Rule name.
+/// - [lr_idxs]: LR arm indices.
+/// - [sufs]: Extension summaries parallel to [lr_idxs].
+/// - [p]: Earlier index into [lr_idxs].
+///
+/// ## Returns
+/// `#ok` or `#err(#overlappingChoice(...))`.
+local check_lr_ext_pairs(rname: Utf8String, lr_idxs: [int], sufs: [LrAltExt], p: int) -> #ok
+  | #err(GrammarVerifyError) {
+  empty_ext = LrAltExt(first: charset_empty(), lit: #none, valid: false);
+  sa = sufs[p] else #outOfBounds -> empty_ext;
+  e = loop {
+    initial q = p + 1;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && q < lr_idxs.len;
+    sb = sufs[q] else #outOfBounds -> empty_ext;
+    lit_disj = match (sa.lit, sb.lit) {
+      (#none, _) -> false,
+      (_, #none) -> false,
+      (la, lb) -> !str_starts_with(la, lb) && !str_starts_with(lb, la),
+    };
+    ok = sa.valid
+      && sb.valid
+      && !charset_is_empty(sa.first)
+      && !charset_is_empty(sb.first)
+      && (!charset_intersects(sa.first, sb.first) || lit_disj);
+    if !ok {
+      err' = overlap_err(rname, lr_idxs[p] else #outOfBounds -> 0, lr_idxs[q] else #outOfBounds -> 0);
+    };
+    q' = q + 1;
+  }.err;
+  match e { #none -> #ok, er -> #err(er) }
+}
+
+/// Checks non-LR bases escaped by a mixed LR alternative against all non-LR alternatives.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [rname]: Rule name.
+/// - [s]: Active LR SCC index.
+/// - [head_ri]: Head rule index.
+/// - [ws]: Phrase whitespace flag.
+/// - [alts]: Choice alternatives.
+/// - [idx_p]: Mixed LR arm index.
+/// - [non_lr_idxs]: Non-LR arm indices.
+///
+/// ## Returns
+/// `#ok(updated_ctx)` or `#err(#overlappingChoice(...))`.
+local check_mixed_lr_bases(
+  ctx: DisjointCtx,
+  rname: Utf8String,
+  s: int,
+  head_ri: int,
+  ws: bool,
+  alts: [GExprId],
+  idx_p: int,
+  non_lr_idxs: [int],
+) -> #ok(DisjointCtx) | #err(GrammarVerifyError) = match collect_non_lr_bases(
+  ctx,
+  alts[idx_p] else #outOfBounds -> 0,
+  s,
+  head_ri,
+) {
+  #none -> if non_lr_idxs.len > 0 {
+    #err(overlap_err(rname, idx_p, non_lr_idxs[0] else #outOfBounds -> 0))
+  } else { #ok(ctx) },
+  bs -> {
+    r = loop k {
+      initial .c = ctx;
+      initial .err: GrammarVerifyError | #none = #none;
+      while is_no_verify_err(err) && k < non_lr_idxs.len;
+      j = non_lr_idxs[k] else #outOfBounds -> 0;
+      aj = alts[j] else #outOfBounds -> 0;
+      t = check_all_bases_disjoint(c, ws, bs, aj);
+      (c2, ok) = t;
+      c' = c2;
+      if !ok {
+        err' = overlap_err(rname, idx_p, j);
+      };
+    };
+    match r.err { #none -> #ok(r.c), e -> #err(e) }
+  },
+};
+
+/// Checks that every base in [bs] is disjoint from alternative [aj].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [ws]: Phrase whitespace flag.
+/// - [bs]: Base `(expr_id, in_seq)` pairs.
+/// - [aj]: Non-LR alternative handle.
+///
+/// ## Returns
+/// `(updated_ctx, all_disjoint)`.
+local check_all_bases_disjoint(ctx: DisjointCtx, ws: bool, bs: [(GExprId, bool)], aj: GExprId) -> (
+  DisjointCtx,
+  bool,
+) {
+  r = loop i {
+    initial .c = ctx;
+    initial .ok = true;
+    while ok && i < bs.len;
+    bp = bs[i] else #outOfBounds -> (0, false);
+    (b, in_s) = bp;
+    t = non_lr_exprs_disjoint(c, ws, b, in_s, aj);
+    (c2, d) = t;
+    c' = c2;
+    ok' = d;
+  };
+  (r.c, r.ok)
+}

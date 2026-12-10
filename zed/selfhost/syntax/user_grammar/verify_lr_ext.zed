@@ -1,0 +1,329 @@
+//! Left-recursive alternative classification and per-SCC extension first-set helpers.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_lr.rs
+//!
+//! Provides [tail_first_set], [alt_starts_in_scc], [lr_alt_kids], and [compute_lr_ext_sets] used by
+//! emission-disjointness verification over guarded left-recursive SCCs.
+
+import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_union};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
+
+import syntax.user_grammar.verify_rule_index.{RuleIndex, push_expr_slice, rule_index_lookup};
+
+/// Computes the leading `FIRST` character set and nullability of sequence [tail].
+///
+/// Mirrors `tail_first_set` in `verify_disjoint_lr.rs`.
+///
+/// ## Params
+/// - [expr_null]: Per-expression nullability flags.
+/// - [expr_first]: Per-expression first-sets.
+/// - [tail]: Sequence suffix handles.
+///
+/// ## Returns
+/// `(first_set, all_nullable)`.
+tail_first_set(expr_null: [bool], expr_first: [CharSet256], tail: [GExprId]) -> (CharSet256, bool) {
+  r = loop i {
+    initial .set = charset_empty();
+    initial .nullable = true;
+    while nullable && i < tail.len;
+    c = tail[i] else #outOfBounds -> 0;
+    set' = charset_union(set, expr_first[c] else #outOfBounds -> charset_empty());
+    if !(expr_null[c] else #outOfBounds -> false) {
+      nullable' = false;
+    };
+  };
+  (r.set, r.nullable)
+}
+
+/// Returns `true` if [alt] can begin with a reference to any rule inside [scc].
+///
+/// Mirrors `alt_starts_in_scc`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [expr_null]: Per-expression nullability flags.
+/// - [lr_scc]: Per-rule LR SCC index (`int | #none`).
+/// - [alt]: Candidate alternative expression handle.
+/// - [scc]: Target LR SCC index.
+///
+/// ## Returns
+/// `true` iff [alt] can enter [scc] at its left corner.
+alt_starts_in_scc(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  expr_null: [bool],
+  lr_scc: [int | #none],
+  alt: GExprId,
+  scc: int,
+) -> bool = loop {
+  initial visited: Set(int) = Set();
+  initial stk: [GExprId] = [alt];
+  initial .found = false;
+  while !found && stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, id) -> match spec.exprs[id] else #outOfBounds -> #literal("") {
+      #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+        #none -> {
+          stk' = rest;
+        },
+        ri -> if (lr_scc[ri] else #outOfBounds -> #none) == scc {
+          found' = true;
+          stk' = [];
+        } else if !visited.contains(ri) {
+          visited' = visited.insert(ri);
+          body = match spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+          stk' = rest.push(body);
+        } else {
+          stk' = rest;
+        },
+      },
+      #item(it) -> {
+        stk' = rest.push(it.primary);
+      },
+      #seq(sl) -> {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        stk' = loop i {
+          initial .s = rest;
+          initial stop = false;
+          while !stop && i < kids.len;
+          c = kids[i] else #outOfBounds -> 0;
+          s' = s.push(c);
+          if !(expr_null[c] else #outOfBounds -> false) {
+            stop' = true;
+          };
+        }.s;
+      },
+      #choice(sl) -> {
+        stk' = push_expr_slice(rest, spec_child_slice(spec, sl.start, sl.len));
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.found;
+
+/// Extracts the sequence children of a direct left-recursive alternative whose first child is non-nullable
+/// and starts directly inside [scc].
+///
+/// Mirrors `lr_alt_kids`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [expr_null]: Per-expression nullability flags.
+/// - [lr_scc]: Per-rule LR SCC index.
+/// - [alt]: Alternative handle.
+/// - [scc]: Target LR SCC index.
+///
+/// ## Returns
+/// Sequence children slice, or `#none`.
+lr_alt_kids(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  expr_null: [bool],
+  lr_scc: [int | #none],
+  alt: GExprId,
+  scc: int,
+) -> [GExprId] | #none {
+  unwrapped = loop {
+    initial .t = alt;
+    initial seen: Set(int) = Set();
+    initial done = false;
+    while !done && !seen.contains(t);
+    seen' = seen.insert(t);
+    match spec.exprs[t] else #outOfBounds -> #literal("") {
+      #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+        #none -> {
+          done' = true;
+        },
+        r -> {
+          t' = match spec.rules[r] else #outOfBounds -> #none { #none -> 0, ru -> ru.body };
+        },
+      },
+      #item(it) -> if it.repeat == #one && it.sep == #none {
+        t' = it.primary;
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.t;
+  match spec.exprs[unwrapped] else #outOfBounds -> #literal("") {
+    #seq(sl) -> if sl.len >= 2 {
+      kids = spec_child_slice(spec, sl.start, sl.len);
+      k0 = kids[0] else #outOfBounds -> 0;
+      if !(expr_null[k0] else #outOfBounds -> false)
+        && alt_starts_in_scc(spec, ix, expr_null, lr_scc, k0, scc) { kids } else { #none }
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Computes the union of leading extension characters (`FIRST(suffix)`) for every left-recursive reference
+/// inside each LR SCC in `O(V + E)`.
+///
+/// Mirrors `compute_lr_ext_sets`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [expr_null]: Per-expression nullability table.
+/// - [expr_first]: Per-expression first-set table.
+/// - [lr_scc]: Per-rule LR SCC index.
+/// - [scc_count]: Number of LR SCCs.
+///
+/// ## Returns
+/// Per-LR-SCC extension character sets.
+compute_lr_ext_sets(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  lr_scc: [int | #none],
+  scc_count: int,
+) -> [CharSet256] {
+  init_ext = loop i {
+    initial .acc: [CharSet256] = [];
+    while i < scc_count;
+    acc' = acc.push(charset_empty());
+  }.acc;
+  loop ri {
+    initial .lr_ext = init_ext;
+    while ri < spec.rules.len;
+    s_opt = lr_scc[ri] else #outOfBounds -> #none;
+    if s_opt != #none {
+      scc = match s_opt { #none -> 0, s -> s };
+      body = match spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+      cur_ext = lr_ext[scc] else #outOfBounds -> charset_empty();
+      nxt_ext = walk_lr_ext(spec, ix, expr_null, expr_first, lr_scc, body, scc, cur_ext);
+      lr_ext' = lr_ext.set(scc, nxt_ext) else #outOfBounds -> [];
+    };
+  }.lr_ext
+}
+
+/// Walks the left-prefix spine of [body] to accumulate extension first-sets for [scc].
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: First-set table.
+/// - [lr_scc]: Per-rule LR SCC index.
+/// - [body]: Rule body handle.
+/// - [scc]: Active LR SCC index.
+/// - [init_set]: Accumulated set so far.
+///
+/// ## Returns
+/// Updated extension [CharSet256].
+local walk_lr_ext(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  lr_scc: [int | #none],
+  body: GExprId,
+  scc: int,
+  init_set: CharSet256,
+) -> CharSet256 = loop {
+  initial stk: [(GExprId, CharSet256)] = [(body, charset_empty())];
+  initial .acc = init_set;
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, frame) -> {
+      (id, suf) = frame;
+      match spec.exprs[id] else #outOfBounds -> #literal("") {
+        #ruleRef(sym) -> {
+          stk' = rest;
+          t_opt = rule_index_lookup(ix, sym);
+          if t_opt != #none {
+            t = match t_opt { #none -> -1, v -> v };
+            if t >= 0 && (lr_scc[t] else #outOfBounds -> #none) == scc {
+              acc' = charset_union(acc, suf);
+            };
+          };
+        },
+        #choice(sl) -> {
+          kids = spec_child_slice(spec, sl.start, sl.len);
+          stk' = loop i {
+            initial .s = rest;
+            while i < kids.len;
+            s' = s.push((kids[i] else #outOfBounds -> 0, suf));
+          }.s;
+        },
+        #item(it) -> {
+          psuf = match it.sep {
+            #none -> if it.repeat == #zeroOrMore || it.repeat == #oneOrMore {
+              charset_union(suf, expr_first[it.primary] else #outOfBounds -> charset_empty())
+            } else { suf },
+            s_id -> {
+              p1 = charset_union(suf, expr_first[s_id] else #outOfBounds -> charset_empty());
+              if expr_null[s_id] else #outOfBounds -> false {
+                charset_union(p1, expr_first[it.primary] else #outOfBounds -> charset_empty())
+              } else { p1 }
+            },
+          };
+          stk' = rest.push((it.primary, psuf));
+        },
+        #seq(sl) -> {
+          stk' = push_lr_ext_seq(rest, spec_child_slice(spec, sl.start, sl.len), expr_null, expr_first, suf);
+        },
+        _ -> {
+          stk' = rest;
+        },
+      };
+    },
+  };
+}.acc;
+
+/// Pushes left-prefix spine items of a sequence with their suffix first-sets.
+///
+/// ## Params
+/// - [stk]: Spine traversal stack.
+/// - [kids]: Sequence children.
+/// - [expr_null]: Nullability flags.
+/// - [expr_first]: First-set table.
+/// - [suf]: Incoming suffix set.
+///
+/// ## Returns
+/// Extended traversal stack.
+local push_lr_ext_seq(
+  stk: [(GExprId, CharSet256)],
+  kids: [GExprId],
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  suf: CharSet256,
+) -> [(GExprId, CharSet256)] = if kids.len == 0 { stk } else {
+  stop = loop i {
+    initial .pos = kids.len - 1;
+    initial found = false;
+    while !found && i < kids.len;
+    if !(expr_null[kids[i] else #outOfBounds -> 0] else #outOfBounds -> false) {
+      pos' = i;
+      found' = true;
+    };
+  }.pos;
+  (tf, tn) = tail_first_set(expr_null, expr_first, kids.slice(stop + 1, kids.len));
+  init_ksuf = if tn then charset_union(tf, suf) else tf;
+  loop {
+    initial k = stop;
+    initial .s = stk;
+    initial ksuf = init_ksuf;
+    while k >= 0;
+    kid = kids[k] else #outOfBounds -> 0;
+    s' = s.push((kid, ksuf));
+    kf = expr_first[kid] else #outOfBounds -> charset_empty();
+    ksuf' = if expr_null[kid] else #outOfBounds -> false then charset_union(ksuf, kf) else kf;
+    k' = k - 1;
+  }.s
+};

@@ -1,0 +1,361 @@
+//! Deterministic sparse packrat memoization table for the iterative Squirrel `O(1)` cycle-closing
+//! left-recursion engine.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/memo.rs
+//!
+//! Uses open addressing sized to `(max(input_len * 2, 32)).next_power_of_two()` with an inline 31-bit mixer
+//! so `8x` input growth scales memory cleanly by `8.00x` with zero `BigInt` overhead.
+
+import ds.id.{fill_ints, set_int, u32_max};
+
+import syntax.user_grammar.compile_types.{UserRuleId};
+
+import syntax.user_grammar.value.{ParsedValueId};
+
+/// Sentinel `match_len` indicating an empty / unset memo slot.
+///
+/// Mirrors `MATCH_UNSET`.
+///
+/// ## Returns
+/// `-2`.
+match_unset() -> int = -2;
+
+/// Sentinel `match_len` indicating a recorded mismatch.
+///
+/// Mirrors `MATCH_MISMATCH`.
+///
+/// ## Returns
+/// `-1`.
+match_mismatch() -> int = -1;
+
+/// Sentinel [ParsedValueId] indicating no arena value was captured for a memo slot.
+///
+/// Mirrors `VALUE_UNCAPTURED`.
+///
+/// ## Returns
+/// `u32_max()`.
+value_uncaptured() -> ParsedValueId = u32_max();
+
+/// Per-`(rule, pos)` Squirrel-LR memo slot.
+///
+/// Mirrors `UserMemoEntry`.
+///
+/// ## Fields
+/// - [match_len]: `-2` = unset, `-1` = mismatch, `>= 0` = matched byte length.
+/// - [value]: Arena value handle when `match_len >= 0`.
+/// - [in_rec_path]: `true` while `(rule, pos)` is active on the explicit evaluation stack.
+/// - [found_left_rec]: Sticky flag set when a descendant closes a left-recursive cycle.
+/// - [memo_version]: Position memo version when this slot was written.
+struct UserMemoEntry {
+  match_len: int,
+  value: ParsedValueId,
+  in_rec_path: bool,
+  found_left_rec: bool,
+  memo_version: int,
+}
+
+/// Constructs an unset default [UserMemoEntry].
+///
+/// Mirrors `UserMemoEntry::default`.
+///
+/// ## Returns
+/// Default unset entry.
+user_memo_entry_default() -> UserMemoEntry = UserMemoEntry(
+  match_len: match_unset(),
+  value: value_uncaptured(),
+  in_rec_path: false,
+  found_left_rec: false,
+  memo_version: 0,
+);
+
+/// Returns `true` iff [e] holds either a match or a recorded mismatch.
+///
+/// Mirrors `UserMemoEntry::has_result`.
+///
+/// ## Params
+/// - [e]: Memo entry.
+///
+/// ## Returns
+/// `true` when `e.match_len != match_unset()`.
+user_memo_has_result(e: UserMemoEntry) -> bool = e.match_len != match_unset();
+
+/// Sparse `(pos, rule) -> UserMemoEntry` and `pos -> version` table.
+///
+/// Mirrors `UserSparseMemo`.
+///
+/// ## Fields
+/// - [keys]: Packed `(pos, rule)` key per slot (`-1` marks empty).
+/// - [entries]: Parallel entry array.
+/// - [len]: Number of occupied entry slots.
+/// - [ver_keys]: Position key per version slot (`-1` marks empty).
+/// - [ver_vals]: Version number per version slot.
+/// - [versions_len]: Number of occupied version slots.
+struct UserSparseMemo {
+  keys: [int],
+  entries: [UserMemoEntry],
+  len: int,
+  ver_keys: [int],
+  ver_vals: [int],
+  versions_len: int,
+}
+
+/// Computes the smallest power of two `>= n`.
+///
+/// ## Params
+/// - [n]: Positive integer lower bound.
+///
+/// ## Returns
+/// Smallest power of two `>= n`.
+local next_pow2(n: int) -> int = loop {
+  initial .p = 1;
+  while p < n;
+  p' = p * 2;
+}.p;
+
+/// Allocates an array of [n] default [UserMemoEntry] values.
+///
+/// ## Params
+/// - [n]: Capacity.
+///
+/// ## Returns
+/// Default entry array.
+local fill_entries(n: int) -> [UserMemoEntry] = loop i {
+  initial .out: [UserMemoEntry] = [];
+  while i < n;
+  out' = out.push(user_memo_entry_default());
+}.out;
+
+/// Allocates an empty table sized to a power of two derived from [input_len].
+///
+/// Mirrors `UserSparseMemo::with_input_hint`.
+///
+/// ## Params
+/// - [input_len]: Input byte length.
+///
+/// ## Returns
+/// Fresh [UserSparseMemo].
+user_memo_with_input_hint(input_len: int) -> UserSparseMemo {
+  cap = next_pow2(max(input_len * 2, 32));
+  UserSparseMemo(
+    keys: fill_ints(cap, -1),
+    entries: fill_entries(cap),
+    len: 0,
+    ver_keys: [],
+    ver_vals: [],
+    versions_len: 0,
+  )
+}
+
+/// Looks up the memo entry for [rule] at [pos].
+///
+/// Mirrors `UserSparseMemo::get`.
+///
+/// ## Params
+/// - [m]: Memo table.
+/// - [pos]: Byte offset.
+/// - [rule]: Rule handle.
+///
+/// ## Returns
+/// Stored [UserMemoEntry], or `#none` when absent.
+user_memo_get(m: UserSparseMemo, pos: int, rule: UserRuleId) -> UserMemoEntry | #none {
+  key = pack_key(pos, rule);
+  idx = probe_keys(m.keys, key);
+  if (m.keys[idx] else #outOfBounds -> -1) == -1 { #none } else {
+    m.entries[idx] else #outOfBounds -> user_memo_entry_default()
+  }
+}
+
+/// Returns the slot index for `(pos, rule)`, inserting a default entry if absent.
+///
+/// Mirrors `UserSparseMemo::entry_mut`.
+///
+/// ## Params
+/// - [m]: Memo table.
+/// - [pos]: Byte offset.
+/// - [rule]: Rule handle.
+///
+/// ## Returns
+/// `(updated_memo, slot_index)`.
+user_memo_entry_mut(m: UserSparseMemo, pos: int, rule: UserRuleId) -> (UserSparseMemo, int) {
+  m1 = if (m.len + 1) * 10 >= m.keys.len * 7 then grow_slots(m) else m;
+  key = pack_key(pos, rule);
+  idx = probe_keys(m1.keys, key);
+  if (m1.keys[idx] else #outOfBounds -> key) == key { (m1, idx) } else {
+    (
+      m1 with {
+        keys = set_int(m1.keys, idx, key),
+        entries = m1.entries.set(idx, user_memo_entry_default()) else #outOfBounds -> [],
+        len = m1.len + 1,
+      },
+      idx,
+    )
+  }
+}
+
+/// Reads the entry stored at slot [idx].
+///
+/// ## Params
+/// - [m]: Memo table.
+/// - [idx]: Slot index returned by [user_memo_entry_mut].
+///
+/// ## Returns
+/// Stored [UserMemoEntry].
+user_memo_slot(m: UserSparseMemo, idx: int) -> UserMemoEntry = m.entries[idx]
+  else #outOfBounds -> user_memo_entry_default();
+
+/// Writes [entry] into slot [idx].
+///
+/// ## Params
+/// - [m]: Memo table.
+/// - [idx]: Slot index returned by [user_memo_entry_mut].
+/// - [entry]: Replacement entry.
+///
+/// ## Returns
+/// Updated [UserSparseMemo].
+user_memo_store(m: UserSparseMemo, idx: int, entry: UserMemoEntry) -> UserSparseMemo {
+  m with { entries = m.entries.set(idx, entry) else #outOfBounds -> [] }
+}
+
+/// Returns the current memo version counter at [pos] (`0` if never bumped).
+///
+/// Mirrors `UserSparseMemo::version`.
+///
+/// ## Params
+/// - [m]: Memo table.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// Current version number.
+user_memo_version(m: UserSparseMemo, pos: int) -> int = if m.versions_len == 0 { 0 } else {
+  idx = probe_keys(m.ver_keys, pos);
+  if (m.ver_keys[idx] else #outOfBounds -> -1) == -1 { 0 } else { m.ver_vals[idx] else #outOfBounds -> 0 }
+};
+
+/// Increments and returns the memo version counter at [pos].
+///
+/// Mirrors `UserSparseMemo::bump_version`.
+///
+/// ## Params
+/// - [m]: Memo table.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// `(updated_memo, new_version)`.
+user_memo_bump_version(m: UserSparseMemo, pos: int) -> (UserSparseMemo, int) {
+  m1 = if m.ver_keys.len == 0 {
+    m with { ver_keys = fill_ints(16, -1), ver_vals = fill_ints(16, 0) }
+  } else if (m.versions_len + 1) * 10 >= m.ver_keys.len * 7 { grow_versions(m) } else { m };
+  idx = probe_keys(m1.ver_keys, pos);
+  cur_k = m1.ver_keys[idx] else #outOfBounds -> -1;
+  if cur_k == pos {
+    nxt = bitAnd((m1.ver_vals[idx] else #outOfBounds -> 0) + 1, u32_max());
+    (m1 with { ver_vals = set_int(m1.ver_vals, idx, nxt) }, nxt)
+  } else {
+    (
+      m1 with {
+        ver_keys = set_int(m1.ver_keys, idx, pos),
+        ver_vals = set_int(m1.ver_vals, idx, 1),
+        versions_len = m1.versions_len + 1,
+      },
+      1,
+    )
+  }
+}
+
+/// Doubles the main `(pos, rule)` slot table and rehashes all occupied entries.
+///
+/// Mirrors `UserSparseMemo::grow_slots`.
+///
+/// ## Params
+/// - [m]: Memo table.
+///
+/// ## Returns
+/// Grown [UserSparseMemo].
+local grow_slots(m: UserSparseMemo) -> UserSparseMemo {
+  cap = m.keys.len * 2;
+  r = loop i {
+    initial .ks = fill_ints(cap, -1);
+    initial .es = fill_entries(cap);
+    while i < m.keys.len;
+    k = m.keys[i] else #outOfBounds -> -1;
+    if k != -1 {
+      at = probe_keys(ks, k);
+      ks' = set_int(ks, at, k);
+      e = m.entries[i] else #outOfBounds -> user_memo_entry_default();
+      es' = es.set(at, e) else #outOfBounds -> [];
+    };
+  };
+  m with { keys = r.ks, entries = r.es }
+}
+
+/// Doubles the `pos -> version` table and rehashes all occupied entries.
+///
+/// Mirrors `UserSparseMemo::grow_versions`.
+///
+/// ## Params
+/// - [m]: Memo table.
+///
+/// ## Returns
+/// Grown [UserSparseMemo].
+local grow_versions(m: UserSparseMemo) -> UserSparseMemo {
+  cap = m.ver_keys.len * 2;
+  r = loop i {
+    initial .ks = fill_ints(cap, -1);
+    initial .vs = fill_ints(cap, 0);
+    while i < m.ver_keys.len;
+    k = m.ver_keys[i] else #outOfBounds -> -1;
+    if k != -1 {
+      at = probe_keys(ks, k);
+      ks' = set_int(ks, at, k);
+      vs' = set_int(vs, at, m.ver_vals[i] else #outOfBounds -> 0);
+    };
+  };
+  m with { ver_keys = r.ks, ver_vals = r.vs }
+}
+
+/// Linear-probes power-of-two key array [keys] (with `-1` empty sentinel) for [key].
+///
+/// ## Params
+/// - [keys]: Key array whose length is a power of two.
+/// - [key]: Non-negative key to locate.
+///
+/// ## Returns
+/// Slot index holding [key] or the first empty slot.
+local probe_keys(keys: [int], key: int) -> int {
+  mask = keys.len - 1;
+  loop {
+    initial .idx = bitAnd(mix_key(key), mask);
+    while true;
+    k = keys[idx] else #outOfBounds -> -1;
+    if k == key || k == -1 {
+      break;
+    };
+    idx' = bitAnd(idx + 1, mask);
+  }.idx
+}
+
+/// Packs `(pos, rule)` into a non-negative 63-bit inline integer key.
+///
+/// Mirrors `pack_key`.
+///
+/// ## Params
+/// - [pos]: Byte offset.
+/// - [rule]: Rule handle.
+///
+/// ## Returns
+/// Packed non-negative integer key.
+local pack_key(pos: int, rule: UserRuleId) -> int = bitOr(shl(max(0, pos), 31), bitAnd(rule, 0x7FFF_FFFF));
+
+/// Inline 31-bit Murmur3-style key mixer avoiding `BigInt` promotion (`max product < 2^60`).
+///
+/// ## Params
+/// - [k]: Non-negative packed key.
+///
+/// ## Returns
+/// Mixed non-negative hash index.
+local mix_key(k: int) -> int {
+  h0 = bitAnd(bitXor(k, shr(k, 31)), 0x7FFF_FFFF);
+  h1 = bitAnd(bitXor(h0, shr(h0, 16)) * 0x045D_9F3B, 0x7FFF_FFFF);
+  h2 = bitAnd(bitXor(h1, shr(h1, 16)) * 0x045D_9F3B, 0x7FFF_FFFF);
+  bitXor(h2, shr(h2, 16))
+}

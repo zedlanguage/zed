@@ -1,0 +1,367 @@
+//! Bit-exact [BitReader] and [BitWriter] supporting explicit multi-byte `endian(#big | #little)` and sub-byte
+//! `bitorder(#msb | #lsb)` wire layouts (`design/06-01 §1.7.2`) with canonicalized NaN floats.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/binary_bits.rs
+
+import syntax.user_grammar.binary_scalar.{decode_scalar_value, encode_scalar_value};
+
+import syntax.user_grammar.ir.{BitOrder, Endianness, ScalarType};
+
+import syntax.user_grammar.value.{ScalarValue};
+
+/// Zero-allocation bit-level reader over a raw byte array (`0..=255`).
+///
+/// Mirrors `BitReader`.
+///
+/// ## Fields
+/// - [bytes]: Input wire byte slice (`0..=255`).
+/// - [bit_pos]: Current bit cursor position.
+/// - [total_bits]: Total bits available (`bytes.len * 8`).
+struct BitReader { bytes: [int], bit_pos: int, total_bits: int }
+
+/// Constructs a fresh [BitReader] positioned at bit `0`.
+///
+/// Mirrors `BitReader::new`.
+///
+/// ## Params
+/// - [bytes]: Input byte array (`0..=255`).
+///
+/// ## Returns
+/// Initialized [BitReader].
+bit_reader_new(bytes: [int]) -> BitReader = BitReader(bytes:, bit_pos: 0, total_bits: bytes.len * 8);
+
+/// Returns the current whole-byte cursor offset (`bit_pos / 8`).
+///
+/// Mirrors `BitReader::byte_pos`.
+///
+/// ## Params
+/// - [r]: Reader state.
+///
+/// ## Returns
+/// Byte offset.
+bit_reader_byte_pos(r: BitReader) -> int = shr(r.bit_pos, 3);
+
+/// Returns the number of unread bits remaining in [r].
+///
+/// Mirrors `BitReader::remaining_bits`.
+///
+/// ## Params
+/// - [r]: Reader state.
+///
+/// ## Returns
+/// Remaining unread bit count (`>= 0`).
+bit_reader_remaining_bits(r: BitReader) -> int = max(0, r.total_bits - r.bit_pos);
+
+/// Advances [r] by [bits] in `O(1)` when sufficient unread bits remain.
+///
+/// Mirrors `BitReader::skip_bits`.
+///
+/// ## Params
+/// - [r]: Reader state.
+/// - [bits]: Number of bits to skip.
+///
+/// ## Returns
+/// Updated [BitReader], or `#none` on underflow.
+bit_reader_skip_bits(r: BitReader, bits: int) -> BitReader | #none = if bits < 0
+  || bits > bit_reader_remaining_bits(r) { #none } else { r with { bit_pos = r.bit_pos + bits } };
+
+/// Checks that [r] is byte-aligned and matches `expected_pool[start..start + len]`.
+///
+/// Mirrors `BitReader::read_exact_bytes` equality check for `BytesLit`.
+///
+/// ## Params
+/// - [r]: Reader state.
+/// - [expected_pool]: Byte pool holding expected literal bytes.
+/// - [start]: Start index in [expected_pool].
+/// - [len]: Byte length to match.
+///
+/// ## Returns
+/// `#ok(updated_reader)`, or `#err(err_byte_pos)` matching `BitReader::read_exact_bytes` (which advances by
+/// [len] bytes before checking equality when sufficient bytes exist).
+bit_reader_match_lit(r: BitReader, expected_pool: [int], start: int, len: int) -> #ok(BitReader) | #err(int) {
+  if bitAnd(r.bit_pos, 7) != 0 || len < 0 { #err(shr(r.bit_pos, 3)) } else {
+    s0 = shr(r.bit_pos, 3);
+    if s0 + len > r.bytes.len { #err(s0) } else {
+      ok = loop i {
+        initial .eq = true;
+        while eq && i < len;
+        a = r.bytes[s0 + i] else #outOfBounds -> -1;
+        b = expected_pool[start + i] else #outOfBounds -> -2;
+        eq' = a == b;
+      }.eq;
+      if ok then #ok(r with { bit_pos = r.bit_pos + len * 8 }) else #err(s0 + len)
+    }
+  }
+}
+
+/// Reads [bits] (`1..=64`) from [bs] starting at [bit_pos0] using [endian] and [bitorder].
+///
+/// Mirrors `BitReader::read_bits` without allocating intermediate slices.
+///
+/// ## Params
+/// - [bs]: Input wire bytes (`0..=255`).
+/// - [bit_pos0]: Starting bit position.
+/// - [total_bits]: Total input bits (`bs.len * 8`).
+/// - [bits]: Bit width (`1..=64`).
+/// - [endian]: Byte endianness for aligned multi-byte reads.
+/// - [bitorder]: Sub-byte bit order.
+///
+/// ## Returns
+/// `(new_bit_pos, unsigned_raw_value)` or `#none` on invalid width or underflow.
+read_bits_at(
+  bs: [int],
+  bit_pos0: int,
+  total_bits: int,
+  bits: int,
+  endian: Endianness,
+  bitorder: BitOrder,
+) -> (int, int) | #none {
+  if bits <= 0 || bits > 64 || total_bits - bit_pos0 < bits { #none } else if bitAnd(bit_pos0, 7) == 0
+    && bitAnd(bits, 7) == 0 {
+    nbytes = shr(bits, 3);
+    start = shr(bit_pos0, 3);
+    val = decode_aligned_bytes(bs, start, nbytes, endian);
+    (bit_pos0 + bits, val)
+  } else {
+    res = loop i {
+      initial .acc = 0;
+      initial .bp = bit_pos0;
+      while i < bits;
+      byte_idx = shr(bp, 3);
+      bit_in_byte = bitAnd(bp, 7);
+      byte = bitAnd(bs[byte_idx] else #outOfBounds -> 0, 255);
+      acc' = match bitorder {
+        #msb -> {
+          sh = 7 - bit_in_byte;
+          bit = if sh >= 0 then bitAnd(shr(byte, sh), 1) else 0;
+          bitOr(shl(acc, 1), bit)
+        },
+        #lsb -> {
+          bit = bitAnd(shr(byte, bit_in_byte), 1);
+          bitOr(acc, shl(bit, i))
+        },
+      };
+      bp' = bp + 1;
+    };
+    (res.bp, res.acc)
+  }
+}
+
+/// Reads a typed binary [ScalarValue] from [r].
+///
+/// Mirrors `BitReader::read_scalar`.
+///
+/// ## Params
+/// - [r]: Reader state.
+/// - [scalar]: Target scalar type.
+/// - [bits]: Bit width (`1..=64`).
+/// - [endian]: Byte endianness.
+/// - [bitorder]: Sub-byte bit order.
+///
+/// ## Returns
+/// `(updated_reader, scalar_value)` or `#none` on underflow.
+bit_reader_read_scalar(
+  r: BitReader,
+  scalar: ScalarType,
+  bits: int,
+  endian: Endianness,
+  bitorder: BitOrder,
+) -> (BitReader, ScalarValue) | #none = match read_bits_at(
+  r.bytes,
+  r.bit_pos,
+  r.total_bits,
+  bits,
+  endian,
+  bitorder,
+) {
+  #none -> #none,
+  (bp2, raw) -> (r with { bit_pos = bp2 }, decode_scalar_value(scalar, bits, raw)),
+};
+
+/// Reads bytes until [sentinel] (consuming [sentinel], returning prefix byte slice).
+///
+/// Mirrors `BitReader::read_terminated`.
+///
+/// ## Params
+/// - [r]: Reader state.
+/// - [sentinel]: Terminator byte (`0..=255`).
+///
+/// ## Returns
+/// `(updated_reader, prefix_bytes)` or `#none` if unaligned or [sentinel] not found.
+bit_reader_read_terminated(r: BitReader, sentinel: int) -> (BitReader, [int]) | #none = if bitAnd(
+  r.bit_pos,
+  7,
+)
+  != 0 { #none } else {
+  start = shr(r.bit_pos, 3);
+  found = loop {
+    initial .i = start;
+    while i < r.bytes.len && (r.bytes[i] else #outOfBounds -> -1) != sentinel;
+    i' = i + 1;
+  }.i;
+  if found >= r.bytes.len { #none } else {
+    rel = found - start;
+    (r with { bit_pos = r.bit_pos + (rel + 1) * 8 }, r.bytes.slice(start, found))
+  }
+};
+
+/// Scans forward from byte-aligned [bit_pos0] to [sentinel] without allocating a slice.
+///
+/// ## Params
+/// - [bs]: Input wire bytes.
+/// - [bit_pos0]: Current bit cursor.
+/// - [sentinel]: Sentinel byte (`0..=255`).
+///
+/// ## Returns
+/// New bit position after consuming [sentinel], or `#none` if unaligned or absent.
+scan_terminated_bits(bs: [int], bit_pos0: int, sentinel: int) -> int | #none = if bitAnd(bit_pos0, 7) != 0 {
+  #none
+} else {
+  start = shr(bit_pos0, 3);
+  found = loop {
+    initial .i = start;
+    while i < bs.len && (bs[i] else #outOfBounds -> -1) != sentinel;
+    i' = i + 1;
+  }.i;
+  if found >= bs.len then #none else (found + 1) * 8
+};
+
+/// Bit-exact encoder mirroring [BitReader].
+///
+/// Mirrors `BitWriter`.
+///
+/// ## Fields
+/// - [bytes]: Emitted wire bytes (`0..=255`).
+/// - [bit_pos]: Current bit write cursor.
+struct BitWriter { bytes: [int], bit_pos: int }
+
+/// Constructs an empty [BitWriter].
+///
+/// Mirrors `BitWriter::new`.
+///
+/// ## Returns
+/// Empty [BitWriter].
+bit_writer_new() -> BitWriter = BitWriter(bytes: [], bit_pos: 0);
+
+/// Appends whole byte slice `data[start..start + len]` when byte-aligned.
+///
+/// Mirrors `BitWriter::write_bytes`.
+///
+/// ## Params
+/// - [w]: Writer state.
+/// - [data]: Source byte array (`0..=255`).
+/// - [start]: Start index in [data].
+/// - [len]: Number of bytes to append.
+///
+/// ## Returns
+/// Updated [BitWriter], or `#none` if unaligned.
+bit_writer_write_slice(w: BitWriter, data: [int], start: int, len: int) -> BitWriter | #none = if bitAnd(
+  w.bit_pos,
+  7,
+)
+  != 0 { #none } else {
+  bs = loop i {
+    initial .acc = w.bytes;
+    while i < len;
+    acc' = acc.push(bitAnd(data[start + i] else #outOfBounds -> 0, 255));
+  }.acc;
+  BitWriter(bytes: bs, bit_pos: w.bit_pos + len * 8)
+};
+
+/// Writes [bits] (`1..=64`) of unsigned bit pattern [value] to [w].
+///
+/// Mirrors `BitWriter::write_bits`.
+///
+/// ## Params
+/// - [w]: Writer state.
+/// - [value]: Unsigned bit pattern.
+/// - [bits]: Bit width (`1..=64`).
+/// - [endian]: Multi-byte endianness.
+/// - [bitorder]: Sub-byte bit order.
+///
+/// ## Returns
+/// Updated [BitWriter].
+bit_writer_write_bits(
+  w: BitWriter,
+  value: int,
+  bits: int,
+  endian: Endianness,
+  bitorder: BitOrder,
+) -> BitWriter = if bits <= 0 || bits > 64 { w } else if bitAnd(w.bit_pos, 7) == 0 && bitAnd(bits, 7) == 0 {
+  nbytes = shr(bits, 3);
+  bs = loop i {
+    initial .acc = w.bytes;
+    while i < nbytes;
+    sh = match endian { #big -> (nbytes - 1 - i) * 8, #little -> i * 8 };
+    b = if sh >= 0 then bitAnd(shr(value, sh), 255) else 0;
+    acc' = acc.push(b);
+  }.acc;
+  BitWriter(bytes: bs, bit_pos: w.bit_pos + bits)
+} else {
+  r = loop i {
+    initial .bs = w.bytes;
+    initial .bp = w.bit_pos;
+    while i < bits;
+    byte_idx = shr(bp, 3);
+    bit_in_byte = bitAnd(bp, 7);
+    bs1 = if byte_idx >= bs.len then bs.push(0) else bs;
+    bit = match bitorder {
+      #msb -> {
+        sh = bits - 1 - i;
+        if sh >= 0 then bitAnd(shr(value, sh), 1) else 0
+      },
+      #lsb -> bitAnd(shr(value, i), 1),
+    };
+    shift = match bitorder { #msb -> 7 - bit_in_byte, #lsb -> bit_in_byte };
+    cur = bs1[byte_idx] else #outOfBounds -> 0;
+    upd = if shift >= 0 then bitOr(cur, shl(bit, shift)) else cur;
+    bs' = bs1.set(byte_idx, upd) else #outOfBounds -> bs1;
+    bp' = bp + 1;
+  };
+  BitWriter(bytes: r.bs, bit_pos: r.bp)
+};
+
+/// Encodes and writes typed [sv] according to [scalar], [bits], [endian], and [bitorder].
+///
+/// Mirrors `BitWriter::write_scalar`.
+///
+/// ## Params
+/// - [w]: Writer state.
+/// - [sv]: Scalar value.
+/// - [scalar]: Expected schema scalar type.
+/// - [bits]: Bit width (`1..=64`).
+/// - [endian]: Multi-byte endianness.
+/// - [bitorder]: Sub-byte bit order.
+///
+/// ## Returns
+/// Updated [BitWriter], or `#none` on type/range mismatch.
+bit_writer_write_scalar(
+  w: BitWriter,
+  sv: ScalarValue,
+  scalar: ScalarType,
+  bits: int,
+  endian: Endianness,
+  bitorder: BitOrder,
+) -> BitWriter | #none = match encode_scalar_value(sv, scalar, bits) {
+  #none -> #none,
+  raw -> bit_writer_write_bits(w, raw, bits, endian, bitorder),
+};
+
+/// Decodes [nbytes] aligned bytes from `bs[start..start + nbytes]` under [endian].
+///
+/// Mirrors `decode_aligned_bytes`.
+///
+/// ## Params
+/// - [bs]: Byte array.
+/// - [start]: Start index.
+/// - [nbytes]: Byte count (`1..=8`).
+/// - [endian]: Byte endianness.
+///
+/// ## Returns
+/// Unsigned decoded integer.
+local decode_aligned_bytes(bs: [int], start: int, nbytes: int, endian: Endianness) -> int = loop i {
+  initial .acc = 0;
+  while i < nbytes;
+  b = bitAnd(bs[start + i] else #outOfBounds -> 0, 255);
+  acc' = match endian { #big -> bitOr(shl(acc, 8), b), #little -> bitOr(acc, shl(b, i * 8)) };
+}.acc;

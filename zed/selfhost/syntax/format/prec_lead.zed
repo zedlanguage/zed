@@ -1,0 +1,186 @@
+//! Leading surface token and annotation-operand parenthesization analysis
+//! (`zed/selfhost/syntax/format/prec_lead.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/prec.rs
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.format.prec.{binary_lhs_min_prec_of, expr_prec_of, infix_operand_needs_parens};
+
+import syntax.format.prec_const.{
+  bin_prec_bounds,
+  par_bool_prec,
+  prec_else,
+  prec_infix,
+  prec_lambda,
+  prec_or,
+  prec_postfix,
+  prec_range,
+  prec_reduce,
+  prec_rel,
+};
+
+/// Leading surface token classification used to guard annotated operands.
+///
+/// Mirrors `format::prec::ExprLead`.
+///
+/// ## Variants
+/// - `#minus`: Starts with unary `-`.
+/// - `#lParen`: Starts with `(`.
+/// - `#other`: Any other leading token.
+type ExprLead = #minus | #lParen | #other;
+
+/// Steps into the leftmost child of a postfix, `is`, range, `with`, or `else` expression for
+/// [leading_token_of].
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// `(child_id, child_min_prec)`, or `#none` for atomic/other expressions.
+local leading_token_postfix_child(arena: AstArena, id: ExprId) -> (ExprId, int) | #none = match arena_expr(
+  arena,
+  id,
+) {
+  #call(c) -> (c.callee, prec_postfix()),
+  #methodCall(mc) -> (mc.receiver, prec_postfix()),
+  #mutMethodCall(mc) -> (mc.receiver, prec_postfix()),
+  #field(f) -> (f.receiver, prec_postfix()),
+  #safeField(f) -> (f.receiver, prec_postfix()),
+  #readFacet(f) -> (f.receiver, prec_postfix()),
+  #index(ix) -> (ix.receiver, prec_postfix()),
+  #is(e) -> (e.expr, prec_rel() + 1),
+  #range(rg) -> (rg.start, prec_range() + 1),
+  #with(w) -> (w.base, prec_reduce()),
+  #withFacet(w) -> (w.base, prec_reduce()),
+  #without(w) -> (w.base, prec_reduce()),
+  #else(el) -> (el.expr, prec_else() + 1),
+  _ -> #none,
+};
+
+/// Classifies the first token that formatting [id] at precedence [min_prec] will emit.
+///
+/// Mirrors `leading_token_of`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [id]: Expression handle.
+/// - [min_prec]: Minimum precedence context.
+///
+/// ## Returns
+/// [ExprLead] classification of the leading token.
+leading_token_of(arena: AstArena, id: ExprId, min_prec: int) -> ExprLead {
+  loop {
+    initial cur = id;
+    initial mp = min_prec;
+    initial .lead: ExprLead = #other;
+    initial done = false;
+    while !done;
+    if expr_prec_of(arena, cur) < mp {
+      lead' = #lParen;
+      done' = true;
+    } else {
+      match arena_expr(arena, cur) {
+        #unary(u) -> {
+          lead' = if u.op == #neg then #minus else #other;
+          done' = true;
+        },
+        #tuple(_) -> {
+          lead' = #lParen;
+          done' = true;
+        },
+        #opFunc(_) -> {
+          lead' = #lParen;
+          done' = true;
+        },
+        #binary(b) -> {
+          bounds = bin_prec_bounds(b.op);
+          (base_lp, _) = bounds;
+          mp' = binary_lhs_min_prec_of(arena, b.op, b.lhs, base_lp);
+          cur' = b.lhs;
+        },
+        #infixCall(ic) -> if infix_operand_needs_parens(arena, ic.lhs, true) {
+          lead' = #lParen;
+          done' = true;
+        } else {
+          mp' = prec_infix();
+          cur' = ic.lhs;
+        },
+        #parBool(pb) -> if pb.operands.len == 0 {
+          done' = true;
+        } else {
+          mp' = par_bool_prec(pb.op) + 1;
+          cur' = pb.operands[0] else #outOfBounds -> -1;
+        },
+        _ -> {
+          step = leading_token_postfix_child(arena, cur);
+          match step {
+            #none -> {
+              done' = true;
+            },
+            (child, next_mp) -> {
+              mp' = next_mp;
+              cur' = child;
+            },
+          };
+        },
+      };
+    };
+  }.lead
+}
+
+/// Returns `true` when an annotated expression's operand needs parentheses to prevent re-parsing ambiguity
+/// with the last annotation.
+///
+/// Mirrors `annot_operand_needs_parens`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [annots]: Leading annotations in source order.
+/// - [expr]: Annotated operand expression handle.
+///
+/// ## Returns
+/// `true` iff [expr] must be parenthesized.
+annot_operand_needs_parens(arena: AstArena, annots: [Annot], expr: ExprId) -> bool = if annots.len == 0 {
+  false
+} else {
+  match annots[annots.len - 1] else #outOfBounds -> #none {
+    #none -> false,
+    a -> {
+      last_has_parens = a.has_parens || a.args.len > 0;
+      lead = leading_token_of(arena, expr, prec_or());
+      last_has_parens && lead == #minus || !last_has_parens && lead == #lParen
+    },
+  }
+};
+
+/// Returns the inner expression handle if an annotated declaration wraps a `#expr` whose leading unary `-`
+/// would be misparsed after a parenthesized annotation.
+///
+/// Mirrors `annot_decl_expr_needs_parens`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [annots]: Leading annotations in source order.
+/// - [decl]: Annotated declaration handle.
+///
+/// ## Returns
+/// The expression handle to wrap in `(...);`, or `#none`.
+annot_decl_expr_needs_parens(arena: AstArena, annots: [Annot], decl: DeclId) -> ExprId
+  | #none = match arena_decl(arena, decl) {
+  #expr(expr) -> if annots.len == 0 { #none } else {
+    match annots[annots.len - 1] else #outOfBounds -> #none {
+      #none -> #none,
+      a -> {
+        last_has_parens = a.has_parens || a.args.len > 0;
+        if last_has_parens && leading_token_of(arena, expr, prec_lambda()) == #minus then expr else #none
+      },
+    }
+  },
+  _ -> #none,
+};

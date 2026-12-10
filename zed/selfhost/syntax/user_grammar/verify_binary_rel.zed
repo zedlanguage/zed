@@ -1,0 +1,334 @@
+//! Relational (`length(f)`, `tagged(f, ...)`) and plain binary item validation helpers.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_binary.rs
+//!
+//! Validates plain binary leaves, `length(f)` counted lists, and `tagged(f, ...)` unions, emitting
+//! [RelationalConstraint] entries for the verified grammar report.
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.error.{
+  GrammarVerifyError,
+  VerifyErrInvalidFacet,
+  VerifyErrRuleField,
+  VerifyErrTagCount,
+  is_no_verify_err,
+};
+
+import syntax.user_grammar.ir.{
+  FieldCountConstraint,
+  GExprId,
+  GrammarFacet,
+  RelationalConstraint,
+  RepeatKind,
+  TaggedUnionConstraint,
+  UserGrammarSpec,
+  spec_child_slice,
+  spec_sym_str,
+};
+
+import syntax.user_grammar.verify_binary_facets.{
+  ItemFacetFlags,
+  advance_alignment,
+  require_byte_aligned,
+  sort_unique_tags,
+  validate_binary_leaf,
+};
+
+import syntax.user_grammar.verify_binary_width.{fixed_expr_bit_width};
+
+import syntax.user_grammar.verify_rule_index.{RuleIndex};
+
+/// Validates a plain (non-length, non-tagged, non-terminated) binary item.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [rname]: Enclosing rule name.
+/// - [primary]: Primary expression handle.
+/// - [repeat]: Repetition quantifier.
+/// - [flags]: Collected facet flags.
+/// - [bit_mod8]: Current alignment mod 8.
+/// - [static_bits]: Accumulated static bit count.
+/// - [cons]: Relational constraints.
+///
+/// ## Returns
+/// `#ok((bit_mod8, static_bits, cons))` or `#err(GrammarVerifyError)`.
+validate_plain_binary_item(
+  spec: UserGrammarSpec,
+  rname: Utf8String,
+  primary: GExprId,
+  repeat: RepeatKind,
+  flags: ItemFacetFlags,
+  bit_mod8: int | #none,
+  static_bits: int,
+  cons: [RelationalConstraint],
+) -> #ok((int | #none, int, [RelationalConstraint])) | #err(GrammarVerifyError) = if repeat != #one {
+  #err(
+    #invalidFacet(
+      VerifyErrInvalidFacet(
+        rule: rname,
+        reason: "binary repetition requires `with length(f)` or `with terminated(byte)`",
+      ),
+    ),
+  )
+} else {
+  match validate_binary_leaf(spec, rname, primary, flags) {
+    #err(e) -> #err(e),
+    #ok((needs_align, leaf_bits)) -> {
+      al = if needs_align then require_byte_aligned(rname, bit_mod8, static_bits) else #ok;
+      match al {
+        #err(e) -> #err(e),
+        #ok -> {
+          (bm1, sb1) = advance_alignment(bit_mod8, static_bits, leaf_bits);
+          #ok((bm1, sb1, cons))
+        },
+      }
+    },
+  }
+};
+
+/// Validates a `with length(f)` repeated binary item.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [rname]: Enclosing rule name.
+/// - [capture]: Optional captured field symbol.
+/// - [primary]: Element expression handle.
+/// - [repeat]: Repetition quantifier.
+/// - [count_sym]: Referenced count field symbol.
+/// - [flags]: Collected facet flags.
+/// - [prior]: Prior fields map.
+/// - [fixed_widths]: Per-rule fixed bit widths.
+/// - [facets]: Attached facets.
+/// - [bit_mod8]: Running alignment mod 8.
+/// - [static_bits]: Accumulated static bit count.
+/// - [cons]: Relational constraints.
+///
+/// ## Returns
+/// `#ok((bit_mod8, static_bits, cons))` or `#err(GrammarVerifyError)`.
+validate_length_item(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  rname: Utf8String,
+  capture: SymId | #none,
+  primary: GExprId,
+  repeat: RepeatKind,
+  count_sym: SymId,
+  flags: ItemFacetFlags,
+  prior: Map(int, bool),
+  fixed_widths: [int | #none],
+  facets: [GrammarFacet],
+  bit_mod8: int | #none,
+  static_bits: int,
+  cons: [RelationalConstraint],
+) -> #ok((int | #none, int, [RelationalConstraint])) | #err(GrammarVerifyError) {
+  match validate_length_facet(
+    spec,
+    ix,
+    rname,
+    capture,
+    primary,
+    repeat,
+    count_sym,
+    prior,
+    fixed_widths,
+    facets,
+    cons,
+  ) {
+    #err(e) -> #err(e),
+    #ok((elem_bits, c1)) -> match validate_binary_leaf(spec, rname, primary, flags) {
+      #err(e) -> #err(e),
+      #ok((needs_align, _)) -> {
+        al = if needs_align then require_byte_aligned(rname, bit_mod8, static_bits) else #ok;
+        match al {
+          #err(e) -> #err(e),
+          #ok -> {
+            bm1 = if elem_bits mod 8 != 0 then #none else bit_mod8;
+            #ok((bm1, static_bits, c1))
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Validates `length(count_sym)` and appends a `#fieldCount` relational constraint.
+///
+/// Mirrors `validate_length_facet`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [rname]: Enclosing rule name.
+/// - [capture]: Optional captured field symbol.
+/// - [primary]: Element expression handle.
+/// - [repeat]: Repetition quantifier.
+/// - [count_sym]: Count field symbol.
+/// - [prior]: Prior fields map.
+/// - [fixed_widths]: Per-rule fixed bit widths.
+/// - [facets]: Attached facets.
+/// - [cons]: Relational constraints.
+///
+/// ## Returns
+/// `#ok((elem_bit_width, updated_constraints))` or `#err(GrammarVerifyError)`.
+local validate_length_facet(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  rname: Utf8String,
+  capture: SymId | #none,
+  primary: GExprId,
+  repeat: RepeatKind,
+  count_sym: SymId,
+  prior: Map(int, bool),
+  fixed_widths: [int | #none],
+  facets: [GrammarFacet],
+  cons: [RelationalConstraint],
+) -> #ok((int, [RelationalConstraint])) | #err(GrammarVerifyError) = if repeat != #zeroOrMore
+  && repeat != #oneOrMore {
+  #err(
+    #invalidFacet(
+      VerifyErrInvalidFacet(rule: rname, reason: "`length(f)` requires a repeated `*` or `+` item"),
+    ),
+  )
+} else {
+  cname = spec_sym_str(spec, count_sym);
+  match prior.get(count_sym.raw) {
+    #notFound -> #err(#unknownLengthField(VerifyErrRuleField(rule: rname, field: cname))),
+    is_int -> if !is_int {
+      #err(#nonIntegerLengthField(VerifyErrRuleField(rule: rname, field: cname)))
+    } else {
+      elem_bits = fixed_expr_bit_width(spec, ix, primary, facets, fixed_widths);
+      match elem_bits {
+        #none -> #err(#variableWidthLengthElement(VerifyErrRuleField(rule: rname, field: cname))),
+        eb -> if eb <= 0 {
+          #err(#variableWidthLengthElement(VerifyErrRuleField(rule: rname, field: cname)))
+        } else {
+          list_field = match capture { #none -> "", s -> spec_sym_str(spec, s) };
+          c = #fieldCount(
+            FieldCountConstraint(rule: rname, list_field:, count_field: cname, elem_bit_width: eb),
+          );
+          #ok((eb, cons.push(c)))
+        },
+      }
+    },
+  }
+};
+
+/// Validates `tagged(tag_sym, tags...)` and appends a `#taggedUnion` relational constraint.
+///
+/// Mirrors `validate_tagged_facet`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [rname]: Enclosing rule name.
+/// - [capture]: Optional captured field symbol.
+/// - [primary]: Choice or single-branch primary handle.
+/// - [tag_sym]: Prior integer tag field symbol.
+/// - [tags]: Constant tags list.
+/// - [outer_flags]: Enclosing facet flags.
+/// - [prior]: Prior fields map.
+/// - [bit_mod8]: Current alignment mod 8.
+/// - [static_bits]: Static bit count so far.
+/// - [cons]: Relational constraints.
+///
+/// ## Returns
+/// `#ok((common_mod8_delta, updated_constraints))` or `#err(GrammarVerifyError)`.
+validate_tagged_facet(
+  spec: UserGrammarSpec,
+  rname: Utf8String,
+  capture: SymId | #none,
+  primary: GExprId,
+  tag_sym: SymId,
+  tags: [int],
+  outer_flags: ItemFacetFlags,
+  prior: Map(int, bool),
+  bit_mod8: int | #none,
+  static_bits: int,
+  cons: [RelationalConstraint],
+) -> #ok((int | #none, [RelationalConstraint])) | #err(GrammarVerifyError) {
+  tag_ok = prior.get(tag_sym.raw) else #notFound -> false;
+  if !tag_ok {
+    #err(#unknownTagField(VerifyErrRuleField(rule: rname, field: spec_sym_str(spec, tag_sym))))
+  } else {
+    alts: [GExprId] = match spec.exprs[primary] else #outOfBounds -> #literal("") {
+      #choice(sl) -> spec_child_slice(spec, sl.start, sl.len),
+      _ -> [primary],
+    };
+    if tags.len != alts.len {
+      #err(#tagCountMismatch(VerifyErrTagCount(rule: rname, tags: tags.len, alts: alts.len)))
+    } else {
+      match validate_tagged_arms(spec, rname, alts, outer_flags, bit_mod8, static_bits) {
+        #err(e) -> #err(e),
+        #ok(common) -> match sort_unique_tags(rname, tags) {
+          #err(e) -> #err(e),
+          #ok(sorted_tags) -> {
+            branch_field = match capture { #none -> "", s -> spec_sym_str(spec, s) };
+            c = #taggedUnion(
+              TaggedUnionConstraint(
+                rule: rname,
+                branch_field:,
+                tag_field: spec_sym_str(spec, tag_sym),
+                sorted_tags:,
+              ),
+            );
+            #ok((common, cons.push(c)))
+          },
+        },
+      }
+    }
+  }
+}
+
+/// Validates every arm of a `tagged(...)` union and returns their common bit-width mod 8, if uniform.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [rname]: Enclosing rule name.
+/// - [alts]: Alternative expression handles.
+/// - [outer_flags]: Inherited facet flags.
+/// - [bit_mod8]: Current alignment mod 8.
+/// - [static_bits]: Static bit count so far.
+///
+/// ## Returns
+/// `#ok(common_mod8_or_none)` or `#err(GrammarVerifyError)`.
+local validate_tagged_arms(
+  spec: UserGrammarSpec,
+  rname: Utf8String,
+  alts: [GExprId],
+  outer_flags: ItemFacetFlags,
+  bit_mod8: int | #none,
+  static_bits: int,
+) -> #ok(int | #none) | #err(GrammarVerifyError) {
+  arm_res = loop i {
+    initial .has_prev = false;
+    initial .common: int | #none = #none;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && i < alts.len;
+    arm = alts[i] else #outOfBounds -> 0;
+    lr = validate_binary_leaf(spec, rname, arm, outer_flags);
+    match lr {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok((needs_align, arm_bits)) -> {
+        al = if needs_align then require_byte_aligned(rname, bit_mod8, static_bits) else #ok;
+        match al {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok -> {
+            d: int | #none = match arm_bits { #none -> #none, b -> b mod 8 };
+            if !has_prev {
+              has_prev' = true;
+              common' = d;
+            } else if common != d {
+              common' = #none;
+            };
+          },
+        };
+      },
+    };
+  };
+  match arm_res.err { #none -> #ok(arm_res.common), e -> #err(e) }
+}

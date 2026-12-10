@@ -1,0 +1,447 @@
+//! Iterative type expression and pattern formatting for [Fmt] (`zed/selfhost/syntax/format/ty_pat.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/ty_pat.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.{arena_pat, arena_ty};
+
+import syntax.ast.expr_ops.{RangeKind, range_kind_as_str};
+
+import syntax.ast.ids.{ExprId, PatId, TypeId};
+
+import syntax.ast.side.{
+  arena_array_type_dims,
+  arena_arrow_domain_upper,
+  arena_is_any_payload_atom,
+  arena_is_any_tuple_type,
+  arena_type_bounds,
+  arena_type_facets,
+  arena_type_matching_grammar,
+};
+
+import syntax.ast.ty_pat.{ArrowParam, PatField, ShapeDim, TypeBound, TypeFacet, TypeField};
+
+import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
+
+import syntax.format.fmt_core.{
+  Fmt,
+  fmt_push_call_args_with,
+  fmt_push_expr,
+  fmt_push_pat,
+  fmt_push_path,
+  fmt_push_signed_lit,
+  fmt_push_str,
+  fmt_push_sym,
+  fmt_push_ty,
+  fmt_push_type_args,
+};
+
+import syntax.format.gen.{fmt_expand_ty_bracket_refines, fmt_push_range_item};
+
+import syntax.format.prec_const.{
+  prec_add,
+  prec_or,
+  tprec_and,
+  tprec_arrow,
+  tprec_bounds,
+  tprec_not,
+  tprec_postfix,
+  tprec_union,
+};
+
+import syntax.format.ty_helpers.{interval_union_base, ty_prec_of};
+
+/// Pushes `(binder: ` prefixes for parenthesized `where` refinements in outer-to-inner order.
+local fmt_expand_ty_where_prefixes(f: Fmt, id: TypeId) -> Fmt = match arena_type_where_refines(f.arena, id) {
+  #none -> f,
+  wrs -> loop {
+    initial i = wrs.len - 1;
+    initial .cur = f;
+    while i >= 0;
+    cur' = match wrs[i] else #outOfBounds -> #none {
+      #none -> cur,
+      wr -> match wr.binder {
+        #none -> cur,
+        b -> fmt_push_str(fmt_push_sym(fmt_push_str(cur, "("), b), ": "),
+      },
+    };
+    i' = i - 1;
+  }.cur,
+};
+
+/// Pushes bracket refinements, matching grammars, facets, `where` clauses, and bounds suffixes.
+local fmt_expand_ty_suffixes(f: Fmt, id: TypeId) -> Fmt {
+  f1 = match arena_type_bracket_refines(f.arena, id) {
+    #none -> f,
+    groups -> fmt_expand_ty_bracket_refines(f, groups),
+  };
+  f2 = match arena_type_matching_grammar(f1.arena, id) {
+    #none -> f1,
+    gb -> fmt_push_str(fmt_push_sym(fmt_push_str(f1, " matching grammar { "), gb), " }"),
+  };
+  f3 = match arena_type_facets(f2.arena, id) { #none -> f2, facets -> fmt_expand_ty_facets(f2, facets) };
+  f4 = match arena_type_where_refines(f3.arena, id) {
+    #none -> f3,
+    wrs -> loop i {
+      initial .cur = f3;
+      while i < wrs.len;
+      cur' = match wrs[i] else #outOfBounds -> #none {
+        #none -> cur,
+        wr -> {
+          c1 = fmt_push_expr(fmt_push_str(cur, " where "), wr.pred, prec_or(), 0, false);
+          match wr.binder { #none -> c1, _ -> fmt_push_str(c1, ")") }
+        },
+      };
+    }.cur,
+  };
+  match arena_type_bounds(f4.arena, id) { #none -> f4, bounds -> fmt_expand_ty_bounds(f4, bounds) }
+}
+
+/// Formats `[T]` or fixed-shape `[T; d1, d2]`.
+local fmt_expand_ty_array(f: Fmt, id: TypeId, inner: TypeId) -> Fmt {
+  f1 = fmt_push_ty(fmt_push_str(f, "["), inner, tprec_bounds());
+  f2 = match arena_array_type_dims(f1.arena, id) {
+    #none -> f1,
+    dims -> loop i {
+      initial .cur = fmt_push_str(f1, "; ");
+      while i < dims.len;
+      c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+      match dims[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = c1;
+        },
+        d -> {
+          cur' = fmt_push_shape_dim(c1, d);
+        },
+      };
+    }.cur,
+  };
+  fmt_push_str(f2, "]")
+}
+
+/// Formats one fixed-shape array dimension specifier.
+local fmt_push_shape_dim(f: Fmt, dim: ShapeDim) -> Fmt {
+  f1 = match dim.name { #none -> f, nm -> fmt_push_str(fmt_push_sym(f, nm), ": ") };
+  match dim.extent { #none -> fmt_push_str(f1, "_"), e -> fmt_push_expr(f1, e, prec_add(), 0, false) }
+}
+
+/// Formats `with facet(args...)` clauses on a type.
+local fmt_expand_ty_facets(f: Fmt, facets: [TypeFacet]) -> Fmt {
+  loop i {
+    initial .cur = f;
+    while i < facets.len;
+    cur' = match facets[i] else #outOfBounds -> #none {
+      #none -> cur,
+      fc -> {
+        c1 = fmt_push_sym(fmt_push_str(cur, " with "), fc.facet);
+        fmt_push_call_args_with(c1, fc.args, 0, #none)
+      },
+    };
+  }.cur
+}
+
+/// Formats `for A in U, ...` type bounds.
+local fmt_expand_ty_bounds(f: Fmt, bounds: [TypeBound]) -> Fmt {
+  loop i {
+    initial .cur = fmt_push_str(f, " for ");
+    while i < bounds.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match bounds[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      b -> {
+        cur' = fmt_push_ty(fmt_push_str(fmt_push_sym(c1, b.name), " in "), b.bound, tprec_union());
+      },
+    };
+  }.cur
+}
+
+/// Formats a single range refinement type `base[range]`.
+local fmt_expand_ty_range(
+  f: Fmt,
+  base: TypeId,
+  low: ExprId | #none,
+  kind: RangeKind,
+  high: ExprId | #none,
+) -> Fmt {
+  f1 = fmt_push_str(fmt_push_ty(f, base, tprec_postfix()), "[");
+  fmt_push_str(fmt_push_range_item(f1, low, kind, high), "]")
+}
+
+/// Formats a compact multi-interval refinement `base[r1, r2, ...]`.
+local fmt_expand_ty_interval_list(f: Fmt, base: TypeId, items: [TypeId]) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(fmt_push_ty(f, base, tprec_postfix()), "[");
+    while i < items.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    it = items[i] else #outOfBounds -> -1;
+    cur' = match arena_ty(c1.arena, it) {
+      #range(rg) -> fmt_push_range_item(c1, rg.low, rg.kind, rg.high),
+      _ -> c1,
+    };
+  }.cur;
+  fmt_push_str(f1, "]")
+}
+
+/// Formats a tuple type `(A, B)`, `(A,)`, `()`, or `(..)`.
+local fmt_expand_ty_tuple(f: Fmt, id: TypeId, items: [TypeId]) -> Fmt = if arena_is_any_tuple_type(
+  f.arena,
+  id,
+) { fmt_push_str(f, "(..)") } else {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "(");
+    while i < items.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    cur' = fmt_push_ty(c1, items[i] else #outOfBounds -> -1, tprec_bounds());
+  }.cur;
+  f2 = if items.len == 1 then fmt_push_str(f1, ",") else f1;
+  fmt_push_str(f2, ")")
+};
+
+/// Formats a record type `{ x: T, y: U }` or `{..}`.
+local fmt_expand_ty_record(f: Fmt, fields: [TypeField]) -> Fmt = if fields.len == 0 {
+  fmt_push_str(f, "{..}")
+} else {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "{ ");
+    while i < fields.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match fields[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      fld -> {
+        cur' = fmt_push_ty(fmt_push_str(fmt_push_sym(c1, fld.name), ": "), fld.ty, tprec_bounds());
+      },
+    };
+  }.cur;
+  fmt_push_str(f1, " }")
+};
+
+/// Formats an intersection or union type join with separator [sep].
+local fmt_expand_ty_join(f: Fmt, items: [TypeId], sep: Utf8String, prec: int) -> Fmt {
+  loop i {
+    initial .cur = f;
+    while i < items.len;
+    c1 = if i > 0 then fmt_push_str(cur, sep) else cur;
+    cur' = fmt_push_ty(c1, items[i] else #outOfBounds -> -1, prec);
+  }.cur
+}
+
+/// Formats an arrow type `A -> B`, `A ->? B`, or ranged arrow `L .. U -> R`.
+local fmt_expand_ty_arrow(f: Fmt, id: TypeId, params: [ArrowParam], partial: bool, ret: TypeId) -> Fmt {
+  single_p: ArrowParam | #none = if params.len == 1 then (params[0] else #outOfBounds -> #none) else #none;
+  match arena_arrow_domain_upper(f.arena, id) {
+    #none -> fmt_expand_ty_arrow_regular(f, params, single_p, partial, ret),
+    up -> match single_p {
+      #none -> fmt_expand_ty_arrow_regular(f, params, single_p, partial, ret),
+      sp -> {
+        f1 = fmt_push_ty(f, sp.ty, tprec_not());
+        f2 = fmt_push_ty(fmt_push_str(f1, " .. "), up, tprec_not());
+        fmt_push_ty(fmt_push_str(f2, " -> "), ret, tprec_arrow())
+      },
+    },
+  }
+}
+
+/// Formats a regular (non-ranged) arrow type.
+local fmt_expand_ty_arrow_regular(
+  f: Fmt,
+  params: [ArrowParam],
+  single_p: ArrowParam | #none,
+  partial: bool,
+  ret: TypeId,
+) -> Fmt {
+  bare_single = match single_p {
+    #none -> false,
+    p -> {
+      no_name = match p.name { #none -> true, _ -> false };
+      no_wr = match arena_type_where_refines(f.arena, p.ty) { #none -> true, _ -> false };
+      not_tup = match arena_ty(f.arena, p.ty) { #tuple(_) -> false, _ -> true };
+      no_name && no_wr && not_tup
+    },
+  };
+  f1 = if bare_single { match single_p { #none -> f, p -> fmt_push_ty(f, p.ty, tprec_not()) } } else {
+    fa = loop i {
+      initial .cur = fmt_push_str(f, "(");
+      while i < params.len;
+      c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+      match params[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = c1;
+        },
+        p -> {
+          c2 = match p.name { #none -> c1, nm -> fmt_push_str(fmt_push_sym(c1, nm), ": ") };
+          cur' = fmt_push_ty(c2, p.ty, tprec_bounds());
+        },
+      };
+    }.cur;
+    fmt_push_str(fa, ")")
+  };
+  fmt_push_ty(fmt_push_str(f1, if partial then " ->? " else " -> "), ret, tprec_arrow())
+}
+
+/// Expands one type expression task on [f].
+///
+/// Mirrors `Fmt::expand_ty`.
+fmt_expand_ty(f: Fmt, id: TypeId, min_prec: int) -> Fmt = match arena_ty(f.arena, id) {
+  #none -> f,
+  ty -> {
+    parens = ty_prec_of(f.arena, id) < min_prec;
+    f0 = if parens then fmt_push_str(f, "(") else f;
+    f1 = fmt_expand_ty_where_prefixes(f0, id);
+    f2 = match ty {
+      #name(path) -> fmt_push_path(f1, path),
+      #apply(ap) -> fmt_push_type_args(fmt_push_path(f1, ap.path), ap.args),
+      #atom(sym) -> fmt_push_sym(fmt_push_str(f1, "#"), sym),
+      #atomApply(aa) -> {
+        fa = fmt_push_sym(fmt_push_str(f1, "#"), aa.name);
+        if arena_is_any_payload_atom(fa.arena, id) then fmt_push_str(fa, "(..)") else fmt_push_type_args(
+          fa,
+          aa.args,
+        )
+      },
+      #anyAtom -> fmt_push_str(f1, "#_"),
+      #infer -> fmt_push_str(f1, "_"),
+      #litInt(li) -> fmt_push_signed_lit(f1, li.neg, li.text),
+      #litRat(lr) -> fmt_push_signed_lit(f1, lr.neg, lr.text),
+      #litFloat(lf) -> fmt_push_signed_lit(f1, lf.neg, lf.text),
+      #litBool(b) -> fmt_push_str(f1, if b then "true" else "false"),
+      #litString(s) -> fmt_push_sym(f1, s),
+      #range(rg) -> fmt_expand_ty_range(f1, rg.base, rg.low, rg.kind, rg.high),
+      #array(inner) -> fmt_expand_ty_array(f1, id, inner),
+      #tuple(items) -> fmt_expand_ty_tuple(f1, id, items),
+      #record(fields) -> fmt_expand_ty_record(f1, fields),
+      #not(inner) -> fmt_push_ty(fmt_push_str(f1, "!"), inner, tprec_not()),
+      #and(items) -> fmt_expand_ty_join(f1, items, " & ", tprec_not()),
+      #or(items) -> match interval_union_base(f1.arena, items) {
+        #none -> fmt_expand_ty_join(f1, items, " | ", tprec_and()),
+        base -> fmt_expand_ty_interval_list(f1, base, items),
+      },
+      #diff(df) -> {
+        bp = match arena_ty(f1.arena, df.base) { #diff(_) -> tprec_union(), _ -> tprec_not() };
+        fmt_push_ty(fmt_push_str(fmt_push_ty(f1, df.base, bp), " \\ "), df.without_ty, tprec_not())
+      },
+      #arrow(ar) -> fmt_expand_ty_arrow(f1, id, ar.params, ar.partial, ar.ret),
+      #error -> fmt_push_str(f1, "/* error */"),
+    };
+    f3 = fmt_expand_ty_suffixes(f2, id);
+    if parens then fmt_push_str(f3, ")") else f3
+  },
+};
+
+/// Formats comma-separated pattern fields `x: p, y:`.
+local fmt_push_pat_fields(f: Fmt, fields: [PatField]) -> Fmt {
+  loop i {
+    initial .cur = f;
+    while i < fields.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match fields[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      fld -> {
+        c2 = fmt_push_str(fmt_push_sym(c1, fld.name), ":");
+        cur' = match fld.pat { #none -> c2, p -> fmt_push_pat(fmt_push_str(c2, " "), p) };
+      },
+    };
+  }.cur
+}
+
+/// Formats an atom pattern `#tag`, `#tag(p)`, or `#tag(a: x, y)`.
+local fmt_expand_pat_atom(f: Fmt, name: SymId, fields: [PatField], ordered: [PatId]) -> Fmt {
+  f1 = fmt_push_sym(fmt_push_str(f, "#"), name);
+  direct_single: PatId | #none = if fields.len == 0 && ordered.len == 1 {
+    s = ordered[0] else #outOfBounds -> -1;
+    match arena_pat(f1.arena, s) { #or(_) -> s, #is(_) -> s, #range(_) -> s, _ -> #none }
+  } else { #none };
+  match direct_single {
+    #none -> if fields.len > 0 || ordered.len > 0 {
+      f2 = fmt_push_pat_fields(fmt_push_str(f1, "("), fields);
+      f3 = loop i {
+        initial .cur = f2;
+        while i < ordered.len;
+        c1 = if i > 0 || fields.len > 0 then fmt_push_str(cur, ", ") else cur;
+        cur' = fmt_push_pat(c1, ordered[i] else #outOfBounds -> -1);
+      }.cur;
+      fmt_push_str(f3, ")")
+    } else { f1 },
+    s -> fmt_push_pat(f1, s),
+  }
+}
+
+/// Formats a tuple pattern `(p1, p2)` or `(p1,)`.
+local fmt_expand_pat_tuple(f: Fmt, items: [PatId]) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "(");
+    while i < items.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    cur' = fmt_push_pat(c1, items[i] else #outOfBounds -> -1);
+  }.cur;
+  f2 = if items.len == 1 then fmt_push_str(f1, ",") else f1;
+  fmt_push_str(f2, ")")
+}
+
+/// Formats a list pattern `[p1, p2, ..rest]`.
+local fmt_expand_pat_list(f: Fmt, items: [PatId], rest: SymId | #none) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "[");
+    while i < items.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    cur' = fmt_push_pat(c1, items[i] else #outOfBounds -> -1);
+  }.cur;
+  f2 = match rest {
+    #none -> f1,
+    r -> {
+      fa = if items.len > 0 then fmt_push_str(f1, ", ") else f1;
+      fmt_push_sym(fmt_push_str(fa, ".."), r)
+    },
+  };
+  fmt_push_str(f2, "]")
+}
+
+/// Expands one pattern task on [f].
+///
+/// Mirrors `Fmt::expand_pat`.
+fmt_expand_pat(f: Fmt, id: PatId) -> Fmt = match arena_pat(f.arena, id) {
+  #none -> f,
+  pat -> match pat {
+    #wild -> fmt_push_str(f, "_"),
+    #name(s) -> fmt_push_sym(f, s),
+    #string(s) -> fmt_push_sym(f, s),
+    #bool(b) -> fmt_push_str(f, if b then "true" else "false"),
+    #int(pi) -> fmt_push_signed_lit(f, pi.neg, pi.text),
+    #rat(pr) -> fmt_push_signed_lit(f, pr.neg, pr.text),
+    #float(pf) -> fmt_push_signed_lit(f, pf.neg, pf.text),
+    #atom(pa) -> fmt_expand_pat_atom(f, pa.name, pa.fields, pa.ordered),
+    #ctor(pc) -> fmt_push_str(
+      fmt_push_pat_fields(fmt_push_str(fmt_push_path(f, pc.path), "("), pc.fields),
+      ")",
+    ),
+    #tuple(items) -> fmt_expand_pat_tuple(f, items),
+    #list(pl) -> fmt_expand_pat_list(f, pl.items, pl.rest),
+    #record(fields) -> fmt_push_str(fmt_push_pat_fields(fmt_push_str(f, "{ "), fields), " }"),
+    #or(alts) -> {
+      f1 = loop i {
+        initial .cur = fmt_push_str(f, "(");
+        while i < alts.len;
+        c1 = if i > 0 then fmt_push_str(cur, " | ") else cur;
+        cur' = fmt_push_pat(c1, alts[i] else #outOfBounds -> -1);
+      }.cur;
+      fmt_push_str(f1, ")")
+    },
+    #is(pi) -> {
+      f1 = fmt_push_str(f, "(");
+      f2 = match pi.binder { #none -> f1, b -> fmt_push_str(fmt_push_sym(f1, b), " ") };
+      fmt_push_str(fmt_push_ty(fmt_push_str(f2, "is "), pi.ty, tprec_union()), ")")
+    },
+    #range(rg) -> {
+      f1 = fmt_push_str(fmt_push_pat(fmt_push_str(f, "("), rg.low), range_kind_as_str(rg.kind));
+      f2 = match rg.high { #none -> f1, hi -> fmt_push_pat(f1, hi) };
+      fmt_push_str(f2, ")")
+    },
+    #error -> fmt_push_str(f, "/* error */"),
+  },
+};

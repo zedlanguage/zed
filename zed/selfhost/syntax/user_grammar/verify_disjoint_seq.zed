@@ -1,0 +1,278 @@
+//! Sequence-level emission disjointness and LR delimiter proofs for user grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_disjoint.rs
+//!
+//! Compares flattened sequence alternatives atom-by-atom, verifying that shared leading prefixes are
+//! deterministic and prefix-free (or LR-delimited) before diverging.
+
+import syntax.user_grammar.charset.{
+  CharSet256,
+  charset_empty,
+  charset_intersects,
+  charset_may_match_utf8_lead_byte,
+  charset_union,
+};
+
+import syntax.user_grammar.ir.{GExprId, spec_child_slice};
+
+import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx, flatten_alt_seq, unwrap_one};
+
+import syntax.user_grammar.verify_disjoint_pf.{disjoint_is_prefix_free};
+
+import syntax.user_grammar.verify_lr_ext.{alt_starts_in_scc, lr_alt_kids, tail_first_set};
+
+import syntax.user_grammar.verify_rule_index.{rule_index_lookup};
+
+import syntax.user_grammar.verify_sets.{str_starts_with};
+
+/// Outcome of comparing two sequence atoms as literals.
+local type LitPairCmp = #disjoint | #overlap | #same | #notLit;
+
+/// Checks whether two flattened sequences [a] and [b] diverge deterministically after any shared prefix.
+///
+/// Mirrors `DisjointCtx::seqs_disjoint`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [a]: First alternative handle.
+/// - [b]: Second alternative handle.
+/// - [ws]: Phrase-level whitespace flag.
+/// - [allow_balanced]: Enables balanced recursion check for `A* B` repetitions.
+///
+/// ## Returns
+/// `(updated_ctx, disjoint)`.
+disjoint_seqs(ctx: DisjointCtx, a: GExprId, b: GExprId, ws: bool, allow_balanced: bool) -> (
+  DisjointCtx,
+  bool,
+) {
+  sa = flatten_alt_seq(ctx.spec, ctx.index, a);
+  sb = flatten_alt_seq(ctx.spec, ctx.index, b);
+  lim = min(sa.len, sb.len);
+  r = loop k {
+    initial .c = ctx;
+    initial .result: bool | #none = #none;
+    while result == #none && k < lim;
+    ea = unwrap_one(c.spec, sa[k] else #outOfBounds -> 0);
+    eb = unwrap_one(c.spec, sb[k] else #outOfBounds -> 0);
+    na = c.expr_null[ea] else #outOfBounds -> false;
+    nb = c.expr_null[eb] else #outOfBounds -> false;
+    fa = c.expr_first[ea] else #outOfBounds -> charset_empty();
+    fb = c.expr_first[eb] else #outOfBounds -> charset_empty();
+    if !na && !nb && !charset_intersects(fa, fb) {
+      result' = true;
+    } else {
+      lit_chk = check_lit_pair_disjoint(c, ea, eb, sa.slice(k + 1, sa.len), sb.slice(k + 1, sb.len), ws);
+      if lit_chk == #disjoint {
+        result' = true;
+      } else if lit_chk == #overlap {
+        result' = false;
+      } else if lit_chk == #notLit {
+        bal = allow_balanced && k > 0 && k + 1 < sa.len && k + 1 < sb.len;
+        t = disjoint_same_det_atom(c, ea, eb, sa.slice(k + 1, sa.len), sb.slice(k + 1, sb.len), ws, bal);
+        (c2, ok) = t;
+        c' = c2;
+        if !ok {
+          result' = false;
+        };
+      };
+    };
+  };
+  (r.c, match r.result { #none -> false, v -> v })
+}
+
+/// Compares [ea] and [eb] when both are string literals.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [ea]: Left unwrapped atom.
+/// - [eb]: Right unwrapped atom.
+/// - [ta]: Left sequence tail after `k`.
+/// - [tb]: Right sequence tail after `k`.
+/// - [ws]: Phrase whitespace flag.
+///
+/// ## Returns
+/// [LitPairCmp] outcome.
+local check_lit_pair_disjoint(
+  ctx: DisjointCtx,
+  ea: GExprId,
+  eb: GExprId,
+  ta: [GExprId],
+  tb: [GExprId],
+  ws: bool,
+) -> LitPairCmp = match (
+  ctx.spec.exprs[ea] else #outOfBounds -> #scalar(#int),
+  ctx.spec.exprs[eb] else #outOfBounds -> #scalar(#int),
+) {
+  (#literal(la), #literal(lb)) -> if la == lb { #same } else if !str_starts_with(la, lb)
+    && !str_starts_with(lb, la) { #disjoint } else {
+    (rem, tail) = if str_starts_with(lb, la) { (lb.bytes()[la.byte_len] else #outOfBounds -> 0, ta) } else {
+      (la.bytes()[lb.byte_len] else #outOfBounds -> 0, tb)
+    };
+    is_ws = rem == 32 || rem == 9 || rem == 10 || rem == 13 || rem == 12;
+    if tail.len == 0 || ws && is_ws { #overlap } else {
+      (first, nullable) = tail_first_set(ctx.expr_null, ctx.expr_first, tail);
+      if !nullable && !charset_may_match_utf8_lead_byte(first, rem) then #disjoint else #overlap
+    }
+  },
+  _ -> #notLit,
+};
+
+/// Tests whether [a] and [b] are the same deterministic prefix-free atom.
+///
+/// Mirrors `DisjointCtx::same_det_atom`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [a]: Left atom handle.
+/// - [b]: Right atom handle.
+/// - [ta]: Left remaining tail.
+/// - [tb]: Right remaining tail.
+/// - [ws]: Phrase whitespace flag.
+/// - [balanced]: Balanced recursion allowance.
+///
+/// ## Returns
+/// `(updated_ctx, deterministic_match)`.
+local disjoint_same_det_atom(
+  ctx: DisjointCtx,
+  a: GExprId,
+  b: GExprId,
+  ta: [GExprId],
+  tb: [GExprId],
+  ws: bool,
+  balanced: bool,
+) -> (DisjointCtx, bool) = match (
+  ctx.spec.exprs[a] else #outOfBounds -> #literal(""),
+  ctx.spec.exprs[b] else #outOfBounds -> #literal(""),
+) {
+  (#scalar(sa), #scalar(sb)) -> (ctx, ws && sa == sb),
+  (#ruleRef(sa), #ruleRef(sb)) -> if sa.raw != sb.raw { (ctx, false) } else {
+    match rule_index_lookup(ctx.index, sa) {
+      #none -> (ctx, false),
+      ri -> match ctx.spec.rules[ri] else #outOfBounds -> #none {
+        #none -> (ctx, false),
+        rule -> if rule.kind == #token { (ctx, ws && (ctx.ws_tok[ri] else #outOfBounds -> false)) } else {
+          match ctx.lr_scc[ri] else #outOfBounds -> #none {
+            #none -> disjoint_is_prefix_free(ctx, rule.body, ws, #none, ri, balanced),
+            scc -> disjoint_is_lr_delimited(ctx, scc, ta, tb, ws),
+          }
+        },
+      },
+    }
+  },
+  _ -> (ctx, false),
+};
+
+/// Tests whether an LR SCC is cleanly delimited by non-nullable tails [ta] and [tb].
+///
+/// Mirrors `DisjointCtx::is_lr_delimited`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [scc]: Target LR SCC index.
+/// - [ta]: Left tail.
+/// - [tb]: Right tail.
+/// - [ws]: Phrase whitespace flag.
+///
+/// ## Returns
+/// `(updated_ctx, delimited)`.
+local disjoint_is_lr_delimited(ctx: DisjointCtx, scc: int, ta: [GExprId], tb: [GExprId], ws: bool) -> (
+  DisjointCtx,
+  bool,
+) {
+  (fa, na) = tail_first_set(ctx.expr_null, ctx.expr_first, ta);
+  (fb, nb) = tail_first_set(ctx.expr_null, ctx.expr_first, tb);
+  if na || nb { (ctx, false) } else {
+    members: [int] = ctx.lr_scc_members[scc] else #outOfBounds -> [];
+    r = loop i {
+      initial .c = ctx;
+      initial .ext = ctx.lr_ext[scc] else #outOfBounds -> charset_empty();
+      initial .ok = true;
+      while ok && i < members.len;
+      ri = members[i] else #outOfBounds -> 0;
+      body = match c.spec.rules[ri] else #outOfBounds -> #none { #none -> 0, rl -> rl.body };
+      alts: [GExprId] = match c.spec.exprs[body] else #outOfBounds -> #literal("") {
+        #choice(sl) -> spec_child_slice(c.spec, sl.start, sl.len),
+        _ -> [body],
+      };
+      t = check_lr_delim_alts(c, scc, alts, ws, ext);
+      (c2, ext2, ok2) = t;
+      c' = c2;
+      ext' = ext2;
+      ok' = ok2;
+    };
+    (r.c, r.ok && !charset_intersects(r.ext, fa) && !charset_intersects(r.ext, fb))
+  }
+}
+
+/// Checks prefix-freeness of every base and LR-extension tail in [alts].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [scc]: LR SCC index.
+/// - [alts]: Alternatives of one SCC member rule.
+/// - [ws]: Phrase whitespace flag.
+/// - [ext0]: Accumulated extension first-set.
+///
+/// ## Returns
+/// `(updated_ctx, updated_ext, ok)`.
+local check_lr_delim_alts(ctx: DisjointCtx, scc: int, alts: [GExprId], ws: bool, ext0: CharSet256) -> (
+  DisjointCtx,
+  CharSet256,
+  bool,
+) {
+  r = loop j {
+    initial .c = ctx;
+    initial .ext = ext0;
+    initial .ok = true;
+    while ok && j < alts.len;
+    alt = alts[j] else #outOfBounds -> 0;
+    if !alt_starts_in_scc(c.spec, c.index, c.expr_null, c.lr_scc, alt, scc) {
+      t = disjoint_is_prefix_free(c, alt, ws, scc, #none, false);
+      (c2, pf) = t;
+      c' = c2;
+      ok' = pf;
+    } else {
+      match lr_alt_kids(c.spec, c.index, c.expr_null, c.lr_scc, alt, scc) {
+        #none -> {
+          ok' = false;
+        },
+        kids -> {
+          tail = kids.slice(1, kids.len);
+          t = check_pf_all(c, tail, ws, scc);
+          (c2, pf) = t;
+          c' = c2;
+          ok' = pf;
+          if pf {
+            tf_pair = tail_first_set(c2.expr_null, c2.expr_first, tail);
+            (tf, _) = tf_pair;
+            ext' = charset_union(ext, tf);
+          };
+        },
+      };
+    };
+  };
+  (r.c, r.ext, r.ok)
+}
+
+/// Checks [disjoint_is_prefix_free] across every handle in [tail].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [tail]: Handles to check.
+/// - [ws]: Phrase whitespace flag.
+/// - [scc]: Allowed LR SCC index.
+///
+/// ## Returns
+/// `(updated_ctx, all_prefix_free)`.
+local check_pf_all(ctx: DisjointCtx, tail: [GExprId], ws: bool, scc: int) -> (DisjointCtx, bool) {
+  r = loop i {
+    initial .c = ctx;
+    initial .ok = true;
+    while ok && i < tail.len;
+    t = disjoint_is_prefix_free(c, tail[i] else #outOfBounds -> 0, ws, scc, #none, false);
+    (c2, pf) = t;
+    c' = c2;
+    ok' = pf;
+  };
+  (r.c, r.ok)
+}

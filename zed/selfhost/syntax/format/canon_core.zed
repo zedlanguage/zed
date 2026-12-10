@@ -1,0 +1,333 @@
+//! Core iterative 2-stack AST-to-Doc builder state and push helpers for canonical 110-column formatting
+//! (`zed/selfhost/syntax/format/canon_core.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon.rs
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr_span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_item.{TypeParamDecl};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
+
+import syntax.format.doc.{
+  DocArena,
+  DocId,
+  canon_indent_width,
+  doc_arena_new,
+  doc_concat,
+  doc_group,
+  doc_nest,
+};
+
+import syntax.format.prec.{expr_prec_of, needs_brace_body_parens_of};
+
+import syntax.format.prec_const.{prec_lambda};
+
+import syntax.format.trivia.{SourceTrivia};
+
+/// Payload of `#drainLeading` in [BuildTask].
+struct BuildDrainLeading { before_pos: int, blank_before_first: bool, prev_end: int | #none, inline_ok: bool }
+
+/// Payload of `#drainTrailing` in [BuildTask].
+struct BuildDrainTrailing { item_end: int, next_bound: int, force_break: bool }
+
+/// Payload of `#drainDangling` in [BuildTask].
+struct BuildDrainDangling { before_pos: int, prev_end: int | #none }
+
+/// Payload of `#drainIfElse` in [BuildTask].
+struct BuildDrainIfElse { then_end: int, else_start: int }
+
+/// Payload of `#drainBetween` in [BuildTask].
+struct BuildDrainBetween { prev_end: int, before_pos: int }
+
+/// Payload of `#expr` in [BuildTask].
+struct BuildTaskExpr { id: ExprId, min_prec: int, in_head: bool, force_multiline_block: bool }
+
+/// Payload of `#ty` in [BuildTask].
+struct BuildTaskType { id: TypeId, min_prec: int }
+
+/// Work-stack task for the iterative canonical AST-to-Doc builder.
+///
+/// Mirrors `format::canon::BuildTask`.
+type BuildTask = #text(Utf8String)
+  | #sym(SymId)
+  | #line
+  | #softLine
+  | #hardLine
+  | #trailingComma
+  | #beginFrame
+  | #endGroup
+  | #endNest(int)
+  | #drainLeading(BuildDrainLeading)
+  | #drainTrailing(BuildDrainTrailing)
+  | #drainDangling(BuildDrainDangling)
+  | #drainIfElse(BuildDrainIfElse)
+  | #drainBetween(BuildDrainBetween)
+  | #drainRemaining
+  | #decl(DeclId)
+  | #stmt(StmtId)
+  | #expr(BuildTaskExpr)
+  | #ty(BuildTaskType)
+  | #pat(PatId);
+
+/// Iterative 2-stack canonical AST-to-Doc builder state.
+///
+/// Mirrors `format::canon::CanonFmt`.
+struct CanonFmt {
+  arena: AstArena,
+  interner: StringInterner,
+  trivia: SourceTrivia,
+  mode: SyntaxMode,
+  docs: DocArena,
+  tasks: [BuildTask],
+  pending: [BuildTask],
+  frames: [[DocId]],
+  comment_cursor: int,
+  punned_val_starts: [int],
+  block_decls: Set(DeclId),
+}
+
+/// Creates a fresh [CanonFmt] state.
+canon_new(
+  arena: AstArena,
+  interner: StringInterner,
+  trivia: SourceTrivia,
+  mode: SyntaxMode,
+) -> CanonFmt = CanonFmt(
+  arena:,
+  interner:,
+  trivia:,
+  mode:,
+  docs: doc_arena_new(),
+  tasks: [],
+  pending: [],
+  frames: [[]],
+  comment_cursor: 0,
+  punned_val_starts: [],
+  block_decls: Set(),
+);
+
+/// Flushes `c.pending` onto `c.tasks` in reverse order in `O(|pending|)` time.
+canon_flush_pending(c: CanonFmt) -> CanonFmt = if c.pending.len == 0 { c } else {
+  t2 = loop {
+    initial i = c.pending.len - 1;
+    initial .acc = c.tasks;
+    while i >= 0;
+    acc' = acc.push(c.pending[i] else #outOfBounds -> #text(""));
+    i' = i - 1;
+  }.acc;
+  c with { tasks = t2, pending = [] }
+};
+
+/// Appends [doc] onto the current top frame of `c.frames`.
+canon_emit_doc(c: CanonFmt, doc: DocId) -> CanonFmt = match c.frames.pop() {
+  #empty -> c,
+  (rest, top) -> c with { frames = rest.push(top.push(doc)) },
+};
+
+/// Closes the top frame and wraps its concatenated docs in a group (`is_group`) or nest (`indent`).
+canon_close_frame(c: CanonFmt, is_group: bool, indent: int) -> CanonFmt {
+  (frames1, items) = match c.frames.pop() { #empty -> ([], []), (rest, top) -> (rest, top) };
+  (d1, cat) = doc_concat(c.docs, items);
+  (d2, wrapped) = if is_group then doc_group(d1, cat) else doc_nest(d1, indent, cat);
+  canon_emit_doc(c with { docs = d2, frames = frames1 }, wrapped)
+}
+
+/// Concatenates the final root frame into a single [DocId].
+canon_finish_root(c: CanonFmt) -> (DocArena, DocId) {
+  items = match c.frames.pop() { #empty -> [], (_, top) -> top };
+  doc_concat(c.docs, items)
+}
+
+/// Resolves symbol [id] or returns `"_"` when missing.
+canon_sym(c: CanonFmt, id: SymId) -> Utf8String = match interner_resolve(c.interner, id) {
+  #none -> "_",
+  s -> s,
+};
+
+/// Returns the start byte offset of expression [id], or `u32::MAX` when absent.
+canon_expr_start(c: CanonFmt, id: ExprId) -> int = match arena_expr_span(c.arena, id) {
+  #none -> u32_max(),
+  sp -> sp.start.raw,
+};
+
+/// Returns the end byte offset of expression [id], or `u32::MAX` when absent.
+canon_expr_end(c: CanonFmt, id: ExprId) -> int = match arena_expr_span(c.arena, id) {
+  #none -> u32_max(),
+  sp -> sp.end.raw,
+};
+
+/// Marks declaration [id] as nested inside a block statement.
+canon_mark_block_decl(c: CanonFmt, id: DeclId) -> CanonFmt = c with {
+  block_decls = c.block_decls.insert(id),
+};
+
+/// Returns `true` iff declaration [id] is marked as nested inside a block statement.
+canon_in_block_decl(c: CanonFmt, id: DeclId) -> bool = c.block_decls.contains(id);
+
+/// Pushes a text leaf task onto `c.pending`.
+canon_push_text(c: CanonFmt, s: Utf8String) -> CanonFmt = c with { pending = c.pending.push(#text(s)) };
+
+/// Pushes a symbol task onto `c.pending`.
+canon_push_sym(c: CanonFmt, s: SymId) -> CanonFmt = c with { pending = c.pending.push(#sym(s)) };
+
+/// Pushes a `#line` task onto `c.pending`.
+canon_push_line(c: CanonFmt) -> CanonFmt = c with { pending = c.pending.push(#line) };
+
+/// Pushes a `#softLine` task onto `c.pending`.
+canon_push_soft_line(c: CanonFmt) -> CanonFmt = c with { pending = c.pending.push(#softLine) };
+
+/// Pushes a `#hardLine` task onto `c.pending`.
+canon_push_hard_line(c: CanonFmt) -> CanonFmt = c with { pending = c.pending.push(#hardLine) };
+
+/// Pushes a `#trailingComma` task onto `c.pending`.
+canon_push_trailing_comma(c: CanonFmt) -> CanonFmt = c with { pending = c.pending.push(#trailingComma) };
+
+/// Pushes a `#beginFrame` task onto `c.pending`.
+canon_begin_frame(c: CanonFmt) -> CanonFmt = c with { pending = c.pending.push(#beginFrame) };
+
+/// Pushes an `#endGroup` task onto `c.pending`.
+canon_end_group(c: CanonFmt) -> CanonFmt = c with { pending = c.pending.push(#endGroup) };
+
+/// Pushes an `#endNest(CANON_INDENT_WIDTH)` task onto `c.pending`.
+canon_end_nest(c: CanonFmt) -> CanonFmt = c with { pending = c.pending.push(#endNest(canon_indent_width())) };
+
+/// Pushes a declaration task onto `c.pending`.
+canon_push_decl(c: CanonFmt, id: DeclId) -> CanonFmt = c with { pending = c.pending.push(#decl(id)) };
+
+/// Pushes a statement task onto `c.pending`.
+canon_push_stmt(c: CanonFmt, id: StmtId) -> CanonFmt = c with { pending = c.pending.push(#stmt(id)) };
+
+/// Pushes an expression task onto `c.pending`.
+canon_push_expr(c: CanonFmt, id: ExprId, min_prec: int, in_head: bool) -> CanonFmt = c with {
+  pending = c.pending.push(#expr(BuildTaskExpr(id:, min_prec:, in_head:, force_multiline_block: false))),
+};
+
+/// Pushes a block-body expression task with `force_multiline_block = true`.
+canon_push_block_body(c: CanonFmt, id: ExprId) -> CanonFmt = c with {
+  pending = c.pending.push(
+    #expr(BuildTaskExpr(id:, min_prec: prec_lambda(), in_head: false, force_multiline_block: true)),
+  ),
+};
+
+/// Pushes a type task onto `c.pending`.
+canon_push_ty(c: CanonFmt, id: TypeId, min_prec: int) -> CanonFmt = c with {
+  pending = c.pending.push(#ty(BuildTaskType(id:, min_prec:))),
+};
+
+/// Pushes a pattern task onto `c.pending`.
+canon_push_pat(c: CanonFmt, id: PatId) -> CanonFmt = c with { pending = c.pending.push(#pat(id)) };
+
+/// Pushes an optional leading `-` followed by literal symbol [text].
+canon_push_signed_lit(c: CanonFmt, neg: bool, text: SymId) -> CanonFmt {
+  c1 = if neg then canon_push_text(c, "-") else c;
+  canon_push_sym(c1, text)
+}
+
+/// Pushes a dot-separated symbol path.
+canon_push_path(c: CanonFmt, segs: [SymId]) -> CanonFmt {
+  loop i {
+    initial .cur = c;
+    while i < segs.len;
+    c1 = if i > 0 then canon_push_text(cur, ".") else cur;
+    match segs[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      s -> {
+        cur' = canon_push_sym(c1, s);
+      },
+    };
+  }.cur
+}
+
+/// Pushes a `#drainLeading` task onto `c.pending`.
+canon_push_drain_leading(
+  c: CanonFmt,
+  before_pos: int,
+  blank_before_first: bool,
+  prev_end: int | #none,
+  inline_ok: bool,
+) -> CanonFmt = c with {
+  pending = c.pending.push(
+    #drainLeading(BuildDrainLeading(before_pos:, blank_before_first:, prev_end:, inline_ok:)),
+  ),
+};
+
+/// Pushes a `#drainTrailing` task onto `c.pending`.
+canon_push_drain_trailing(
+  c: CanonFmt,
+  item_end: int,
+  next_bound: int,
+  force_break: bool,
+) -> CanonFmt = c with {
+  pending = c.pending.push(#drainTrailing(BuildDrainTrailing(item_end:, next_bound:, force_break:))),
+};
+
+/// Pushes a `#drainDangling` task onto `c.pending`.
+canon_push_drain_dangling(c: CanonFmt, before_pos: int, prev_end: int | #none) -> CanonFmt = c with {
+  pending = c.pending.push(#drainDangling(BuildDrainDangling(before_pos:, prev_end:))),
+};
+
+/// Pushes a `#drainIfElse` task onto `c.pending`.
+canon_push_drain_if_else(c: CanonFmt, then_end: int, else_start: int) -> CanonFmt = c with {
+  pending = c.pending.push(#drainIfElse(BuildDrainIfElse(then_end:, else_start:))),
+};
+
+/// Pushes a `#drainBetween` task onto `c.pending`.
+canon_push_drain_between(c: CanonFmt, prev_end: int, before_pos: int) -> CanonFmt = c with {
+  pending = c.pending.push(#drainBetween(BuildDrainBetween(prev_end:, before_pos:))),
+};
+
+/// Pushes a `#drainRemaining` task onto `c.pending`.
+canon_push_drain_remaining(c: CanonFmt) -> CanonFmt = c with { pending = c.pending.push(#drainRemaining) };
+
+/// Pushes a lambda or match-arm body, parenthesizing brace-starting non-blocks.
+canon_push_arrow_body(c: CanonFmt, body: ExprId, min_prec: int) -> CanonFmt {
+  wrap = expr_prec_of(c.arena, body) >= min_prec && needs_brace_body_parens_of(c.arena, body);
+  if wrap {
+    canon_push_text(canon_push_expr(canon_push_text(c, "("), body, prec_lambda(), false), ")")
+  } else { canon_push_expr(c, body, min_prec, false) }
+}
+
+/// Pushes a push target `path[::port][keys...] <- value;`.
+canon_push_push_inner(c: CanonFmt, target: PushTarget, value: ExprId) -> CanonFmt {
+  c1 = canon_push_path(c, target.path);
+  c2 = match target.port { #none -> c1, port -> canon_push_sym(canon_push_text(c1, "::"), port) };
+  c3 = loop i {
+    initial .cur = c2;
+    while i < target.keys.len;
+    k = target.keys[i] else #outOfBounds -> -1;
+    cur' = canon_push_text(canon_push_expr(canon_push_text(cur, "["), k, prec_lambda(), false), "]");
+  }.cur;
+  canon_push_text(canon_push_expr(canon_push_text(c3, " <- "), value, prec_lambda(), false), ";")
+}
+
+/// Pushes optional generic type parameter declarations `(A, B)`.
+canon_push_type_param_decls(c: CanonFmt, params: [TypeParamDecl]) -> CanonFmt = if params.len == 0 {
+  c
+} else {
+  c1 = canon_push_soft_line(canon_begin_frame(canon_push_text(canon_begin_frame(c), "(")));
+  c2 = loop i {
+    initial .cur = c1;
+    while i < params.len;
+    ca = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+    match params[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = ca;
+      },
+      p -> {
+        cur' = canon_push_sym(ca, p.name);
+      },
+    };
+  }.cur;
+  canon_end_group(canon_push_text(canon_push_soft_line(canon_end_nest(canon_push_trailing_comma(c2))), ")"))
+};

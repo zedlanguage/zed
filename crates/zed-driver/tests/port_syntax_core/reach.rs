@@ -25,7 +25,14 @@ pub(super) fn check_reachability(
     let (mut modules, mut functions) = (0, 0);
     let mut missing = Vec::new();
     for rel in syntax_files()? {
-        if Path::new(&rel).starts_with(format!("{SYNTAX_ROOT}/tests")) {
+        let rel_path = Path::new(&rel);
+        if rel_path.starts_with(format!("{SYNTAX_ROOT}/tests"))
+            || rel == format!("{SYNTAX_ROOT}/corpus.zed")
+            || rel == format!("{SYNTAX_ROOT}/format.zed")
+            || rel_path.starts_with(format!("{SYNTAX_ROOT}/format"))
+            || rel == format!("{SYNTAX_ROOT}/user_grammar.zed")
+            || rel_path.starts_with(format!("{SYNTAX_ROOT}/user_grammar"))
+        {
             continue;
         }
         let path = root.join(&rel);

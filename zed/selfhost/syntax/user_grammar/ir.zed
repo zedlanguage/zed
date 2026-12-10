@@ -1,0 +1,440 @@
+//! Flat arena IR, facets, and relational constraints for user-defined bijective grammars
+//! (`zed/selfhost/syntax/user_grammar/ir.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/ir.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{Span};
+
+/// Strict operating mode of a compiled user grammar.
+///
+/// Mirrors `zed_syntax::user_grammar::GrammarMode`.
+///
+/// ## Variants
+/// - `#text`: Text grammar exposing text parse and print operations only.
+/// - `#binary`: Binary grammar exposing binary parse, validate, and encode operations only.
+type GrammarMode = #text | #binary;
+
+/// Returns the human-readable mode name for diagnostics.
+///
+/// Mirrors `GrammarMode::as_str`.
+///
+/// ## Params
+/// - [m]: Grammar mode.
+///
+/// ## Returns
+/// `"text"` or `"binary"`.
+grammar_mode_as_str(m: GrammarMode) -> Utf8String = match m { #text -> "text", #binary -> "binary" };
+
+/// Declaration flavor of a user grammar rule.
+///
+/// Mirrors `zed_syntax::user_grammar::RuleKind`.
+///
+/// ## Variants
+/// - `#structPhrase`: Phrase-level text struct grammar.
+/// - `#token`: Exact token-level text grammar.
+/// - `#union`: Ordered union of named grammar rules.
+/// - `#binaryStruct`: Binary struct grammar.
+type RuleKind = #structPhrase | #token | #union | #binaryStruct;
+
+/// Built-in ASCII and Unicode character classes inside grammar blocks.
+///
+/// Mirrors `zed_syntax::user_grammar::CharClass`.
+///
+/// ## Variants
+/// - `#alpha`: ASCII letter (`A-Z`, `a-z`).
+/// - `#digit`: ASCII decimal digit (`0-9`).
+/// - `#alnum`: ASCII letter or digit.
+/// - `#space`: ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
+/// - `#any`: Any Unicode scalar value.
+type CharClass = #alpha | #digit | #alnum | #space | #any;
+
+/// Tests whether Unicode scalar code point [cp] matches character class [cc].
+///
+/// Mirrors `CharClass::matches`.
+///
+/// ## Params
+/// - [cc]: Character class.
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// `true` iff [cp] belongs to [cc].
+char_class_matches(cc: CharClass, cp: int) -> bool = match cc {
+  #alpha -> cp >= 65 && cp <= 90 || cp >= 97 && cp <= 122,
+  #digit -> cp >= 48 && cp <= 57,
+  #alnum -> cp >= 65 && cp <= 90 || cp >= 97 && cp <= 122 || cp >= 48 && cp <= 57,
+  #space -> cp == 32 || cp == 9 || cp == 13 || cp == 10,
+  #any -> true,
+};
+
+/// Returns the canonical display name of character class [cc].
+///
+/// Mirrors `CharClass::as_str`.
+///
+/// ## Params
+/// - [cc]: Character class.
+///
+/// ## Returns
+/// Canonical ASCII spelling.
+char_class_as_str(cc: CharClass) -> Utf8String = match cc {
+  #alpha -> "alpha",
+  #digit -> "digit",
+  #alnum -> "alnum",
+  #space -> "space",
+  #any -> "any",
+};
+
+/// Built-in scalar leaf types supported in text and binary struct grammars.
+///
+/// Mirrors `zed_syntax::user_grammar::ScalarType`.
+///
+/// ## Variants
+/// - `#int`, `#bool`, `#f64`, `#f32`, `#u8`, `#u16`, `#u32`, `#u64`, `#i8`, `#i16`, `#i32`, `#i64`: one
+///   variant per scalar type.
+type ScalarType = #int | #bool | #f64 | #f32 | #u8 | #u16 | #u32 | #u64 | #i8 | #i16 | #i32 | #i64;
+
+/// Parses a built-in scalar type name.
+///
+/// Mirrors `ScalarType::from_name`.
+///
+/// ## Params
+/// - [name]: Candidate scalar type name.
+///
+/// ## Returns
+/// Matching [ScalarType], or `#none`.
+scalar_type_from_name(name: Utf8String) -> ScalarType | #none = match name {
+  "int" -> #int,
+  "bool" -> #bool,
+  "f64" -> #f64,
+  "f32" -> #f32,
+  "u8" -> #u8,
+  "u16" -> #u16,
+  "u32" -> #u32,
+  "u64" -> #u64,
+  "i8" -> #i8,
+  "i16" -> #i16,
+  "i32" -> #i32,
+  "i64" -> #i64,
+  _ -> #none,
+};
+
+/// Returns the canonical name of scalar type [sc].
+///
+/// Mirrors `ScalarType::as_str`.
+///
+/// ## Params
+/// - [sc]: Scalar type.
+///
+/// ## Returns
+/// Canonical ASCII type name.
+scalar_type_as_str(sc: ScalarType) -> Utf8String = match sc {
+  #int -> "int",
+  #bool -> "bool",
+  #f64 -> "f64",
+  #f32 -> "f32",
+  #u8 -> "u8",
+  #u16 -> "u16",
+  #u32 -> "u32",
+  #u64 -> "u64",
+  #i8 -> "i8",
+  #i16 -> "i16",
+  #i32 -> "i32",
+  #i64 -> "i64",
+};
+
+/// Returns `true` when [sc] is inherently binary-only (`u8`..`u64`, `i8`..`i64`).
+///
+/// Mirrors `ScalarType::is_binary_only`.
+///
+/// ## Params
+/// - [sc]: Scalar type.
+///
+/// ## Returns
+/// `true` iff [sc] is a fixed-width integer scalar.
+scalar_type_is_binary_only(sc: ScalarType) -> bool = match sc {
+  #u8 -> true,
+  #u16 -> true,
+  #u32 -> true,
+  #u64 -> true,
+  #i8 -> true,
+  #i16 -> true,
+  #i32 -> true,
+  #i64 -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [sc] represents an integer type.
+///
+/// Mirrors `ScalarType::is_integer`.
+///
+/// ## Params
+/// - [sc]: Scalar type.
+///
+/// ## Returns
+/// `true` iff [sc] is `int` or a fixed-width integer scalar.
+scalar_type_is_integer(sc: ScalarType) -> bool = match sc {
+  #int -> true,
+  #u8 -> true,
+  #u16 -> true,
+  #u32 -> true,
+  #u64 -> true,
+  #i8 -> true,
+  #i16 -> true,
+  #i32 -> true,
+  #i64 -> true,
+  _ -> false,
+};
+
+/// Returns the fixed bit width in binary wire layout, if inherently fixed-width.
+///
+/// Mirrors `ScalarType::binary_bit_width`.
+///
+/// ## Params
+/// - [sc]: Scalar type.
+///
+/// ## Returns
+/// Fixed bit count (`8`, `16`, `32`, or `64`), or `#none` for `int`.
+scalar_type_binary_bit_width(sc: ScalarType) -> int | #none = match sc {
+  #u8 -> 8,
+  #i8 -> 8,
+  #bool -> 8,
+  #u16 -> 16,
+  #i16 -> 16,
+  #u32 -> 32,
+  #i32 -> 32,
+  #f32 -> 32,
+  #u64 -> 64,
+  #i64 -> 64,
+  #f64 -> 64,
+  #int -> #none,
+};
+
+/// Byte order for multi-byte binary scalars.
+///
+/// Mirrors `zed_syntax::user_grammar::Endianness`.
+///
+/// ## Variants
+/// - `#big`: Big-endian.
+/// - `#little`: Little-endian.
+type Endianness = #big | #little;
+
+/// Bit order for sub-byte binary fields.
+///
+/// Mirrors `zed_syntax::user_grammar::BitOrder`.
+///
+/// ## Variants
+/// - `#msb`: Most-significant bit first.
+/// - `#lsb`: Least-significant bit first.
+type BitOrder = #msb | #lsb;
+
+/// Repetition modifier on a grammar item.
+///
+/// Mirrors `zed_syntax::user_grammar::RepeatKind`.
+///
+/// ## Variants
+/// - `#one`: Exactly one occurrence (or `1+` with `sep`).
+/// - `#zeroOrMore`: Zero or more (`*`).
+/// - `#oneOrMore`: One or more (`+`).
+/// - `#optional`: Optional (`?`).
+type RepeatKind = #one | #zeroOrMore | #oneOrMore | #optional;
+
+/// Payload of `GrammarFacet::Tagged`.
+///
+/// ## Fields
+/// - [tag_field]: Prior integer tag field name in the enclosing struct.
+/// - [tags]: Distinct constant integer tags (one per union alternative).
+struct GrammarFacetTagged { tag_field: SymId, tags: [int] }
+
+/// Facet attached to a grammar item via `with FacetCall`.
+///
+/// Mirrors `zed_syntax::user_grammar::GrammarFacet`.
+///
+/// ## Variants
+/// - `#bits`: Explicit bit width `with bits(n)`.
+/// - `#endian`: Explicit multi-byte endianness.
+/// - `#bitOrder`: Explicit sub-byte bit ordering.
+/// - `#length`: Field-counted repetition `with length(field_name)`.
+/// - `#tagged`: Constant-tag union dispatch `with tagged(tag_field, t0, ...)`.
+/// - `#at`: Fixed byte offset assertion `with at(offset)`.
+/// - `#terminated`: Sentinel-byte-terminated sequence `with terminated(byte)`.
+/// - `#hintAlt`: Explicit hint-kind witness for overlapping alternatives.
+type GrammarFacet = #bits(int)
+  | #endian(Endianness)
+  | #bitOrder(BitOrder)
+  | #length(SymId)
+  | #tagged(GrammarFacetTagged)
+  | #at(int)
+  | #terminated(int)
+  | #hintAlt(SymId);
+
+/// Returns `true` when [f] implies binary grammar mode.
+///
+/// Mirrors `GrammarFacet::is_binary_facet`.
+///
+/// ## Params
+/// - [f]: Grammar facet.
+///
+/// ## Returns
+/// `true` iff [f] is a binary layout facet.
+grammar_facet_is_binary(f: GrammarFacet) -> bool = match f { #hintAlt(_) -> false, _ -> true };
+
+/// Compact handle into `UserGrammarSpec.exprs`.
+///
+/// Mirrors `zed_syntax::user_grammar::GExprId`.
+type GExprId = int;
+
+/// Slice payload for `GExpr::Choice` and `GExpr::Seq`.
+///
+/// ## Fields
+/// - [start]: Start offset in `UserGrammarSpec.children`.
+/// - [len]: Number of children.
+struct GExprSlice { start: int, len: int }
+
+/// Payload of `GExpr::Item`.
+///
+/// ## Fields
+/// - [capture]: Optional captured struct field name.
+/// - [primary]: Primary expression handle.
+/// - [repeat]: Repetition quantifier.
+/// - [sep]: Optional separator expression handle.
+/// - [facets_start]: Start offset in `UserGrammarSpec.facets`.
+/// - [facets_len]: Number of attached facets.
+struct GExprItem {
+  capture: SymId | #none,
+  primary: GExprId,
+  repeat: RepeatKind,
+  sep: GExprId | #none,
+  facets_start: int,
+  facets_len: int,
+}
+
+/// Flat-arena user grammar expression node.
+///
+/// Mirrors `zed_syntax::user_grammar::GExpr`.
+///
+/// ## Variants
+/// - `#choice`: Ordered choice stored as a slice in `children`.
+/// - `#seq`: Sequence stored as a slice in `children`.
+/// - `#item`: Single grammar item with optional capture, quantifier, separator, and facets.
+/// - `#literal`: Exact UTF-8 text literal.
+/// - `#bytesLit`: Fixed binary byte literal (`bytes(...)`).
+/// - `#charClass`: Built-in ASCII or Unicode character class.
+/// - `#scalar`: Built-in scalar type.
+/// - `#ruleRef`: Reference to another declared grammar rule.
+type GExpr = #choice(GExprSlice)
+  | #seq(GExprSlice)
+  | #item(GExprItem)
+  | #literal(Utf8String)
+  | #bytesLit([int])
+  | #charClass(CharClass)
+  | #scalar(ScalarType)
+  | #ruleRef(SymId);
+
+/// Single rule declaration inside a [UserGrammarSpec].
+///
+/// Mirrors `zed_syntax::user_grammar::UserGrammarRule`.
+///
+/// ## Fields
+/// - [name]: Interned rule name.
+/// - [kind]: Declaration flavor.
+/// - [body]: Root grammar expression handle.
+/// - [span]: Source span of the declaration.
+struct UserGrammarRule { name: SymId, kind: RuleKind, body: GExprId, span: Span }
+
+/// Complete flat-arena user grammar specification parsed from Zed source.
+///
+/// Mirrors `zed_syntax::user_grammar::UserGrammarSpec`.
+///
+/// ## Fields
+/// - [interner]: Symbol interner owning all rule, field, and witness names.
+/// - [rules]: Rules in declaration order.
+/// - [exprs]: Flat arena of grammar expression nodes.
+/// - [children]: Flat pool of child expression handles for choices and sequences.
+/// - [facets]: Flat pool of attached item facets.
+struct UserGrammarSpec {
+  interner: StringInterner,
+  rules: [UserGrammarRule],
+  exprs: [GExpr],
+  children: [GExprId],
+  facets: [GrammarFacet],
+}
+
+/// Resolves an interned symbol in [spec] to its string spelling.
+///
+/// Mirrors `UserGrammarSpec::sym_str`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [sym]: Symbol handle.
+///
+/// ## Returns
+/// Resolved text, or `""` when unknown.
+spec_sym_str(spec: UserGrammarSpec, sym: SymId) -> Utf8String = interner_resolve_or_empty(spec.interner, sym);
+
+/// Slices the attached facets of an item node in [spec].
+///
+/// Mirrors `UserGrammarSpec::item_facets`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [start]: First facet index.
+/// - [len]: Number of facets.
+///
+/// ## Returns
+/// Facet slice, or `[]` when out of bounds.
+spec_item_facets(spec: UserGrammarSpec, start: int, len: int) -> [GrammarFacet] = if start < 0
+  || len <= 0
+  || start + len > spec.facets.len { [] } else { spec.facets.slice(start, start + len) };
+
+/// Slices the child expressions of a choice or sequence node in [spec].
+///
+/// Mirrors `UserGrammarSpec::child_slice`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [start]: First child index.
+/// - [len]: Number of children.
+///
+/// ## Returns
+/// Child handle slice, or `[]` when out of bounds.
+spec_child_slice(spec: UserGrammarSpec, start: int, len: int) -> [GExprId] = if start < 0
+  || len <= 0
+  || start + len > spec.children.len { [] } else { spec.children.slice(start, start + len) };
+
+/// Payload of `RelationalConstraint::FieldCount`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [list_field]: Repeated field name.
+/// - [count_field]: Preceding integer count field name.
+/// - [elem_bit_width]: Fixed bit width of each repeated element.
+struct FieldCountConstraint {
+  rule: Utf8String,
+  list_field: Utf8String,
+  count_field: Utf8String,
+  elem_bit_width: int,
+}
+
+/// Payload of `RelationalConstraint::TaggedUnion`.
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [branch_field]: Tagged branch field name.
+/// - [tag_field]: Preceding integer tag field name.
+/// - [sorted_tags]: Canonical sorted `(tag_value, alt_index)` dispatch table.
+struct TaggedUnionConstraint {
+  rule: Utf8String,
+  branch_field: Utf8String,
+  tag_field: Utf8String,
+  sorted_tags: [(int, int)],
+}
+
+/// Relational domain constraint derived from binary grammar facets.
+///
+/// Mirrors `zed_syntax::user_grammar::RelationalConstraint`.
+///
+/// ## Variants
+/// - `#fieldCount`: Counted repetition with fixed element width.
+/// - `#taggedUnion`: Tagged branch selected by prior integer field.
+type RelationalConstraint = #fieldCount(FieldCountConstraint) | #taggedUnion(TaggedUnionConstraint);

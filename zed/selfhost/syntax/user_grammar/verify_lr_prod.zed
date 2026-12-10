@@ -1,0 +1,216 @@
+//! Linear-time rule productivity analysis over SCC-condensed user-grammar graphs.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_lr.rs
+//!
+//! Computes `productive[ri]` (`true` iff rule `ri` derives at least one finite string) in `O(V + E)` using
+//! reverse-topological SCC traversal and intra-SCC worklist propagation.
+
+import ds.id.{fill_bools, set_bool};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
+
+import syntax.user_grammar.verify_rule_index.{RuleGraph, RuleIndex, rule_index_lookup};
+
+/// Computes rule productivity (`true` iff the rule derives at least one finite string) in `O(V + E)`.
+///
+/// Mirrors `compute_productive_rules`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+///
+/// ## Returns
+/// Per-rule productivity booleans.
+compute_productive_rules(spec: UserGrammarSpec, ix: RuleIndex, graph: RuleGraph) -> [bool] {
+  n = spec.rules.len;
+  res = loop ci {
+    initial .rprod = fill_bools(n, false);
+    initial .eprod = fill_bools(spec.exprs.len, false);
+    while ci < graph.sccs.len;
+    scc = graph.sccs[ci] else #outOfBounds -> [];
+    is_cyc = graph.scc_cyclic[ci] else #outOfBounds -> false;
+    next = if !is_cyc { step_prod_acyclic(spec, ix, graph, scc, rprod, eprod) } else {
+      step_prod_cyclic(spec, ix, graph, scc, rprod, eprod)
+    };
+    (rp, ep) = next;
+    rprod' = rp;
+    eprod' = ep;
+  };
+  res.rprod
+}
+
+/// Evaluates productivity once for each rule in an acyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [scc]: Rules in the SCC.
+/// - [rprod]: Current rule productivity table.
+/// - [eprod]: Current expression productivity table.
+///
+/// ## Returns
+/// Updated `(rprod, eprod)`.
+local step_prod_acyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  scc: [int],
+  rprod: [bool],
+  eprod: [bool],
+) -> ([bool], [bool]) {
+  r = loop k {
+    initial .rp = rprod;
+    initial .ep = eprod;
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    t = eval_rule_prod(spec, ix, graph.rule_exprs[ri] else #outOfBounds -> [], ri, rp, ep);
+    (rp1, ep1, _) = t;
+    rp' = rp1;
+    ep' = ep1;
+  };
+  (r.rp, r.ep)
+}
+
+/// Runs a reverse-dependency worklist for productivity inside a cyclic SCC.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [scc]: Rules in the cyclic SCC.
+/// - [rprod]: Current rule productivity table.
+/// - [eprod]: Current expression productivity table.
+///
+/// ## Returns
+/// Updated `(rprod, eprod)`.
+local step_prod_cyclic(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  graph: RuleGraph,
+  scc: [int],
+  rprod: [bool],
+  eprod: [bool],
+) -> ([bool], [bool]) {
+  init_q = loop k {
+    initial .q: [int] = [];
+    initial .inq = fill_bools(spec.rules.len, false);
+    while k < scc.len;
+    ri = scc[k] else #outOfBounds -> 0;
+    q' = q.push(ri);
+    inq' = set_bool(inq, ri, true);
+  };
+  r = loop {
+    initial .rp = rprod;
+    initial .ep = eprod;
+    initial q = init_q.q;
+    initial head = 0;
+    initial inq = init_q.inq;
+    while head < q.len;
+    ri = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    inq1 = set_bool(inq, ri, false);
+    t = eval_rule_prod(spec, ix, graph.rule_exprs[ri] else #outOfBounds -> [], ri, rp, ep);
+    (rp1, ep1, changed) = t;
+    rp' = rp1;
+    ep' = ep1;
+    if changed {
+      callers: [int] = graph.rev_in_scc[ri] else #outOfBounds -> [];
+      enq = loop k {
+        initial .qq = q;
+        initial .iq = inq1;
+        while k < callers.len;
+        c = callers[k] else #outOfBounds -> 0;
+        if !(iq[c] else #outOfBounds -> false) {
+          iq' = set_bool(iq, c, true);
+          qq' = qq.push(c);
+        };
+      };
+      q' = enq.qq;
+      inq' = enq.iq;
+    } else {
+      inq' = inq1;
+    };
+  };
+  (r.rp, r.ep)
+}
+
+/// Evaluates bottom-up productivity for all expressions of rule [ri].
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [exprs]: Post-order expression list of rule [ri].
+/// - [ri]: Rule index.
+/// - [rprod]: Rule productivity table.
+/// - [eprod]: Expression productivity table.
+///
+/// ## Returns
+/// `(updated_rprod, updated_eprod, rule_changed)`.
+local eval_rule_prod(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  exprs: [GExprId],
+  ri: int,
+  rprod: [bool],
+  eprod: [bool],
+) -> ([bool], [bool], bool) {
+  ep1 = loop k {
+    initial .ep = eprod;
+    while k < exprs.len;
+    ei = exprs[k] else #outOfBounds -> 0;
+    if !(ep[ei] else #outOfBounds -> false) {
+      p = match spec.exprs[ei] else #outOfBounds -> #literal("") {
+        #literal(_) -> true,
+        #bytesLit(_) -> true,
+        #charClass(_) -> true,
+        #scalar(_) -> true,
+        #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+          #none -> false,
+          r -> rprod[r] else #outOfBounds -> false,
+        },
+        #choice(sl) -> any_expr_true(ep, spec_child_slice(spec, sl.start, sl.len)),
+        #seq(sl) -> all_expr_true(ep, spec_child_slice(spec, sl.start, sl.len)),
+        #item(it) -> it.repeat == #zeroOrMore
+          || it.repeat == #optional
+          || (ep[it.primary] else #outOfBounds -> false),
+      };
+      if p {
+        ep' = set_bool(ep, ei, true);
+      };
+    };
+  }.ep;
+  body = match spec.rules[ri] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+  nxt = ep1[body] else #outOfBounds -> false;
+  changed = !(rprod[ri] else #outOfBounds -> false) && nxt;
+  (set_bool(rprod, ri, nxt), ep1, changed)
+}
+
+/// Returns `true` iff any expression ID in [kids] is `true` in [flags].
+///
+/// ## Params
+/// - [flags]: Per-expression boolean array.
+/// - [kids]: Child handles.
+///
+/// ## Returns
+/// Disjunction across [kids].
+local any_expr_true(flags: [bool], kids: [GExprId]) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < kids.len;
+  hit' = flags[kids[i] else #outOfBounds -> 0] else #outOfBounds -> false;
+}.hit;
+
+/// Returns `true` iff every expression ID in [kids] is `true` in [flags].
+///
+/// ## Params
+/// - [flags]: Per-expression boolean array.
+/// - [kids]: Child handles.
+///
+/// ## Returns
+/// Conjunction across [kids].
+local all_expr_true(flags: [bool], kids: [GExprId]) -> bool = loop i {
+  initial .ok = true;
+  while ok && i < kids.len;
+  ok' = flags[kids[i] else #outOfBounds -> 0] else #outOfBounds -> false;
+}.ok;

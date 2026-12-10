@@ -1,0 +1,253 @@
+//! Shared context, frame types, and expression-flattening helpers for emission-disjointness checks.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_disjoint.rs
+//!
+//! Defines [DisjointCtx], [DisjointFrame], and expression unwrapping/flattening helpers used across
+//! prefix-free, sequence-disjointness, and LR choice-disjointness verification.
+
+import syntax.user_grammar.charset.{CharSet256, charset_empty, charset_union};
+
+import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrOverlap};
+
+import syntax.user_grammar.ir.{GExprId, RepeatKind, UserGrammarSpec, spec_child_slice, spec_item_facets};
+
+import syntax.user_grammar.verify_rule_index.{RuleIndex, rule_index_lookup};
+
+/// Mutable context shared across all emission-disjointness and prefix-free checks.
+///
+/// Mirrors `DisjointCtx`.
+///
+/// ## Fields
+/// - [spec]: Parsed grammar specification.
+/// - [index]: Symbol-to-rule lookup table.
+/// - [expr_null]: Per-expression nullability flags.
+/// - [expr_first]: Per-expression first-set bitmaps.
+/// - [lr_scc]: Per-rule LR SCC index (`int | #none`).
+/// - [lr_scc_members]: Member rule indices for each LR SCC.
+/// - [lr_ext]: Extension character sets for each LR SCC.
+/// - [ws_tok]: Per-rule whitespace-free token flags.
+/// - [pf_state]: Epoch-stamped visit state per rule for prefix-free traversal.
+/// - [pf_epoch]: Monotonic epoch counter (advanced by 2 per call).
+struct DisjointCtx {
+  spec: UserGrammarSpec,
+  index: RuleIndex,
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  lr_scc: [int | #none],
+  lr_scc_members: [[int]],
+  lr_ext: [CharSet256],
+  ws_tok: [bool],
+  pf_state: [int],
+  pf_epoch: int,
+}
+
+/// Constructs an `#overlappingChoice` verification error.
+///
+/// Mirrors `overlap`.
+///
+/// ## Params
+/// - [rname]: Enclosing rule name.
+/// - [earlier_alt]: 0-based index of earlier shadowing alternative.
+/// - [later_alt]: 0-based index of later shadowed alternative.
+///
+/// ## Returns
+/// `#overlappingChoice` error.
+overlap_err(rname: Utf8String, earlier_alt: int, later_alt: int) -> GrammarVerifyError = #overlappingChoice(
+  VerifyErrOverlap(rule: rname, earlier_alt:, later_alt:),
+);
+
+/// Unwraps plain non-repeated, non-separated `GExpr::Item` wrappers around [id0].
+///
+/// Mirrors `unwrap_one`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [id0]: Starting expression handle.
+///
+/// ## Returns
+/// Inner expression handle.
+unwrap_one(spec: UserGrammarSpec, id0: GExprId) -> GExprId = loop {
+  initial .id = id0;
+  initial seen: Set(int) = Set();
+  initial done = false;
+  while !done && !seen.contains(id);
+  seen' = seen.insert(id);
+  match spec.exprs[id] else #outOfBounds -> #literal("") {
+    #item(it) -> if it.repeat == #one && it.sep == #none {
+      id' = it.primary;
+    } else {
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.id;
+
+/// Unwraps one alternative through single-item wrappers and `StructPhrase` rule refs into a slice.
+///
+/// Mirrors `flatten_alt_seq`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [cur0]: Expression handle.
+///
+/// ## Returns
+/// Flattened sequence children (or `[cur]` if atomic).
+flatten_alt_seq(spec: UserGrammarSpec, ix: RuleIndex, cur0: GExprId) -> [GExprId] {
+  r = loop {
+    initial .cur = cur0;
+    initial seen: Set(int) = Set();
+    initial .seq: [GExprId] | #none = #none;
+    initial done = false;
+    while !done && seq == #none && !seen.contains(cur);
+    seen' = seen.insert(cur);
+    u = unwrap_one(spec, cur);
+    match spec.exprs[u] else #outOfBounds -> #literal("") {
+      #ruleRef(sym) -> match rule_index_lookup(ix, sym) {
+        #none -> {
+          cur' = u;
+          done' = true;
+        },
+        ri -> match spec.rules[ri] else #outOfBounds -> #none {
+          #none -> {
+            cur' = u;
+            done' = true;
+          },
+          rule -> if rule.kind == #structPhrase {
+            cur' = rule.body;
+          } else {
+            cur' = u;
+            done' = true;
+          },
+        },
+      },
+      #seq(sl) -> {
+        cur' = u;
+        seq' = spec_child_slice(spec, sl.start, sl.len);
+      },
+      _ -> {
+        cur' = u;
+        done' = true;
+      },
+    };
+  };
+  match r.seq { #none -> [r.cur], kids -> kids }
+}
+
+/// Returns `true` when [id] or any sequence child carries a `with alt(...)` hint witness.
+///
+/// Mirrors `has_hint_alt`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// `true` iff a `#hintAlt` facet is present.
+has_hint_alt(spec: UserGrammarSpec, id: GExprId) -> bool = loop {
+  initial stk: [GExprId] = [id];
+  initial .found = false;
+  while !found && stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, cur) -> match spec.exprs[cur] else #outOfBounds -> #literal("") {
+      #item(it) -> {
+        fs = spec_item_facets(spec, it.facets_start, it.facets_len);
+        has_h = loop i {
+          initial .h = false;
+          while !h && i < fs.len;
+          h' = match fs[i] else #outOfBounds -> #at(0) { #hintAlt(_) -> true, _ -> false };
+        }.h;
+        if has_h {
+          found' = true;
+          stk' = [];
+        } else {
+          stk' = rest.push(it.primary);
+        };
+      },
+      #seq(sl) -> {
+        kids = spec_child_slice(spec, sl.start, sl.len);
+        stk' = loop i {
+          initial .s = rest;
+          while i < kids.len;
+          s' = s.push(kids[i] else #outOfBounds -> 0);
+        }.s;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.found;
+
+/// Stack frame for iterative rule-disjointness walk.
+///
+/// ## Fields
+/// - [id]: Current expression handle.
+/// - [local_tail]: Immediate sequence suffix handles.
+/// - [f_ws]: Whitespace-separated follow set.
+/// - [f_nows]: Adjacent follow set.
+/// - [is_lr_head]: `true` when positioned at the left corner of an LR rule.
+struct DisjointFrame {
+  id: GExprId,
+  local_tail: [GExprId],
+  f_ws: CharSet256,
+  f_nows: CharSet256,
+  is_lr_head: bool,
+}
+
+/// Pushes item primary and optional separator frames onto the disjointness walk stack.
+///
+/// Mirrors `push_item_children`.
+///
+/// ## Params
+/// - [stk]: Disjointness frame stack.
+/// - [expr_null]: Nullability table.
+/// - [expr_first]: First-set table.
+/// - [primary]: Item primary handle.
+/// - [repeat]: Repetition quantifier.
+/// - [sep]: Optional separator handle.
+/// - [f_ws]: Incoming follow-ws set.
+/// - [f_nows]: Incoming follow-nows set.
+/// - [skip_ws]: Phrase whitespace flag.
+/// - [primary_lr_head]: Whether primary inherits LR-head status.
+///
+/// ## Returns
+/// Extended frame stack.
+push_item_children(
+  stk: [DisjointFrame],
+  expr_null: [bool],
+  expr_first: [CharSet256],
+  primary: GExprId,
+  repeat: RepeatKind,
+  sep: GExprId | #none,
+  f_ws: CharSet256,
+  f_nows: CharSet256,
+  skip_ws: bool,
+  primary_lr_head: bool,
+) -> [DisjointFrame] {
+  pf = expr_first[primary] else #outOfBounds -> charset_empty();
+  match sep {
+    #none -> {
+      (pw, pnw) = if repeat == #zeroOrMore || repeat == #oneOrMore {
+        if skip_ws then (charset_union(f_ws, pf), f_nows) else (f_ws, charset_union(f_nows, pf))
+      } else { (f_ws, f_nows) };
+      stk.push(DisjointFrame(id: primary, local_tail: [], f_ws: pw, f_nows: pnw, is_lr_head: primary_lr_head))
+    },
+    sep_id -> {
+      sf = expr_first[sep_id] else #outOfBounds -> charset_empty();
+      add = if expr_null[sep_id] else #outOfBounds -> false then charset_union(sf, pf) else sf;
+      (pw, pnw) = if skip_ws then (charset_union(f_ws, add), f_nows) else (f_ws, charset_union(f_nows, add));
+      (sw0, snw0) = if skip_ws then (pf, charset_empty()) else (charset_empty(), pf);
+      (sw, snw) = if expr_null[primary] else #outOfBounds -> false {
+        (charset_union(sw0, pw), charset_union(snw0, pnw))
+      } else { (sw0, snw0) };
+      s1 = stk.push(DisjointFrame(id: sep_id, local_tail: [], f_ws: sw, f_nows: snw, is_lr_head: false));
+      s1.push(DisjointFrame(id: primary, local_tail: [], f_ws: pw, f_nows: pnw, is_lr_head: primary_lr_head))
+    },
+  }
+}

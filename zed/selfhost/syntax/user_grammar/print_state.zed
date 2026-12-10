@@ -1,0 +1,170 @@
+//! Iterative text-printer task types, `O(1)` stack/emitter helpers, and canonical scalar formatting.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/print.rs
+//!
+//! Holds [PrintTask], [TextPrinter], chunk-coalescing text emission (`printer_emit_str`), and
+//! [format_scalar_canonical] so `print.zed` stays compact and focused on clause dispatch.
+
+import ds.id.{int_to_str};
+
+import syntax.lexer.scanner.{bytes_text};
+
+import syntax.user_grammar.charset.{CharSet256, charset_may_match_utf8_lead_byte};
+
+import syntax.user_grammar.compile_types.{CompiledUserGrammar, UserClauseId, UserRuleId};
+
+import syntax.user_grammar.float_fmt.{fmt_canon_f64_bits};
+
+import syntax.user_grammar.float_ieee.{f32_bits_to_f64_bits};
+
+import syntax.user_grammar.value.{ParsedDocument, ParsedValueId, ScalarValue, doc_node};
+
+/// Payload for `#rule` print task.
+///
+/// ## Fields
+/// - [rule]: Rule handle.
+/// - [val]: Value handle in document arena.
+struct PrintRuleTask { rule: UserRuleId, val: ParsedValueId }
+
+/// Payload for `#clause` print task.
+///
+/// ## Fields
+/// - [clause]: Clause handle.
+/// - [val]: Value handle in document arena.
+/// - [struct_ctx]: Enclosing `#struct` node handle for field lookup.
+struct PrintClauseTask { clause: UserClauseId, val: ParsedValueId, struct_ctx: ParsedValueId | #none }
+
+/// Payload for `#listNext` print task.
+///
+/// ## Fields
+/// - [items_start]: Start index in `doc.items`.
+/// - [items_end]: Exclusive end index in `doc.items`.
+/// - [next_idx]: Current index to emit.
+/// - [elem_clause]: Element clause handle.
+/// - [sep_clause]: Optional separator clause handle.
+/// - [skip_ws]: Phrase-level whitespace flag.
+struct PrintListTask {
+  items_start: int,
+  items_end: int,
+  next_idx: int,
+  elem_clause: UserClauseId,
+  sep_clause: UserClauseId | #none,
+  skip_ws: bool,
+}
+
+/// Explicit continuation task on `TextPrinter.tasks`.
+///
+/// Mirrors `PrintTask`.
+type PrintTask = #rule(PrintRuleTask)
+  | #clause(PrintClauseTask)
+  | #listNext(PrintListTask)
+  | #boundary(CharSet256);
+
+/// Strictly iterative printer state with `O(1)` task stack and chunked `O(N)` output assembly.
+///
+/// Mirrors `TextPrinter`.
+///
+/// ## Fields
+/// - [gram]: Compiled user grammar.
+/// - [doc]: Document being serialized.
+/// - [text_bs]: Pre-extracted `doc.text_pool.bytes()` for `O(1)` token slicing.
+/// - [chunks]: Completed output chunks for balanced concatenation.
+/// - [cur_chunk]: Current coalescing output buffer (`<= ~64` bytes).
+/// - [cur_len]: Approximate byte length of [cur_chunk].
+/// - [has_emitted]: Whether any non-empty text has been emitted yet.
+/// - [tasks]: Backing continuation task stack.
+/// - [tasks_len]: Active logical depth of [tasks].
+/// - [pending_continue]: Continuation character set from previous phrase item.
+struct TextPrinter {
+  gram: CompiledUserGrammar,
+  doc: ParsedDocument,
+  text_bs: Bytes,
+  chunks: [Utf8String],
+  cur_chunk: Utf8String,
+  cur_len: int,
+  has_emitted: bool,
+  tasks: [PrintTask],
+  tasks_len: int,
+  pending_continue: CharSet256 | #none,
+}
+
+/// Pushes [task] onto `p.tasks` in `O(1)` amortized time reusing capacity.
+///
+/// ## Params
+/// - [p]: Printer state.
+/// - [task]: Task to push.
+///
+/// ## Returns
+/// Updated [TextPrinter].
+printer_push_task(p: TextPrinter, task: PrintTask) -> TextPrinter {
+  n = p.tasks_len;
+  ts = if n < p.tasks.len { p.tasks.set(n, task) else #outOfBounds -> [] } else { p.tasks.push(task) };
+  p with { tasks = ts, tasks_len = n + 1 }
+}
+
+/// Emits non-empty [text], inserting a single space when required by `p.pending_continue`.
+///
+/// Mirrors `TextPrinter::emit_str`.
+///
+/// ## Params
+/// - [p]: Printer state.
+/// - [text]: Text fragment to emit.
+///
+/// ## Returns
+/// Updated [TextPrinter].
+printer_emit_str(p: TextPrinter, text: Utf8String) -> TextPrinter {
+  tb = text.bytes();
+  if tb.len == 0 { p } else {
+    need_space = match p.pending_continue {
+      #none -> false,
+      cont -> p.has_emitted && charset_may_match_utf8_lead_byte(cont, tb[0] else #outOfBounds -> 0),
+    };
+    add = if need_space then " " ++ text else text;
+    add_len = tb.len + (if need_space then 1 else 0);
+    next_cur = p.cur_chunk ++ add;
+    next_len = p.cur_len + add_len;
+    if next_len >= 64 {
+      p with {
+        chunks = p.chunks.push(next_cur),
+        cur_chunk = "",
+        cur_len = 0,
+        has_emitted = true,
+        pending_continue = #none,
+      }
+    } else {
+      p with { cur_chunk = next_cur, cur_len = next_len, has_emitted = true, pending_continue = #none }
+    }
+  }
+}
+
+/// Extracts token text for node [val] using pre-extracted `p.text_bs` in `O(token_len)`.
+///
+/// ## Params
+/// - [p]: Printer state.
+/// - [val]: Token value handle.
+///
+/// ## Returns
+/// Token text, or `#none` when not a token or out of bounds.
+printer_token_text(p: TextPrinter, val: ParsedValueId) -> Utf8String | #none = match doc_node(p.doc, val) {
+  #token(t) -> if t.text_start < 0 || t.text_len < 0 || t.text_start + t.text_len > p.text_bs.len {
+    #none
+  } else { bytes_text(p.text_bs, t.text_start, t.text_start + t.text_len) },
+  _ -> #none,
+};
+
+/// Canonical Zed text representation of a [ScalarValue].
+///
+/// Mirrors `zed_syntax::user_grammar::format_scalar_canonical`.
+///
+/// ## Params
+/// - [sv]: Scalar value.
+///
+/// ## Returns
+/// Canonical UTF-8 representation.
+format_scalar_canonical(sv: ScalarValue) -> Utf8String = match sv {
+  #int(n) -> int_to_str(n),
+  #uInt(n) -> int_to_str(n),
+  #bool(b) -> if b then "true" else "false",
+  #f64Bits(bits) -> fmt_canon_f64_bits(bits),
+  #f32Bits(bits) -> fmt_canon_f64_bits(f32_bits_to_f64_bits(bits)),
+};

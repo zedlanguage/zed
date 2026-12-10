@@ -1,0 +1,77 @@
+//! Compact 4-way checksum entry for user-grammar spec + facet parsing (`parse_user_grammar_spec`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/parse_spec.rs
+//!
+//! Imports only `parse_spec` and `ir` so its stripped standalone AOT ELF stays well under 1 MB.
+
+import syntax.user_grammar.ir.{RuleKind};
+
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+/// Folds integer [v] into running checksum [acc] modulo `1_000_000_007`.
+///
+/// ## Params
+/// - [acc]: Running checksum.
+/// - [v]: Value to fold.
+///
+/// ## Returns
+/// Updated checksum.
+local fold(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Maps [RuleKind] to a stable integer code.
+///
+/// ## Params
+/// - [k]: Rule kind.
+///
+/// ## Returns
+/// Tag integer in `1..=4`.
+local kind_code(k: RuleKind) -> int = match k {
+  #structPhrase -> 1,
+  #binaryStruct -> 2,
+  #token -> 3,
+  #union -> 4,
+};
+
+/// Parses [text_src] and [bin_src] via `parse_user_grammar_spec` and folds rule, expr, facet, and kind counts
+/// into one deterministic checksum matching Rust.
+///
+/// ## Params
+/// - [text_src]: Text user-grammar source.
+/// - [bin_src]: Binary user-grammar source with facets.
+///
+/// ## Returns
+/// Deterministic checksum integer.
+four_way_ug_parse_checksum(text_src: Utf8String, bin_src: Utf8String) -> int {
+  a1 = fold_one(7, text_src);
+  fold_one(a1, bin_src)
+}
+
+/// Parses a single grammar source and folds its counts into [acc0].
+///
+/// ## Params
+/// - [acc0]: Input checksum.
+/// - [src]: Grammar source text.
+///
+/// ## Returns
+/// Updated checksum.
+local fold_one(acc0: int, src: Utf8String) -> int = match parse_user_grammar_spec(src) {
+  #lex(_) -> fold(acc0, 101),
+  #unexpectedToken(_) -> fold(acc0, 102),
+  #invalidString(_) -> fold(acc0, 103),
+  #invalidFacet(_) -> fold(acc0, 104),
+  #emptySpec -> fold(acc0, 105),
+  spec -> {
+    a0 = fold(fold(fold(acc0, spec.rules.len), spec.exprs.len), spec.facets.len);
+    loop i {
+      initial .a = a0;
+      while i < spec.rules.len;
+      a' = match spec.rules[i] else #outOfBounds -> #none {
+        #none -> a,
+        r -> fold(fold(a, kind_code(r.kind)), r.body),
+      };
+    }.a
+  },
+};

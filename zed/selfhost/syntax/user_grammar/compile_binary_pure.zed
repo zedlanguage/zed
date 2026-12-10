@@ -1,0 +1,187 @@
+//! Scope-field marking and bottom-up Kahn pure-bit-rule analysis for compiled binary grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/compile_binary.rs
+//!
+//! Marks only integer scalar fields referenced by `length(f)` or `tagged(f, ...)` with
+//! `record_in_scope = true`, and computes `is_pure_unconstrained_bits` in `O(V + E)` so `validate_bytes` can
+//! skip pure fixed-width binary rules in `O(1)`.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import syntax.user_grammar.compile_types.{
+  BinaryItemId,
+  BinaryItemPlan,
+  BinaryRulePlan,
+  CompiledClauseSlice,
+  CompiledUserGrammar,
+};
+
+/// Marks `record_in_scope = true` only on scalar fields referenced by `length(f)` or `tagged(f)`.
+///
+/// Mirrors `mark_referenced_scope_fields`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [plans]: Struct item plan handles.
+///
+/// ## Returns
+/// Updated [CompiledUserGrammar].
+mark_referenced_scope_fields(g: CompiledUserGrammar, plans: [BinaryItemId]) -> CompiledUserGrammar {
+  needed = loop i {
+    initial .s: Set(int) = Set();
+    while i < plans.len;
+    core_id = unwrap_at_offset(g.binary_items, plans[i] else #outOfBounds -> 0);
+    s' = match g.binary_items[core_id]
+      else #outOfBounds -> #binBytesLit(CompiledClauseSlice(start: 0, len: 0)) {
+      #binCountedRepeat(cr) -> s.insert(cr.count_field.raw),
+      #binTaggedUnion(tu) -> s.insert(tu.tag_field.raw),
+      _ -> s,
+    };
+  }.s;
+  if needed.count == 0 { g } else {
+    items2 = loop i {
+      initial .arr = g.binary_items;
+      while i < plans.len;
+      core_id = unwrap_at_offset(arr, plans[i] else #outOfBounds -> 0);
+      cur = arr[core_id] else #outOfBounds -> #binBytesLit(CompiledClauseSlice(start: 0, len: 0));
+      nxt: BinaryItemPlan = match cur {
+        #binScalar(sc) -> #binScalar(sc with { record_in_scope = needed.contains(sc.field.raw) }),
+        other -> other,
+      };
+      arr' = arr.set(core_id, nxt) else #outOfBounds -> [];
+    }.arr;
+    g with { binary_items = items2 }
+  }
+}
+
+/// Unwraps an outer `#binAtOffset` wrapper around [item_id].
+///
+/// ## Params
+/// - [items]: Binary item arena.
+/// - [item_id]: Item handle.
+///
+/// ## Returns
+/// Inner item handle if `#binAtOffset`, else [item_id].
+local unwrap_at_offset(items: [BinaryItemPlan], item_id: BinaryItemId) -> BinaryItemId = match items[item_id]
+  else #outOfBounds -> #binBytesLit(CompiledClauseSlice(start: 0, len: 0)) {
+  #binAtOffset(a) -> a.inner,
+  _ -> item_id,
+};
+
+/// Computes `is_pure_unconstrained_bits` for every binary rule in `O(V + E)` via bottom-up Kahn topological
+/// propagation.
+///
+/// Mirrors `CompiledUserGrammar::compute_pure_binary_rules`.
+///
+/// ## Params
+/// - [g]: Compiled binary grammar.
+///
+/// ## Returns
+/// Updated [CompiledUserGrammar] with `is_pure_unconstrained_bits` populated.
+compute_pure_binary_rules(g: CompiledUserGrammar) -> CompiledUserGrammar {
+  n = g.rules.len;
+  dep_init = loop i {
+    initial .d: [[int]] = [];
+    while i < n;
+    d' = d.push([]);
+  }.d;
+  prep = loop ri {
+    initial .deps = dep_init;
+    initial .unres = fill_ints(n, 0);
+    initial .cand = fill_bools(n, false);
+    while ri < n;
+    has_fw = match g.rules[ri] else #outOfBounds -> #none { #none -> false, r -> r.fixed_bit_width != #none };
+    if has_fw {
+      plan = g.binary_plans[ri] else #outOfBounds -> #none;
+      t = scan_pure_struct_plan(g.binary_items, plan, ri, deps, unres);
+      (d1, u1, ok) = t;
+      deps' = d1;
+      unres' = u1;
+      cand' = set_bool(cand, ri, ok);
+    };
+  };
+  ready_init = loop ri {
+    initial .rd: [int] = [];
+    while ri < n;
+    if (prep.cand[ri] else #outOfBounds -> false) && (prep.unres[ri] else #outOfBounds -> 1) == 0 {
+      rd' = rd.push(ri);
+    };
+  }.rd;
+  rules2 = loop {
+    initial .rs = g.rules;
+    initial unres = prep.unres;
+    initial ready = ready_init;
+    while ready.len > 0;
+    match ready.pop() {
+      #empty -> {
+        ready' = [];
+      },
+      (rest, ri) -> {
+        rs' = match rs[ri] else #outOfBounds -> #none {
+          #none -> rs,
+          r -> rs.set(ri, r with { is_pure_unconstrained_bits = true }) else #outOfBounds -> [],
+        };
+        owners: [int] = prep.deps[ri] else #outOfBounds -> [];
+        upd = loop k {
+          initial .u = unres;
+          initial .rd = rest;
+          while k < owners.len;
+          owner = owners[k] else #outOfBounds -> 0;
+          nv = max(0, (u[owner] else #outOfBounds -> 0) - 1);
+          u' = set_int(u, owner, nv);
+          if (prep.cand[owner] else #outOfBounds -> false) && nv == 0 {
+            rd' = rd.push(owner);
+          };
+        };
+        unres' = upd.u;
+        ready' = upd.rd;
+      },
+    };
+  }.rs;
+  g with { rules = rules2 }
+}
+
+/// Inspects a single rule's binary plan to see if it consists solely of scalars and rule refs.
+///
+/// ## Params
+/// - [items]: Binary item arena.
+/// - [plan]: Optional binary rule plan.
+/// - [ri]: Rule index.
+/// - [deps]: Reverse dependency lists.
+/// - [unres]: Unresolved count per rule.
+///
+/// ## Returns
+/// `(updated_deps, updated_unres, is_candidate)`.
+local scan_pure_struct_plan(
+  items: [BinaryItemPlan],
+  plan: BinaryRulePlan | #none,
+  ri: int,
+  deps: [[int]],
+  unres: [int],
+) -> ([[int]], [int], bool) = match plan {
+  #structPlan(pids) -> {
+    r = loop k {
+      initial .d = deps;
+      initial .u = unres;
+      initial seen: Set(int) = Set();
+      initial .ok = true;
+      while ok && k < pids.len;
+      pid = pids[k] else #outOfBounds -> 0;
+      it = items[pid] else #outOfBounds -> #binBytesLit(CompiledClauseSlice(start: 0, len: 0));
+      kind = match it { #binScalar(_) -> 0, #binRuleRef(rr) -> rr.rule + 1, _ -> -1 };
+      if kind < 0 {
+        ok' = false;
+      } else if kind > 0 {
+        dep = kind - 1;
+        if !seen.contains(dep) {
+          seen' = seen.insert(dep);
+          cur: [int] = d[dep] else #outOfBounds -> [];
+          d' = d.set(dep, cur.push(ri)) else #outOfBounds -> [];
+          u' = set_int(u, ri, (u[ri] else #outOfBounds -> 0) + 1);
+        };
+      };
+    };
+    (r.d, r.u, r.ok)
+  },
+  _ -> (deps, unres, false),
+};

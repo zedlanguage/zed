@@ -1,0 +1,317 @@
+//! Core iterative work-stack state and push helpers for the standard minimal-parentheses AST formatter
+//! (`zed/selfhost/syntax/format/fmt_core.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/mod.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_item.{TypeParamDecl};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.dot_assign_arena.{arena_syntax_mode};
+
+import syntax.ast.expr_ops.{CallArg, Param, call_arg_is_rest, sort_dir_as_str};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
+
+import syntax.ast.spec_meta_arena.{arena_is_erased_param};
+
+import syntax.ast.ty_pat.{TypeArg};
+
+import syntax.format.options.{
+  ParamPatSource,
+  SortDirSource,
+  can_pun_call_arg,
+  lookup_param_pat,
+  lookup_sort_dir,
+};
+
+import syntax.format.prec_const.{prec_lambda, tprec_bounds};
+
+/// Payload of `#expr` in [FmtTask].
+struct FmtTaskExpr { id: ExprId, min_prec: int, ind: int, in_head: bool }
+
+/// Payload of `#ty` in [FmtTask].
+struct FmtTaskType { id: TypeId, min_prec: int }
+
+/// Payload of `#stmt` in [FmtTask].
+struct FmtTaskStmt { id: StmtId, ind: int }
+
+/// Payload of `#decl` in [FmtTask].
+struct FmtTaskDecl { id: DeclId, ind: int }
+
+/// Work-stack task for the iterative AST formatter.
+///
+/// Mirrors `format::FmtTask`.
+type FmtTask = #str(Utf8String)
+  | #sym(SymId)
+  | #indent(int)
+  | #expr(FmtTaskExpr)
+  | #ty(FmtTaskType)
+  | #pat(PatId)
+  | #stmt(FmtTaskStmt)
+  | #decl(FmtTaskDecl);
+
+/// Iterative minimal-parentheses formatter state.
+///
+/// Mirrors `format::Fmt`. Tasks pushed during one expansion accumulate in [pending] in forward order and are
+/// flushed onto [work] in reverse order (`O(|pending|)`), keeping total work strictly `O(n)`.
+struct Fmt {
+  arena: AstArena,
+  interner: StringInterner,
+  mode: SyntaxMode,
+  chunks: [Utf8String],
+  work: [FmtTask],
+  pending: [FmtTask],
+  block_decls: Set(DeclId),
+}
+
+/// Creates a [Fmt] inheriting `arena`'s syntax mode.
+fmt_new(arena: AstArena, interner: StringInterner) -> Fmt = fmt_new_with_mode(
+  arena,
+  interner,
+  arena_syntax_mode(arena),
+);
+
+/// Creates a [Fmt] with explicit syntax [mode].
+fmt_new_with_mode(arena: AstArena, interner: StringInterner, mode: SyntaxMode) -> Fmt = Fmt(
+  arena:,
+  interner:,
+  mode:,
+  chunks: [],
+  work: [],
+  pending: [],
+  block_decls: Set(),
+);
+
+/// Flushes `f.pending` in reverse order onto `f.work` in `O(|pending|)` time.
+fmt_flush_pending(f: Fmt) -> Fmt = if f.pending.len == 0 { f } else {
+  w2 = loop {
+    initial i = f.pending.len - 1;
+    initial .acc = f.work;
+    while i >= 0;
+    acc' = acc.push(f.pending[i] else #outOfBounds -> #str(""));
+    i' = i - 1;
+  }.acc;
+  f with { work = w2, pending = [] }
+};
+
+/// Resolves symbol [id] or returns `"_"` when missing.
+fmt_sym(f: Fmt, id: SymId) -> Utf8String = match interner_resolve(f.interner, id) { #none -> "_", s -> s };
+
+/// Records declaration [id] as nested inside a block statement.
+fmt_mark_block_decl(f: Fmt, id: DeclId) -> Fmt = f with { block_decls = f.block_decls.insert(id) };
+
+/// Returns `true` iff declaration [id] was reached through a block statement.
+fmt_in_block_decl(f: Fmt, id: DeclId) -> bool = f.block_decls.contains(id);
+
+/// Pushes a literal string task onto `f.pending`.
+fmt_push_str(f: Fmt, s: Utf8String) -> Fmt = f with { pending = f.pending.push(#str(s)) };
+
+/// Pushes a symbol task onto `f.pending`.
+fmt_push_sym(f: Fmt, s: SymId) -> Fmt = f with { pending = f.pending.push(#sym(s)) };
+
+/// Pushes an indentation task (`2 * level` spaces) onto `f.pending`.
+fmt_push_indent(f: Fmt, level: int) -> Fmt = f with { pending = f.pending.push(#indent(level)) };
+
+/// Pushes an expression task onto `f.pending`.
+fmt_push_expr(f: Fmt, id: ExprId, min_prec: int, ind: int, in_head: bool) -> Fmt = f with {
+  pending = f.pending.push(#expr(FmtTaskExpr(id:, min_prec:, ind:, in_head:))),
+};
+
+/// Pushes a type task onto `f.pending`.
+fmt_push_ty(f: Fmt, id: TypeId, min_prec: int) -> Fmt = f with {
+  pending = f.pending.push(#ty(FmtTaskType(id:, min_prec:))),
+};
+
+/// Pushes a pattern task onto `f.pending`.
+fmt_push_pat(f: Fmt, id: PatId) -> Fmt = f with { pending = f.pending.push(#pat(id)) };
+
+/// Pushes a statement task onto `f.pending`.
+fmt_push_stmt(f: Fmt, id: StmtId, ind: int) -> Fmt = f with {
+  pending = f.pending.push(#stmt(FmtTaskStmt(id:, ind:))),
+};
+
+/// Pushes a declaration task onto `f.pending`.
+fmt_push_decl(f: Fmt, id: DeclId, ind: int) -> Fmt = f with {
+  pending = f.pending.push(#decl(FmtTaskDecl(id:, ind:))),
+};
+
+/// Pushes an optional leading `-` followed by literal symbol [text].
+fmt_push_signed_lit(f: Fmt, neg: bool, text: SymId) -> Fmt {
+  f1 = if neg then fmt_push_str(f, "-") else f;
+  fmt_push_sym(f1, text)
+}
+
+/// Pushes a dot-separated symbol path.
+fmt_push_path(f: Fmt, segs: [SymId]) -> Fmt {
+  loop i {
+    initial .cur = f;
+    while i < segs.len;
+    c1 = if i > 0 then fmt_push_str(cur, ".") else cur;
+    match segs[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      s -> {
+        cur' = fmt_push_sym(c1, s);
+      },
+    };
+  }.cur
+}
+
+/// Pushes parenthesized type arguments `(A, name: B)`.
+fmt_push_type_args(f: Fmt, args: [TypeArg]) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "(");
+    while i < args.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match args[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      arg -> {
+        c2 = match arg.name { #none -> c1, nm -> fmt_push_str(fmt_push_sym(c1, nm), ": ") };
+        cur' = fmt_push_ty(c2, arg.ty, tprec_bounds());
+      },
+    };
+  }.cur;
+  fmt_push_str(f1, ")")
+}
+
+/// Pushes optional generic type parameter declarations `(A, B)`.
+fmt_push_type_param_decls(f: Fmt, params: [TypeParamDecl]) -> Fmt = if params.len == 0 { f } else {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "(");
+    while i < params.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match params[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      p -> {
+        cur' = fmt_push_sym(c1, p.name);
+      },
+    };
+  }.cur;
+  fmt_push_str(f1, ")")
+};
+
+/// Pushes a push target `path[::port][keys...] <- value;`.
+fmt_push_push_inner(f: Fmt, target: PushTarget, value: ExprId, ind: int) -> Fmt {
+  f1 = fmt_push_path(f, target.path);
+  f2 = match target.port { #none -> f1, port -> fmt_push_sym(fmt_push_str(f1, "::"), port) };
+  f3 = loop i {
+    initial .cur = f2;
+    while i < target.keys.len;
+    k = target.keys[i] else #outOfBounds -> -1;
+    cur' = fmt_push_str(fmt_push_expr(fmt_push_str(cur, "["), k, prec_lambda(), ind, false), "]");
+  }.cur;
+  fmt_push_str(fmt_push_expr(fmt_push_str(f3, " <- "), value, prec_lambda(), ind, false), ";")
+}
+
+/// Pushes lambda parameters with destructuring patterns looked up from [id].
+fmt_push_expr_params(f: Fmt, id: ExprId, params: [Param], ind: int) -> Fmt = fmt_push_params_with(
+  f,
+  params,
+  ind,
+  #expr(id),
+);
+
+/// Pushes declaration parameters with destructuring patterns looked up from [id].
+fmt_push_decl_params(f: Fmt, id: DeclId, params: [Param], ind: int) -> Fmt = fmt_push_params_with(
+  f,
+  params,
+  ind,
+  #decl(id),
+);
+
+/// Pushes a parameter list `(p1, p2: T = def)` with optional pattern source [pat_src].
+fmt_push_params_with(f: Fmt, params: [Param], ind: int, pat_src: ParamPatSource) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "(");
+    while i < params.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match params[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      p -> {
+        c2 = if arena_is_erased_param(c1.arena, p) then fmt_push_str(c1, "@erased ") else c1;
+        c3 = match lookup_param_pat(c2.arena, pat_src, i) {
+          #none -> fmt_push_sym(c2, p.name),
+          pat -> fmt_push_pat(c2, pat),
+        };
+        c4 = match p.ty { #none -> c3, ty -> fmt_push_ty(fmt_push_str(c3, ": "), ty, tprec_bounds()) };
+        cur' = match p.default {
+          #none -> c4,
+          def -> fmt_push_expr(fmt_push_str(c4, " = "), def, prec_lambda(), ind, false),
+        };
+      },
+    };
+  }.cur;
+  fmt_push_str(f1, ")")
+}
+
+/// Pushes call arguments for expression [id].
+fmt_push_expr_call_args(f: Fmt, id: ExprId, args: [CallArg], ind: int) -> Fmt = fmt_push_call_args_with(
+  f,
+  args,
+  ind,
+  #call(id),
+);
+
+/// Pushes call arguments for annotation [annot_idx] on declaration [decl_id].
+fmt_push_annot_call_args(
+  f: Fmt,
+  decl_id: DeclId,
+  annot_idx: int,
+  args: [CallArg],
+  ind: int,
+) -> Fmt = fmt_push_call_args_with(f, args, ind, #declAnnot((decl_id, annot_idx)));
+
+/// Pushes parenthesized call arguments using [dir_src] for sort-direction modifiers.
+fmt_push_call_args_with(f: Fmt, args: [CallArg], ind: int, dir_src: SortDirSource) -> Fmt {
+  f1 = loop i {
+    initial .cur = fmt_push_str(f, "(");
+    while i < args.len;
+    c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+    match args[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      arg -> {
+        cur' = match lookup_sort_dir(c1.arena, dir_src, i) {
+          #none -> match arg.label {
+            #none -> match arg.value {
+              #none -> if call_arg_is_rest(arg) then fmt_push_str(c1, "...") else c1,
+              val -> fmt_push_expr(c1, val, prec_lambda(), ind, false),
+            },
+            label -> {
+              c2 = fmt_push_str(fmt_push_sym(c1, label), ":");
+              match arg.value {
+                #none -> c2,
+                val -> if c2.mode == #dotAssign && can_pun_call_arg(c2.arena, c2.interner, label, val) {
+                  c2
+                } else { fmt_push_expr(fmt_push_str(c2, " "), val, prec_lambda(), ind, false) },
+              }
+            },
+          },
+          dir -> {
+            c2 = fmt_push_str(c1, sort_dir_as_str(dir));
+            match arg.value {
+              #none -> c2,
+              val -> fmt_push_expr(fmt_push_str(c2, " "), val, prec_lambda(), ind, false),
+            }
+          },
+        };
+      },
+    };
+  }.cur;
+  fmt_push_str(f1, ")")
+}

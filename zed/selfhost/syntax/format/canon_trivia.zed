@@ -1,0 +1,405 @@
+//! Monotonic comment-trivia draining and anchor-stream verification for [CanonFmt]
+//! (`zed/selfhost/syntax/format/canon_trivia.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon_trivia.rs
+
+import ds.id.{u32_max};
+
+import syntax.format.canon_core.{CanonFmt, canon_emit_doc};
+
+import syntax.format.comment_reflow_pred.{line_comment_prefix, strip_comment_body};
+
+import syntax.format.doc.{doc_blank_line, doc_comment_reflow, doc_hard_line, doc_line, doc_text};
+
+import syntax.format.text_util.{join_balanced, str_contains_byte};
+
+import syntax.format.trivia.{TriviaComment, trivia_has_blank_line_between, trivia_same_line};
+
+/// Binary search for the first comment in [comments] with `start >= target`.
+local first_comment_at_or_after(comments: [TriviaComment], target: int) -> int {
+  loop {
+    initial .lo = 0;
+    initial hi = comments.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    st = match comments[mid] else #outOfBounds -> #none { #none -> target, c -> c.start };
+    if st < target {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Returns `true` iff any comment in `c.trivia` starts within `[start, end)`.
+///
+/// Mirrors `CanonFmt::has_comments_in`.
+canon_has_comments_in(c: CanonFmt, start: int, end: int) -> bool {
+  comments = c.trivia.comments;
+  idx = first_comment_at_or_after(comments, start);
+  match comments[idx] else #outOfBounds -> #none { #none -> false, cm -> cm.start < end }
+}
+
+/// Emits either a maximal contiguous same-prefix leading line-comment run (via `doc_comment_reflow`) or a
+/// single verbatim comment, returning `(updated_canon, last_idx, is_single_inline_block)`.
+///
+/// Mirrors `CanonFmt::emit_comment_or_reflow_run`.
+canon_emit_comment_or_reflow_run(c: CanonFmt, before_pos: int) -> (CanonFmt, int, bool) {
+  comments = c.trivia.comments;
+  start_idx = c.comment_cursor;
+  match comments[start_idx] else #outOfBounds -> #none {
+    #none -> (c, start_idx, false),
+    first -> {
+      pref = if first.is_line && !first.trailing_same_line then line_comment_prefix(first.text) else #none;
+      match pref {
+        #none -> {
+          (d2, txt) = doc_text(c.docs, first.text);
+          c2 = canon_emit_doc(c with { docs = d2, comment_cursor = start_idx + 1 }, txt);
+          (c2, start_idx, !first.is_line && !str_contains_byte(first.text, 10))
+        },
+        prefix -> {
+          end_idx = loop {
+            initial .ei = start_idx + 1;
+            initial stop = false;
+            while ei < comments.len && !stop;
+            match (comments[ei - 1] else #outOfBounds -> #none, comments[ei] else #outOfBounds -> #none) {
+              (prev, nxt) -> match (prev, nxt) {
+                (#none, _) -> {
+                  stop' = true;
+                },
+                (_, #none) -> {
+                  stop' = true;
+                },
+                (p, n) -> {
+                  same_p = match line_comment_prefix(n.text) { #none -> false, np -> np == prefix };
+                  if n.start >= before_pos
+                    || !n.is_line
+                    || n.trailing_same_line
+                    || p.blank_line_after
+                    || n.blank_line_before
+                    || !same_p {
+                    stop' = true;
+                  } else {
+                    ei' = ei + 1;
+                  };
+                },
+              },
+            };
+          }.ei;
+          parts = loop {
+            initial k = start_idx;
+            initial .acc: [Utf8String] = [];
+            while k < end_idx;
+            acc' = match comments[k] else #outOfBounds -> #none {
+              #none -> acc,
+              cm -> {
+                body = strip_comment_body(cm.text, prefix);
+                if k > start_idx then acc.push("\n").push(body) else acc.push(body)
+              },
+            };
+            k' = k + 1;
+          }.acc;
+          (d2, doc) = doc_comment_reflow(c.docs, prefix, join_balanced(parts));
+          c2 = canon_emit_doc(c with { docs = d2, comment_cursor = end_idx }, doc);
+          (c2, end_idx - 1, false)
+        },
+      }
+    },
+  }
+}
+
+/// Drains comments strictly before expression start offset [expr_start].
+///
+/// Mirrors `CanonFmt::drain_before_expr`.
+canon_drain_before_expr(c: CanonFmt, expr_start: int) -> CanonFmt {
+  loop {
+    initial .cur = c;
+    initial done = false;
+    while !done;
+    match cur.trivia.comments[cur.comment_cursor] else #outOfBounds -> #none {
+      #none -> {
+        done' = true;
+      },
+      cm -> if cm.start >= expr_start {
+        done' = true;
+      } else {
+        emitted = canon_emit_comment_or_reflow_run(cur, expr_start);
+        (c1, _, is_inline_block) = emitted;
+        if is_inline_block {
+          sp_res = doc_text(c1.docs, " ");
+          (d2, sp) = sp_res;
+          cur' = canon_emit_doc(c1 with { docs = d2 }, sp);
+        } else {
+          cur' = canon_emit_doc(c1, doc_hard_line(c1.docs));
+        };
+      },
+    };
+  }.cur
+}
+
+/// Drains leading comments and blank lines strictly before [before_pos].
+///
+/// Mirrors `CanonFmt::exec_drain_leading`.
+canon_exec_drain_leading(
+  c: CanonFmt,
+  before_pos: int,
+  blank_before_first: bool,
+  prev_end: int | #none,
+  inline_ok: bool,
+) -> CanonFmt {
+  comments = c.trivia.comments;
+  first_cm = comments[c.comment_cursor] else #outOfBounds -> #none;
+  has_any = match first_cm { #none -> false, cm -> cm.start < before_pos };
+  if !has_any {
+    need_blank = blank_before_first
+      || match prev_end { #none -> false, pe -> trivia_has_blank_line_between(c.trivia, pe, before_pos) };
+    if need_blank then canon_emit_doc(c, doc_blank_line(c.docs)) else c
+  } else {
+    first_start = match first_cm { #none -> before_pos, cm -> cm.start };
+    need_blank = blank_before_first
+      || match prev_end { #none -> false, pe -> trivia_has_blank_line_between(c.trivia, pe, first_start) };
+    c0 = if need_blank then canon_emit_doc(c, doc_blank_line(c.docs)) else c;
+    loop {
+      initial .cur = c0;
+      initial done = false;
+      while !done;
+      match comments[cur.comment_cursor] else #outOfBounds -> #none {
+        #none -> {
+          done' = true;
+        },
+        cm -> if cm.start >= before_pos {
+          done' = true;
+        } else {
+          em = canon_emit_comment_or_reflow_run(cur, before_pos);
+          (c1, last_idx, is_single_block_inline) = em;
+          next_before: TriviaComment | #none = match comments[c1.comment_cursor] else #outOfBounds -> #none {
+            #none -> #none,
+            n -> if n.start < before_pos then n else #none,
+          };
+          match comments[last_idx] else #outOfBounds -> #none {
+            #none -> {
+              cur' = c1;
+            },
+            last -> {
+              no_next = match next_before { #none -> true, _ -> false };
+              next_blank = match next_before { #none -> false, n -> n.blank_line_before };
+              cur' = if inline_ok && is_single_block_inline && last.trailing_same_line && no_next {
+                canon_emit_doc(c1, doc_line(c1.docs))
+              } else if last.blank_line_after
+                || next_blank
+                || no_next && trivia_has_blank_line_between(c1.trivia, last.end, before_pos) {
+                canon_emit_doc(c1, doc_blank_line(c1.docs))
+              } else { canon_emit_doc(c1, doc_hard_line(c1.docs)) };
+            },
+          };
+        },
+      };
+    }.cur
+  }
+}
+
+/// Drains a trailing same-line comment attached to an item ending at [item_end].
+///
+/// Mirrors `CanonFmt::exec_drain_trailing`.
+canon_exec_drain_trailing(c: CanonFmt, item_end: int, next_bound: int, force_break: bool) -> CanonFmt {
+  match c.trivia.comments[c.comment_cursor] else #outOfBounds -> #none {
+    #none -> c,
+    cm -> {
+      attached = cm.prev_tok_end == item_end
+        || cm.after_comma
+          && cm.prev_tok_end >= item_end
+          && trivia_same_line(c.trivia, item_end, cm.prev_tok_end);
+      if cm.start >= next_bound
+        || !cm.trailing_same_line
+        || !attached
+        || !trivia_same_line(c.trivia, item_end, cm.start) { c } else {
+        (d1, sep) = doc_text(c.docs, "  ");
+        (d2, txt) = doc_text(d1, cm.text);
+        c1 = canon_emit_doc(
+          canon_emit_doc(c with { docs = d2, comment_cursor = c.comment_cursor + 1 }, sep),
+          txt,
+        );
+        if cm.is_line || force_break || str_contains_byte(cm.text, 10) {
+          canon_emit_doc(c1, doc_hard_line(c1.docs))
+        } else { c1 }
+      }
+    },
+  }
+}
+
+/// Drains dangling comments inside a delimited container before its closing token at [before_pos].
+///
+/// Mirrors `CanonFmt::exec_drain_dangling`.
+canon_exec_drain_dangling(c: CanonFmt, before_pos: int, prev_end: int | #none) -> CanonFmt {
+  comments = c.trivia.comments;
+  match comments[c.comment_cursor] else #outOfBounds -> #none {
+    #none -> c,
+    first -> if first.start >= before_pos { c } else {
+      has_blank = match prev_end {
+        #none -> false,
+        pe -> trivia_has_blank_line_between(c.trivia, pe, first.start),
+      };
+      c0 = canon_emit_doc(c, if has_blank then doc_blank_line(c.docs) else doc_hard_line(c.docs));
+      loop {
+        initial .cur = c0;
+        initial done = false;
+        while !done;
+        match comments[cur.comment_cursor] else #outOfBounds -> #none {
+          #none -> {
+            done' = true;
+          },
+          cm -> if cm.start >= before_pos {
+            done' = true;
+          } else {
+            em = canon_emit_comment_or_reflow_run(cur, before_pos);
+            (c1, last_idx, _) = em;
+            next_before: TriviaComment | #none = match comments[c1.comment_cursor]
+              else #outOfBounds -> #none {
+              #none -> #none,
+              n -> if n.start < before_pos then n else #none,
+            };
+            cur' = match next_before {
+              #none -> c1,
+              n -> {
+                last_blank = match comments[last_idx] else #outOfBounds -> #none {
+                  #none -> false,
+                  l -> l.blank_line_after,
+                };
+                if last_blank || n.blank_line_before { canon_emit_doc(c1, doc_blank_line(c1.docs)) } else {
+                  canon_emit_doc(c1, doc_hard_line(c1.docs))
+                }
+              },
+            };
+          },
+        };
+      }.cur
+    },
+  }
+}
+
+/// Drains comments between `then_branch` and `else` of an `if` expression.
+///
+/// Mirrors `CanonFmt::exec_drain_if_else`.
+canon_exec_drain_if_else(c: CanonFmt, then_end: int, else_start: int) -> CanonFmt {
+  comments = c.trivia.comments;
+  first_cm = comments[c.comment_cursor] else #outOfBounds -> #none;
+  has_any = match first_cm { #none -> false, cm -> cm.start < else_start };
+  if !has_any {
+    (d1, sp) = doc_text(c.docs, " ");
+    canon_emit_doc(c with { docs = d1 }, sp)
+  } else {
+    c0 = match first_cm {
+      #none -> canon_emit_doc(c, doc_hard_line(c.docs)),
+      cm -> if cm.start < else_start
+        && cm.trailing_same_line
+        && trivia_same_line(c.trivia, then_end, cm.start) {
+        (d1, sep) = doc_text(c.docs, "  ");
+        (d2, txt) = doc_text(d1, cm.text);
+        ca = canon_emit_doc(
+          canon_emit_doc(c with { docs = d2, comment_cursor = c.comment_cursor + 1 }, sep),
+          txt,
+        );
+        if cm.is_line || str_contains_byte(cm.text, 10) { canon_emit_doc(ca, doc_hard_line(ca.docs)) } else {
+          (d3, sp) = doc_text(ca.docs, " ");
+          canon_emit_doc(ca with { docs = d3 }, sp)
+        }
+      } else { canon_emit_doc(c, doc_hard_line(c.docs)) },
+    };
+    loop {
+      initial .cur = c0;
+      initial done = false;
+      while !done;
+      match comments[cur.comment_cursor] else #outOfBounds -> #none {
+        #none -> {
+          done' = true;
+        },
+        cm -> if cm.start >= else_start {
+          done' = true;
+        } else {
+          em = canon_emit_comment_or_reflow_run(cur, else_start);
+          (c1, _, _) = em;
+          cur' = canon_emit_doc(c1, doc_hard_line(c1.docs));
+        },
+      };
+    }.cur
+  }
+}
+
+/// Drains comments between two binary/chain operands `[prev_end, before_pos)`.
+///
+/// Mirrors `CanonFmt::exec_drain_between`.
+canon_exec_drain_between(c: CanonFmt, prev_end: int, before_pos: int) -> CanonFmt {
+  comments = c.trivia.comments;
+  first_cm = comments[c.comment_cursor] else #outOfBounds -> #none;
+  has_any = match first_cm { #none -> false, cm -> cm.start < before_pos };
+  if !has_any { c } else {
+    c0 = match first_cm {
+      #none -> c,
+      cm -> if cm.start < before_pos
+        && cm.trailing_same_line
+        && trivia_same_line(c.trivia, prev_end, cm.start) {
+        (d1, sep) = doc_text(c.docs, "  ");
+        (d2, txt) = doc_text(d1, cm.text);
+        ca = canon_emit_doc(
+          canon_emit_doc(c with { docs = d2, comment_cursor = c.comment_cursor + 1 }, sep),
+          txt,
+        );
+        if cm.is_line || str_contains_byte(cm.text, 10) { canon_emit_doc(ca, doc_hard_line(ca.docs)) } else {
+          ca
+        }
+      } else { c },
+    };
+    loop {
+      initial .cur = c0;
+      initial done = false;
+      while !done;
+      match comments[cur.comment_cursor] else #outOfBounds -> #none {
+        #none -> {
+          done' = true;
+        },
+        cm -> if cm.start >= before_pos {
+          done' = true;
+        } else {
+          c1 = canon_emit_doc(cur, doc_hard_line(cur.docs));
+          em = canon_emit_comment_or_reflow_run(c1, before_pos);
+          (c2, _, _) = em;
+          cur' = canon_emit_doc(c2, doc_hard_line(c2.docs));
+        },
+      };
+    }.cur
+  }
+}
+
+/// Drains all remaining end-of-file comments.
+///
+/// Mirrors `CanonFmt::exec_drain_remaining`.
+canon_exec_drain_remaining(c: CanonFmt) -> CanonFmt {
+  comments = c.trivia.comments;
+  match comments[c.comment_cursor] else #outOfBounds -> #none {
+    #none -> c,
+    first -> {
+      c0 = canon_emit_doc(
+        c,
+        if first.blank_line_before then doc_blank_line(c.docs) else doc_hard_line(c.docs),
+      );
+      loop {
+        initial .cur = c0;
+        while cur.comment_cursor < comments.len;
+        em = canon_emit_comment_or_reflow_run(cur, u32_max());
+        (c1, last_idx, _) = em;
+        cur' = match comments[c1.comment_cursor] else #outOfBounds -> #none {
+          #none -> c1,
+          n -> {
+            last_blank = match comments[last_idx] else #outOfBounds -> #none {
+              #none -> false,
+              l -> l.blank_line_after,
+            };
+            if last_blank || n.blank_line_before { canon_emit_doc(c1, doc_blank_line(c1.docs)) } else {
+              canon_emit_doc(c1, doc_hard_line(c1.docs))
+            }
+          },
+        };
+      }.cur
+    },
+  }
+}

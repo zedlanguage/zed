@@ -1,0 +1,151 @@
+//! Markdown-aware auto-wrap + auto-unwrap comment block reflow
+//! (`zed/selfhost/syntax/format/comment_reflow.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/comment_reflow.rs
+
+import syntax.format.comment_reflow_parse.{CommentSegment, segment_comment_bodies};
+
+import syntax.format.comment_reflow_pred.{format_comment_line, strip_blockquote_depth};
+
+import syntax.format.comment_reflow_spans.{tokenize_prose_lines};
+
+import syntax.format.comment_reflow_wrap.{min_prose_avail, wrap_tokens_greedy};
+
+import syntax.format.text_util.{repeat_spaces, trim_end_hs};
+
+import syntax.lexer.scanner.{bytes_text};
+
+/// Reflows one list item segment with hanging indentation aligned under the text after its marker.
+///
+/// Mirrors `reflow_list_item`.
+reflow_list_item(lines: [Utf8String], lead: int, marker_len: int, base_avail: int) -> [Utf8String] {
+  first = lines[0] else #outOfBounds -> "";
+  fbs = first.bytes();
+  marker_end = min(lead + marker_len, fbs.len);
+  marker = bytes_text(fbs, lead, marker_end);
+  first_rest = bytes_text(fbs, marker_end, fbs.len);
+  prose_parts = loop {
+    initial i = 1;
+    initial .acc: [Utf8String] = [first_rest];
+    while i < lines.len;
+    acc' = acc.push(lines[i] else #outOfBounds -> "");
+    i' = i + 1;
+  }.acc;
+  hang_cols = lead + marker.len;
+  item_avail = max(max(base_avail - hang_cols, 0), min_prose_avail());
+  tokens = tokenize_prose_lines(prose_parts);
+  wrapped = wrap_tokens_greedy(tokens, item_avail, item_avail);
+  lead_pad = repeat_spaces(lead);
+  if wrapped.len == 0 { [lead_pad ++ trim_end_hs(marker)] } else {
+    hang_pad = repeat_spaces(hang_cols);
+    loop idx {
+      initial .out: [Utf8String] = [];
+      while idx < wrapped.len;
+      row = wrapped[idx] else #outOfBounds -> "";
+      line = if idx == 0 then lead_pad ++ marker ++ row else hang_pad ++ row;
+      out' = out.push(line);
+    }.out
+  }
+}
+
+/// Prepends [depth] canonical `>` blockquote markers before [inner].
+///
+/// Mirrors `prepend_blockquote`.
+prepend_blockquote(depth: int, inner: Utf8String) -> Utf8String {
+  trimmed = trim_end_hs(inner);
+  marks = loop i {
+    initial .acc = "";
+    while i < depth;
+    acc' = if i > 0 then acc ++ " >" else acc ++ ">";
+  }.acc;
+  if trimmed == "" then marks else marks ++ " " ++ trimmed
+}
+
+/// Appends every element of [src] onto [dst] in `O(|src|)` amortized time via in-place `push`.
+local push_all_str(dst: [Utf8String], src: [Utf8String]) -> [Utf8String] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(src[i] else #outOfBounds -> "");
+}.acc;
+
+/// Emits one [CommentSegment] from [bodies] onto [out].
+///
+/// Mirrors `emit_segment`.
+local emit_segment(
+  out: [Utf8String],
+  prefix: Utf8String,
+  bodies: [Utf8String],
+  seg: CommentSegment,
+  base_avail: int,
+) -> [Utf8String] = match seg {
+  #verbatim((start, end)) -> loop {
+    initial i = start;
+    initial .acc = out;
+    while i < end;
+    acc' = acc.push(trim_end_hs(bodies[i] else #outOfBounds -> ""));
+    i' = i + 1;
+  }.acc,
+  #prose((start, end)) -> {
+    slice = bodies.slice(start, end);
+    tokens = tokenize_prose_lines(slice);
+    wrapped = wrap_tokens_greedy(tokens, base_avail, base_avail);
+    if wrapped.len == 0 then out.push("") else push_all_str(out, wrapped)
+  },
+  #listItem(li) -> push_all_str(
+    out,
+    reflow_list_item(bodies.slice(li.start, li.end), li.lead, li.marker_len, base_avail),
+  ),
+  #blockquote(bq) -> {
+    inner = loop {
+      initial i = bq.start;
+      initial .acc: [Utf8String] = [];
+      while i < bq.end;
+      stripped = strip_blockquote_depth(bodies[i] else #outOfBounds -> "", bq.depth);
+      (text, _) = stripped;
+      acc' = acc.push(text);
+      i' = i + 1;
+    }.acc;
+    q_avail = max(max(base_avail - bq.depth * 2, 0), min_prose_avail());
+    reflowed = reflow_bodies_inner(prefix, inner, q_avail, false);
+    loop k {
+      initial .acc = out;
+      while k < reflowed.len;
+      acc' = acc.push(prepend_blockquote(bq.depth, reflowed[k] else #outOfBounds -> ""));
+    }.acc
+  },
+};
+
+/// Reflows [bodies] with [base_avail] prose columns, optionally descending one level into blockquotes.
+///
+/// Mirrors `reflow_bodies_inner`.
+local reflow_bodies_inner(
+  prefix: Utf8String,
+  bodies: [Utf8String],
+  base_avail: int,
+  allow_quote: bool,
+) -> [Utf8String] {
+  segs = segment_comment_bodies(prefix, bodies, allow_quote);
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < segs.len;
+    out' = match segs[i] else #outOfBounds -> #none {
+      #none -> out,
+      seg -> emit_segment(out, prefix, bodies, seg, base_avail),
+    };
+  }.out
+}
+
+/// Reflows a contiguous run of same-prefix line-comment bodies (`"//"`, `"///"`, or `"//!"`) at rendered
+/// indentation [indent] and target column width [max_width], returning formatted comment lines without outer
+/// indentation.
+///
+/// Mirrors `zed_syntax::reflow_comment_block`.
+reflow_comment_block(prefix: Utf8String, bodies: [Utf8String], indent: int, max_width: int) -> [Utf8String] {
+  base_avail = max(max(max_width - (indent + prefix.byte_len + 1), 0), min_prose_avail());
+  inner_lines = reflow_bodies_inner(prefix, bodies, base_avail, true);
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < inner_lines.len;
+    out' = out.push(format_comment_line("", prefix, inner_lines[i] else #outOfBounds -> ""));
+  }.out
+}

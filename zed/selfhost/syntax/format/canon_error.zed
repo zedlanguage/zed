@@ -1,0 +1,70 @@
+//! Fail-closed error type for canonical formatting and structural AST equality verification
+//! (`zed/selfhost/syntax/format/canon_error.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon_error.rs
+
+import span.types.{span_int_to_dec};
+
+import syntax.ast_eq.ctx.{AstMismatch, ast_mismatch_display};
+
+import syntax.error.{SyntaxError};
+
+/// Payload of `#reparseFailed` in [CanonicalFormatError].
+///
+/// Mirrors `CanonicalFormatError::ReparseFailed`.
+///
+/// ## Fields
+/// - [formatted]: Candidate formatted text that failed re-parse verification.
+/// - [errors]: Diagnostics produced when re-parsing [formatted].
+struct CanonicalFormatErrorReparseFailed { formatted: Utf8String, errors: [SyntaxError] }
+
+/// Payload of `#astMismatch` in [CanonicalFormatError].
+///
+/// Mirrors `CanonicalFormatError::AstMismatch`.
+///
+/// ## Fields
+/// - [formatted]: Candidate formatted text that failed structural AST equality.
+/// - [mismatch]: Exact structural mismatch location and detail.
+struct CanonicalFormatErrorAstMismatch { formatted: Utf8String, mismatch: AstMismatch }
+
+/// Payload of `#commentRelocated` in [CanonicalFormatError].
+///
+/// Mirrors `CanonicalFormatError::CommentRelocated`.
+///
+/// ## Fields
+/// - [formatted]: Candidate formatted text that failed comment-anchor verification.
+/// - [index]: Zero-based index of the first mismatched comment anchor.
+struct CanonicalFormatErrorCommentRelocated { formatted: Utf8String, index: int }
+
+/// Fail-closed error returned by `format_source_canonical` and `verify_formatted_ast_equality`.
+///
+/// Mirrors `zed_syntax::CanonicalFormatError`.
+///
+/// ## Variants
+/// - `#parseFailed`: The input source contained lexical or syntactic errors and was not modified.
+/// - `#reparseFailed`: Re-parsing the formatted output unexpectedly produced syntax errors.
+/// - `#astMismatch`: Re-parsed AST differed structurally from the original parsed AST.
+/// - `#commentRelocated`: Formatting relocated, dropped, or duplicated a comment relative to its anchor.
+type CanonicalFormatError = #parseFailed([SyntaxError])
+  | #reparseFailed(CanonicalFormatErrorReparseFailed)
+  | #astMismatch(CanonicalFormatErrorAstMismatch)
+  | #commentRelocated(CanonicalFormatErrorCommentRelocated);
+
+/// Formats a [CanonicalFormatError] into its human-readable message.
+///
+/// Mirrors `Display for CanonicalFormatError`.
+///
+/// ## Params
+/// - [err]: Error to format.
+///
+/// ## Returns
+/// Formatted diagnostic message matching Rust's `Display` output.
+canonical_format_error_display(err: CanonicalFormatError) -> Utf8String = match err {
+  #parseFailed(errs) -> "source has " ++ span_int_to_dec(errs.len) ++ " syntax error(s)",
+  #reparseFailed(p) -> "internal formatter check failed: formatted output has "
+    ++ span_int_to_dec(p.errors.len)
+    ++ " syntax error(s)",
+  #astMismatch(p) -> "internal formatter AST equality check failed: " ++ ast_mismatch_display(p.mismatch),
+  #commentRelocated(p) -> "internal formatter comment anchor check failed at comment index "
+    ++ span_int_to_dec(p.index),
+};

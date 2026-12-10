@@ -1,0 +1,278 @@
+//! Squirrel-LR memoized rule lookup, cycle-closing, and bottom-up expansion for [TextVm].
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/engine_memo.rs
+//!
+//! Implements `O(1)` Packrat memo hits, `O(1)` Squirrel left-recursion cycle closing, and iterative bottom-up
+//! LR expansion while maintaining exact `UserParseStats` telemetry.
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.compile_types.{UserRuleId};
+
+import syntax.user_grammar.engine_doc.{doc_alloc_token_span};
+
+import syntax.user_grammar.engine_state.{
+  FrameRule,
+  StepEnterClause,
+  TextVm,
+  VmStep,
+  vm_build_rule_value,
+  vm_pop_open,
+  vm_push_event,
+  vm_push_frame,
+  vm_truncate_events,
+};
+
+import syntax.user_grammar.memo.{
+  UserMemoEntry,
+  UserSparseMemo,
+  match_mismatch,
+  match_unset,
+  user_memo_bump_version,
+  user_memo_entry_mut,
+  user_memo_get,
+  user_memo_has_result,
+  user_memo_slot,
+  user_memo_store,
+  user_memo_version,
+  value_uncaptured,
+};
+
+import syntax.user_grammar.value.{ParsedValueId};
+
+/// Attempts a Packrat memo lookup or Squirrel-LR cycle close for `(rule_id, pos)`.
+///
+/// Mirrors `TextVm::try_memo_hit`.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [rule_id]: Rule handle being entered.
+/// - [pos]: Current input byte offset.
+///
+/// ## Returns
+/// `(updated_vm, immediate_step_or_none)`. When `#none`, the memo slot has been marked active
+/// (`in_rec_path = true`) and evaluation of the rule body should proceed.
+vm_try_memo_hit(vm: TextVm, rule_id: UserRuleId, pos: int) -> (TextVm, VmStep | #none) = match vm.memo {
+  #none -> (vm, #none),
+  memo0 -> {
+    cur_ver = user_memo_version(memo0, pos);
+    match user_memo_get(memo0, pos, rule_id) {
+      #none -> (mark_memo_entering(vm, memo0, rule_id, pos), #none),
+      entry -> {
+        is_tok = match vm.gram.rules[rule_id] else #outOfBounds -> #none {
+          #none -> false,
+          r -> r.kind == #token,
+        };
+        usable = user_memo_has_result(entry)
+          && (entry.in_rec_path || entry.memo_version == cur_ver)
+          && (entry.match_len < 0 || !vm.capturing || entry.value != value_uncaptured() || is_tok);
+        if usable { apply_memo_hit(vm, memo0, rule_id, pos, entry) } else if entry.in_rec_path {
+          (m1, idx) = user_memo_entry_mut(memo0, pos, rule_id);
+          s0 = user_memo_slot(m1, idx);
+          m2 = user_memo_store(m1, idx, s0 with { found_left_rec = true, match_len = match_mismatch() });
+          st2 = vm.stats with { cycles_closed = vm.stats.cycles_closed + 1 };
+          (vm with { memo = m2, stats = st2 }, #ret(#none))
+        } else { (mark_memo_entering(vm, memo0, rule_id, pos), #none) }
+      },
+    }
+  },
+};
+
+/// Materializes a usable memo hit, allocating a token node lazily when needed.
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [memo0]: Active sparse memo table.
+/// - [rule_id]: Rule handle.
+/// - [pos]: Start byte offset.
+/// - [entry]: Cached memo entry.
+///
+/// ## Returns
+/// `(updated_vm, #ret(end_or_none))`.
+local apply_memo_hit(
+  vm: TextVm,
+  memo0: UserSparseMemo,
+  rule_id: UserRuleId,
+  pos: int,
+  entry: UserMemoEntry,
+) -> (TextVm, VmStep | #none) {
+  vm1 = vm with { stats = vm.stats with { cache_hits = vm.stats.cache_hits + 1 } };
+  if entry.match_len >= 0 {
+    end = pos + entry.match_len;
+    if vm1.capturing {
+      if entry.value == value_uncaptured() {
+        rname = match vm1.gram.rules[rule_id] else #outOfBounds -> #none {
+          #none -> SymId(raw: 0),
+          r -> r.name,
+        };
+        (doc2, v) = doc_alloc_token_span(vm1.doc, rname, pos, end);
+        (m1, idx) = user_memo_entry_mut(memo0, pos, rule_id);
+        s0 = user_memo_slot(m1, idx);
+        m2 = user_memo_store(m1, idx, s0 with { value = v });
+        vm2 = vm_push_event(vm1 with { doc = doc2, memo = m2 }, #val(v));
+        (vm2, #ret(end))
+      } else { (vm_push_event(vm1, #val(entry.value)), #ret(end)) }
+    } else { (vm1, #ret(end)) }
+  } else { (vm1, #ret(#none)) }
+}
+
+/// Resets a memo slot to active evaluation (`in_rec_path = true`, `match_len = MATCH_UNSET`).
+///
+/// ## Params
+/// - [vm]: VM state.
+/// - [memo0]: Sparse memo table.
+/// - [rule_id]: Rule handle.
+/// - [pos]: Start byte offset.
+///
+/// ## Returns
+/// Updated [TextVm].
+local mark_memo_entering(vm: TextVm, memo0: UserSparseMemo, rule_id: UserRuleId, pos: int) -> TextVm {
+  (m1, idx) = user_memo_entry_mut(memo0, pos, rule_id);
+  s0 = user_memo_slot(m1, idx);
+  m2 = user_memo_store(
+    m1,
+    idx,
+    s0 with {
+      match_len = match_unset(),
+      value = value_uncaptured(),
+      found_left_rec = false,
+      in_rec_path = true,
+    },
+  );
+  vm with { memo = m2 }
+}
+
+/// Resumes a memoized rule frame after its body returns [res], growing Squirrel-LR seeds when needed.
+///
+/// Mirrors `TextVm::resume_rule_memo`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [fr]: Rule frame payload.
+/// - [res]: Body return byte offset, or `#none` on mismatch.
+///
+/// ## Returns
+/// `(updated_vm, next_step)`.
+vm_resume_rule_memo(vm0: TextVm, fr: FrameRule, res: int | #none) -> (TextVm, VmStep) {
+  (vm1, new_len, new_val) = extract_memo_outcome(
+    vm0,
+    fr.rule,
+    fr.start_pos,
+    fr.event_base,
+    fr.prev_capturing,
+    res,
+  );
+  match vm1.memo {
+    #none -> (vm1, #ret(#none)),
+    memo0 -> {
+      (m1, idx) = user_memo_entry_mut(memo0, fr.start_pos, fr.rule);
+      prev = user_memo_slot(m1, idx);
+      if user_memo_has_result(prev) && new_len <= prev.match_len {
+        (m2, ver) = if prev.found_left_rec { user_memo_bump_version(m1, fr.start_pos) } else {
+          (m1, user_memo_version(m1, fr.start_pos))
+        };
+        (m3, idx2) = user_memo_entry_mut(m2, fr.start_pos, fr.rule);
+        s2 = user_memo_slot(m3, idx2);
+        m4 = user_memo_store(m3, idx2, s2 with { in_rec_path = false, memo_version = ver });
+        finish_memo_rule(
+          vm1 with { memo = m4 },
+          fr.start_pos,
+          prev.match_len,
+          prev.value,
+          fr.prev_capturing,
+          fr.pushed_open,
+        )
+      } else {
+        s1 = prev with { match_len = new_len, value = if new_len >= 0 then new_val else prev.value };
+        m2 = user_memo_store(m1, idx, s1);
+        if !prev.found_left_rec {
+          ver = user_memo_version(m2, fr.start_pos);
+          m3 = user_memo_store(m2, idx, s1 with { in_rec_path = false, memo_version = ver });
+          finish_memo_rule(
+            vm1 with { memo = m3 },
+            fr.start_pos,
+            new_len,
+            new_val,
+            fr.prev_capturing,
+            fr.pushed_open,
+          )
+        } else {
+          (m3, next_ver) = user_memo_bump_version(m2, fr.start_pos);
+          (m4, idx2) = user_memo_entry_mut(m3, fr.start_pos, fr.rule);
+          s2 = user_memo_slot(m4, idx2);
+          m5 = user_memo_store(m4, idx2, s2 with { memo_version = next_ver });
+          st2 = vm1.stats with {
+            lr_expansions = vm1.stats.lr_expansions + 1,
+            rule_evals = vm1.stats.rule_evals + 1,
+          };
+          body = match vm1.gram.rules[fr.rule] else #outOfBounds -> #none { #none -> 0, r -> r.body };
+          vm2 = vm_push_frame(vm1 with { memo = m5, stats = st2 }, #ruleMemo(fr));
+          (vm2, #enterClause(StepEnterClause(clause: body, pos: fr.start_pos)))
+        }
+      }
+    },
+  }
+}
+
+/// Builds the rule's AST value (when capturing) and truncates its event slice.
+///
+/// Mirrors `TextVm::extract_memo_outcome`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [rule]: Rule handle.
+/// - [start_pos]: Rule start byte offset.
+/// - [event_base]: Rule event base.
+/// - [prev_capturing]: Caller's capturing flag.
+/// - [res]: Body return offset or `#none`.
+///
+/// ## Returns
+/// `(updated_vm, match_len, value_id)`.
+local extract_memo_outcome(
+  vm0: TextVm,
+  rule: UserRuleId,
+  start_pos: int,
+  event_base: int,
+  prev_capturing: bool,
+  res: int | #none,
+) -> (TextVm, int, ParsedValueId) = match res {
+  #none -> (vm_truncate_events(vm0, event_base), match_mismatch(), value_uncaptured()),
+  end_pos -> {
+    len = min(max(0, end_pos - start_pos), 0x7FFF_FFFF);
+    if prev_capturing {
+      (vm1, v_opt) = vm_build_rule_value(vm0, rule, start_pos, end_pos, event_base);
+      vm2 = vm_truncate_events(vm1, event_base);
+      match v_opt { #none -> (vm2, match_mismatch(), value_uncaptured()), v -> (vm2, len, v) }
+    } else { (vm_truncate_events(vm0, event_base), len, value_uncaptured()) }
+  },
+};
+
+/// Restores capturing/open-rule state and emits the final memoized rule value.
+///
+/// Mirrors `TextVm::finish_memo_rule`.
+///
+/// ## Params
+/// - [vm0]: VM state.
+/// - [start_pos]: Rule start byte offset.
+/// - [match_len]: Final match length (`< 0` on mismatch).
+/// - [val]: Final captured value handle.
+/// - [prev_capturing]: Caller's capturing flag.
+/// - [pushed_open]: Whether rule was pushed onto `open_rules`.
+///
+/// ## Returns
+/// `(updated_vm, #ret(end_or_none))`.
+local finish_memo_rule(
+  vm0: TextVm,
+  start_pos: int,
+  match_len: int,
+  val: ParsedValueId,
+  prev_capturing: bool,
+  pushed_open: bool,
+) -> (TextVm, VmStep) {
+  vm1 = vm0 with { capturing = prev_capturing };
+  vm2 = if pushed_open then vm_pop_open(vm1) else vm1;
+  if match_len >= 0 {
+    vm3 = if vm2.capturing then vm_push_event(vm2, #val(val)) else vm2;
+    (vm3, #ret(start_pos + match_len))
+  } else { (vm2, #ret(#none)) }
+}

@@ -1,0 +1,250 @@
+//! Epoch-stamped iterative prefix-free verification for user-grammar expressions.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_disjoint.rs
+//!
+//! Determines whether an expression is prefix-free (cannot match both a string and a proper prefix of it),
+//! supporting balanced `A* B` repetitions and allowed LR SCC references.
+
+import ds.id.{set_int};
+
+import syntax.user_grammar.charset.{
+  CharSet256,
+  charset_empty,
+  charset_from_char_class,
+  charset_intersects,
+  charset_union,
+};
+
+import syntax.user_grammar.ir.{GExprId, spec_child_slice};
+
+import syntax.user_grammar.verify_disjoint_ctx.{DisjointCtx, flatten_alt_seq, unwrap_one};
+
+import syntax.user_grammar.verify_rule_index.{rule_index_lookup};
+
+/// Epoch-stamped iterative prefix-free check for [root].
+///
+/// Mirrors `DisjointCtx::is_prefix_free`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [root]: Expression handle.
+/// - [ws]: Phrase whitespace flag.
+/// - [allow]: Optional allowed LR SCC index.
+/// - [rr]: Optional starting rule index marked active.
+/// - [balanced]: Balanced recursion flag.
+///
+/// ## Returns
+/// `(updated_ctx, is_prefix_free)`.
+disjoint_is_prefix_free(
+  ctx: DisjointCtx,
+  root: GExprId,
+  ws: bool,
+  allow: int | #none,
+  rr: int | #none,
+  balanced: bool,
+) -> (DisjointCtx, bool) {
+  sp = charset_from_char_class(#space);
+  next_ep = ctx.pf_epoch + 2;
+  active = next_ep - 1;
+  done_mark = next_ep;
+  st0 = match rr { #none -> ctx.pf_state, r -> set_int(ctx.pf_state, r, active) };
+  r = loop {
+    initial .pf = st0;
+    initial stk: [(int | #none, GExprId)] = [(#none, root)];
+    initial .ok = true;
+    while ok && stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, item) -> {
+        (done_r, id) = item;
+        match done_r {
+          #none -> {
+            t = step_pf_node(ctx, pf, rest, id, ws, allow, balanced, active, done_mark, sp);
+            (pf2, stk2, ok2) = t;
+            pf' = pf2;
+            stk' = stk2;
+            ok' = ok2;
+          },
+          ri -> {
+            pf' = set_int(pf, ri, done_mark);
+            stk' = rest;
+          },
+        };
+      },
+    };
+  };
+  (ctx with { pf_state = r.pf, pf_epoch = next_ep }, r.ok)
+}
+
+/// Evaluates one node inside [disjoint_is_prefix_free].
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [pf]: Current per-rule epoch state.
+/// - [rest]: Remaining traversal stack.
+/// - [id]: Expression handle.
+/// - [ws]: Phrase whitespace flag.
+/// - [allow]: Optional allowed LR SCC index.
+/// - [balanced]: Balanced recursion flag.
+/// - [active]: Current active epoch stamp.
+/// - [done_mark]: Current finished epoch stamp.
+/// - [sp]: Space character set.
+///
+/// ## Returns
+/// `(updated_pf, updated_stack, ok)`.
+local step_pf_node(
+  ctx: DisjointCtx,
+  pf: [int],
+  rest: [(int | #none, GExprId)],
+  id: GExprId,
+  ws: bool,
+  allow: int | #none,
+  balanced: bool,
+  active: int,
+  done_mark: int,
+  sp: CharSet256,
+) -> ([int], [(int | #none, GExprId)], bool) = match ctx.spec.exprs[id] else #outOfBounds -> #bytesLit([]) {
+  #literal(s) -> (pf, rest, s.byte_len > 0),
+  #charClass(cc) -> (pf, rest, !ws || !charset_intersects(charset_from_char_class(cc), sp)),
+  #scalar(_) -> (pf, rest, true),
+  #item(it) -> if it.repeat == #one && it.sep == #none { (pf, rest.push((#none, it.primary)), true) } else {
+    (pf, rest, false)
+  },
+  #seq(sl) -> if sl.len > 0 {
+    (pf, push_pf_seq(ctx, pf, spec_child_slice(ctx.spec, sl.start, sl.len), balanced, active, rest), true)
+  } else { (pf, rest, false) },
+  #choice(sl) -> if sl.len > 0 {
+    alts = spec_child_slice(ctx.spec, sl.start, sl.len);
+    chk = loop i {
+      initial seen = charset_empty();
+      initial .s = rest;
+      initial .ok = true;
+      while ok && i < alts.len;
+      ai = alts[i] else #outOfBounds -> 0;
+      fa = ctx.expr_first[ai] else #outOfBounds -> charset_empty();
+      if charset_intersects(seen, fa) {
+        ok' = false;
+      } else {
+        seen' = charset_union(seen, fa);
+        s' = s.push((#none, ai));
+      };
+    };
+    (pf, chk.s, chk.ok)
+  } else { (pf, rest, false) },
+  #ruleRef(sym) -> match rule_index_lookup(ctx.index, sym) {
+    #none -> (pf, rest, false),
+    ri -> match ctx.spec.rules[ri] else #outOfBounds -> #none {
+      #none -> (pf, rest, false),
+      rule -> if rule.kind == #token { (pf, rest, ws && (ctx.ws_tok[ri] else #outOfBounds -> false)) } else {
+        match ctx.lr_scc[ri] else #outOfBounds -> #none {
+          #none -> {
+            st = pf[ri] else #outOfBounds -> 0;
+            if st == active {
+              (pf, rest, balanced && !(ctx.expr_null[rule.body] else #outOfBounds -> false))
+            } else if st != done_mark {
+              (set_int(pf, ri, active), rest.push((ri, id)).push((#none, rule.body)), true)
+            } else { (pf, rest, true) }
+          },
+          s -> (pf, rest, allow == s),
+        }
+      },
+    },
+  },
+  _ -> (pf, rest, false),
+};
+
+/// Pushes sequence items for [disjoint_is_prefix_free], pairing balanced `A* B` when allowed.
+///
+/// Mirrors `DisjointCtx::push_pf_seq`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [pf]: Current per-rule epoch state.
+/// - [kids]: Sequence children.
+/// - [balanced]: Balanced recursion allowance.
+/// - [active]: Current active epoch stamp.
+/// - [stk]: Traversal stack.
+///
+/// ## Returns
+/// Extended traversal stack.
+local push_pf_seq(
+  ctx: DisjointCtx,
+  pf: [int],
+  kids: [GExprId],
+  balanced: bool,
+  active: int,
+  stk: [(int | #none, GExprId)],
+) -> [(int | #none, GExprId)] = loop {
+  initial i = 0;
+  initial .s = stk;
+  while i < kids.len;
+  ki = kids[i] else #outOfBounds -> 0;
+  paired = balanced
+    && i + 1 < kids.len
+    && match ctx.spec.exprs[ki] else #outOfBounds -> #literal("") {
+      #item(it) -> it.repeat == #zeroOrMore
+        && it.sep == #none
+        && balanced_pair_disjoint(ctx, pf, it.primary, kids[i + 1] else #outOfBounds -> 0, active),
+      _ -> false,
+    };
+  if paired {
+    prim = match ctx.spec.exprs[ki] else #outOfBounds -> #literal("") { #item(it) -> it.primary, _ -> ki };
+    s' = s.push((#none, prim)).push((#none, kids[i + 1] else #outOfBounds -> 0));
+    i' = i + 2;
+  } else {
+    s' = s.push((#none, ki));
+    i' = i + 1;
+  };
+}.s;
+
+/// Checks whether balanced repetition element [a] and terminator [b] diverge cleanly.
+///
+/// Mirrors `DisjointCtx::balanced_pair_disjoint`.
+///
+/// ## Params
+/// - [ctx]: Disjointness context.
+/// - [pf]: Epoch state table.
+/// - [a]: Repeated item primary.
+/// - [b]: Following item handle.
+/// - [active]: Current active epoch stamp.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are prefix-disjoint under balanced recursion.
+local balanced_pair_disjoint(ctx: DisjointCtx, pf: [int], a: GExprId, b: GExprId, active: int) -> bool {
+  sa = flatten_alt_seq(ctx.spec, ctx.index, a);
+  sb = flatten_alt_seq(ctx.spec, ctx.index, b);
+  lim = min(sa.len, sb.len);
+  res = loop k {
+    initial .out: bool | #none = #none;
+    while out == #none && k < lim;
+    ea = unwrap_one(ctx.spec, sa[k] else #outOfBounds -> 0);
+    eb = unwrap_one(ctx.spec, sb[k] else #outOfBounds -> 0);
+    na = ctx.expr_null[ea] else #outOfBounds -> false;
+    nb = ctx.expr_null[eb] else #outOfBounds -> false;
+    fa = ctx.expr_first[ea] else #outOfBounds -> charset_empty();
+    fb = ctx.expr_first[eb] else #outOfBounds -> charset_empty();
+    if !na && !nb && !charset_intersects(fa, fb) {
+      out' = true;
+    } else {
+      same = match (
+        ctx.spec.exprs[ea] else #outOfBounds -> #bytesLit([]),
+        ctx.spec.exprs[eb] else #outOfBounds -> #bytesLit([]),
+      ) {
+        (#literal(la), #literal(lb)) -> la == lb,
+        (#ruleRef(ra), #ruleRef(rb)) -> k > 0
+          && ra.raw == rb.raw
+          && match rule_index_lookup(ctx.index, ra) {
+            #none -> false,
+            ri -> (pf[ri] else #outOfBounds -> 0) >= active,
+          },
+        _ -> false,
+      };
+      if !same {
+        out' = false;
+      };
+    };
+  }.out;
+  match res { #none -> false, v -> v }
+}

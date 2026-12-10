@@ -1,0 +1,99 @@
+//! Formatting options, metadata lookup sources, and dot-assign call-argument punning helpers
+//! (`zed/selfhost/syntax/format/options.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/dot_assign.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.expr_ops.{SortDir};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId};
+
+import syntax.ast.side.{
+  arena_annot_arg_sort_dir,
+  arena_annot_expr_arg_sort_dir,
+  arena_call_arg_sort_dir,
+  arena_decl_param_pat,
+  arena_expr_param_pat,
+};
+
+import syntax.format.doc.{canon_line_width};
+
+/// Configuration options for canonical formatting.
+///
+/// Mirrors `zed_syntax::FormatOptions`.
+///
+/// ## Fields
+/// - [mode]: Surface syntax polarity (`#legacy` or `#dotAssign`).
+/// - [line_width]: Target line width in Unicode scalar columns (defaults to `110`).
+struct FormatOptions { mode: SyntaxMode, line_width: int }
+
+/// First-order source tag for looking up parameter destructuring patterns in [AstArena].
+type ParamPatSource = #decl(DeclId) | #expr(ExprId);
+
+/// Looks up the optional destructuring pattern for parameter [idx] from [src] in [arena].
+lookup_param_pat(arena: AstArena, src: ParamPatSource, idx: int) -> PatId | #none = match src {
+  #decl(id) -> arena_decl_param_pat(arena, id, idx),
+  #expr(id) -> arena_expr_param_pat(arena, id, idx),
+};
+
+/// First-order source tag for looking up call-argument sort directions in [AstArena].
+type SortDirSource = #none | #call(ExprId) | #declAnnot((DeclId, int)) | #exprAnnot((ExprId, int));
+
+/// Looks up the optional sort direction for argument [idx] from [src] in [arena].
+lookup_sort_dir(arena: AstArena, src: SortDirSource, idx: int) -> SortDir | #none = match src {
+  #none -> #none,
+  #call(id) -> arena_call_arg_sort_dir(arena, id, idx),
+  #declAnnot((did, ai)) -> arena_annot_arg_sort_dir(arena, did, ai, idx),
+  #exprAnnot((eid, ai)) -> arena_annot_expr_arg_sort_dir(arena, eid, ai, idx),
+};
+
+/// Legacy-polarity canonical formatting options at 110 columns.
+///
+/// Mirrors `FormatOptions::legacy` and `FormatOptions::default`.
+format_options_legacy() -> FormatOptions = FormatOptions(mode: #legacy, line_width: canon_line_width());
+
+/// Default-local / dot-exposed canonical formatting options at 110 columns.
+///
+/// Mirrors `FormatOptions::dot_assign`.
+format_options_dot_assign() -> FormatOptions = FormatOptions(
+  mode: #dotAssign,
+  line_width: canon_line_width(),
+);
+
+/// Creates [FormatOptions] for [mode] at 110 columns.
+///
+/// Mirrors `FormatOptions::for_mode`.
+format_options_for_mode(mode: SyntaxMode) -> FormatOptions = FormatOptions(
+  mode:,
+  line_width: canon_line_width(),
+);
+
+/// Returns `true` when named call argument `label: val` can be canonically punned to `label:`.
+///
+/// Mirrors `dot_assign::can_pun_call_arg`.
+can_pun_call_arg(
+  arena: AstArena,
+  interner: StringInterner,
+  label: SymId,
+  val: ExprId,
+) -> bool = match arena_expr(arena, val) {
+  #name(v) -> match interner_resolve(interner, label) {
+    #none -> match interner_resolve(interner, v) { #none -> true, _ -> false },
+    ls -> match interner_resolve(interner, v) { #none -> false, vs -> ls == vs },
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff a binding declaration prints a leading `local ` keyword: never for block-nested
+/// declarations under `#dotAssign`, otherwise when private with no dotted target.
+///
+/// Mirrors `format::decl_prints_local`.
+decl_prints_local(mode: SyntaxMode, in_block: bool, is_local: bool, any_exposed: bool) -> bool {
+  block_local = mode == #dotAssign && in_block;
+  !block_local && is_local && !any_exposed
+}

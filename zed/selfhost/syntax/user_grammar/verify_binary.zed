@@ -1,0 +1,292 @@
+//! Explicit binary wire-layout verification entry point (`endian`, `bitorder`, `length`, `tagged`).
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/verify_binary.rs
+//!
+//! Drives fixed bit-width analysis and per-rule binary layout verification across all binary rules.
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrInvalidFacet, is_no_verify_err};
+
+import syntax.user_grammar.ir.{
+  GExprId,
+  GrammarFacet,
+  GrammarMode,
+  RelationalConstraint,
+  RepeatKind,
+  UserGrammarSpec,
+  scalar_type_is_integer,
+  spec_child_slice,
+  spec_item_facets,
+  spec_sym_str,
+};
+
+import syntax.user_grammar.verify_binary_facets.{
+  advance_alignment,
+  collect_facet_flags,
+  require_byte_aligned,
+};
+
+import syntax.user_grammar.verify_binary_rel.{
+  validate_length_item,
+  validate_plain_binary_item,
+  validate_tagged_facet,
+};
+
+import syntax.user_grammar.verify_binary_width.{compute_fixed_bit_widths};
+
+import syntax.user_grammar.verify_rule_index.{RuleIndex};
+
+/// Validates explicit binary wire layout and derives per-rule fixed bit widths and constraints.
+///
+/// Mirrors `analyze_binary_layouts`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [mode]: Verified grammar mode.
+///
+/// ## Returns
+/// `(fixed_widths, constraints)` or a [GrammarVerifyError].
+analyze_binary_layouts(spec: UserGrammarSpec, ix: RuleIndex, mode: GrammarMode) -> (
+  [int | #none],
+  [RelationalConstraint],
+)
+  | GrammarVerifyError = if mode == #text {
+  none_widths = loop i {
+    initial .w: [int | #none] = [];
+    while i < spec.rules.len;
+    w' = w.push(#none);
+  }.w;
+  (none_widths, [])
+} else {
+  fixed_widths = compute_fixed_bit_widths(spec, ix);
+  r = loop ri {
+    initial .cons: [RelationalConstraint] = [];
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && ri < spec.rules.len;
+    r_opt = spec.rules[ri] else #outOfBounds -> #none;
+    check_r = match r_opt { #none -> false, rule -> rule.kind != #union };
+    if check_r {
+      (rname, body) = match r_opt { #none -> ("", 0), rule -> (spec_sym_str(spec, rule.name), rule.body) };
+      step = validate_binary_seq(spec, ix, rname, body, fixed_widths, cons);
+      match step {
+        #ok(c1) -> {
+          cons' = c1;
+        },
+        #err(e) -> {
+          err' = e;
+        },
+      };
+    };
+  };
+  match r.err { #none -> (fixed_widths, r.cons), e -> e }
+};
+
+/// Validates every item in a binary struct body and enforces byte alignment at the struct boundary.
+///
+/// Mirrors `validate_binary_seq`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [rname]: Enclosing rule name.
+/// - [seq_id]: Root body expression handle.
+/// - [fixed_widths]: Per-rule fixed bit widths.
+/// - [constraints]: Accumulated relational constraints.
+///
+/// ## Returns
+/// `#ok(updated_constraints)` or `#err(GrammarVerifyError)`.
+local validate_binary_seq(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  rname: Utf8String,
+  seq_id: GExprId,
+  fixed_widths: [int | #none],
+  constraints: [RelationalConstraint],
+) -> #ok([RelationalConstraint]) | #err(GrammarVerifyError) {
+  items: [GExprId] = match spec.exprs[seq_id] else #outOfBounds -> #literal("") {
+    #seq(sl) -> spec_child_slice(spec, sl.start, sl.len),
+    _ -> [seq_id],
+  };
+  r = loop i {
+    initial prior: Map(int, bool) = Map();
+    initial .bit_mod8: int | #none = 0;
+    initial .static_bits = 0;
+    initial .cons = constraints;
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && i < items.len;
+    item_id = items[i] else #outOfBounds -> 0;
+    match spec.exprs[item_id] else #outOfBounds -> #literal("") {
+      #item(it) -> {
+        facets = spec_item_facets(spec, it.facets_start, it.facets_len);
+        step = validate_binary_item(
+          spec,
+          ix,
+          rname,
+          it.capture,
+          it.primary,
+          it.repeat,
+          facets,
+          prior,
+          fixed_widths,
+          bit_mod8,
+          static_bits,
+          cons,
+        );
+        match step {
+          #ok((bm1, sb1, c1)) -> {
+            bit_mod8' = bm1;
+            static_bits' = sb1;
+            cons' = c1;
+            prior' = record_prior_field(spec, prior, it.capture, it.primary, it.repeat);
+          },
+          #err(e) -> {
+            err' = e;
+          },
+        };
+      },
+      _ -> {
+        err' = #invalidFacet(
+          VerifyErrInvalidFacet(
+            rule: rname,
+            reason: "binary struct choice or bare expression must use `with tagged(field, ...)`",
+          ),
+        );
+      },
+    };
+  };
+  match r.err {
+    #none -> match require_byte_aligned(rname, r.bit_mod8, r.static_bits) {
+      #ok -> #ok(r.cons),
+      #err(e) -> #err(e),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Records an optional captured binary field in [prior], tracking whether it is a plain integer.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [prior]: Prior field map.
+/// - [capture]: Optional captured field symbol.
+/// - [primary]: Item primary expression handle.
+/// - [repeat]: Repetition kind.
+///
+/// ## Returns
+/// Updated prior field map.
+local record_prior_field(
+  spec: UserGrammarSpec,
+  prior: Map(int, bool),
+  capture: SymId | #none,
+  primary: GExprId,
+  repeat: RepeatKind,
+) -> Map(int, bool) = match capture {
+  #none -> prior,
+  fname -> {
+    is_int = repeat == #one
+      && match spec.exprs[primary] else #outOfBounds -> #literal("") {
+        #scalar(sc) -> scalar_type_is_integer(sc),
+        _ -> false,
+      };
+    prior.set(fname.raw, is_int)
+  },
+};
+
+/// Validates a single binary item, updating running bit alignment and relational constraints.
+///
+/// Mirrors `validate_binary_item`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [rname]: Enclosing rule name.
+/// - [capture]: Optional captured field symbol.
+/// - [primary]: Primary expression handle.
+/// - [repeat]: Repetition quantifier.
+/// - [facets]: Attached facet slice.
+/// - [prior]: Prior captured fields mapped to `is_integer`.
+/// - [fixed_widths]: Per-rule fixed bit widths.
+/// - [bit_mod8]: Current bit alignment mod 8 (`#none` if dynamic).
+/// - [static_bits]: Accumulated static bit count.
+/// - [cons]: Accumulated relational constraints.
+///
+/// ## Returns
+/// `#ok((bit_mod8, static_bits, constraints))` or `#err(GrammarVerifyError)`.
+local validate_binary_item(
+  spec: UserGrammarSpec,
+  ix: RuleIndex,
+  rname: Utf8String,
+  capture: SymId | #none,
+  primary: GExprId,
+  repeat: RepeatKind,
+  facets: [GrammarFacet],
+  prior: Map(int, bool),
+  fixed_widths: [int | #none],
+  bit_mod8: int | #none,
+  static_bits: int,
+  cons: [RelationalConstraint],
+) -> #ok((int | #none, int, [RelationalConstraint])) | #err(GrammarVerifyError) {
+  flags = collect_facet_flags(facets);
+  at_ok = if flags.has_at then require_byte_aligned(rname, bit_mod8, static_bits) else #ok;
+  match at_ok {
+    #err(e) -> #err(e),
+    #ok -> if flags.has_terminated {
+      match require_byte_aligned(rname, bit_mod8, static_bits) {
+        #ok -> #ok((bit_mod8, static_bits, cons)),
+        #err(e) -> #err(e),
+      }
+    } else {
+      match flags.length_field {
+        #none -> match flags.tagged_field {
+          #none -> validate_plain_binary_item(
+            spec,
+            rname,
+            primary,
+            repeat,
+            flags,
+            bit_mod8,
+            static_bits,
+            cons,
+          ),
+          tag_sym -> match validate_tagged_facet(
+            spec,
+            rname,
+            capture,
+            primary,
+            tag_sym,
+            flags.tagged_vals,
+            flags,
+            prior,
+            bit_mod8,
+            static_bits,
+            cons,
+          ) {
+            #ok((delta, c1)) -> {
+              (bm1, sb1) = advance_alignment(bit_mod8, static_bits, delta);
+              #ok((bm1, sb1, c1))
+            },
+            #err(e) -> #err(e),
+          },
+        },
+        count_sym -> validate_length_item(
+          spec,
+          ix,
+          rname,
+          capture,
+          primary,
+          repeat,
+          count_sym,
+          flags,
+          prior,
+          fixed_widths,
+          facets,
+          bit_mod8,
+          static_bits,
+          cons,
+        ),
+      }
+    },
+  }
+}

@@ -1,0 +1,461 @@
+//! Strictly iterative binary rule plan lowering for [CompiledUserGrammar].
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/compile_binary.rs
+//!
+//! Lowers binary struct and union rules into flat `BinaryItemPlan` arena nodes, marks only scope-referenced
+//! integer fields (`record_in_scope`), and computes `is_pure_unconstrained_bits` via bottom-up Kahn
+//! topological propagation for `O(1)` `validate_bytes` skipping.
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId};
+
+import syntax.user_grammar.compile_binary_pure.{mark_referenced_scope_fields};
+
+import syntax.user_grammar.compile_types.{
+  BinItemAtOffset,
+  BinItemCountedRepeat,
+  BinItemRuleRef,
+  BinItemScalar,
+  BinItemTaggedUnion,
+  BinItemTerminatedBytes,
+  BinaryItemId,
+  BinaryRulePlan,
+  CompiledClauseSlice,
+  CompiledUserGrammar,
+  UserRuleId,
+  ug_push_bin_item,
+  ug_push_bytes,
+  ug_rule_id_by_sym,
+};
+
+import syntax.user_grammar.error.{GrammarVerifyError, VerifyErrInvalidFacet, is_no_verify_err};
+
+import syntax.user_grammar.ir.{
+  BitOrder,
+  Endianness,
+  GExprId,
+  GrammarFacet,
+  RuleKind,
+  UserGrammarSpec,
+  scalar_type_binary_bit_width,
+  spec_child_slice,
+  spec_item_facets,
+};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport};
+
+import syntax.user_grammar.verify_binary_facets.{sort_tag_pairs};
+
+/// Extracted binary layout facets for one lowered item.
+local struct LowerBinFacets {
+  bits_opt: int | #none,
+  endian: Endianness,
+  bitorder: BitOrder,
+  length_field: SymId | #none,
+  tagged_field: SymId | #none,
+  tagged_vals: [int],
+  at_offset: int | #none,
+  terminated: int | #none,
+}
+
+/// Lowers one binary rule body (`#union` or `#binaryStruct`) into a [BinaryRulePlan].
+///
+/// Mirrors `CompiledUserGrammar::lower_binary_rule`.
+///
+/// ## Params
+/// - [g]: Compiled grammar builder.
+/// - [spec]: Grammar specification.
+/// - [report]: Verified grammar report.
+/// - [rname]: Enclosing rule name.
+/// - [body]: Root rule expression handle.
+/// - [kind]: Verified rule kind.
+///
+/// ## Returns
+/// `#ok((updated_grammar, plan))` or `#err(GrammarVerifyError)`.
+lower_binary_rule(
+  g: CompiledUserGrammar,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  rname: Utf8String,
+  body: GExprId,
+  kind: RuleKind,
+) -> #ok((CompiledUserGrammar, BinaryRulePlan)) | #err(GrammarVerifyError) = if kind == #union {
+  elems: [GExprId] = match spec.exprs[body] else #outOfBounds -> #literal("") {
+    #choice(sl) -> spec_child_slice(spec, sl.start, sl.len),
+    _ -> [body],
+  };
+  r = loop i {
+    initial .members: [UserRuleId] = [];
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && i < elems.len;
+    c = elems[i] else #outOfBounds -> 0;
+    match spec.exprs[c] else #outOfBounds -> #literal("") {
+      #ruleRef(sym) -> match ug_rule_id_by_sym(g, sym) {
+        #none -> {
+          err' = invalid_binary_plan(rname);
+        },
+        rid -> {
+          members' = members.push(rid);
+        },
+      },
+      _ -> {
+        err' = invalid_binary_plan(rname);
+      },
+    };
+  };
+  match r.err { #none -> #ok((g, #unionPlan(r.members))), e -> #err(e) }
+} else {
+  items: [GExprId] = match spec.exprs[body] else #outOfBounds -> #literal("") {
+    #seq(sl) -> spec_child_slice(spec, sl.start, sl.len),
+    _ -> [body],
+  };
+  r = loop i {
+    initial .cg = g;
+    initial .plans: [BinaryItemId] = [];
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && i < items.len;
+    step = lower_binary_item(cg, spec, report, rname, items[i] else #outOfBounds -> 0);
+    match step {
+      #ok((g1, pid)) -> {
+        cg' = g1;
+        plans' = plans.push(pid);
+      },
+      #err(e) -> {
+        err' = e;
+      },
+    };
+  };
+  match r.err {
+    #none -> {
+      g2 = mark_referenced_scope_fields(r.cg, r.plans);
+      #ok((g2, #structPlan(r.plans)))
+    },
+    e -> #err(e),
+  }
+};
+
+/// Collects all binary layout facets attached to an item into [LowerBinFacets].
+///
+/// ## Params
+/// - [facets]: Attached facet slice.
+///
+/// ## Returns
+/// Populated [LowerBinFacets].
+local extract_lower_facets(facets: [GrammarFacet]) -> LowerBinFacets = loop i {
+  initial .f: LowerBinFacets = LowerBinFacets(
+    bits_opt: #none,
+    endian: #big,
+    bitorder: #msb,
+    length_field: #none,
+    tagged_field: #none,
+    tagged_vals: [],
+    at_offset: #none,
+    terminated: #none,
+  );
+  while i < facets.len;
+  f' = match facets[i] else #outOfBounds -> #at(0) {
+    #bits(b) -> f with { bits_opt = b },
+    #endian(e) -> f with { endian = e },
+    #bitOrder(bo) -> f with { bitorder = bo },
+    #length(lf) -> f with { length_field = lf },
+    #tagged(t) -> f with { tagged_field = t.tag_field, tagged_vals = t.tags },
+    #at(off) -> f with { at_offset = off },
+    #terminated(b) -> f with { terminated = b },
+    #hintAlt(_) -> f,
+  };
+}.f;
+
+/// Lowers one binary struct item into a [BinaryItemId] inside `g.binary_items`.
+///
+/// Mirrors `CompiledUserGrammar::lower_binary_item`.
+///
+/// ## Params
+/// - [g]: Compiled grammar builder.
+/// - [spec]: Grammar specification.
+/// - [report]: Verified grammar report.
+/// - [rname]: Enclosing rule name.
+/// - [id]: Item expression handle.
+///
+/// ## Returns
+/// `#ok((updated_grammar, item_id))` or `#err(GrammarVerifyError)`.
+local lower_binary_item(
+  g: CompiledUserGrammar,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  rname: Utf8String,
+  id: GExprId,
+) -> #ok((CompiledUserGrammar, BinaryItemId)) | #err(GrammarVerifyError) = match spec.exprs[id]
+  else #outOfBounds -> #literal("") {
+  #item(it) -> {
+    lf = extract_lower_facets(spec_item_facets(spec, it.facets_start, it.facets_len));
+    field = match it.capture { #none -> SymId(raw: 0), s -> s };
+    core_res = match lf.terminated {
+      #none -> match lf.length_field {
+        #none -> match lf.tagged_field {
+          #none -> lower_binary_primary(
+            g,
+            spec,
+            rname,
+            field,
+            it.primary,
+            lf.bits_opt,
+            lf.endian,
+            lf.bitorder,
+          ),
+          tag_field -> lower_tagged_union(
+            g,
+            spec,
+            rname,
+            field,
+            it.primary,
+            tag_field,
+            lf.tagged_vals,
+            lf.bits_opt,
+            lf.endian,
+            lf.bitorder,
+          ),
+        },
+        count_field -> match lower_binary_primary(
+          g,
+          spec,
+          rname,
+          field,
+          it.primary,
+          lf.bits_opt,
+          lf.endian,
+          lf.bitorder,
+        ) {
+          #err(e) -> #err(e),
+          #ok((g1, elem_id)) -> {
+            eb = match binary_plan_bit_width(g1, report, elem_id) { #none -> 8, w -> w };
+            (g2, rep_id) = ug_push_bin_item(
+              g1,
+              #binCountedRepeat(
+                BinItemCountedRepeat(field:, count_field:, elem_bit_width: eb, elem: elem_id),
+              ),
+            );
+            #ok((g2, rep_id))
+          },
+        },
+      },
+      sentinel -> {
+        (g1, tid) = ug_push_bin_item(g, #binTerminatedBytes(BinItemTerminatedBytes(field:, sentinel:)));
+        #ok((g1, tid))
+      },
+    };
+    match core_res {
+      #err(e) -> #err(e),
+      #ok((g2, core_id)) -> match lf.at_offset {
+        #none -> #ok((g2, core_id)),
+        byte_offset -> {
+          (g3, aid) = ug_push_bin_item(g2, #binAtOffset(BinItemAtOffset(byte_offset:, inner: core_id)));
+          #ok((g3, aid))
+        },
+      },
+    }
+  },
+  _ -> #err(invalid_binary_plan(rname)),
+};
+
+/// Lowers a `tagged(tag_field, tags...)` binary union item.
+///
+/// Mirrors `CompiledUserGrammar::lower_tagged_union`.
+///
+/// ## Params
+/// - [g]: Compiled grammar builder.
+/// - [spec]: Grammar specification.
+/// - [rname]: Enclosing rule name.
+/// - [field]: Captured branch field symbol.
+/// - [primary]: Choice or single-branch primary expression handle.
+/// - [tag_field]: Prior integer tag field symbol.
+/// - [tags]: Constant tags list.
+/// - [bits_opt]: Inherited `bits(n)` override.
+/// - [endian]: Inherited endianness.
+/// - [bitorder]: Inherited bitorder.
+///
+/// ## Returns
+/// `#ok((updated_grammar, tagged_item_id))` or `#err(GrammarVerifyError)`.
+local lower_tagged_union(
+  g: CompiledUserGrammar,
+  spec: UserGrammarSpec,
+  rname: Utf8String,
+  field: SymId,
+  primary: GExprId,
+  tag_field: SymId,
+  tags: [int],
+  bits_opt: int | #none,
+  endian: Endianness,
+  bitorder: BitOrder,
+) -> #ok((CompiledUserGrammar, BinaryItemId)) | #err(GrammarVerifyError) {
+  pairs = loop i {
+    initial .out: [(int, int)] = [];
+    while i < tags.len;
+    out' = out.push((tags[i] else #outOfBounds -> 0, min(i, u32_max())));
+  }.out;
+  sorted_tags = sort_tag_pairs(pairs);
+  split = loop i {
+    initial .ks: [int] = [];
+    initial .vs: [int] = [];
+    while i < sorted_tags.len;
+    pair = sorted_tags[i] else #outOfBounds -> (0, 0);
+    (k, v) = pair;
+    ks' = ks.push(k);
+    vs' = vs.push(v);
+  };
+  alt_ids: [GExprId] = match spec.exprs[primary] else #outOfBounds -> #literal("") {
+    #choice(sl) -> spec_child_slice(spec, sl.start, sl.len),
+    _ -> [primary],
+  };
+  r = loop i {
+    initial .cg = g;
+    initial .alts: [BinaryItemId] = [];
+    initial .err: GrammarVerifyError | #none = #none;
+    while is_no_verify_err(err) && i < alt_ids.len;
+    aid = alt_ids[i] else #outOfBounds -> 0;
+    step = lower_binary_primary(cg, spec, rname, field, aid, bits_opt, endian, bitorder);
+    match step {
+      #ok((g1, pid)) -> {
+        cg' = g1;
+        alts' = alts.push(pid);
+      },
+      #err(e) -> {
+        err' = e;
+      },
+    };
+  };
+  match r.err {
+    #none -> {
+      (g2, uid) = ug_push_bin_item(
+        r.cg,
+        #binTaggedUnion(
+          BinItemTaggedUnion(field:, tag_field:, tag_keys: split.ks, tag_alts: split.vs, alts: r.alts),
+        ),
+      );
+      #ok((g2, uid))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Iteratively unwraps item facet layers and lowers a binary leaf (`BytesLit`, `Scalar`, `RuleRef`).
+///
+/// Mirrors `CompiledUserGrammar::lower_binary_primary`.
+///
+/// ## Params
+/// - [g]: Compiled grammar builder.
+/// - [spec]: Grammar specification.
+/// - [rname]: Enclosing rule name.
+/// - [field]: Captured field symbol.
+/// - [primary0]: Primary expression handle.
+/// - [bits0]: Inherited bit width override.
+/// - [endian0]: Inherited endianness.
+/// - [bitorder0]: Inherited bitorder.
+///
+/// ## Returns
+/// `#ok((updated_grammar, leaf_item_id))` or `#err(GrammarVerifyError)`.
+local lower_binary_primary(
+  g: CompiledUserGrammar,
+  spec: UserGrammarSpec,
+  rname: Utf8String,
+  field: SymId,
+  primary0: GExprId,
+  bits0: int | #none,
+  endian0: Endianness,
+  bitorder0: BitOrder,
+) -> #ok((CompiledUserGrammar, BinaryItemId)) | #err(GrammarVerifyError) {
+  unw = loop {
+    initial .prim = primary0;
+    initial .bits = bits0;
+    initial .end = endian0;
+    initial .bo = bitorder0;
+    initial done = false;
+    while !done;
+    match spec.exprs[prim] else #outOfBounds -> #literal("") {
+      #item(it) -> {
+        fs = spec_item_facets(spec, it.facets_start, it.facets_len);
+        upd = loop i {
+          initial .b = bits;
+          initial .e = end;
+          initial .o = bo;
+          while i < fs.len;
+          fa = fs[i] else #outOfBounds -> #at(0);
+          b' = match fa { #bits(v) -> v, _ -> b };
+          e' = match fa { #endian(v) -> v, _ -> e };
+          o' = match fa { #bitOrder(v) -> v, _ -> o };
+        };
+        bits' = upd.b;
+        end' = upd.e;
+        bo' = upd.o;
+        prim' = it.primary;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match spec.exprs[unw.prim] else #outOfBounds -> #literal("") {
+    #bytesLit(bs) -> {
+      (g1, start, len) = ug_push_bytes(g, bs);
+      (g2, id) = ug_push_bin_item(g1, #binBytesLit(CompiledClauseSlice(start:, len:)));
+      #ok((g2, id))
+    },
+    #scalar(sc) -> {
+      bits = match unw.bits {
+        #none -> match scalar_type_binary_bit_width(sc) { #none -> 8, w -> w },
+        w -> w,
+      };
+      (g1, id) = ug_push_bin_item(
+        g,
+        #binScalar(
+          BinItemScalar(field:, scalar: sc, bits:, endian: unw.end, bitorder: unw.bo, record_in_scope: false),
+        ),
+      );
+      #ok((g1, id))
+    },
+    #ruleRef(sym) -> match ug_rule_id_by_sym(g, sym) {
+      #none -> #err(invalid_binary_plan(rname)),
+      rule -> {
+        (g1, id) = ug_push_bin_item(g, #binRuleRef(BinItemRuleRef(field:, rule:)));
+        #ok((g1, id))
+      },
+    },
+    _ -> #err(invalid_binary_plan(rname)),
+  }
+}
+
+/// Returns the static fixed bit width of lowered binary item [item_id], if known.
+///
+/// Mirrors `CompiledUserGrammar::binary_plan_bit_width`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [report]: Verified grammar report.
+/// - [item_id]: Binary item handle.
+///
+/// ## Returns
+/// Static bit width, or `#none`.
+local binary_plan_bit_width(g: CompiledUserGrammar, report: GrammarVerifyReport, item_id: BinaryItemId) -> int
+  | #none = match g.binary_items[item_id]
+  else #outOfBounds -> #binBytesLit(CompiledClauseSlice(start: 0, len: 0)) {
+  #binBytesLit(sl) -> sl.len * 8,
+  #binScalar(sc) -> sc.bits,
+  #binRuleRef(rr) -> match report.rules[rr.rule] else #outOfBounds -> #none {
+    #none -> #none,
+    r -> r.fixed_bit_width,
+  },
+  _ -> #none,
+};
+
+/// Constructs an `#invalidFacet` error for an unlowerable binary item.
+///
+/// Mirrors `invalid_binary_plan`.
+///
+/// ## Params
+/// - [rule]: Enclosing rule name.
+///
+/// ## Returns
+/// `#invalidFacet` error.
+local invalid_binary_plan(rule: Utf8String) -> GrammarVerifyError = #invalidFacet(
+  VerifyErrInvalidFacet(rule:, reason: "unlowerable binary grammar item"),
+);

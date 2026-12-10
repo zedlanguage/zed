@@ -1,0 +1,177 @@
+//! Iterative pattern Doc builders for [CanonFmt] (`zed/selfhost/syntax/format/canon_pat.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon_pat.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.{arena_pat};
+
+import syntax.ast.expr_ops.{range_kind_as_str};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import syntax.format.canon_core.{
+  CanonFmt,
+  canon_begin_frame,
+  canon_end_group,
+  canon_end_nest,
+  canon_push_line,
+  canon_push_pat,
+  canon_push_path,
+  canon_push_signed_lit,
+  canon_push_soft_line,
+  canon_push_sym,
+  canon_push_text,
+  canon_push_trailing_comma,
+  canon_push_ty,
+};
+
+import syntax.format.prec_const.{tprec_union};
+
+/// Formats comma-separated pattern fields `x: p, y:` with breakable lines.
+local canon_push_pat_fields(c: CanonFmt, fields: [PatField]) -> CanonFmt {
+  loop i {
+    initial .cur = c;
+    while i < fields.len;
+    c1 = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+    match fields[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = c1;
+      },
+      fld -> {
+        c2 = canon_push_text(canon_push_sym(c1, fld.name), ":");
+        cur' = match fld.pat { #none -> c2, p -> canon_push_pat(canon_push_text(c2, " "), p) };
+      },
+    };
+  }.cur
+}
+
+/// Formats a constructor pattern `Path(f1: p1, f2:)`.
+local canon_expand_pat_ctor(c: CanonFmt, path: [SymId], fields: [PatField]) -> CanonFmt {
+  c0 = canon_push_text(canon_push_path(canon_begin_frame(c), path), "(");
+  c1 = if fields.len == 0 { c0 } else {
+    ca = canon_push_pat_fields(canon_push_soft_line(canon_begin_frame(c0)), fields);
+    canon_push_soft_line(canon_end_nest(canon_push_trailing_comma(ca)))
+  };
+  canon_end_group(canon_push_text(c1, ")"))
+}
+
+/// Formats a record pattern `{ f1: p1, f2: }`.
+local canon_expand_pat_record(c: CanonFmt, fields: [PatField]) -> CanonFmt {
+  c0 = canon_push_text(canon_begin_frame(c), "{");
+  c1 = if fields.len == 0 { c0 } else {
+    ca = canon_push_pat_fields(canon_push_line(canon_begin_frame(c0)), fields);
+    canon_push_line(canon_end_nest(canon_push_trailing_comma(ca)))
+  };
+  canon_end_group(canon_push_text(c1, "}"))
+}
+
+/// Formats an atom pattern `#tag`, `#tag(p)`, or `#tag(a: x, y)`.
+local canon_expand_pat_atom(c: CanonFmt, name: SymId, fields: [PatField], ordered: [PatId]) -> CanonFmt {
+  c1 = canon_push_sym(canon_push_text(c, "#"), name);
+  direct_single: PatId | #none = if fields.len == 0 && ordered.len == 1 {
+    s = ordered[0] else #outOfBounds -> -1;
+    match arena_pat(c1.arena, s) { #or(_) -> s, #is(_) -> s, #range(_) -> s, _ -> #none }
+  } else { #none };
+  match direct_single {
+    #none -> if fields.len > 0 || ordered.len > 0 {
+      c2 = canon_push_pat_fields(
+        canon_push_soft_line(canon_begin_frame(canon_push_text(canon_begin_frame(c1), "("))),
+        fields,
+      );
+      c3 = loop i {
+        initial .cur = c2;
+        while i < ordered.len;
+        ca = if i > 0 || fields.len > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+        cur' = canon_push_pat(ca, ordered[i] else #outOfBounds -> -1);
+      }.cur;
+      canon_end_group(
+        canon_push_text(canon_push_soft_line(canon_end_nest(canon_push_trailing_comma(c3))), ")"),
+      )
+    } else { c1 },
+    s -> canon_push_pat(c1, s),
+  }
+}
+
+/// Formats a tuple pattern `(p1, p2)` or `(p1,)`.
+local canon_expand_pat_tuple(c: CanonFmt, items: [PatId]) -> CanonFmt {
+  c0 = canon_push_text(canon_begin_frame(c), "(");
+  c1 = if items.len == 0 { c0 } else {
+    ca = loop i {
+      initial .cur = canon_push_soft_line(canon_begin_frame(c0));
+      while i < items.len;
+      cb = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+      cur' = canon_push_pat(cb, items[i] else #outOfBounds -> -1);
+    }.cur;
+    cb = if items.len == 1 then canon_push_text(ca, ",") else canon_push_trailing_comma(ca);
+    canon_push_soft_line(canon_end_nest(cb))
+  };
+  canon_end_group(canon_push_text(c1, ")"))
+}
+
+/// Formats a list pattern `[p1, p2, ..rest]`.
+local canon_expand_pat_list(c: CanonFmt, items: [PatId], rest: SymId | #none) -> CanonFmt {
+  c0 = canon_push_text(canon_begin_frame(c), "[");
+  has_rest = match rest { #none -> false, _ -> true };
+  c1 = if items.len == 0 && !has_rest { c0 } else {
+    ca = loop i {
+      initial .cur = canon_push_soft_line(canon_begin_frame(c0));
+      while i < items.len;
+      cb = if i > 0 then canon_push_line(canon_push_text(cur, ",")) else cur;
+      cur' = canon_push_pat(cb, items[i] else #outOfBounds -> -1);
+    }.cur;
+    cb = match rest {
+      #none -> canon_push_trailing_comma(ca),
+      r -> {
+        cc = if items.len > 0 then canon_push_line(canon_push_text(ca, ",")) else ca;
+        canon_push_sym(canon_push_text(cc, ".."), r)
+      },
+    };
+    canon_push_soft_line(canon_end_nest(cb))
+  };
+  canon_end_group(canon_push_text(c1, "]"))
+}
+
+/// Expands one pattern task on [c].
+///
+/// Mirrors `CanonFmt::expand_pat`.
+canon_expand_pat(c: CanonFmt, id: PatId) -> CanonFmt = match arena_pat(c.arena, id) {
+  #none -> c,
+  pat -> match pat {
+    #wild -> canon_push_text(c, "_"),
+    #name(s) -> canon_push_sym(c, s),
+    #string(s) -> canon_push_sym(c, s),
+    #bool(b) -> canon_push_text(c, if b then "true" else "false"),
+    #int(pi) -> canon_push_signed_lit(c, pi.neg, pi.text),
+    #rat(pr) -> canon_push_signed_lit(c, pr.neg, pr.text),
+    #float(pf) -> canon_push_signed_lit(c, pf.neg, pf.text),
+    #atom(pa) -> canon_expand_pat_atom(c, pa.name, pa.fields, pa.ordered),
+    #ctor(pc) -> canon_expand_pat_ctor(c, pc.path, pc.fields),
+    #tuple(items) -> canon_expand_pat_tuple(c, items),
+    #list(pl) -> canon_expand_pat_list(c, pl.items, pl.rest),
+    #record(fields) -> canon_expand_pat_record(c, fields),
+    #or(alts) -> {
+      c0 = canon_push_text(canon_begin_frame(c), "(");
+      c1 = loop i {
+        initial .cur = c0;
+        while i < alts.len;
+        ca = if i > 0 then canon_push_text(canon_push_line(cur), "| ") else cur;
+        cur' = canon_push_pat(ca, alts[i] else #outOfBounds -> -1);
+      }.cur;
+      canon_end_group(canon_push_text(c1, ")"))
+    },
+    #is(pi) -> {
+      c1 = canon_push_text(c, "(");
+      c2 = match pi.binder { #none -> c1, b -> canon_push_text(canon_push_sym(c1, b), " ") };
+      canon_push_text(canon_push_ty(canon_push_text(c2, "is "), pi.ty, tprec_union()), ")")
+    },
+    #range(rg) -> {
+      c1 = canon_push_text(canon_push_pat(canon_push_text(c, "("), rg.low), range_kind_as_str(rg.kind));
+      c2 = match rg.high { #none -> c1, hi -> canon_push_pat(c1, hi) };
+      canon_push_text(c2, ")")
+    },
+    #error -> canon_push_text(c, "/* error */"),
+  },
+};

@@ -1,0 +1,355 @@
+//! Atomic primary and `with facet(...)` parsers for user-grammar specifications.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/parse_facets.rs
+//!
+//! Parses string literals, `bytes(...)`, character classes, scalar references, rule references, and trailing
+//! `with facet(...)` clauses attached to grammar items.
+
+import ds.id.{u32_max};
+
+import intern.interner.{interner_resolve_or_empty};
+
+import syntax.lexer.scanner.{bytes_text};
+
+import syntax.lexer.string_decode.{decode_string_literal};
+
+import syntax.user_grammar.error.{
+  GrammarParseError,
+  GrammarParseInvalidFacet,
+  GrammarParseInvalidString,
+  is_no_parse_err,
+};
+
+import syntax.user_grammar.ir.{
+  BitOrder,
+  Endianness,
+  GExpr,
+  GExprId,
+  GrammarFacet,
+  GrammarFacetTagged,
+  scalar_type_from_name,
+};
+
+import syntax.user_grammar.parse_cursor.{
+  SpecParser,
+  sp_bump,
+  sp_cur,
+  sp_expect_ident,
+  sp_expect_kind,
+  sp_parse_signed_int,
+  sp_peek,
+  sp_peek_at,
+  sp_push_expr,
+  sp_tok_eq,
+  sp_unexpected,
+};
+
+/// Parses an atomic grammar primary (string literal, `bytes(...)`, char class, scalar, or rule ref).
+///
+/// Mirrors `SpecParser::parse_atomic_primary`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+///
+/// ## Returns
+/// `(updated_parser, expr_id)` or a [GrammarParseError].
+sp_parse_atomic_primary(p: SpecParser) -> (SpecParser, GExprId) | GrammarParseError {
+  tok = sp_cur(p);
+  match tok.kind {
+    #stringLit -> {
+      (p1, _) = sp_bump(p);
+      raw = bytes_text(p1.source_bytes, tok.span.start.raw, tok.span.end.raw);
+      match decode_string_literal(raw) {
+        #none -> #invalidString(
+          GrammarParseInvalidString(offset: tok.span.start.raw, message: "malformed string literal escape"),
+        ),
+        decoded -> sp_push_expr(p1, #literal(decoded)),
+      }
+    },
+    #ident(sym) -> {
+      word = interner_resolve_or_empty(p.interner, sym);
+      if word == "sep" { sp_unexpected(p, "grammar primary (not `sep`)") } else if word == "bytes"
+        && sp_tok_eq(sp_peek_at(p, 1), #lParen) { sp_parse_bytes_lit(p) } else {
+        expr: GExpr = match word {
+          "alpha" -> #charClass(#alpha),
+          "digit" -> #charClass(#digit),
+          "alnum" -> #charClass(#alnum),
+          "space" -> #charClass(#space),
+          "any" -> #charClass(#any),
+          other -> match scalar_type_from_name(other) { #none -> #ruleRef(sym), sc -> #scalar(sc) },
+        };
+        (p1, _) = sp_bump(p);
+        sp_push_expr(p1, expr)
+      }
+    },
+    _ -> sp_unexpected(p, "string literal, identifier, or `(`"),
+  }
+}
+
+/// Parses a `bytes(b0, b1, ...)` fixed binary byte literal.
+///
+/// Mirrors `SpecParser::parse_bytes_lit`.
+///
+/// ## Params
+/// - [p]: Spec parser positioned at `bytes`.
+///
+/// ## Returns
+/// `(updated_parser, expr_id)` or a [GrammarParseError].
+local sp_parse_bytes_lit(p: SpecParser) -> (SpecParser, GExprId) | GrammarParseError {
+  (p1, _) = sp_bump(p);
+  match sp_expect_kind(p1, #lParen, "`(`") {
+    (p2, _) -> {
+      r = loop {
+        initial .cur = p2;
+        initial .bs: [int] = [];
+        initial .err: GrammarParseError | #none = #none;
+        initial done = false;
+        while !done && is_no_parse_err(err) && !sp_tok_eq(sp_peek(cur), #rParen);
+        iv = sp_parse_signed_int(cur);
+        match iv {
+          (p3, val) -> if val < 0 || val > 255 {
+            err' = #invalidFacet(
+              GrammarParseInvalidFacet(
+                facet: "bytes",
+                offset: sp_cur(p3).span.start.raw,
+                reason: "byte literal out of 0..=255 range",
+              ),
+            );
+          } else {
+            bs' = bs.push(val);
+            if sp_tok_eq(sp_peek(p3), #comma) {
+              b_res = sp_bump(p3);
+              (p4, _) = b_res;
+              cur' = p4;
+            } else {
+              cur' = p3;
+              done' = true;
+            };
+          },
+          e -> {
+            err' = e;
+          },
+        };
+      };
+      match r.err {
+        #none -> match sp_expect_kind(r.cur, #rParen, "`)`") {
+          (p5, _) -> sp_push_expr(p5, #bytesLit(r.bs)),
+          e -> e,
+        },
+        e -> e,
+      }
+    },
+    e -> e,
+  }
+}
+
+/// Parses zero or more trailing `with facet(...)` clauses attached to a grammar item.
+///
+/// Mirrors `SpecParser::parse_item_facets`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+///
+/// ## Returns
+/// `(updated_parser, facets_start, facets_len)` or a [GrammarParseError].
+sp_parse_item_facets(p: SpecParser) -> (SpecParser, int, int) | GrammarParseError {
+  start = min(p.facets.len, u32_max());
+  r = loop {
+    initial .cur = p;
+    initial .count = 0;
+    initial .err: GrammarParseError | #none = #none;
+    while is_no_parse_err(err) && sp_tok_eq(sp_peek(cur), #kw(#with));
+    b_res = sp_bump(cur);
+    (p1, _) = b_res;
+    f_res = sp_parse_single_facet(p1);
+    match f_res {
+      (p2, facet) -> {
+        cur' = p2 with { facets = p2.facets.push(facet) };
+        count' = count + 1;
+      },
+      e -> {
+        err' = e;
+      },
+    };
+  };
+  match r.err { #none -> (r.cur, start, r.count), e -> e }
+}
+
+/// Parses one `name(args...)` facet after the `with` keyword.
+///
+/// Mirrors `SpecParser::parse_single_facet`.
+///
+/// ## Params
+/// - [p]: Spec parser positioned at facet name.
+///
+/// ## Returns
+/// `(updated_parser, facet)` or a [GrammarParseError].
+local sp_parse_single_facet(p: SpecParser) -> (SpecParser, GrammarFacet) | GrammarParseError {
+  match sp_expect_ident(p, "grammar facet name") {
+    (p1, fname_sym, span) -> {
+      fname = interner_resolve_or_empty(p1.interner, fname_sym);
+      match sp_expect_kind(p1, #lParen, "`(`") {
+        (p2, _) -> match sp_parse_facet_body(p2, fname, span.start.raw) {
+          (p3, facet) -> match sp_expect_kind(p3, #rParen, "`)`") { (p4, _) -> (p4, facet), e -> e },
+          e -> e,
+        },
+        e -> e,
+      }
+    },
+    e -> e,
+  }
+}
+
+/// Parses the argument payload of a facet named [fname].
+///
+/// ## Params
+/// - [p]: Spec parser positioned right after `(`.
+/// - [fname]: Facet name spelling.
+/// - [offset]: Byte offset of the facet name token.
+///
+/// ## Returns
+/// `(updated_parser, facet)` or a [GrammarParseError].
+local sp_parse_facet_body(p: SpecParser, fname: Utf8String, offset: int) -> (SpecParser, GrammarFacet)
+  | GrammarParseError = match fname {
+  "bits" -> match sp_parse_signed_int(p) {
+    (p1, n) -> if n >= 1 && n <= 64 { (p1, #bits(n)) } else {
+      #invalidFacet(GrammarParseInvalidFacet(facet: fname, offset:, reason: "bit width must be in 1..=64"))
+    },
+    e -> e,
+  },
+  "endian" -> match sp_parse_endian_atom(p, offset) { (p1, e_ord) -> (p1, #endian(e_ord)), e -> e },
+  "bitorder" -> match sp_parse_bitorder_atom(p, offset) { (p1, bo) -> (p1, #bitOrder(bo)), e -> e },
+  "length" -> match sp_expect_ident(p, "length count field name") {
+    (p1, field, _) -> (p1, #length(field)),
+    e -> e,
+  },
+  "tagged" -> sp_parse_tagged_args(p, offset),
+  "at" -> match sp_parse_signed_int(p) {
+    (p1, n) -> if n >= 0 { (p1, #at(n)) } else {
+      #invalidFacet(
+        GrammarParseInvalidFacet(facet: fname, offset:, reason: "`at` offset must be non-negative"),
+      )
+    },
+    e -> e,
+  },
+  "terminated" -> match sp_parse_signed_int(p) {
+    (p1, n) -> if n >= 0 && n <= 255 { (p1, #terminated(n)) } else {
+      #invalidFacet(
+        GrammarParseInvalidFacet(facet: fname, offset:, reason: "`terminated` sentinel must be in 0..=255"),
+      )
+    },
+    e -> e,
+  },
+  "alt" -> match sp_expect_ident(p, "alternative witness name") {
+    (p1, witness, _) -> (p1, #hintAlt(witness)),
+    e -> e,
+  },
+  _ -> #invalidFacet(GrammarParseInvalidFacet(facet: fname, offset:, reason: "unknown grammar facet")),
+};
+
+/// Parses `#big` or `#little` for `endian(...)`.
+///
+/// Mirrors `SpecParser::parse_endian_atom`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+/// - [offset]: Byte offset of the `endian` facet name.
+///
+/// ## Returns
+/// `(updated_parser, endianness)` or a [GrammarParseError].
+local sp_parse_endian_atom(p: SpecParser, offset: int) -> (SpecParser, Endianness) | GrammarParseError {
+  tok = sp_cur(p);
+  match tok.kind {
+    #atom(sym) -> {
+      (p1, _) = sp_bump(p);
+      match interner_resolve_or_empty(p1.interner, sym) {
+        "big" -> (p1, #big),
+        "little" -> (p1, #little),
+        _ -> #invalidFacet(
+          GrammarParseInvalidFacet(facet: "endian", offset:, reason: "expected `#big` or `#little`"),
+        ),
+      }
+    },
+    _ -> sp_unexpected(p, "`#big` or `#little`"),
+  }
+}
+
+/// Parses `#msb` or `#lsb` for `bitorder(...)`.
+///
+/// Mirrors `SpecParser::parse_bitorder_atom`.
+///
+/// ## Params
+/// - [p]: Spec parser state.
+/// - [offset]: Byte offset of the `bitorder` facet name.
+///
+/// ## Returns
+/// `(updated_parser, bitorder)` or a [GrammarParseError].
+local sp_parse_bitorder_atom(p: SpecParser, offset: int) -> (SpecParser, BitOrder) | GrammarParseError {
+  tok = sp_cur(p);
+  match tok.kind {
+    #atom(sym) -> {
+      (p1, _) = sp_bump(p);
+      match interner_resolve_or_empty(p1.interner, sym) {
+        "msb" -> (p1, #msb),
+        "lsb" -> (p1, #lsb),
+        _ -> #invalidFacet(
+          GrammarParseInvalidFacet(facet: "bitorder", offset:, reason: "expected `#msb` or `#lsb`"),
+        ),
+      }
+    },
+    _ -> sp_unexpected(p, "`#msb` or `#lsb`"),
+  }
+}
+
+/// Parses `tag_field, t0, t1, ...` inside `tagged(...)`.
+///
+/// Mirrors `SpecParser::parse_tagged_args`.
+///
+/// ## Params
+/// - [p]: Spec parser positioned at tag field name.
+/// - [offset]: Byte offset of the `tagged` facet name.
+///
+/// ## Returns
+/// `(updated_parser, facet)` or a [GrammarParseError].
+local sp_parse_tagged_args(p: SpecParser, offset: int) -> (SpecParser, GrammarFacet)
+  | GrammarParseError = match sp_expect_ident(p, "tag field name") {
+  (p1, tag_field, _) -> {
+    r = loop {
+      initial .cur = p1;
+      initial .tags: [int] = [];
+      initial .err: GrammarParseError | #none = #none;
+      initial done = false;
+      while !done && is_no_parse_err(err) && sp_tok_eq(sp_peek(cur), #comma);
+      b_res = sp_bump(cur);
+      (p2, _) = b_res;
+      if sp_tok_eq(sp_peek(p2), #rParen) {
+        cur' = p2;
+        done' = true;
+      } else {
+        iv = sp_parse_signed_int(p2);
+        match iv {
+          (p3, v) -> {
+            cur' = p3;
+            tags' = tags.push(v);
+          },
+          e -> {
+            err' = e;
+          },
+        };
+      };
+    };
+    match r.err {
+      #none -> if r.tags.len == 0 {
+        #invalidFacet(
+          GrammarParseInvalidFacet(
+            facet: "tagged",
+            offset:,
+            reason: "`tagged` requires at least one constant tag value",
+          ),
+        )
+      } else { (r.cur, #tagged(GrammarFacetTagged(tag_field:, tags: r.tags))) },
+      e -> e,
+    }
+  },
+  e -> e,
+};

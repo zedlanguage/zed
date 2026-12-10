@@ -1,0 +1,221 @@
+//! Structural equality for parsed user-grammar documents.
+//!
+//! Mirrors: crates/zed-syntax/src/user_grammar/value.rs
+//!
+//! Provides strictly iterative `O(N)` structural equality (`documents_equal`) comparing two [ParsedDocument]
+//! arenas across independent interners, pre-extracting `text_pool.bytes()` once.
+
+import syntax.user_grammar.value.{
+  ParsedDocument,
+  ParsedField,
+  ParsedNodeBytes,
+  ParsedNodeList,
+  ParsedNodeStruct,
+  ParsedNodeToken,
+  ParsedValueId,
+  doc_node,
+  doc_sym_str,
+};
+
+/// Strictly iterative `O(N)` structural equality between [lhs] and [rhs].
+///
+/// Mirrors `zed_syntax::user_grammar::documents_equal`.
+///
+/// ## Params
+/// - [lhs]: First document.
+/// - [rhs]: Second document.
+///
+/// ## Returns
+/// `true` iff [lhs] and [rhs] are structurally equal.
+documents_equal(lhs: ParsedDocument, rhs: ParsedDocument) -> bool = if doc_sym_str(lhs, lhs.root_rule)
+  != doc_sym_str(rhs, rhs.root_rule) { false } else {
+  lbs = lhs.text_pool.bytes();
+  rbs = rhs.text_pool.bytes();
+  loop {
+    initial stk: [(ParsedValueId, ParsedValueId)] = [(lhs.root, rhs.root)];
+    initial .eq = true;
+    while eq && stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        eq' = false;
+      },
+      (rest, pair) -> {
+        (lid, rid) = pair;
+        step_res = cmp_doc_nodes(lhs, rhs, lbs, rbs, lid, rid, rest);
+        (ok, next_stk) = step_res;
+        eq' = ok;
+        stk' = next_stk;
+      },
+    };
+  }.eq
+};
+
+/// Compares one pair of document nodes and pushes child pairs onto [stk].
+///
+/// ## Params
+/// - [lhs]: First document.
+/// - [rhs]: Second document.
+/// - [lbs]: Pre-extracted text bytes of [lhs].
+/// - [rbs]: Pre-extracted text bytes of [rhs].
+/// - [lid]: Left node handle.
+/// - [rid]: Right node handle.
+/// - [stk]: Explicit comparison work stack.
+///
+/// ## Returns
+/// `(equal_so_far, updated_stack)`.
+local cmp_doc_nodes(
+  lhs: ParsedDocument,
+  rhs: ParsedDocument,
+  lbs: Bytes,
+  rbs: Bytes,
+  lid: ParsedValueId,
+  rid: ParsedValueId,
+  stk: [(ParsedValueId, ParsedValueId)],
+) -> (bool, [(ParsedValueId, ParsedValueId)]) = match (doc_node(lhs, lid), doc_node(rhs, rid)) {
+  (#struct(ls), #struct(rs)) -> cmp_struct_nodes(lhs, rhs, ls, rs, stk),
+  (#union(lu), #union(ru)) -> if doc_sym_str(lhs, lu.rule) != doc_sym_str(rhs, ru.rule)
+    || lu.alt_index != ru.alt_index { (false, stk) } else { (true, stk.push((lu.inner, ru.inner))) },
+  (#token(lt), #token(rt)) -> (cmp_token_nodes(lhs, rhs, lbs, rbs, lt, rt), stk),
+  (#list(ll), #list(rl)) -> cmp_list_nodes(lhs, rhs, ll, rl, stk),
+  (#optional(la), #optional(rb)) -> match la {
+    #none -> (rb == #none, stk),
+    x -> match rb { #none -> (false, stk), y -> (true, stk.push((x, y))) },
+  },
+  (#scalar(la), #scalar(rb)) -> (la == rb, stk),
+  (#bytes(lb), #bytes(rb)) -> (cmp_bytes_nodes(lhs, rhs, lb, rb), stk),
+  _ -> (false, stk),
+};
+
+/// Compares two `#struct` nodes and pushes field value pairs onto [stk].
+///
+/// ## Params
+/// - [lhs]: First document.
+/// - [rhs]: Second document.
+/// - [ls]: Left struct payload.
+/// - [rs]: Right struct payload.
+/// - [stk]: Comparison stack.
+///
+/// ## Returns
+/// `(ok, updated_stack)`.
+local cmp_struct_nodes(
+  lhs: ParsedDocument,
+  rhs: ParsedDocument,
+  ls: ParsedNodeStruct,
+  rs: ParsedNodeStruct,
+  stk: [(ParsedValueId, ParsedValueId)],
+) -> (bool, [(ParsedValueId, ParsedValueId)]) = if doc_sym_str(lhs, ls.rule) != doc_sym_str(rhs, rs.rule)
+  || ls.alt_index != rs.alt_index
+  || ls.fields_len != rs.fields_len
+  || ls.fields_start + ls.fields_len > lhs.fields.len
+  || rs.fields_start + rs.fields_len > rhs.fields.len { (false, stk) } else {
+  r = loop {
+    initial k = ls.fields_len - 1;
+    initial .ok = true;
+    initial .s = stk;
+    while ok && k >= 0;
+    lf = lhs.fields[ls.fields_start + k] else #outOfBounds -> ParsedField(name: ls.rule, value: -1);
+    rf = rhs.fields[rs.fields_start + k] else #outOfBounds -> ParsedField(name: rs.rule, value: -1);
+    if lf.value < 0 || rf.value < 0 || doc_sym_str(lhs, lf.name) != doc_sym_str(rhs, rf.name) {
+      ok' = false;
+    } else {
+      s' = s.push((lf.value, rf.value));
+    };
+    k' = k - 1;
+  };
+  (r.ok, r.s)
+};
+
+/// Compares two `#token` nodes by rule name and byte slice.
+///
+/// ## Params
+/// - [lhs]: First document.
+/// - [rhs]: Second document.
+/// - [lbs]: Pre-extracted text bytes of [lhs].
+/// - [rbs]: Pre-extracted text bytes of [rhs].
+/// - [lt]: Left token payload.
+/// - [rt]: Right token payload.
+///
+/// ## Returns
+/// `true` iff both rule names and token bytes match.
+local cmp_token_nodes(
+  lhs: ParsedDocument,
+  rhs: ParsedDocument,
+  lbs: Bytes,
+  rbs: Bytes,
+  lt: ParsedNodeToken,
+  rt: ParsedNodeToken,
+) -> bool = if doc_sym_str(lhs, lt.rule) != doc_sym_str(rhs, rt.rule)
+  || lt.text_len != rt.text_len
+  || lt.text_start < 0
+  || rt.text_start < 0
+  || lt.text_start + lt.text_len > lbs.len
+  || rt.text_start + rt.text_len > rbs.len { false } else {
+  loop i {
+    initial .same = true;
+    while same && i < lt.text_len;
+    a = lbs[lt.text_start + i] else #outOfBounds -> -1;
+    b = rbs[rt.text_start + i] else #outOfBounds -> -2;
+    same' = a == b;
+  }.same
+};
+
+/// Compares two `#list` nodes and pushes element pairs onto [stk].
+///
+/// ## Params
+/// - [lhs]: First document.
+/// - [rhs]: Second document.
+/// - [ll]: Left list payload.
+/// - [rl]: Right list payload.
+/// - [stk]: Comparison stack.
+///
+/// ## Returns
+/// `(ok, updated_stack)`.
+local cmp_list_nodes(
+  lhs: ParsedDocument,
+  rhs: ParsedDocument,
+  ll: ParsedNodeList,
+  rl: ParsedNodeList,
+  stk: [(ParsedValueId, ParsedValueId)],
+) -> (bool, [(ParsedValueId, ParsedValueId)]) = if ll.items_len != rl.items_len
+  || ll.items_start + ll.items_len > lhs.items.len
+  || rl.items_start + rl.items_len > rhs.items.len { (false, stk) } else {
+  ns = loop {
+    initial k = ll.items_len - 1;
+    initial .s = stk;
+    while k >= 0;
+    lv = lhs.items[ll.items_start + k] else #outOfBounds -> -1;
+    rv = rhs.items[rl.items_start + k] else #outOfBounds -> -1;
+    s' = s.push((lv, rv));
+    k' = k - 1;
+  }.s;
+  (true, ns)
+};
+
+/// Compares two `#bytes` nodes byte-by-byte.
+///
+/// ## Params
+/// - [lhs]: First document.
+/// - [rhs]: Second document.
+/// - [lb]: Left bytes payload.
+/// - [rb]: Right bytes payload.
+///
+/// ## Returns
+/// `true` iff both byte slices are equal.
+local cmp_bytes_nodes(
+  lhs: ParsedDocument,
+  rhs: ParsedDocument,
+  lb: ParsedNodeBytes,
+  rb: ParsedNodeBytes,
+) -> bool = if lb.bytes_len != rb.bytes_len
+  || lb.bytes_start < 0
+  || rb.bytes_start < 0
+  || lb.bytes_start + lb.bytes_len > lhs.byte_pool.len
+  || rb.bytes_start + rb.bytes_len > rhs.byte_pool.len { false } else {
+  loop i {
+    initial .same = true;
+    while same && i < lb.bytes_len;
+    a = lhs.byte_pool[lb.bytes_start + i] else #outOfBounds -> -1;
+    b = rhs.byte_pool[rb.bytes_start + i] else #outOfBounds -> -2;
+    same' = a == b;
+  }.same
+};

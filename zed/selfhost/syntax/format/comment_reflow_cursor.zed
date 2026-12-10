@@ -1,0 +1,431 @@
+//! Cursor-preserving live LSP comment reflow engine (`zed/selfhost/syntax/format/comment_reflow_cursor.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/comment_reflow.rs
+
+import syntax.format.comment_reflow.{prepend_blockquote, reflow_list_item};
+
+import syntax.format.comment_reflow_parse.{CommentSegment, segment_comment_bodies};
+
+import syntax.format.comment_reflow_pred.{
+  RawCommentLine,
+  format_comment_line,
+  parse_raw_comment_line,
+  strip_blockquote_depth,
+};
+
+import syntax.format.comment_reflow_spans.{tokenize_prose_lines};
+
+import syntax.format.comment_reflow_wrap.{
+  ParagraphCursor,
+  extract_paragraph_cursor,
+  map_cursor_to_reflowed,
+  min_prose_avail,
+  wrap_tokens_greedy,
+};
+
+import syntax.format.text_util.{join_balanced};
+
+import syntax.lexer.scanner.{bytes_text};
+
+/// Minimal line-range edit and post-reflow cursor location returned by [reflow_comment_at_cursor].
+///
+/// Mirrors `zed_syntax::CommentReflowEdit`.
+///
+/// ## Fields
+/// - [start_line]: 0-based inclusive start line in the original document.
+/// - [end_line_exclusive]: 0-based exclusive end line in the original document.
+/// - [replacement]: Replacement text for `start_line..end_line_exclusive` (LF-joined, no trailing `\n`).
+/// - [new_cursor_line]: 0-based post-reflow cursor line in the document.
+/// - [new_cursor_col]: 0-based post-reflow cursor column in Unicode scalar units.
+struct CommentReflowEdit {
+  start_line: int,
+  end_line_exclusive: int,
+  replacement: Utf8String,
+  new_cursor_line: int,
+  new_cursor_col: int,
+}
+
+/// Returns `true` iff [rel_line] falls within [seg].
+local segment_contains(seg: CommentSegment, rel_line: int) -> bool {
+  (s, e) = match seg {
+    #verbatim(se) -> se,
+    #prose(se) -> se,
+    #listItem(li) -> (li.start, li.end),
+    #blockquote(bq) -> (bq.start, bq.end),
+  };
+  rel_line >= s && rel_line < e
+}
+
+/// Finds the first segment in [segs] containing [rel_line], or `#none`.
+local find_segment(segs: [CommentSegment], rel_line: int) -> CommentSegment | #none {
+  loop i {
+    initial .hit: CommentSegment | #none = #none;
+    initial done = false;
+    while i < segs.len && !done;
+    match segs[i] else #outOfBounds -> #none {
+      #none -> {
+        done' = true;
+      },
+      seg -> if segment_contains(seg, rel_line) {
+        hit' = seg;
+        done' = true;
+      },
+    };
+  }.hit
+}
+
+/// Extracts the `body` field from each row in [rows].
+local row_bodies(rows: [RawCommentLine]) -> [Utf8String] {
+  loop i {
+    initial .acc: [Utf8String] = [];
+    while i < rows.len;
+    acc' = match rows[i] else #outOfBounds -> #none { #none -> acc, r -> acc.push(r.body) };
+  }.acc
+}
+
+/// Finalizes a [CommentReflowEdit] when [emitted] differs from the original source slice.
+///
+/// Mirrors `finalize_cursor_edit`.
+local finalize_cursor_edit(
+  bs: Bytes,
+  bounds: [(int, int)],
+  start_line: int,
+  emitted: [(int, Utf8String)],
+  cursor: ParagraphCursor,
+  pinned: (int, int) | #none,
+) -> CommentReflowEdit | #none {
+  if bounds.len == 0 { #none } else {
+    first_b_pair = bounds[0] else #outOfBounds -> (0, 0);
+    last_e_pair = bounds[bounds.len - 1] else #outOfBounds -> (0, 0);
+    (first_b, _) = first_b_pair;
+    (_, last_e) = last_e_pair;
+    parts = loop idx {
+      initial .acc: [Utf8String] = [];
+      while idx < emitted.len;
+      ep = emitted[idx] else #outOfBounds -> (0, "");
+      (_, line) = ep;
+      acc' = if idx > 0 then acc.push("\n").push(line) else acc.push(line);
+    }.acc;
+    replacement = join_balanced(parts);
+    original = bytes_text(bs, first_b, last_e);
+    if replacement == original { #none } else {
+      (rel_new_line, new_col) = match pinned { #none -> map_cursor_to_reflowed(emitted, cursor), p -> p };
+      CommentReflowEdit(
+        start_line:,
+        end_line_exclusive: start_line + bounds.len,
+        replacement:,
+        new_cursor_line: start_line + rel_new_line,
+        new_cursor_col: new_col,
+      )
+    }
+  }
+}
+
+/// Builds a cursor edit for a plain prose paragraph segment.
+///
+/// Mirrors `build_prose_cursor_edit`.
+local build_prose_cursor_edit(
+  bs: Bytes,
+  bounds: [(int, int)],
+  rows: [RawCommentLine],
+  start_line: int,
+  rel_line: int,
+  cursor_col: int,
+  base_avail: int,
+) -> CommentReflowEdit | #none = match rows[0] else #outOfBounds -> #none {
+  #none -> #none,
+  first -> {
+    bodies = row_bodies(rows);
+    cur_body_col = match rows[rel_line] else #outOfBounds -> #none { #none -> 0, r -> r.body_start_col };
+    rel_col = max(cursor_col - cur_body_col, 0);
+    cursor = extract_paragraph_cursor(bodies, rel_line, rel_col);
+    tokens = tokenize_prose_lines(bodies);
+    wrapped = wrap_tokens_greedy(tokens, base_avail, base_avail);
+    content_col = first.indent.byte_len + first.prefix.byte_len + 1;
+    emitted = loop i {
+      initial .acc: [(int, Utf8String)] = [];
+      while i < wrapped.len;
+      w = wrapped[i] else #outOfBounds -> "";
+      acc' = acc.push((content_col, format_comment_line(first.indent, first.prefix, w)));
+    }.acc;
+    finalize_cursor_edit(bs, bounds, start_line, emitted, cursor, #none)
+  },
+};
+
+/// Builds a cursor edit for a Markdown list-item segment.
+///
+/// Mirrors `build_list_cursor_edit`.
+local build_list_cursor_edit(
+  bs: Bytes,
+  bounds: [(int, int)],
+  rows: [RawCommentLine],
+  start_line: int,
+  rel_line: int,
+  cursor_col: int,
+  params: (int, int, int),
+) -> CommentReflowEdit | #none = match rows[0] else #outOfBounds -> #none {
+  #none -> #none,
+  first -> {
+    (lead, marker_len, base_avail) = params;
+    bodies = row_bodies(rows);
+    fbs = first.body.bytes();
+    marker_end = min(lead + marker_len, fbs.len);
+    marker = bytes_text(fbs, lead, marker_end);
+    hang_cols = lead + marker.len;
+    first_content_col = first.body_start_col + hang_cols;
+    in_marker = rel_line == 0 && cursor_col <= first_content_col;
+    content_slices = [bytes_text(fbs, marker_end, fbs.len)] ++ bodies.slice(1, bodies.len);
+    cur_body_col = match rows[rel_line] else #outOfBounds -> #none { #none -> 0, r -> r.body_start_col };
+    rel_col = if rel_line == 0 then max(cursor_col - first_content_col, 0) else max(
+      cursor_col - cur_body_col,
+      0,
+    );
+    cursor = extract_paragraph_cursor(content_slices, rel_line, rel_col);
+    reflowed = reflow_list_item(bodies, lead, marker_len, base_avail);
+    canon_body_col = first.indent.byte_len + first.prefix.byte_len + 1;
+    base_col = canon_body_col + hang_cols;
+    emitted = loop i {
+      initial .acc: [(int, Utf8String)] = [];
+      while i < reflowed.len;
+      b = reflowed[i] else #outOfBounds -> "";
+      acc' = acc.push((base_col, format_comment_line(first.indent, first.prefix, b)));
+    }.acc;
+    shifted_col = if cursor_col >= first.body_start_col then cursor_col
+      + max(canon_body_col - first.body_start_col, 0) else cursor_col;
+    max_col = if emitted.len > 0 {
+      ep = emitted[0] else #outOfBounds -> (0, "");
+      (_, line0) = ep;
+      line0.len
+    } else { 0 };
+    pinned: (int, int) | #none = if in_marker then (0, min(shifted_col, max_col)) else #none;
+    finalize_cursor_edit(bs, bounds, start_line, emitted, cursor, pinned)
+  },
+};
+
+/// Builds a cursor edit for a Markdown blockquote prose sub-segment.
+///
+/// Mirrors `build_blockquote_cursor_edit`.
+local build_blockquote_cursor_edit(
+  bs: Bytes,
+  bounds: [(int, int)],
+  rows: [RawCommentLine],
+  start_line: int,
+  rel_line: int,
+  cursor_col: int,
+  params: (int, int),
+) -> CommentReflowEdit | #none = match rows[0] else #outOfBounds -> #none {
+  #none -> #none,
+  first -> {
+    (depth, base_avail) = params;
+    stripped = loop i {
+      initial .acc: [(Utf8String, int)] = [];
+      while i < rows.len;
+      acc' = match rows[i] else #outOfBounds -> #none {
+        #none -> acc,
+        r -> acc.push(strip_blockquote_depth(r.body, depth)),
+      };
+    }.acc;
+    inner_bodies = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < stripped.len;
+      sp = stripped[i] else #outOfBounds -> ("", 0);
+      (s, _) = sp;
+      acc' = acc.push(s);
+    }.acc;
+    inner_segs = segment_comment_bodies(first.prefix, inner_bodies, false);
+    match find_segment(inner_segs, rel_line) {
+      #prose((s_start, s_end)) -> {
+        sub_bounds = bounds.slice(s_start, s_end);
+        sub_rows = rows.slice(s_start, s_end);
+        sub_stripped = stripped.slice(s_start, s_end);
+        sub_rel = rel_line - s_start;
+        sub_bodies = inner_bodies.slice(s_start, s_end);
+        cur_bc = match sub_rows[sub_rel] else #outOfBounds -> #none { #none -> 0, r -> r.body_start_col };
+        sub_sp = sub_stripped[sub_rel] else #outOfBounds -> ("", 0);
+        (_, strip_cols) = sub_sp;
+        rel_col = max(cursor_col - (cur_bc + strip_cols), 0);
+        cursor = extract_paragraph_cursor(sub_bodies, sub_rel, rel_col);
+        q_avail = max(max(base_avail - depth * 2, 0), min_prose_avail());
+        tokens = tokenize_prose_lines(sub_bodies);
+        wrapped = wrap_tokens_greedy(tokens, q_avail, q_avail);
+        content_col = first.indent.byte_len + first.prefix.byte_len + 1 + depth * 2;
+        emitted = loop i {
+          initial .acc: [(int, Utf8String)] = [];
+          while i < wrapped.len;
+          quoted = prepend_blockquote(depth, wrapped[i] else #outOfBounds -> "");
+          acc' = acc.push((content_col, format_comment_line(first.indent, first.prefix, quoted)));
+        }.acc;
+        finalize_cursor_edit(bs, sub_bounds, start_line + s_start, emitted, cursor, #none)
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Finds the next LF byte at or after [start] in [bs], or returns `bs.len`.
+local find_nl_from(bs: Bytes, start: int) -> int {
+  loop {
+    initial .p = start;
+    while p < bs.len && (bs[p] else #outOfBounds -> 0) != 10;
+    p' = p + 1;
+  }.p
+}
+
+/// Finds the `(byte_start, byte_end)` of 0-based line [target_line] in [bs], or `#none`.
+///
+/// Mirrors `nth_line_byte_bounds`.
+local nth_line_byte_bounds(bs: Bytes, target_line: int) -> (int, int) | #none {
+  n = bs.len;
+  st = loop {
+    initial line_idx = 0;
+    initial .start = 0;
+    initial .ok = true;
+    while line_idx < target_line && ok;
+    nl = find_nl_from(bs, start);
+    if nl >= n {
+      ok' = false;
+    } else {
+      start' = nl + 1;
+      line_idx' = line_idx + 1;
+    };
+  };
+  if !st.ok || st.start > n { #none } else { (st.start, find_nl_from(bs, st.start)) }
+}
+
+/// Collects the contiguous same-indent, same-prefix comment block surrounding [cursor_line].
+///
+/// Mirrors `collect_contiguous_comment_block`.
+local collect_contiguous_comment_block(
+  bs: Bytes,
+  cursor_line: int,
+  cur_start: int,
+  cur_end: int,
+  cur_parsed: RawCommentLine,
+) -> (int, [(int, int)], [RawCommentLine]) {
+  back = loop {
+    initial scan_start = cur_start;
+    initial .bounds: [(int, int)] = [];
+    initial .rows: [RawCommentLine] = [];
+    initial done = false;
+    while scan_start > 0 && !done;
+    prev_end = scan_start - 1;
+    prev_start = loop {
+      initial .p = prev_end;
+      while p > 0 && (bs[p - 1] else #outOfBounds -> 0) != 10;
+      p' = p - 1;
+    }.p;
+    match parse_raw_comment_line(bytes_text(bs, prev_start, prev_end)) {
+      #none -> {
+        done' = true;
+      },
+      parsed -> if parsed.indent != cur_parsed.indent || parsed.prefix != cur_parsed.prefix {
+        done' = true;
+      } else {
+        bounds' = bounds.push((prev_start, prev_end));
+        rows' = rows.push(parsed);
+        scan_start' = prev_start;
+      },
+    };
+  };
+  block_start_line = cursor_line - back.rows.len;
+  rev_bounds = loop {
+    initial i = back.bounds.len - 1;
+    initial .acc: [(int, int)] = [];
+    while i >= 0;
+    acc' = acc.push(back.bounds[i] else #outOfBounds -> (0, 0));
+    i' = i - 1;
+  }.acc;
+  rev_rows = loop {
+    initial i = back.rows.len - 1;
+    initial .acc: [RawCommentLine] = [];
+    while i >= 0;
+    acc' = match back.rows[i] else #outOfBounds -> #none { #none -> acc, r -> acc.push(r) };
+    i' = i - 1;
+  }.acc;
+  fwd = loop {
+    initial scan_end = cur_end;
+    initial .bounds = rev_bounds.push((cur_start, cur_end));
+    initial .rows = rev_rows.push(cur_parsed);
+    initial done = false;
+    while scan_end < bs.len && !done;
+    next_start = scan_end + 1;
+    next_end = find_nl_from(bs, next_start);
+    match parse_raw_comment_line(bytes_text(bs, next_start, next_end)) {
+      #none -> {
+        done' = true;
+      },
+      parsed -> if parsed.indent != cur_parsed.indent || parsed.prefix != cur_parsed.prefix {
+        done' = true;
+      } else {
+        bounds' = bounds.push((next_start, next_end));
+        rows' = rows.push(parsed);
+        scan_end' = next_end;
+      },
+    };
+  };
+  (block_start_line, fwd.bounds, fwd.rows)
+}
+
+/// Performs `O(paragraph_bytes)` cursor-preserving Markdown-aware reflow of the contiguous `//`, `///`, or
+/// `//!` comment paragraph at `(cursor_line, cursor_col)`.
+///
+/// Mirrors `zed_syntax::reflow_comment_at_cursor`.
+reflow_comment_at_cursor(
+  source: Utf8String,
+  cursor_line: int,
+  cursor_col: int,
+  max_width: int,
+) -> CommentReflowEdit | #none {
+  bs = source.bytes();
+  match nth_line_byte_bounds(bs, cursor_line) {
+    #none -> #none,
+    cur_bounds -> {
+      (cur_start, cur_end) = cur_bounds;
+      match parse_raw_comment_line(bytes_text(bs, cur_start, cur_end)) {
+        #none -> #none,
+        cur_parsed -> {
+          blk = collect_contiguous_comment_block(bs, cursor_line, cur_start, cur_end, cur_parsed);
+          (block_start_line, block_bounds, block_rows) = blk;
+          bodies = row_bodies(block_rows);
+          rel_cursor = cursor_line - block_start_line;
+          segs = segment_comment_bodies(cur_parsed.prefix, bodies, true);
+          base_avail = max(
+            max(max_width - (cur_parsed.indent.byte_len + cur_parsed.prefix.byte_len + 1), 0),
+            min_prose_avail(),
+          );
+          match find_segment(segs, rel_cursor) {
+            #none -> #none,
+            #verbatim(_) -> #none,
+            #prose((start, end)) -> build_prose_cursor_edit(
+              bs,
+              block_bounds.slice(start, end),
+              block_rows.slice(start, end),
+              block_start_line + start,
+              rel_cursor - start,
+              cursor_col,
+              base_avail,
+            ),
+            #listItem(li) -> build_list_cursor_edit(
+              bs,
+              block_bounds.slice(li.start, li.end),
+              block_rows.slice(li.start, li.end),
+              block_start_line + li.start,
+              rel_cursor - li.start,
+              cursor_col,
+              (li.lead, li.marker_len, base_avail),
+            ),
+            #blockquote(bq) -> build_blockquote_cursor_edit(
+              bs,
+              block_bounds.slice(bq.start, bq.end),
+              block_rows.slice(bq.start, bq.end),
+              block_start_line + bq.start,
+              rel_cursor - bq.start,
+              cursor_col,
+              (bq.depth, base_avail),
+            ),
+          }
+        },
+      }
+    },
+  }
+}

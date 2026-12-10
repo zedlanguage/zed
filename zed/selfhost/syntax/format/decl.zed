@@ -1,0 +1,334 @@
+//! Declaration and statement formatting expansion helpers for [Fmt] (`zed/selfhost/syntax/format/decl.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/decl.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{Decl, ImportKind, StructField, TestCase, TypeParamDecl};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import syntax.ast.side.{arena_import_pin_annot, arena_struct_grammar};
+
+import syntax.ast.spec_meta_arena.{arena_decl_proofs, arena_struct_laws};
+
+import syntax.format.decl_spec.{
+  fmt_expand_emit,
+  fmt_expand_spec_decl,
+  fmt_push_decl_proof_trailers,
+  fmt_push_struct_law,
+};
+
+import syntax.format.dot_assign.{
+  fmt_push_decl_bind_aware,
+  fmt_push_decl_indexed_aware,
+  fmt_push_decl_push_aware,
+  fmt_push_stmt_bind_aware,
+  fmt_push_stmt_indexed_aware,
+  fmt_push_stmt_initial_aware,
+  fmt_push_stmt_push_aware,
+};
+
+import syntax.format.fmt_core.{
+  Fmt,
+  fmt_in_block_decl,
+  fmt_mark_block_decl,
+  fmt_push_annot_call_args,
+  fmt_push_decl,
+  fmt_push_decl_params,
+  fmt_push_expr,
+  fmt_push_indent,
+  fmt_push_path,
+  fmt_push_str,
+  fmt_push_sym,
+  fmt_push_ty,
+  fmt_push_type_args,
+  fmt_push_type_param_decls,
+};
+
+import syntax.format.prec.{starts_with_block_of};
+
+import syntax.format.prec_lead.{annot_decl_expr_needs_parens};
+
+import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
+
+/// Formats one declaration annotation `@name[(args)]`.
+local fmt_push_annot(f: Fmt, decl_id: DeclId, annot_idx: int, a: Annot, ind: int) -> Fmt {
+  f1 = fmt_push_sym(fmt_push_str(f, "@"), a.name);
+  if a.has_parens || a.args.len > 0 then fmt_push_annot_call_args(f1, decl_id, annot_idx, a.args, ind) else f1
+}
+
+/// Formats an `import` declaration.
+local fmt_expand_import(f: Fmt, id: DeclId, path: [SymId], kind: ImportKind, pin: SymId | #none) -> Fmt {
+  f1 = fmt_push_path(fmt_push_str(f, "import "), path);
+  f2 = match kind {
+    #unit(u) -> match u.alias { #none -> f1, a -> fmt_push_sym(fmt_push_str(f1, " as "), a) },
+    #selective(sel) -> {
+      fa = loop i {
+        initial .cur = fmt_push_str(f1, ".{");
+        while i < sel.names.len;
+        c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+        match sel.names[i] else #outOfBounds -> #none {
+          #none -> {
+            cur' = c1;
+          },
+          n -> {
+            cur' = fmt_push_sym(c1, n);
+          },
+        };
+      }.cur;
+      fmt_push_str(fa, "}")
+    },
+  };
+  f3 = match pin {
+    #none -> f2,
+    p -> {
+      fa = fmt_push_str(f2, " @");
+      fb = match arena_import_pin_annot(fa.arena, id) {
+        #none -> fmt_push_str(fa, "hash"),
+        an -> fmt_push_sym(fa, an),
+      };
+      fmt_push_str(fmt_push_sym(fmt_push_str(fb, "("), p), ")")
+    },
+  };
+  fmt_push_str(f3, ";")
+}
+
+/// Formats one struct field entry.
+local fmt_push_struct_field(f: Fmt, field: StructField, ind: int) -> Fmt = match field {
+  #typed(tf) -> {
+    f1 = if tf.is_local then fmt_push_str(f, "local ") else f;
+    f2 = fmt_push_ty(fmt_push_str(fmt_push_sym(f1, tf.name), ": "), tf.ty, tprec_bounds());
+    match tf.default {
+      #none -> f2,
+      def -> fmt_push_expr(fmt_push_str(f2, " = "), def, prec_lambda(), ind, false),
+    }
+  },
+  #import(imp) -> {
+    f1 = fmt_push_path(fmt_push_str(f, "import "), imp.path);
+    if imp.args.len > 0 then fmt_push_type_args(f1, imp.args) else f1
+  },
+};
+
+/// Formats a `struct` declaration with interleaved struct laws or `grammar { ... }` body.
+local fmt_expand_struct(
+  f: Fmt,
+  id: DeclId,
+  is_local: bool,
+  name: SymId,
+  type_params: [TypeParamDecl],
+  fields: [StructField],
+  ind: int,
+) -> Fmt {
+  f1 = if is_local then fmt_push_str(f, "local ") else f;
+  f2 = fmt_push_type_param_decls(fmt_push_sym(fmt_push_str(f1, "struct "), name), type_params);
+  match arena_struct_grammar(f2.arena, id) {
+    #none -> {
+      laws = arena_struct_laws(f2.arena, id);
+      st = loop i {
+        initial .cur = fmt_push_str(f2, " { ");
+        initial .law_idx = 0;
+        initial .emitted = 0;
+        while i < fields.len;
+        pre = loop {
+          initial .c = cur;
+          initial .li = law_idx;
+          initial .em = emitted;
+          initial done = false;
+          while li < laws.len && !done;
+          match laws[li] else #outOfBounds -> #none {
+            #none -> {
+              done' = true;
+            },
+            lw -> if lw.insert_before == i {
+              c1 = if em > 0 then fmt_push_str(c, ", ") else c;
+              c' = fmt_push_struct_law(c1, lw, ind);
+              em' = em + 1;
+              li' = li + 1;
+            } else {
+              done' = true;
+            },
+          };
+        };
+        c2 = if pre.em > 0 then fmt_push_str(pre.c, ", ") else pre.c;
+        match fields[i] else #outOfBounds -> #none {
+          #none -> {
+            cur' = c2;
+            law_idx' = pre.li;
+            emitted' = pre.em + 1;
+          },
+          fld -> {
+            cur' = fmt_push_struct_field(c2, fld, ind);
+            law_idx' = pre.li;
+            emitted' = pre.em + 1;
+          },
+        };
+      };
+      f3 = loop {
+        initial li = st.law_idx;
+        initial .cur = st.cur;
+        initial em = st.emitted;
+        while li < laws.len;
+        step = match laws[li] else #outOfBounds -> #none {
+          #none -> (cur, em),
+          lw -> {
+            c1 = if em > 0 then fmt_push_str(cur, ", ") else cur;
+            (fmt_push_struct_law(c1, lw, ind), em + 1)
+          },
+        };
+        (ncur, nem) = step;
+        cur' = ncur;
+        em' = nem;
+        li' = li + 1;
+      }.cur;
+      fmt_push_str(f3, " }")
+    },
+    gb -> fmt_push_str(fmt_push_sym(fmt_push_str(f2, " grammar { "), gb), " }"),
+  }
+}
+
+/// Formats an expression statement, wrapping brace-starting expressions in parentheses.
+local fmt_push_expr_stmt(f: Fmt, id: ExprId, ind: int) -> Fmt {
+  wrap = starts_with_block_of(f.arena, id);
+  f1 = if wrap then fmt_push_str(f, "(") else f;
+  f2 = fmt_push_expr(f1, id, prec_lambda(), ind, false);
+  f3 = if wrap then fmt_push_str(f2, ")") else f2;
+  fmt_push_str(f3, ";")
+}
+
+/// Formats a callable body, optional `test { ... }` table, and proof trailers.
+local fmt_push_fn_body(f: Fmt, id: DeclId, body: ExprId, tests: [TestCase], ind: int) -> Fmt {
+  has_proofs = arena_decl_proofs(f.arena, id).len > 0;
+  is_blk = match arena_expr(f.arena, body) { #block(_) -> true, _ -> false };
+  f1 = if is_blk { fmt_push_expr(fmt_push_str(f, " "), body, prec_lambda(), ind, false) } else {
+    fa = fmt_push_expr(fmt_push_str(f, " = "), body, prec_lambda(), ind, false);
+    if tests.len == 0 && !has_proofs then fmt_push_str(fa, ";") else fa
+  };
+  f2 = if tests.len == 0 { f1 } else {
+    fb = loop i {
+      initial .cur = fmt_push_str(f1, " test { ");
+      while i < tests.len;
+      c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+      match tests[i] else #outOfBounds -> #none {
+        #none -> {
+          cur' = c1;
+        },
+        tc -> {
+          c2 = fmt_push_str(fmt_push_expr(c1, tc.input, prec_or(), ind, false), " -> ");
+          cur' = fmt_push_expr(c2, tc.expected, prec_else(), ind, false);
+        },
+      };
+    }.cur;
+    fmt_push_str(fb, " }")
+  };
+  fmt_push_decl_proof_trailers(f2, id, ind)
+}
+
+/// Formats a `#function` or `#method` declaration.
+local fmt_expand_callable(f: Fmt, id: DeclId, decl: Decl, ind: int) -> Fmt = match decl {
+  #function(fn_d) -> {
+    f1 = if fn_d.is_local then fmt_push_str(f, "local ") else f;
+    f2 = fmt_push_decl_params(fmt_push_sym(f1, fn_d.name), id, fn_d.params, ind);
+    f3 = match fn_d.ret_ty { #none -> f2, ret -> fmt_push_ty(fmt_push_str(f2, " -> "), ret, tprec_bounds()) };
+    fmt_push_fn_body(f3, id, fn_d.body, fn_d.tests, ind)
+  },
+  #method(md) -> {
+    f1 = if md.is_local then fmt_push_str(f, "local ") else f;
+    f2 = fmt_push_sym(fmt_push_str(fmt_push_sym(f1, md.receiver), "."), md.name);
+    f3 = if md.params.len > 0 then fmt_push_decl_params(f2, id, md.params, ind) else f2;
+    f4 = match md.ret_ty { #none -> f3, ret -> fmt_push_ty(fmt_push_str(f3, " -> "), ret, tprec_bounds()) };
+    fmt_push_fn_body(f4, id, md.body, md.tests, ind)
+  },
+  _ -> f,
+};
+
+/// Expands one declaration task on [f].
+///
+/// Mirrors `Fmt::expand_decl`.
+fmt_expand_decl(f: Fmt, id: DeclId, ind: int) -> Fmt = match arena_decl(f.arena, id) {
+  #none -> f,
+  decl -> match decl {
+    #import(imp) -> fmt_expand_import(f, id, imp.path, imp.kind, imp.pin),
+    #struct(st) -> fmt_expand_struct(f, id, st.is_local, st.name, st.type_params, st.fields, ind),
+    #typeAlias(ta) -> {
+      f1 = if ta.is_local then fmt_push_str(f, "local ") else f;
+      f2 = fmt_push_type_param_decls(fmt_push_sym(fmt_push_str(f1, "type "), ta.name), ta.type_params);
+      fmt_push_str(fmt_push_ty(fmt_push_str(f2, " = "), ta.ty, tprec_bounds()), ";")
+    },
+    #interface(_) -> fmt_expand_spec_decl(f, id, decl, ind),
+    #law(_) -> fmt_expand_spec_decl(f, id, decl, ind),
+    #proof(_) -> fmt_expand_spec_decl(f, id, decl, ind),
+    #function(_) -> fmt_expand_callable(f, id, decl, ind),
+    #method(_) -> fmt_expand_callable(f, id, decl, ind),
+    #bind(b) -> fmt_push_decl_bind_aware(f, id, b.is_local, b.targets, b.ty, b.value, ind),
+    #indexedDef(_) -> fmt_push_decl_indexed_aware(f, id, ind),
+    #push(p) -> fmt_push_decl_push_aware(f, id, p.target, p.value, ind),
+    #annotated(an) -> {
+      f0 = if fmt_in_block_decl(f, id) then fmt_mark_block_decl(f, an.decl) else f;
+      f1 = loop idx {
+        initial .cur = f0;
+        while idx < an.annots.len;
+        cur' = match an.annots[idx] else #outOfBounds -> #none {
+          #none -> cur,
+          a -> fmt_push_indent(fmt_push_str(fmt_push_annot(cur, id, idx, a, ind), "\n"), ind),
+        };
+      }.cur;
+      match annot_decl_expr_needs_parens(f1.arena, an.annots, an.decl) {
+        #none -> fmt_push_decl(f1, an.decl, ind),
+        expr -> fmt_push_str(fmt_push_expr(fmt_push_str(f1, "("), expr, prec_lambda(), ind, false), ");"),
+      }
+    },
+    #unitAnnot(a) -> fmt_push_str(fmt_push_annot(f, id, 0, a, ind), ";"),
+    #signature(sg) -> {
+      f1 = if sg.is_local then fmt_push_str(f, "local ") else f;
+      fmt_push_str(fmt_push_ty(fmt_push_str(fmt_push_sym(f1, sg.name), ": "), sg.ty, tprec_bounds()), ";")
+    },
+    #expr(e) -> fmt_push_expr_stmt(f, e, ind),
+    #error -> fmt_push_str(f, "/* error */"),
+  },
+};
+
+/// Expands one statement task on [f].
+///
+/// Mirrors `Fmt::expand_stmt`.
+fmt_expand_stmt(f: Fmt, id: StmtId, ind: int) -> Fmt = match arena_stmt(f.arena, id) {
+  #none -> f,
+  stmt -> match stmt {
+    #bind(b) -> fmt_push_stmt_bind_aware(f, id, b.is_local, b.targets, b.ty, b.value, ind),
+    #initial(ini) -> fmt_push_stmt_initial_aware(f, id, ini.target, ini.value, ini.carry_forward, ind),
+    #while(cond) -> fmt_push_str(
+      fmt_push_expr(fmt_push_str(f, "while "), cond, prec_lambda(), ind, false),
+      ";",
+    ),
+    #until(cond) -> fmt_push_str(
+      fmt_push_expr(fmt_push_str(f, "until "), cond, prec_lambda(), ind, false),
+      ";",
+    ),
+    #break -> fmt_push_str(f, "break;"),
+    #indexedDef(ix) -> fmt_push_stmt_indexed_aware(f, id, ix.name, ix.keys, ix.value, ix.boundaries, ind),
+    #return(vals) -> {
+      f1 = loop i {
+        initial .cur = fmt_push_str(f, "return");
+        while i < vals.len;
+        sep = if i == 0 then " " else ", ";
+        cur' = fmt_push_expr(
+          fmt_push_str(cur, sep),
+          vals[i] else #outOfBounds -> -1,
+          prec_lambda(),
+          ind,
+          false,
+        );
+      }.cur;
+      fmt_push_str(f1, ";")
+    },
+    #push(p) -> fmt_push_stmt_push_aware(f, id, p.target, p.value, ind),
+    #emit(em) -> fmt_expand_emit(f, em.target, em.value, ind),
+    #expr(e) -> fmt_push_expr_stmt(f, e, ind),
+    #decl(d) -> fmt_push_decl(fmt_mark_block_decl(f, d), d, ind),
+    #error -> fmt_push_str(f, "/* error */;"),
+  },
+};
